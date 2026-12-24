@@ -1,0 +1,20 @@
+[package]
+name = "ak-kernel"
+description = "AI Native Agent 内核：x86_64 裸机内核，内置节点 agent 和 AI Agent Hook"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+ak-proto = { path = "../crates/ak-proto" }
+ak-vm = { path = "../crates/ak-vm" }
+ak-agent = { path = "../crates/ak-agent" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

@@ -1,0 +1,9 @@
+[package]
+name = "ak-node-sim"
+description = "在宿主进程里运行同一份节点 agent，不用 QEMU 就能组集群、做测试"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ak-agent = { path = "../ak-agent" }

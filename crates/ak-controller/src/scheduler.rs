@@ -1,0 +1,174 @@
+//! 调度器：和 kube-scheduler 一样分两步 —— 过滤（filter）不满足条件的节点，再给剩下的打分（score）。
+//!
+//! 过滤条件：节点 Ready、空闲（每个内核实例一个任务槽）、支持任务所需的全部 caps、
+//! `require_vmx` 时节点必须已开启 VMX、指定了节点名时只能选它。
+//! 打分：空闲内存越多越好，历史分配越少越好（把任务摊开）。
+use crate::state::{Node, Phase, State, Task};
+use crate::Shared;
+use ak_proto::Line;
+use std::thread;
+use std::time::Duration;
+
+pub fn feasible(n: &Node, t: &Task) -> bool {
+    n.ready()
+        && n.running.is_none()
+        && t.spec.caps.iter().all(|c| n.caps.contains(c))
+        && (!t.spec.require_vmx || n.vmx == "on")
+        && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
+}
+
+pub fn score(n: &Node) -> i64 {
+    n.free_mb as i64 - (n.assigned as i64) * 4
+}
+
+/// 一轮调度；返回本轮绑定的任务数。
+pub fn tick(s: &mut State) -> usize {
+    // 健康检查：失联节点上的任务重排
+    let stale: Vec<String> = s
+        .nodes
+        .values()
+        .filter(|n| n.connected && !n.ready() && n.running.is_some())
+        .map(|n| n.name.clone())
+        .collect();
+    for n in stale {
+        s.node_lost(&n, "not ready (heartbeat timeout)");
+    }
+
+    let pending: Vec<u64> = s
+        .tasks
+        .values()
+        .filter(|t| t.phase == Phase::Pending)
+        .map(|t| t.id)
+        .collect();
+    let mut bound = 0;
+    for id in pending {
+        let t = &s.tasks[&id];
+        let best = s
+            .nodes
+            .values()
+            .filter(|n| feasible(n, t))
+            .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
+            .map(|n| n.name.clone());
+        let Some(name) = best else { continue };
+        let caps = if t.spec.caps.is_empty() {
+            "-".to_string()
+        } else {
+            t.spec.caps.join(",")
+        };
+        let line = Line::new("RUN")
+            .num("task", id)
+            .num("fuel", t.spec.fuel)
+            .kv("caps", &caps)
+            .text("prog", &t.spec.src)
+            .finish();
+        let node = s.nodes.get_mut(&name).unwrap();
+        if !node.send(line) {
+            continue;
+        }
+        node.running = Some(id);
+        node.assigned += 1;
+        let t = s.tasks.get_mut(&id).unwrap();
+        t.phase = Phase::Running;
+        t.node = Some(name.clone());
+        t.attempts += 1;
+        let msg = format!("task {id} -> {name}");
+        s.event(&name, "scheduler", "task.bind", &msg);
+        bound += 1;
+    }
+    bound
+}
+
+pub fn run(st: Shared) {
+    loop {
+        {
+            let mut s = st.lock().unwrap();
+            crate::k8s::reconcile(&mut s);
+            tick(&mut s);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::TaskSpec;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    fn node(name: &str, vmx: &str, free: u64) -> (Node, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Node {
+                name: name.into(),
+                cpus: 1,
+                mem_mb: 256,
+                vmx: vmx.into(),
+                nested: false,
+                caps: vec!["kv".into(), "ask".into()],
+                version: "0.1".into(),
+                free_mb: free,
+                done: 0,
+                hooks: 0,
+                conn: 1,
+                connected: true,
+                last_seen: Instant::now(),
+                running: None,
+                tx: Some(tx),
+                assigned: 0,
+            },
+            rx,
+        )
+    }
+
+    fn spec(src: &str) -> TaskSpec {
+        TaskSpec {
+            src: src.into(),
+            fuel: 1000,
+            caps: vec![],
+            require_vmx: false,
+            node: None,
+        }
+    }
+
+    #[test]
+    fn filters_and_scores() {
+        let mut s = State::default();
+        let (a, ra) = node("a", "unsupported", 10);
+        let (b, rb) = node("b", "on", 20);
+        s.nodes.insert("a".into(), a);
+        s.nodes.insert("b".into(), b);
+        let t1 = s.submit(TaskSpec {
+            require_vmx: true,
+            ..spec("1 .")
+        });
+        let t2 = s.submit(spec("2 ."));
+        let t3 = s.submit(TaskSpec {
+            caps: vec!["notify".into()],
+            ..spec("3 .")
+        });
+        assert_eq!(tick(&mut s), 2);
+        assert_eq!(s.tasks[&t1].node.as_deref(), Some("b")); // 只有 b 开了 VMX
+        assert_eq!(s.tasks[&t2].node.as_deref(), Some("a")); // b 已忙
+        assert_eq!(s.tasks[&t3].phase, Phase::Pending); // 没有节点支持 notify
+        assert!(rb.try_recv().unwrap().starts_with("RUN task=1"));
+        assert!(ra.try_recv().unwrap().starts_with("RUN task=2"));
+        s.finish_task("b", t1, true, "1 ".into(), 3);
+        assert_eq!(s.tasks[&t1].phase, Phase::Succeeded);
+        assert!(s.nodes["b"].running.is_none());
+    }
+
+    #[test]
+    fn requeues_on_node_loss() {
+        let mut s = State::default();
+        let (a, _ra) = node("a", "off", 10);
+        s.nodes.insert("a".into(), a);
+        let t = s.submit(spec("1 ."));
+        for _ in 0..crate::state::MAX_ATTEMPTS {
+            tick(&mut s);
+            assert_eq!(s.tasks[&t].phase, Phase::Running);
+            s.node_lost("a", "disconnected");
+        }
+        assert_eq!(s.tasks[&t].phase, Phase::Failed);
+    }
+}

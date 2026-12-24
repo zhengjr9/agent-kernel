@@ -1,0 +1,6 @@
+[package]
+name = "ak-proto"
+description = "节点 agent 与控制面之间的行协议（no_std）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

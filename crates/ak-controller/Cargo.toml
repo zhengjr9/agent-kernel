@@ -1,0 +1,17 @@
+[package]
+name = "ak-controller"
+description = "精简控制面：API server + 调度器 + 节点网关 + akctl（纯 std，无第三方依赖）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ak-proto = { path = "../ak-proto" }
+
+[[bin]]
+name = "akd"
+path = "src/bin/akd.rs"
+
+[[bin]]
+name = "akctl"
+path = "src/bin/akctl.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "ak-agent"
+description = "内核内置的节点 agent（替代 kubelet）和 AI Agent Hook 总线（no_std）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ak-proto = { path = "../ak-proto" }
+ak-vm = { path = "../ak-vm" }

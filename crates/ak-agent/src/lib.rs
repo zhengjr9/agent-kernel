@@ -1,0 +1,806 @@
+//! 节点 agent：内核启动后直接运行的“kubelet”，外加 AI Agent 的 Hook 总线。
+//!
+//! 这一层不关心自己跑在裸机内核里还是宿主进程里：
+//! 通过 [`Link`] 收发控制面消息，通过 [`Platform`] 拿时间和内存信息。
+//! 内核用串口实现它们，`ak-node-sim` 用 TCP 实现它们（方便测试和本地开发）。
+//!
+//! ## Hook 点
+//!
+//! AI Agent 通过控制面把 AgentScript 程序挂到内核的 Hook 点上，
+//! 内核在对应时刻同步执行，程序的初始栈就是事件内容：
+//!
+//! | Hook 点      | 初始栈                         | 能否拦截 |
+//! |--------------|--------------------------------|----------|
+//! | `boot`       | 节点名                         | 否       |
+//! | `task.start` | 任务 id, 程序源码              | 能       |
+//! | `tool.call`  | 任务 id, 工具名, 第一个参数    | 能       |
+//! | `task.exit`  | 任务 id, 状态, 输出            | 否       |
+//! | `heartbeat`  | 运行秒数                       | 否       |
+//!
+//! 可拦截的 Hook：程序结束时栈顶为假（0 或空串）即拒绝。
+//! Hook 输出的任何文本都会作为 `EVENT` 送回控制面，订阅事件流的 AI Agent 就能看到。
+#![no_std]
+extern crate alloc;
+
+use ak_proto::{split_list, Line, Msg};
+use ak_vm::{Exec, Host, Limits, Program, Tool, Value};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub trait Link {
+    /// 非阻塞读一个字节。
+    fn read_byte(&mut self) -> Option<u8>;
+    fn write_str(&mut self, s: &str);
+}
+
+pub trait Platform {
+    /// 单调递增的运行秒数。
+    fn uptime_secs(&mut self) -> u64;
+    fn free_mem_mb(&mut self) -> u64;
+    /// 本地控制台日志。
+    fn console(&mut self, s: &str);
+    /// 没事可做时调用（内核里可以 `pause`）。
+    fn idle(&mut self) {}
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeInfo {
+    pub name: String,
+    pub cpus: u32,
+    pub mem_mb: u64,
+    /// on / off / unsupported / locked
+    pub vmx: String,
+    /// 是否运行在另一层 hypervisor 之上（CPUID hypervisor 位）
+    pub nested: bool,
+    pub arch: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+    Boot,
+    TaskStart,
+    ToolCall,
+    TaskExit,
+    Heartbeat,
+}
+
+impl HookPoint {
+    pub fn parse(s: &str) -> Option<HookPoint> {
+        Some(match s {
+            "boot" => HookPoint::Boot,
+            "task.start" => HookPoint::TaskStart,
+            "tool.call" => HookPoint::ToolCall,
+            "task.exit" => HookPoint::TaskExit,
+            "heartbeat" => HookPoint::Heartbeat,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            HookPoint::Boot => "boot",
+            HookPoint::TaskStart => "task.start",
+            HookPoint::ToolCall => "tool.call",
+            HookPoint::TaskExit => "task.exit",
+            HookPoint::Heartbeat => "heartbeat",
+        }
+    }
+    pub fn can_deny(self) -> bool {
+        matches!(self, HookPoint::TaskStart | HookPoint::ToolCall)
+    }
+}
+
+/// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
+pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
+/// 节点支持的任务权限。
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify"];
+
+const HOOK_LIMITS: Limits = Limits {
+    fuel: 20_000,
+    max_stack: 256,
+    max_rstack: 64,
+    max_out: 4096,
+    max_str: 4096,
+};
+const MAX_HOOKS: usize = 64;
+const MAX_FUEL: u64 = 10_000_000;
+const ASK_TIMEOUT_SECS: u64 = 120;
+const HELLO_EVERY: u64 = 3;
+const HB_EVERY: u64 = 5;
+const MAX_LINE: usize = 256 * 1024;
+
+pub struct Hook {
+    pub id: u64,
+    pub point: HookPoint,
+    pub owner: String,
+    pub prog: Program,
+    pub fires: u64,
+    pub denies: u64,
+}
+
+/// 节点 agent 的全部可变状态，按借用需要拆成几块。
+pub struct Agent {
+    pub info: NodeInfo,
+    io: Io,
+    kv: BTreeMap<String, String>,
+    hooks: Vec<Hook>,
+    registered: bool,
+    last_hello: Option<u64>,
+    last_hb: u64,
+    pub tasks_done: u64,
+    boot_fired: bool,
+}
+
+/// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
+struct Io {
+    buf: Vec<u8>,
+    backlog: VecDeque<String>,
+}
+
+impl Io {
+    fn read_line(&mut self, link: &mut dyn Link) -> Option<String> {
+        while let Some(b) = link.read_byte() {
+            if b == b'\n' {
+                let line = String::from_utf8_lossy(&self.buf).into_owned();
+                self.buf.clear();
+                return Some(line);
+            }
+            if self.buf.len() < MAX_LINE {
+                self.buf.push(b);
+            }
+        }
+        None
+    }
+    fn next(&mut self, link: &mut dyn Link) -> Option<String> {
+        self.backlog.pop_front().or_else(|| self.read_line(link))
+    }
+}
+
+impl Agent {
+    pub fn new(info: NodeInfo) -> Agent {
+        Agent {
+            info,
+            io: Io {
+                buf: Vec::new(),
+                backlog: VecDeque::new(),
+            },
+            kv: BTreeMap::new(),
+            hooks: Vec::new(),
+            registered: false,
+            last_hello: None,
+            last_hb: 0,
+            tasks_done: 0,
+            boot_fired: false,
+        }
+    }
+
+    pub fn hooks(&self) -> &[Hook] {
+        &self.hooks
+    }
+
+    fn hello(&self) -> String {
+        Line::new("HELLO")
+            .kv("node", &self.info.name)
+            .num("cpus", self.info.cpus as u64)
+            .num("mem_mb", self.info.mem_mb)
+            .kv("vmx", &self.info.vmx)
+            .num("nested", self.info.nested as u64)
+            .kv("arch", self.info.arch)
+            .kv("caps", &TASK_CAPS.join(","))
+            .kv("ver", ak_proto::VERSION)
+            .finish()
+    }
+
+    /// 主循环里反复调用：处理收到的消息、注册、心跳。
+    pub fn poll(&mut self, link: &mut dyn Link, plat: &mut dyn Platform) {
+        let now = plat.uptime_secs();
+        if !self.registered && self.last_hello.map_or(true, |t| now >= t + HELLO_EVERY) {
+            link.write_str(&self.hello());
+            self.last_hello = Some(now);
+        }
+        if self.registered && now >= self.last_hb + HB_EVERY {
+            self.last_hb = now;
+            let free = plat.free_mem_mb();
+            link.write_str(&heartbeat_line(
+                &self.info.name,
+                0,
+                free,
+                self.tasks_done,
+                self.hooks.len() as u64,
+            ));
+            self.fire(
+                HookPoint::Heartbeat,
+                vec![Value::Int(now as i64)],
+                link,
+                plat,
+            );
+        }
+        let mut handled = false;
+        while let Some(line) = self.io.next(link) {
+            handled = true;
+            self.handle(&line, link, plat);
+        }
+        if !handled {
+            plat.idle();
+        }
+    }
+
+    fn handle(&mut self, line: &str, link: &mut dyn Link, plat: &mut dyn Platform) {
+        let Some(m) = Msg::parse(line) else { return };
+        match m.verb {
+            "WELCOME" => {
+                if !self.registered {
+                    self.registered = true;
+                    self.last_hb = plat.uptime_secs();
+                    plat.console(&format!(
+                        "[agent] registered with control plane as {}\n",
+                        self.info.name
+                    ));
+                }
+                if !self.boot_fired {
+                    self.boot_fired = true;
+                    let name = self.info.name.clone();
+                    self.fire(HookPoint::Boot, vec![Value::Str(name)], link, plat);
+                }
+            }
+            "PING" => link.write_str(&Line::new("PONG").kv("node", &self.info.name).finish()),
+            "RUN" => {
+                let (Some(id), Some(src)) = (m.get_u64("task"), m.get_text("prog")) else {
+                    return;
+                };
+                let fuel = m.get_u64("fuel").unwrap_or(100_000).min(MAX_FUEL);
+                let caps: Vec<&str> = m
+                    .get("caps")
+                    .map(|c| split_list(c).filter(|c| TASK_CAPS.contains(c)).collect())
+                    .unwrap_or_default();
+                let caps: Vec<String> = caps.into_iter().map(String::from).collect();
+                self.run_task(id, fuel, &caps, &src, link, plat);
+            }
+            "HOOK" => {
+                let (Some(id), Some(point), Some(src)) =
+                    (m.get_u64("id"), m.get("point"), m.get_text("prog"))
+                else {
+                    return;
+                };
+                let owner = m.get("owner").unwrap_or("anonymous");
+                let caps: Vec<&str> = m
+                    .get("caps")
+                    .map(|c| split_list(c).collect())
+                    .unwrap_or_default();
+                let res = self.add_hook(id, point, owner, &caps, &src);
+                let reply = match &res {
+                    Ok(()) => Line::new("HOOKED").num("id", id).kv("status", "ok"),
+                    Err(e) => Line::new("HOOKED")
+                        .num("id", id)
+                        .kv("status", "err")
+                        .text("msg", e),
+                };
+                plat.console(&match &res {
+                    Ok(()) => format!("[hook] #{id} attached at {point} by {owner}\n"),
+                    Err(e) => format!("[hook] #{id} rejected: {e}\n"),
+                });
+                link.write_str(&reply.finish());
+            }
+            "UNHOOK" => {
+                if let Some(id) = m.get_u64("id") {
+                    self.hooks.retain(|h| h.id != id);
+                    plat.console(&format!("[hook] #{id} detached\n"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 校验并安装一个 Hook（权限限定在 [`HOOK_CAPS`] 内）。
+    pub fn add_hook(
+        &mut self,
+        id: u64,
+        point: &str,
+        owner: &str,
+        caps: &[&str],
+        src: &str,
+    ) -> Result<(), String> {
+        let point =
+            HookPoint::parse(point).ok_or_else(|| format!("unknown hook point '{point}'"))?;
+        if let Some(bad) = caps.iter().find(|c| !HOOK_CAPS.contains(c)) {
+            return Err(format!("cap '{bad}' not allowed in hooks"));
+        }
+        let prog = ak_vm::compile(src, caps)?;
+        self.hooks.retain(|h| h.id != id);
+        if self.hooks.len() >= MAX_HOOKS {
+            return Err("too many hooks".into());
+        }
+        self.hooks.push(Hook {
+            id,
+            point,
+            owner: owner.into(),
+            prog,
+            fires: 0,
+            denies: 0,
+        });
+        Ok(())
+    }
+
+    fn fire(
+        &mut self,
+        point: HookPoint,
+        ctx: Vec<Value>,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) -> Option<u64> {
+        let name = self.info.name.clone();
+        fire_hooks(&mut self.hooks, &mut self.kv, &name, point, ctx, link, plat)
+    }
+
+    pub fn run_task(
+        &mut self,
+        id: u64,
+        fuel: u64,
+        caps: &[String],
+        src: &str,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) {
+        plat.console(&format!(
+            "[agent] task {id}: start (fuel={fuel}, caps={})\n",
+            caps.join(",")
+        ));
+        let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
+        let exec = if let Some(hid) = self.fire(
+            HookPoint::TaskStart,
+            vec![Value::Int(id as i64), Value::Str(src.into())],
+            link,
+            plat,
+        ) {
+            failed(format!("denied by hook #{hid} at task.start"))
+        } else {
+            match ak_vm::compile(src, &caps_ref) {
+                Err(e) => failed(format!("compile: {e}")),
+                Ok(p) => {
+                    let nhooks = self.hooks.len() as u64;
+                    let mut host = TaskHost {
+                        task: id,
+                        last_hb: &mut self.last_hb,
+                        done: self.tasks_done,
+                        nhooks,
+                        node: &self.info.name,
+                        kv: &mut self.kv,
+                        hooks: &mut self.hooks,
+                        io: &mut self.io,
+                        link,
+                        plat,
+                    };
+                    let lim = Limits {
+                        fuel,
+                        ..Limits::default()
+                    };
+                    ak_vm::run(&p, Vec::new(), &lim, &mut host)
+                }
+            }
+        };
+        self.tasks_done += 1;
+        let (status, out) = match &exec.result {
+            Ok(()) => ("ok", exec.out.clone()),
+            Err(e) => ("err", format!("{}error: {e}\n", exec.out)),
+        };
+        plat.console(&format!(
+            "[agent] task {id}: {status} (fuel used {})\n",
+            exec.fuel_used
+        ));
+        link.write_str(
+            &Line::new("RESULT")
+                .num("task", id)
+                .kv("status", status)
+                .num("fuel", exec.fuel_used)
+                .text("out", &out)
+                .finish(),
+        );
+        self.fire(
+            HookPoint::TaskExit,
+            vec![
+                Value::Int(id as i64),
+                Value::Str(status.into()),
+                Value::Str(out),
+            ],
+            link,
+            plat,
+        );
+    }
+}
+
+fn failed(msg: String) -> Exec {
+    Exec {
+        result: Err(msg),
+        out: String::new(),
+        fuel_used: 0,
+        stack: Vec::new(),
+    }
+}
+
+/// 依次执行某个 Hook 点上的所有 Hook；可拦截点上第一个拒绝的 Hook id 作为返回值。
+fn fire_hooks(
+    hooks: &mut [Hook],
+    kv: &mut BTreeMap<String, String>,
+    node: &str,
+    point: HookPoint,
+    ctx: Vec<Value>,
+    link: &mut dyn Link,
+    plat: &mut dyn Platform,
+) -> Option<u64> {
+    let mut denied = None;
+    for h in hooks.iter_mut().filter(|h| h.point == point) {
+        h.fires += 1;
+        let mut host = HookHost {
+            node,
+            kv,
+            link: &mut *link,
+            source: h.id,
+        };
+        let e = ak_vm::run(&h.prog, ctx.clone(), &HOOK_LIMITS, &mut host);
+        let mut text = e.out.clone();
+        if let Err(err) = &e.result {
+            text.push_str(&format!("hook error: {err}"));
+        }
+        if !text.is_empty() {
+            link.write_str(
+                &Line::new("EVENT")
+                    .kv("node", node)
+                    .kv("source", &format!("hook:{}", h.id))
+                    .kv("point", point.name())
+                    .text("text", &text)
+                    .finish(),
+            );
+        }
+        if point.can_deny() && !e.allows() {
+            h.denies += 1;
+            plat.console(&format!(
+                "[hook] #{} ({}) denied at {}\n",
+                h.id,
+                h.owner,
+                point.name()
+            ));
+            if denied.is_none() {
+                denied = Some(h.id);
+            }
+        }
+    }
+    denied
+}
+
+fn local_tool(
+    t: Tool,
+    args: &[Value],
+    node: &str,
+    kv: &mut BTreeMap<String, String>,
+    link: &mut dyn Link,
+    source: &str,
+) -> Option<Result<Option<Value>, String>> {
+    Some(match t {
+        Tool::Node => Ok(Some(Value::Str(node.into()))),
+        Tool::KvSet => {
+            if kv.len() >= 1024 {
+                return Some(Err("kv full".into()));
+            }
+            kv.insert(args[0].to_string(), args[1].to_string());
+            Ok(None)
+        }
+        Tool::KvGet => Ok(Some(Value::Str(
+            kv.get(&args[0].to_string()).cloned().unwrap_or_default(),
+        ))),
+        Tool::Notify => {
+            link.write_str(
+                &Line::new("EVENT")
+                    .kv("node", node)
+                    .kv("source", source)
+                    .kv("point", "notify")
+                    .text("text", &args[0].to_string())
+                    .finish(),
+            );
+            Ok(None)
+        }
+        _ => return None,
+    })
+}
+
+struct HookHost<'a> {
+    node: &'a str,
+    kv: &'a mut BTreeMap<String, String>,
+    link: &'a mut dyn Link,
+    source: u64,
+}
+
+impl Host for HookHost<'_> {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        let src = format!("hook:{}", self.source);
+        match local_tool(t, &args, self.node, self.kv, self.link, &src) {
+            Some(r) => r,
+            None if t == Tool::Clock => Ok(Some(Value::Int(0))),
+            None => Err("not available in hooks".into()),
+        }
+    }
+}
+
+struct TaskHost<'a> {
+    task: u64,
+    last_hb: &'a mut u64,
+    done: u64,
+    nhooks: u64,
+    node: &'a str,
+    kv: &'a mut BTreeMap<String, String>,
+    hooks: &'a mut Vec<Hook>,
+    io: &'a mut Io,
+    link: &'a mut dyn Link,
+    plat: &'a mut dyn Platform,
+}
+
+impl Host for TaskHost<'_> {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        let arg0 = args.first().map(|a| a.to_string()).unwrap_or_default();
+        let ctx = vec![
+            Value::Int(self.task as i64),
+            Value::Str(t.name().into()),
+            Value::Str(arg0.clone()),
+        ];
+        if let Some(hid) = fire_hooks(
+            self.hooks,
+            self.kv,
+            self.node,
+            HookPoint::ToolCall,
+            ctx,
+            self.link,
+            self.plat,
+        ) {
+            return Err(format!("denied by hook #{hid}"));
+        }
+        let src = format!("task:{}", self.task);
+        if let Some(r) = local_tool(t, &args, self.node, self.kv, self.link, &src) {
+            return r;
+        }
+        match t {
+            Tool::Clock => Ok(Some(Value::Int(self.plat.uptime_secs() as i64))),
+            Tool::Ask => self.ask(&arg0).map(|a| Some(Value::Str(a))),
+            _ => Err("unsupported".into()),
+        }
+    }
+    fn tick(&mut self) {
+        self.heartbeat();
+    }
+}
+
+fn heartbeat_line(node: &str, busy: u64, free_mb: u64, done: u64, hooks: u64) -> String {
+    Line::new("HB")
+        .kv("node", node)
+        .num("busy", busy)
+        .num("free_mb", free_mb)
+        .num("done", done)
+        .num("hooks", hooks)
+        .finish()
+}
+
+impl TaskHost<'_> {
+    fn heartbeat(&mut self) {
+        let now = self.plat.uptime_secs();
+        if now >= *self.last_hb + HB_EVERY {
+            *self.last_hb = now;
+            self.link.write_str(&heartbeat_line(
+                self.node,
+                1,
+                self.plat.free_mem_mb(),
+                self.done,
+                self.nhooks,
+            ));
+        }
+    }
+
+    /// 把问题发给控制面，阻塞等待对应的 ANSWER；期间收到的其他消息先积压。
+    fn ask(&mut self, prompt: &str) -> Result<String, String> {
+        self.link.write_str(
+            &Line::new("ASK")
+                .num("task", self.task)
+                .text("prompt", prompt)
+                .finish(),
+        );
+        let deadline = self.plat.uptime_secs() + ASK_TIMEOUT_SECS;
+        loop {
+            if let Some(line) = self.io.read_line(self.link) {
+                if let Some(m) = Msg::parse(&line) {
+                    if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
+                        return m.get_text("text").ok_or_else(|| "bad answer".into());
+                    }
+                }
+                self.io.backlog.push_back(line);
+                continue;
+            }
+            if self.plat.uptime_secs() > deadline {
+                return Err("timeout waiting for answer".into());
+            }
+            self.heartbeat();
+            self.plat.idle();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::collections::VecDeque as Q;
+
+    #[derive(Default)]
+    struct Pipe {
+        rx: Q<u8>,
+        tx: String,
+    }
+    impl Link for Pipe {
+        fn read_byte(&mut self) -> Option<u8> {
+            self.rx.pop_front()
+        }
+        fn write_str(&mut self, s: &str) {
+            self.tx.push_str(s)
+        }
+    }
+    impl Pipe {
+        fn feed(&mut self, s: &str) {
+            self.rx.extend(s.bytes())
+        }
+        fn take(&mut self) -> String {
+            core::mem::take(&mut self.tx)
+        }
+    }
+    struct Clock(u64);
+    impl Platform for Clock {
+        fn uptime_secs(&mut self) -> u64 {
+            self.0
+        }
+        fn free_mem_mb(&mut self) -> u64 {
+            100
+        }
+        fn console(&mut self, _: &str) {}
+    }
+
+    fn agent() -> Agent {
+        Agent::new(NodeInfo {
+            name: "n1".into(),
+            cpus: 1,
+            mem_mb: 128,
+            vmx: "off".into(),
+            nested: false,
+            arch: "x86_64",
+        })
+    }
+
+    fn result_of(tx: &str, task: u64) -> (String, String) {
+        for l in tx.lines() {
+            let m = Msg::parse(l).unwrap();
+            if m.verb == "RESULT" && m.get_u64("task") == Some(task) {
+                return (m.get("status").unwrap().into(), m.get_text("out").unwrap());
+            }
+        }
+        panic!("no result in {tx}");
+    }
+
+    #[test]
+    fn registers_and_runs_tasks() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.poll(&mut p, &mut c);
+        assert!(p.take().starts_with("HELLO node=n1"));
+        p.feed("WELCOME node=n1\n");
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 7)
+                .kv("caps", "kv")
+                .text("prog", "\"k\" 42 kv! \"k\" kv@ node cat .")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 7), ("ok".into(), "42n1 ".into()));
+        c.0 = 10;
+        a.poll(&mut p, &mut c);
+        assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    #[test]
+    fn ask_round_trip_with_backlog() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "ask")
+                .text("prog", "\"q?\" ask .")
+                .finish(),
+        );
+        // ANSWER 之前先来一条别的 RUN，应当在 ask 结束后被处理
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 2)
+                .text("prog", "1 1 + .")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "yes")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(tx.contains("ASK task=1"));
+        assert_eq!(result_of(&tx, 1).1, "yes ");
+        assert_eq!(result_of(&tx, 2).1, "2 ");
+    }
+
+    #[test]
+    fn hooks_can_deny_and_observe() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        // 策略 Agent：禁止任何任务调用 ask
+        p.feed(
+            &Line::new("HOOK")
+                .num("id", 1)
+                .kv("point", "tool.call")
+                .kv("owner", "policy")
+                .text(
+                    "prog",
+                    "drop swap drop \"ask\" = if \"blocked ask\" emit 0 else 1 then",
+                )
+                .finish(),
+        );
+        // 审计 Agent：记录每个结束的任务
+        p.feed(
+            &Line::new("HOOK")
+                .num("id", 2)
+                .kv("point", "task.exit")
+                .kv("owner", "audit")
+                .kv("caps", "kv")
+                .text(
+                    "prog",
+                    "drop swap \"task \" swap cat \" \" cat swap cat emit",
+                )
+                .finish(),
+        );
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 3)
+                .kv("caps", "ask")
+                .text("prog", "\"x\" ask .")
+                .finish(),
+        );
+        p.feed(&Line::new("RUN").num("task", 4).text("prog", "5 .").finish());
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(tx.contains("HOOKED id=1 status=ok"));
+        let (st, out) = result_of(&tx, 3);
+        assert_eq!(st, "err");
+        assert!(out.contains("denied by hook #1"), "{out}");
+        assert_eq!(result_of(&tx, 4), ("ok".into(), "5 ".into()));
+        let events: Vec<String> = tx
+            .lines()
+            .filter_map(Msg::parse)
+            .filter(|m| m.verb == "EVENT")
+            .map(|m| m.get_text("text").unwrap())
+            .collect();
+        assert!(events.contains(&"blocked ask".to_string()), "{events:?}");
+        assert!(events.contains(&"task 4 ok".to_string()), "{events:?}");
+        assert_eq!(a.hooks()[0].denies, 1);
+    }
+
+    #[test]
+    fn task_start_hook_denies() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.add_hook(9, "task.start", "guard", &[], "swap drop len 100 <")
+            .unwrap();
+        a.registered = true;
+        p.feed(&Line::new("RUN").num("task", 1).text("prog", "1 .").finish());
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 1).0, "ok");
+        let long = "1 drop ".repeat(30);
+        p.feed(&Line::new("RUN").num("task", 2).text("prog", &long).finish());
+        a.poll(&mut p, &mut c);
+        assert!(result_of(&p.take(), 2).1.contains("denied by hook #9"));
+        assert!(a.add_hook(10, "tool.call", "x", &["ask"], "1").is_err());
+        assert!(a.add_hook(11, "nope", "x", &[], "1").is_err());
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": { "name": "memory-agent" },
+  "spec": {
+    "replicas": 2,
+    "template": {
+      "metadata": { "labels": { "app": "memory-agent" } },
+      "spec": {
+        "comment": "每个副本是一个持续运行的 Agent 循环：Pod 跑完一轮，控制器立刻补一轮",
+        "programFile": "../memory.ak",
+        "caps": ["kv"],
+        "fuel": 20000
+      }
+    }
+  }
+}

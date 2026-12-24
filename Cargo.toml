@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ak-proto",
+    "crates/ak-vm",
+    "crates/ak-agent",
+    "crates/ak-controller",
+    "crates/ak-node-sim",
+]
+# kernel/ 是独立的 no_std 包（目标 x86_64-unknown-none），不放进 workspace
+exclude = ["kernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = "s"
+lto = true

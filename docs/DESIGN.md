@@ -1,0 +1,196 @@
+# agent-kernel 设计文档
+
+## 1. 目标
+
+做一个 **AI Native 的 Agent 内核**：
+
+1. 用 Rust 从零写的轻量 x86_64 内核，能在 QEMU/KVM 等 hypervisor 里直接启动，并为嵌套虚拟化（自己当 L1 hypervisor）做准备。
+2. **内核本身就是集群节点**：kubelet 的职责（注册、心跳、接收并运行工作负载、上报结果）直接内置在内核里，开机即入集群，不需要再装一层 OS + 容器运行时 + kubelet。
+3. **内核为 AI Agent 提供 Hook**：AI Agent 可以把自己的逻辑挂到内核的关键路径上（任务启动、工具调用、任务结束、心跳、开机），在内核里同步执行，可以观察，也可以拦截。
+4. 控制面（API、调度器、节点网关）同样用 Rust 重写，精简到能读懂、能改。
+
+这是第一个可运行的最小版本（v0.1），目标是把整条链路打通、把边界和接口定下来，而不是一次性替代 Linux + Kubernetes。
+
+## 2. 总体架构
+
+```
+                    ┌──────────────────────────── akd（控制面，宿主进程）───────────────────────────┐
+  akctl / 外部       │  HTTP API ──► 集群状态（节点/任务/Hook/事件） ◄── 调度器（过滤 + 打分 + 重排） │
+  AI Agent  ──HTTP──►│      ▲                       ▲                                                 │
+  (订阅 /events)     │      │                       │                      ask 工具后端（AK_LLM_CMD） │
+                    │      └──────── 节点网关（TCP，一行一条消息）◄──────────────────┘                │
+                    └──────────────────────────────▲─────────────────────────────────────────────────┘
+                                                   │ QEMU 把 COM2 接成 TCP 连接
+            ┌──────────────────────────────────────┴───────────────────────────┐
+            │ ak-kernel（每个 VM 一个实例）                                     │
+            │  PVH 启动 → 长模式 → 异常表 → 堆 → VMX 探测/开启                  │
+            │  ┌────────────── ak-agent：内置节点 agent ───────────────────┐   │
+            │  │ 注册/心跳/收任务 ── AgentScript VM（沙箱）── 工具（kv/ask/…）│   │
+            │  │            ▲ Hook 总线：boot / task.start / tool.call /     │   │
+            │  │            │           task.exit / heartbeat               │   │
+            │  └────────────┴──────────────────────────────────────────────┘   │
+            └──────────────────────────────────────────────────────────────────┘
+```
+
+### Crate 划分
+
+| crate | 环境 | 作用 |
+|-------|------|------|
+| `kernel/`（ak-kernel） | `no_std`，`x86_64-unknown-none` | 启动、串口、异常、堆、RTC、VMX，把平台能力交给 ak-agent |
+| `crates/ak-agent` | `no_std` + alloc | 节点 agent 状态机 + Hook 总线；通过 `Link`/`Platform` trait 与平台解耦 |
+| `crates/ak-vm` | `no_std` + alloc | AgentScript 编译器和沙箱解释器 |
+| `crates/ak-proto` | `no_std` + alloc | 节点 ↔ 控制面的行协议 |
+| `crates/ak-controller` | std，**无第三方依赖** | `akd`（k8s 风格 API + 控制器 + 调度器 + 网关）和 `akctl` |
+| `crates/ak-node-sim` | std | 在宿主进程里跑同一份 ak-agent，用于测试和本地开发 |
+
+关键决定：**节点 agent 和 VM 都是 `no_std` 库**，内核和模拟节点共用同一份代码。所以绝大部分逻辑可以在宿主上用 `cargo test` 测，内核只负责很薄的一层平台适配。
+
+## 3. 内核
+
+### 启动
+
+- 使用 **PVH 启动协议**：ELF 里带 `XEN_ELFNOTE_PHYS32_ENTRY` 注记，QEMU（`-kernel`）、Firecracker、cloud-hypervisor 都能直接加载，不需要 bootloader 和 GRUB。
+- 入口在 32 位保护模式：建立恒等映射前 1 GiB 的页表（2 MiB 大页）→ 开 PAE → `EFER.LME` → 开分页 → 装 64 位 GDT → `retf` 进入 64 位 → `kmain(start_info)`。
+- 内核链接在物理地址 1 MiB，虚拟地址 = 物理地址。
+
+### 子系统（v0.1）
+
+| 模块 | 说明 |
+|------|------|
+| `serial` | 16550 串口驱动。COM1 是控制台，COM2 是到控制面的数据链路 |
+| `idt` | 32 个异常向量的汇编桩 + Rust 处理函数，打印寄存器现场后停机 |
+| `heap` | 32 MiB 静态区域上的有序空闲链表分配器，释放时合并相邻块 |
+| `rtc` | 读 CMOS 时钟得到单调秒数（无需中断） |
+| `pvh` | 解析 `hvm_start_info`：命令行（`node=名字`）和内存表 |
+| `vmx` | 检测 VMX、配置 `IA32_FEATURE_CONTROL`、按 fixed MSR 调整 CR0/CR4、执行 `VMXON` |
+
+内核目前是**单核、轮询式**的：不开外部中断，主循环不停调用 `agent.poll()`。这让 v0.1 简单可靠；中断、多核、调度在路线图里。
+
+### 嵌套虚拟化
+
+目标形态：物理机（L0）→ 本内核作为 L1 hypervisor → 在 L1 里为每个 Agent 任务启动 L2 microVM，获得硬件级隔离。
+
+v0.1 做到：
+
+- CPUID 检测 VMX 和“是否运行在 hypervisor 之上”（`nested`）；
+- 打开 VMX 并执行 `VMXON` 进入 VMX root 模式；
+- 把 `vmx=on|unsupported|locked|failed` 上报给控制面，调度器支持 `require=vmx`，需要硬件隔离的任务只会落到已开启 VMX 的节点。
+
+**尚未完成**：VMCS 配置、EPT、L2 guest 的加载与 VM exit 处理。在有 `/dev/kvm` 且宿主开启 `kvm_intel nested=1` 的机器上，用 `-accel kvm -cpu host` 启动即可走到 `VMXON` 成功的分支；在纯 TCG 下 QEMU 不模拟 VMX，节点会上报 `unsupported`。
+
+## 4. AgentScript（ak-vm）
+
+任务和 Hook 都是 AgentScript 程序：一个很小的 Forth 方言，编译成字节码后在内核里解释执行。
+
+选择 Forth 方言的理由：编译器和解释器都很小（无 GC、无浮点，适合 `no_std` 内核），语义完全确定，沙箱边界清楚，LLM 也很容易生成。
+
+- 数据：64 位整数、字符串
+- 词：`+ - * / mod = < > not and or dup drop swap over rot emit . cr cat len num i`
+- 控制：`if else then`、`begin until`、`do loop`、`: 名字 … ;`、`recurse`、`exit`
+- 工具（宿主提供）：`node`、`clock`、`kv!`、`kv@`（需 `kv`）、`ask`（需 `ask`）、`notify`（需 `notify`）
+
+沙箱：
+
+- **权限在编译期检查**：程序用到未授权的工具直接编译失败；
+- 燃料（fuel）计量，每条指令 1，工具调用 10；
+- 栈深、调用深度、循环深度、输出大小、字符串长度都有上限；
+- 每 4096 条指令回调一次宿主，节点借此在长任务中继续发心跳。
+
+## 5. AI Agent Hook
+
+这是“AI Native”的核心：AI Agent 不只是被调度的负载，还可以**扩展内核本身的行为**。
+
+| Hook 点 | 触发时机 | 初始栈 | 能否拦截 |
+|---------|----------|--------|----------|
+| `boot` | 节点注册成功后一次 | 节点名 | 否 |
+| `task.start` | 任务编译前 | 任务 id, 源码 | 能 |
+| `tool.call` | 任务每次调用工具前 | 任务 id, 工具名, 第一个参数 | 能 |
+| `task.exit` | 任务结束后 | 任务 id, 状态, 输出 | 否 |
+| `heartbeat` | 每次心跳 | 运行秒数 | 否 |
+
+- Hook 由 AI Agent 通过 `POST /hooks`（或 `akctl hook add`）注册，控制面下发给**所有**节点，新加入的节点也会自动收到（类似 DaemonSet）。
+- Hook 在内核里同步执行，可拦截的点上栈顶为假即拒绝。Hook 输出的文本作为 `EVENT` 回到控制面。
+- Hook 能用的权限限定在 `kv`、`notify`：Hook 处在拦截路径上，不允许做 `ask` 这种阻塞的网络往返。
+- 外部 AI Agent 通过 `GET /events?since=N&wait=秒` 长轮询事件流，看到 Hook 事件、`notify`、`ask`、调度事件，再决定下一步（提交任务、调整 Hook）。
+
+典型用法：策略 Agent（拦截危险工具调用）、审计 Agent（记录每个任务结果）、度量 Agent（用 kv 统计工具调用）、编排 Agent（根据 `task.exit` 事件提交后续任务）。示例在 `examples/hooks/`。
+
+## 6. 控制面（akd）
+
+和 Kubernetes 的对应关系：
+
+| Kubernetes | agent-kernel |
+|------------|--------------|
+| kube-apiserver + etcd | `akd` 的 HTTP API + 内存状态 |
+| kube-scheduler | `scheduler.rs`：过滤 + 打分 |
+| kubelet | 内核里的 `ak-agent` |
+| Pod | Task（一段 AgentScript + 资源/权限约束） |
+| node condition / heartbeat | `HB`，15 秒没消息即 NotReady |
+| DaemonSet | Hook（下发到所有节点） |
+| admission webhook | `task.start` / `tool.call` Hook，但在节点内核里执行 |
+
+调度：
+
+- **过滤**：节点 Ready；空闲（每个内核实例一个任务槽）；支持任务所需全部 caps；`require=vmx` 时节点 VMX 已开启；指定了 `node=` 时只能是它。
+- **打分**：空闲内存多者优先，历史分配少者优先（摊开负载）。
+- **重排**：节点断线、重新注册或心跳超时，它上面的任务回到 Pending；最多尝试 3 次。
+
+`ask` 工具：任务在内核里调用 `ask`，问题经 COM2 送到 `akd`，由 `AK_LLM_CMD` 指定的命令回答（stdin 是问题，stdout 是答案，环境变量里有 `AK_NODE`、`AK_TASK`）。这样模型接入、密钥都留在控制面，内核里不需要网络栈和 TLS。
+
+### Kubernetes 核心子集（Rust 重写）
+
+`akd` 提供与 Kubernetes 同形的 REST API（路径、`apiVersion`/`kind`/`metadata`/`spec`/`status` 结构、`Status` 错误对象、`ownerReferences`），由 `crates/ak-controller/src/k8s.rs` 实现：
+
+| 资源 | 路径 | 支持的操作 |
+|------|------|-----------|
+| `v1/Node` | `/api/v1/nodes[/{name}]` | list、get（只读，来自内核节点注册；带 Ready condition、capacity、nodeInfo） |
+| `v1/Pod` | `/api/v1/namespaces/{ns}/pods[/{name}[/log]]`、`/api/v1/pods` | create、list、get、delete、log |
+| `batch/v1/Job` | `/apis/batch/v1/namespaces/{ns}/jobs[/{name}]` | create、list、get、delete（级联删除 Pod） |
+| `apps/v1/Deployment` | `/apis/apps/v1/namespaces/{ns}/deployments[/{name}[/scale]]` | create、list、get、delete（级联）、scale |
+
+控制器循环（`k8s::reconcile`，与调度器同一个 100ms 周期）：
+
+- **Job 控制器**：按 `parallelism` 创建 Pod，直到 `completions` 个成功；失败数超过 `backoffLimit` 即 Failed。
+- **Deployment 控制器**：保持 `replicas` 个活跃 Pod。Agent Pod 是“跑完一轮就退出”的，所以控制器在 Pod 结束后立刻补一个新的，副本就成了持续运行的 Agent 循环；缩容先删未开始的 Pod；每个 Deployment 只保留最近 5 个已结束 Pod，更早的回收并计入 `completedRuns`/`failedRuns`。
+- **调度器**：见上，等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector: {vmx: on}`、`kubernetes.io/hostname` 都支持。
+- **kubelet**：就是内核里的节点 agent。
+
+`akctl` 提供 `apply -f`（JSON 清单，支持 `List` 和数组，`programFile` 会在客户端内联）、`get`、`logs`、`delete`、`scale`。示例清单在 `examples/manifests/`。
+
+**没有覆盖的部分**（v0.1 明确不做）：YAML 清单、`PUT`/`PATCH` 通用更新（只有 scale）、watch 流、label selector 查询、Service/Ingress/网络、ConfigMap/Secret、卷和存储、RBAC 与认证、准入 webhook（由内核 Hook 替代）、etcd 持久化与高可用、滚动更新、DaemonSet/StatefulSet/CronJob、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）。现有 kubectl 不能直接对接。
+
+## 7. 线协议
+
+一行一条消息，`VERB k=v …`，任意文本十六进制编码（见 `crates/ak-proto/src/lib.rs` 顶部注释）。
+
+```
+节点 → 控制面: HELLO HB ASK RESULT EVENT HOOKED PONG
+控制面 → 节点: WELCOME RUN ANSWER HOOK UNHOOK PING
+```
+
+选择串口 + 文本协议的理由：v0.1 内核里没有网卡驱动和 TCP/IP 栈，串口在所有 hypervisor 上都有，QEMU 能把它直接接到 TCP；文本协议方便抓包调试。换成 virtio-vsock / virtio-net 时只需要实现新的 `Link`。
+
+## 8. 验证情况
+
+在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）上：
+
+- `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
+- `scripts/smoke.sh`（冒烟测试）：内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除、`vmx` 约束下的 Pending；
+- `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
+- **未验证**：`VMXON` 成功分支（需要 KVM + nested）；在 Firecracker / cloud-hypervisor 上的 PVH 启动。
+
+## 9. 路线图
+
+1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
+2. virtio-vsock / virtio-net 链路，替代串口。
+3. 嵌套虚拟化：VMCS + EPT，L2 microVM 运行不可信 Agent 负载；`require=vmx` 的任务跑在 L2 里。
+4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
+5. 控制面持久化（raft/嵌入式 KV）、多副本、认证；补齐 watch、label selector、通用 PATCH、YAML，让 kubectl 能直接对接。
+6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
+
+## 10. 构建与发布
+
+- `.github/workflows/ci.yml`：单元测试 → 构建内核 → `smoke.sh` → `e2e.sh`（GitHub 托管 runner 上用 QEMU TCG）→ 上传内核镜像 `ak-kernel` 为构建产物；推送到 `main` 或打 `v*` 标签时，构建并推送两个容器镜像到 GHCR：
+  - `ghcr.io/zhengjr9/agent-kernel/controller`：akd + akctl
+  - `ghcr.io/zhengjr9/agent-kernel/node`：QEMU + ak-kernel，参数 `<节点名> <控制面地址:端口>`
+- `deploy/docker-compose.yml`：用这两个镜像在本地起控制面 + 两个内核节点。

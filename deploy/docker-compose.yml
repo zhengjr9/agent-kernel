@@ -1,0 +1,14 @@
+# 本地用镜像起一个小集群：控制面 + 两个内核节点（每个节点容器里跑一个 QEMU）。
+# 有 KVM 时可以给 node 加 devices: ["/dev/kvm"] 获得硬件加速和嵌套虚拟化。
+services:
+  controller:
+    image: ghcr.io/zhengjr9/agent-kernel/controller:latest
+    ports: ["8080:8080"]
+  node-1:
+    image: ghcr.io/zhengjr9/agent-kernel/node:latest
+    command: ["node-1", "controller:7000"]
+    depends_on: [controller]
+  node-2:
+    image: ghcr.io/zhengjr9/agent-kernel/node:latest
+    command: ["node-2", "controller:7000"]
+    depends_on: [controller]

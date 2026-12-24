@@ -1,0 +1,410 @@
+//! 集群状态：节点、任务、Hook、事件。
+use crate::json::{self, Obj};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const NODE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_ATTEMPTS: u32 = 3;
+const MAX_EVENTS: usize = 2000;
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub name: String,
+    pub cpus: u32,
+    pub mem_mb: u64,
+    pub vmx: String,
+    pub nested: bool,
+    pub caps: Vec<String>,
+    pub version: String,
+    pub free_mb: u64,
+    pub done: u64,
+    pub hooks: u64,
+    pub conn: u64,
+    pub connected: bool,
+    pub last_seen: Instant,
+    pub running: Option<u64>,
+    pub tx: Option<Sender<String>>,
+    pub assigned: u64,
+}
+
+impl Node {
+    pub fn ready(&self) -> bool {
+        self.connected && self.last_seen.elapsed() < NODE_TIMEOUT
+    }
+    pub fn send(&self, line: String) -> bool {
+        self.tx
+            .as_ref()
+            .map(|t| t.send(line).is_ok())
+            .unwrap_or(false)
+    }
+    pub fn status(&self) -> &'static str {
+        if !self.connected {
+            "Disconnected"
+        } else if !self.ready() {
+            "NotReady"
+        } else if self.running.is_some() {
+            "Busy"
+        } else {
+            "Ready"
+        }
+    }
+    pub fn to_json(&self) -> String {
+        Obj::new()
+            .s("name", &self.name)
+            .s("status", self.status())
+            .n("cpus", self.cpus)
+            .n("mem_mb", self.mem_mb)
+            .n("free_mb", self.free_mb)
+            .s("vmx", &self.vmx)
+            .b("nested", self.nested)
+            .raw("caps", &json::str_arr(&self.caps))
+            .n("tasks_done", self.done)
+            .n("hooks", self.hooks)
+            .raw(
+                "running",
+                &self.running.map(|t| t.to_string()).unwrap_or("null".into()),
+            )
+            .n("last_seen_secs", self.last_seen.elapsed().as_secs())
+            .s("version", &self.version)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Pending => "Pending",
+            Phase::Running => "Running",
+            Phase::Succeeded => "Succeeded",
+            Phase::Failed => "Failed",
+        }
+    }
+    pub fn finished(self) -> bool {
+        matches!(self, Phase::Succeeded | Phase::Failed)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskSpec {
+    pub src: String,
+    pub fuel: u64,
+    pub caps: Vec<String>,
+    pub require_vmx: bool,
+    pub node: Option<String>,
+}
+
+/// k8s 风格的对象元数据。
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    pub name: String,
+    pub namespace: String,
+    pub labels: Vec<(String, String)>,
+    /// 属主（kind, name），比如 ("Job", "crawl")
+    pub owner: Option<(String, String)>,
+}
+
+#[derive(Debug)]
+pub struct Task {
+    pub id: u64,
+    pub meta: Meta,
+    pub spec: TaskSpec,
+    pub phase: Phase,
+    pub node: Option<String>,
+    pub attempts: u32,
+    pub output: String,
+    pub fuel_used: u64,
+    pub reason: String,
+    pub created: u64,
+    pub finished: Option<u64>,
+}
+
+impl Task {
+    pub fn to_json(&self, with_src: bool) -> String {
+        let mut o = Obj::new()
+            .n("id", self.id)
+            .s("name", &self.meta.name)
+            .s("namespace", &self.meta.namespace)
+            .s("phase", self.phase.name())
+            .opt_s("node", self.node.as_deref())
+            .n("fuel", self.spec.fuel)
+            .n("fuel_used", self.fuel_used)
+            .raw("caps", &json::str_arr(&self.spec.caps))
+            .b("require_vmx", self.spec.require_vmx)
+            .n("attempts", self.attempts)
+            .s("output", &self.output)
+            .s("reason", &self.reason)
+            .n("created", self.created)
+            .raw(
+                "finished",
+                &self
+                    .finished
+                    .map(|t| t.to_string())
+                    .unwrap_or("null".into()),
+            );
+        if with_src {
+            o = o.s("program", &self.spec.src);
+        }
+        o.finish()
+    }
+}
+
+#[derive(Debug)]
+pub struct HookReg {
+    pub id: u64,
+    pub point: String,
+    pub owner: String,
+    pub caps: Vec<String>,
+    pub src: String,
+    /// 每个节点的安装结果：ok 或错误信息
+    pub installed: BTreeMap<String, String>,
+}
+
+impl HookReg {
+    pub fn line(&self) -> String {
+        let caps = if self.caps.is_empty() {
+            "-".to_string()
+        } else {
+            self.caps.join(",")
+        };
+        ak_proto::Line::new("HOOK")
+            .num("id", self.id)
+            .kv("point", &self.point)
+            .kv("owner", &self.owner)
+            .kv("caps", &caps)
+            .text("prog", &self.src)
+            .finish()
+    }
+    pub fn to_json(&self) -> String {
+        let inst = json::arr(
+            self.installed
+                .iter()
+                .map(|(n, s)| Obj::new().s("node", n).s("status", s).finish()),
+        );
+        Obj::new()
+            .n("id", self.id)
+            .s("point", &self.point)
+            .s("owner", &self.owner)
+            .raw("caps", &json::str_arr(&self.caps))
+            .s("program", &self.src)
+            .raw("installed", &inst)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub seq: u64,
+    pub ts: u64,
+    pub node: String,
+    pub source: String,
+    pub point: String,
+    pub text: String,
+}
+
+impl Event {
+    pub fn to_json(&self) -> String {
+        Obj::new()
+            .n("seq", self.seq)
+            .n("ts", self.ts)
+            .s("node", &self.node)
+            .s("source", &self.source)
+            .s("point", &self.point)
+            .s("text", &self.text)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub nodes: BTreeMap<String, Node>,
+    pub tasks: BTreeMap<u64, Task>,
+    pub hooks: BTreeMap<u64, HookReg>,
+    pub events: VecDeque<Event>,
+    pub jobs: BTreeMap<(String, String), crate::k8s::Job>,
+    pub deployments: BTreeMap<(String, String), crate::k8s::Deployment>,
+    next_task: u64,
+    next_hook: u64,
+    next_event: u64,
+    next_conn: u64,
+}
+
+impl State {
+    pub fn conn_id(&mut self) -> u64 {
+        self.next_conn += 1;
+        self.next_conn
+    }
+
+    /// 旧式提交接口（/tasks）：放在 default 命名空间，名字自动生成。
+    pub fn submit(&mut self, spec: TaskSpec) -> u64 {
+        let meta = Meta {
+            name: format!("task-{}", self.next_task + 1),
+            namespace: "default".into(),
+            ..Meta::default()
+        };
+        self.create_pod(meta, spec)
+            .expect("generated name is unique")
+    }
+
+    pub fn find_pod(&self, ns: &str, name: &str) -> Option<u64> {
+        self.tasks
+            .values()
+            .find(|t| t.meta.namespace == ns && t.meta.name == name)
+            .map(|t| t.id)
+    }
+
+    /// 删除 Pod。正在运行的 Pod 会被立刻移出状态，节点的任务槽在结果回来时释放。
+    pub fn delete_pod(&mut self, id: u64) -> bool {
+        let Some(t) = self.tasks.remove(&id) else {
+            return false;
+        };
+        let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);
+        self.event("control-plane", "api", "pod.delete", &msg);
+        true
+    }
+
+    pub fn create_pod(&mut self, meta: Meta, spec: TaskSpec) -> Result<u64, String> {
+        if self.find_pod(&meta.namespace, &meta.name).is_some() {
+            return Err(format!("pods \"{}\" already exists", meta.name));
+        }
+        self.next_task += 1;
+        let id = self.next_task;
+        let msg = format!("pod {}/{} created (task {id})", meta.namespace, meta.name);
+        self.tasks.insert(
+            id,
+            Task {
+                id,
+                meta,
+                spec,
+                phase: Phase::Pending,
+                node: None,
+                attempts: 0,
+                output: String::new(),
+                fuel_used: 0,
+                reason: String::new(),
+                created: unix_now(),
+                finished: None,
+            },
+        );
+        self.event("control-plane", "api", "pod.create", &msg);
+        Ok(id)
+    }
+
+    pub fn add_hook(&mut self, point: &str, owner: &str, caps: Vec<String>, src: String) -> u64 {
+        self.next_hook += 1;
+        let id = self.next_hook;
+        let h = HookReg {
+            id,
+            point: point.into(),
+            owner: owner.into(),
+            caps,
+            src,
+            installed: BTreeMap::new(),
+        };
+        let line = h.line();
+        for n in self.nodes.values().filter(|n| n.connected) {
+            n.send(line.clone());
+        }
+        self.hooks.insert(id, h);
+        self.event(
+            "control-plane",
+            &format!("hook:{id}"),
+            "hook.add",
+            &format!("hook {id} at {point} by {owner}"),
+        );
+        id
+    }
+
+    pub fn remove_hook(&mut self, id: u64) -> bool {
+        if self.hooks.remove(&id).is_none() {
+            return false;
+        }
+        let line = ak_proto::Line::new("UNHOOK").num("id", id).finish();
+        for n in self.nodes.values().filter(|n| n.connected) {
+            n.send(line.clone());
+        }
+        true
+    }
+
+    pub fn event(&mut self, node: &str, source: &str, point: &str, text: &str) {
+        self.next_event += 1;
+        self.events.push_back(Event {
+            seq: self.next_event,
+            ts: unix_now(),
+            node: node.into(),
+            source: source.into(),
+            point: point.into(),
+            text: text.into(),
+        });
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    /// 任务回到等待队列（节点掉线等），超过重试次数则失败。
+    pub fn requeue(&mut self, id: u64, why: &str) {
+        let Some(t) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        if t.phase.finished() {
+            return;
+        }
+        if t.attempts >= MAX_ATTEMPTS {
+            t.phase = Phase::Failed;
+            t.reason = format!("{why}; gave up after {} attempts", t.attempts);
+            t.finished = Some(unix_now());
+        } else {
+            t.phase = Phase::Pending;
+            t.reason = why.into();
+            t.node = None;
+        }
+        let msg = format!("task {id}: {why}");
+        self.event("control-plane", "scheduler", "task.requeue", &msg);
+    }
+
+    pub fn finish_task(&mut self, node: &str, id: u64, ok: bool, out: String, fuel: u64) {
+        if let Some(n) = self.nodes.get_mut(node) {
+            if n.running == Some(id) {
+                n.running = None;
+            }
+        }
+        let Some(t) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        if t.phase != Phase::Running || t.node.as_deref() != Some(node) {
+            return;
+        }
+        t.phase = if ok { Phase::Succeeded } else { Phase::Failed };
+        t.output = out;
+        t.fuel_used = fuel;
+        t.finished = Some(unix_now());
+        t.reason = if ok {
+            String::new()
+        } else {
+            "task error".into()
+        };
+    }
+
+    /// 节点断开或失联：释放它上面的任务。
+    pub fn node_lost(&mut self, name: &str, why: &str) {
+        let running = self.nodes.get_mut(name).and_then(|n| n.running.take());
+        if let Some(id) = running {
+            self.requeue(id, &format!("node {name} {why}"));
+        }
+    }
+}

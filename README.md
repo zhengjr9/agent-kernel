@@ -1,1 +1,96 @@
 # agent-kernel
+
+用 Rust 从零写的 **AI Native Agent 内核** + 精简集群控制面。
+
+- **内核即节点**：x86_64 小内核，PVH 直启（QEMU / KVM），开机即注册到集群；kubelet 的能力内置在内核里。
+- **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
+- **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Pod / Job / Deployment），带 Job、Deployment 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。覆盖范围和不做的部分见设计文档 6 节。
+- **嵌套虚拟化**：内核检测并开启 VMX（VMXON），上报给调度器，支持 `require=vmx` 放置。
+
+设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 快速开始
+
+依赖：Rust stable、`rustup target add x86_64-unknown-none`、`qemu-system-x86_64`。
+
+```bash
+# 构建
+cargo build --release
+(cd kernel && cargo build --release)
+
+# 内核自检（在 QEMU 里跑一段 AgentScript 后退出）
+qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -kernel kernel/target/x86_64-unknown-none/release/ak-kernel -append "node=t selftest=1"
+
+# 启动控制面和两个内核节点
+./target/release/akd &
+./scripts/run-node.sh kernel-1 &
+./scripts/run-node.sh kernel-2 &
+
+./target/release/akctl nodes
+./target/release/akctl run examples/hello.ak --wait
+./target/release/akctl run examples/memory.ak --caps kv --wait
+AK_LLM_CMD='你的模型命令' ./target/release/akd   # ask 工具的后端：stdin 是问题，stdout 是答案
+
+# AI Agent Hook
+./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
+./target/release/akctl hook add task.exit examples/hooks/audit-exit.ak --owner audit-agent
+./target/release/akctl events --follow
+```
+
+Kubernetes 风格用法：
+
+```bash
+akctl apply -f examples/manifests/job.json         # Job：6 次完成，并行 2
+akctl apply -f examples/manifests/deployment.json  # Deployment：2 个持续运行的 Agent 循环
+akctl get pods
+akctl get jobs
+akctl logs hello
+akctl scale deployment memory-agent --replicas 4
+akctl delete deployment memory-agent
+curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
+```
+
+测试：
+
+```bash
+./scripts/smoke.sh   # 冒烟：k8s API 全链路跑在 QEMU 内核节点上
+./scripts/e2e.sh     # 端到端：Hook、ask、权限、燃料、VMX 放置、节点掉线重排
+```
+
+容器镜像（GitHub Actions 推送到 GHCR）：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`，本地起集群见 `deploy/docker-compose.yml`。内核镜像在每次 CI 运行的构建产物 `ak-kernel` 里。
+
+## AgentScript 速览
+
+```forth
+\ 注释
+: sq dup * ;                 \ 定义词
+10 0 do i sq . loop          \ 0 1 4 9 ... 81
+"hello " node cat emit       \ 字符串拼接，node 是当前节点名
+"runs" kv@                   \ 读节点记忆（--caps kv）
+"what next?" ask emit        \ 问控制面的模型（--caps ask）
+"step done" notify           \ 发到集群事件流（--caps notify）
+```
+
+## 目录
+
+```
+kernel/                 裸机内核（no_std）
+crates/ak-agent         内置节点 agent + AI Agent Hook 总线（no_std）
+crates/ak-vm            AgentScript 编译器 / 沙箱解释器（no_std）
+crates/ak-proto         节点 ↔ 控制面行协议（no_std）
+crates/ak-controller    akd / akctl（k8s 风格 API、控制器、调度器、网关）
+crates/ak-node-sim      宿主进程里的模拟节点（同一份 agent 代码）
+examples/               任务和 Hook 示例
+examples/manifests/     Pod / Job / Deployment 清单
+scripts/                run-node.sh、smoke.sh、e2e.sh
+.github/workflows/      CI：测试 + 冒烟 + 镜像打包
+Dockerfile              controller / node 两个镜像目标
+docs/DESIGN.md          设计文档
+```
+
+## 现状
+
+v0.1：单核轮询内核，串口链路，控制面状态在内存里。在 QEMU TCG 下验证通过；VMXON 成功分支需要在开启嵌套虚拟化的 KVM 上验证。路线图见设计文档第 9 节。

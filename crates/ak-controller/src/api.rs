@@ -1,0 +1,430 @@
+//! HTTP API。
+//!
+//! | 方法 | 路径 | 说明 |
+//! |------|------|------|
+//! | GET  | /healthz | 存活检查 |
+//! | GET  | /nodes | 节点列表 |
+//! | GET  | /tasks | 任务列表 |
+//! | POST | /tasks?fuel=&caps=&require=vmx&node= | 提交任务，请求体是 AgentScript 源码 |
+//! | GET  | /tasks/{id}?wait=秒 | 查任务；带 wait 时长轮询直到结束 |
+//! | GET  | /hooks | Hook 列表 |
+//! | POST | /hooks?point=&owner=&caps= | 注册 AI Agent Hook，请求体是 AgentScript 源码 |
+//! | DELETE | /hooks/{id} | 卸载 Hook |
+//! | GET  | /events?since=序号&wait=秒 | 事件流（外部 AI Agent 订阅这里） |
+//!
+//! 所有 GET 支持 `format=text`，返回给人看的表格（akctl 用它）。
+use crate::json::{self, Obj};
+use crate::state::{State, TaskSpec};
+use crate::Shared;
+use ak_proto::split_list;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_BODY: usize = 256 * 1024;
+const MAX_WAIT: u64 = 300;
+
+pub struct Req {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub body: String,
+}
+
+pub struct Resp {
+    pub code: u16,
+    pub ctype: &'static str,
+    pub body: String,
+}
+
+impl Resp {
+    pub fn json(code: u16, body: String) -> Resp {
+        Resp {
+            code,
+            ctype: "application/json",
+            body,
+        }
+    }
+    pub fn text(body: String) -> Resp {
+        Resp {
+            code: 200,
+            ctype: "text/plain; charset=utf-8",
+            body,
+        }
+    }
+    pub fn err(code: u16, msg: &str) -> Resp {
+        Resp::json(code, Obj::new().s("error", msg).finish())
+    }
+}
+
+pub fn serve(listener: TcpListener, st: Shared) {
+    for conn in listener.incoming() {
+        let Ok(s) = conn else { continue };
+        let st = st.clone();
+        thread::spawn(move || {
+            let _ = handle(s, st);
+        });
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+                {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
+    let mut r = BufReader::new(stream);
+    let mut first = String::new();
+    if r.read_line(&mut first)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if len > MAX_BODY {
+        return Ok(Some(Req {
+            method: "TOOBIG".into(),
+            path: target,
+            query: HashMap::new(),
+            body: String::new(),
+        }));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
+    let query = qs
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (url_decode(k), url_decode(v))
+        })
+        .collect();
+    Ok(Some(Req {
+        method,
+        path: path.to_string(),
+        query,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }))
+}
+
+fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let Some(req) = read_req(&stream)? else {
+        return Ok(());
+    };
+    let resp = route(&req, &st);
+    let reason = match resp.code {
+        200 => "OK",
+        201 => "Created",
+        409 => "Conflict",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let mut w = stream;
+    write!(
+        w,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        resp.code,
+        reason,
+        resp.ctype,
+        resp.body.len(),
+        resp.body
+    )?;
+    w.flush()
+}
+
+fn wait_secs(q: &HashMap<String, String>) -> u64 {
+    q.get("wait")
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(0)
+        .min(MAX_WAIT)
+}
+
+fn caps_of(q: &HashMap<String, String>) -> Vec<String> {
+    q.get("caps")
+        .map(|c| split_list(c).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+pub fn route(req: &Req, st: &Shared) -> Resp {
+    let text = req
+        .query
+        .get("format")
+        .map(|f| f == "text")
+        .unwrap_or(false);
+    let segs: Vec<&str> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if matches!(segs.first(), Some(&"api") | Some(&"apis")) && req.method != "TOOBIG" {
+        return crate::k8s::route(req, st);
+    }
+    match (req.method.as_str(), segs.as_slice()) {
+        ("TOOBIG", _) => Resp::err(413, "body too large"),
+        ("GET", ["healthz"]) => Resp::text("ok\n".into()),
+        ("GET", ["nodes"]) => {
+            let s = st.lock().unwrap();
+            if text {
+                Resp::text(nodes_table(&s))
+            } else {
+                Resp::json(200, json::arr(s.nodes.values().map(|n| n.to_json())))
+            }
+        }
+        ("GET", ["tasks"]) => {
+            let s = st.lock().unwrap();
+            if text {
+                Resp::text(tasks_table(&s))
+            } else {
+                Resp::json(200, json::arr(s.tasks.values().map(|t| t.to_json(false))))
+            }
+        }
+        ("POST", ["tasks"]) => {
+            if req.body.trim().is_empty() {
+                return Resp::err(400, "empty program");
+            }
+            let fuel = req
+                .query
+                .get("fuel")
+                .and_then(|f| f.parse().ok())
+                .unwrap_or(100_000)
+                .clamp(1, 10_000_000);
+            let spec = TaskSpec {
+                src: req.body.clone(),
+                fuel,
+                caps: caps_of(&req.query),
+                require_vmx: req
+                    .query
+                    .get("require")
+                    .map(|r| r.split(',').any(|x| x == "vmx"))
+                    .unwrap_or(false),
+                node: req.query.get("node").filter(|n| !n.is_empty()).cloned(),
+            };
+            let id = st.lock().unwrap().submit(spec);
+            Resp::json(201, Obj::new().n("id", id).finish())
+        }
+        ("GET", ["tasks", id]) => {
+            let Ok(id) = id.parse::<u64>() else {
+                return Resp::err(400, "bad id");
+            };
+            let deadline = Instant::now() + Duration::from_secs(wait_secs(&req.query));
+            loop {
+                {
+                    let s = st.lock().unwrap();
+                    let Some(t) = s.tasks.get(&id) else {
+                        return Resp::err(404, "no such task");
+                    };
+                    if t.phase.finished() || Instant::now() >= deadline {
+                        return if text {
+                            let mut o = format!(
+                                "task {}  {}  node={}  fuel_used={}  attempts={}\n",
+                                t.id,
+                                t.phase.name(),
+                                t.node.as_deref().unwrap_or("-"),
+                                t.fuel_used,
+                                t.attempts
+                            );
+                            if !t.reason.is_empty() {
+                                let _ = writeln!(o, "reason: {}", t.reason);
+                            }
+                            let _ = writeln!(o, "--- output ---\n{}", t.output);
+                            Resp::text(o)
+                        } else {
+                            Resp::json(200, t.to_json(true))
+                        };
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        ("GET", ["hooks"]) => {
+            let s = st.lock().unwrap();
+            if text {
+                Resp::text(hooks_table(&s))
+            } else {
+                Resp::json(200, json::arr(s.hooks.values().map(|h| h.to_json())))
+            }
+        }
+        ("POST", ["hooks"]) => {
+            let Some(point) = req.query.get("point") else {
+                return Resp::err(400, "missing point");
+            };
+            if !["boot", "task.start", "tool.call", "task.exit", "heartbeat"]
+                .contains(&point.as_str())
+            {
+                return Resp::err(400, "unknown hook point");
+            }
+            if req.body.trim().is_empty() {
+                return Resp::err(400, "empty program");
+            }
+            let owner = req
+                .query
+                .get("owner")
+                .map(String::as_str)
+                .unwrap_or("anonymous");
+            let id =
+                st.lock()
+                    .unwrap()
+                    .add_hook(point, owner, caps_of(&req.query), req.body.clone());
+            Resp::json(201, Obj::new().n("id", id).finish())
+        }
+        ("DELETE", ["hooks", id]) => {
+            let Ok(id) = id.parse::<u64>() else {
+                return Resp::err(400, "bad id");
+            };
+            if st.lock().unwrap().remove_hook(id) {
+                Resp::json(200, Obj::new().n("removed", id).finish())
+            } else {
+                Resp::err(404, "no such hook")
+            }
+        }
+        ("GET", ["events"]) => {
+            let since: u64 = req
+                .query
+                .get("since")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let deadline = Instant::now() + Duration::from_secs(wait_secs(&req.query));
+            loop {
+                {
+                    let s = st.lock().unwrap();
+                    let evs: Vec<_> = s.events.iter().filter(|e| e.seq > since).cloned().collect();
+                    if !evs.is_empty() || Instant::now() >= deadline {
+                        return if text {
+                            let mut o = String::new();
+                            for e in &evs {
+                                let _ = writeln!(
+                                    o,
+                                    "#{:<5} {:<12} {:<12} {:<14} {}",
+                                    e.seq, e.node, e.source, e.point, e.text
+                                );
+                            }
+                            Resp::text(o)
+                        } else {
+                            Resp::json(200, json::arr(evs.iter().map(|e| e.to_json())))
+                        };
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        _ => Resp::err(404, "not found"),
+    }
+}
+
+fn nodes_table(s: &State) -> String {
+    let mut o = format!(
+        "{:<14} {:<12} {:>6} {:>8} {:<12} {:<6} {:>5} {:>5} {:<8}\n",
+        "NAME", "STATUS", "MEM", "FREE", "VMX", "NESTED", "DONE", "HOOKS", "RUNNING"
+    );
+    for n in s.nodes.values() {
+        let _ = writeln!(
+            o,
+            "{:<14} {:<12} {:>5}M {:>7}M {:<12} {:<6} {:>5} {:>5} {:<8}",
+            n.name,
+            n.status(),
+            n.mem_mb,
+            n.free_mb,
+            n.vmx,
+            n.nested,
+            n.done,
+            n.hooks,
+            n.running.map(|t| t.to_string()).unwrap_or("-".into())
+        );
+    }
+    o
+}
+
+fn tasks_table(s: &State) -> String {
+    let mut o = format!(
+        "{:<5} {:<10} {:<14} {:>9} {:<10} {}\n",
+        "ID", "PHASE", "NODE", "FUEL", "CAPS", "OUTPUT"
+    );
+    for t in s.tasks.values() {
+        let mut out: String = t.output.replace('\n', "⏎");
+        if out.chars().count() > 40 {
+            out = out.chars().take(40).collect::<String>() + "…";
+        }
+        let _ = writeln!(
+            o,
+            "{:<5} {:<10} {:<14} {:>9} {:<10} {}",
+            t.id,
+            t.phase.name(),
+            t.node.as_deref().unwrap_or("-"),
+            t.fuel_used,
+            if t.spec.caps.is_empty() {
+                "-".into()
+            } else {
+                t.spec.caps.join(",")
+            },
+            out
+        );
+    }
+    o
+}
+
+fn hooks_table(s: &State) -> String {
+    let mut o = format!(
+        "{:<4} {:<11} {:<12} {:<10} {}\n",
+        "ID", "POINT", "OWNER", "CAPS", "INSTALLED"
+    );
+    for h in s.hooks.values() {
+        let inst: Vec<String> = h
+            .installed
+            .iter()
+            .map(|(n, st)| format!("{n}:{st}"))
+            .collect();
+        let _ = writeln!(
+            o,
+            "{:<4} {:<11} {:<12} {:<10} {}",
+            h.id,
+            h.point,
+            h.owner,
+            if h.caps.is_empty() {
+                "-".into()
+            } else {
+                h.caps.join(",")
+            },
+            inst.join(" ")
+        );
+    }
+    o
+}

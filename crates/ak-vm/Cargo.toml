@@ -1,0 +1,6 @@
+[package]
+name = "ak-vm"
+description = "AgentScript：内核里运行 Agent 任务和 Hook 的沙箱字节码虚拟机（no_std）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
