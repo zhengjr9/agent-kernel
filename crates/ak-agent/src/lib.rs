@@ -117,7 +117,7 @@ impl HookPoint {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call"];
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api"];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -685,6 +685,17 @@ impl Host for TaskHost<'_> {
                     .num("task", self.task)
                     .kv("svc", &arg0)
                     .text("req", &req)
+                    .finish();
+                self.wait_answer(line).map(|a| Some(Value::Str(a)))
+            }
+            Tool::Api => {
+                // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let line = Line::new("API")
+                    .num("task", self.task)
+                    .kv("method", &get(0).to_uppercase())
+                    .text("path", &get(1))
+                    .text("body", &get(2))
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }

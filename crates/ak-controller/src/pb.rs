@@ -1,0 +1,324 @@
+//! kubectl 的 protobuf 请求体 → JSON。
+//!
+//! kubectl 的 typed 命令（`create serviceaccount`、`create token`、`create rolebinding`、
+//! `create configmap` 等）用 protobuf 发请求体（`k8s\0` 信封 + runtime.Unknown）。这里只解码
+//! 这些命令会发的几种对象，按 k8s 的 .proto 字段号转成 JSON，后面的处理和 JSON 请求完全一样。
+//! 其他类型仍然返回 415，让用户改用 `apply`。
+use crate::json::{self, Json};
+
+#[derive(Debug, Clone, Copy)]
+enum V<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+}
+
+fn fields(mut b: &[u8]) -> Result<Vec<(u64, V<'_>)>, String> {
+    fn varint(b: &mut &[u8]) -> Result<u64, String> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let (&c, rest) = b.split_first().ok_or("truncated protobuf")?;
+            *b = rest;
+            v |= ((c & 0x7f) as u64) << (7 * i);
+            if c & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("bad varint".into())
+    }
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let key = varint(&mut b)?;
+        match key & 7 {
+            0 => out.push((key >> 3, V::Int(varint(&mut b)?))),
+            1 => b = b.get(8..).ok_or("truncated protobuf")?,
+            5 => b = b.get(4..).ok_or("truncated protobuf")?,
+            2 => {
+                let n = varint(&mut b)? as usize;
+                let v = b.get(..n).ok_or("truncated protobuf")?;
+                out.push((key >> 3, V::Bytes(v)));
+                b = &b[n..];
+            }
+            w => return Err(format!("unsupported protobuf wire type {w}")),
+        }
+    }
+    Ok(out)
+}
+
+/// 字段的解码方式。
+#[derive(Clone, Copy)]
+enum F {
+    Str,
+    Int,
+    Bool,
+    RepStr,
+    MapStr,
+    /// map<string, bytes>，值转成 base64（Secret.data）
+    MapB64,
+    Msg(&'static [(u64, &'static str, F)]),
+    RepMsg(&'static [(u64, &'static str, F)]),
+}
+
+type Schema = &'static [(u64, &'static str, F)];
+
+const META: Schema = &[
+    (1, "name", F::Str),
+    (2, "generateName", F::Str),
+    (3, "namespace", F::Str),
+    (11, "labels", F::MapStr),
+    (12, "annotations", F::MapStr),
+];
+const SUBJECT: Schema = &[
+    (1, "kind", F::Str),
+    (2, "apiGroup", F::Str),
+    (3, "name", F::Str),
+    (4, "namespace", F::Str),
+];
+const ROLE_REF: Schema = &[
+    (1, "apiGroup", F::Str),
+    (2, "kind", F::Str),
+    (3, "name", F::Str),
+];
+const RULE: Schema = &[
+    (1, "verbs", F::RepStr),
+    (2, "apiGroups", F::RepStr),
+    (3, "resources", F::RepStr),
+    (4, "resourceNames", F::RepStr),
+    (5, "nonResourceURLs", F::RepStr),
+];
+const TOKEN_SPEC: Schema = &[
+    (1, "audiences", F::RepStr),
+    (4, "expirationSeconds", F::Int),
+];
+
+fn schema(kind: &str) -> Option<Schema> {
+    Some(match kind {
+        "ServiceAccount" | "Namespace" => &[(1, "metadata", F::Msg(META))],
+        "TokenRequest" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "spec", F::Msg(TOKEN_SPEC)),
+        ],
+        "RoleBinding" | "ClusterRoleBinding" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "subjects", F::RepMsg(SUBJECT)),
+            (3, "roleRef", F::Msg(ROLE_REF)),
+        ],
+        "Role" | "ClusterRole" => &[(1, "metadata", F::Msg(META)), (2, "rules", F::RepMsg(RULE))],
+        "ConfigMap" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "data", F::MapStr),
+            (4, "immutable", F::Bool),
+        ],
+        "Secret" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "data", F::MapB64),
+            (3, "type", F::Str),
+            (4, "stringData", F::MapStr),
+            (5, "immutable", F::Bool),
+        ],
+        _ => return None,
+    })
+}
+
+fn text(v: V) -> Result<String, String> {
+    match v {
+        V::Bytes(b) => {
+            String::from_utf8(b.to_vec()).map_err(|_| "protobuf string is not UTF-8".into())
+        }
+        V::Int(_) => Err("expected a string in protobuf".into()),
+    }
+}
+
+fn bytes(v: V) -> Result<&[u8], String> {
+    match v {
+        V::Bytes(b) => Ok(b),
+        V::Int(_) => Err("expected bytes in protobuf".into()),
+    }
+}
+
+fn map_entry(v: V) -> Result<(String, &[u8]), String> {
+    let mut k = String::new();
+    let mut val: &[u8] = &[];
+    for (n, x) in fields(bytes(v)?)? {
+        match n {
+            1 => k = text(x)?,
+            2 => val = bytes(x)?,
+            _ => {}
+        }
+    }
+    Ok((k, val))
+}
+
+fn decode(b: &[u8], s: Schema) -> Result<Json, String> {
+    let fs = fields(b)?;
+    let mut out: Vec<(String, Json)> = Vec::new();
+    for &(num, name, f) in s {
+        let vals: Vec<V> = fs
+            .iter()
+            .filter(|(n, _)| *n == num)
+            .map(|(_, v)| *v)
+            .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        let last = *vals.last().unwrap();
+        let j = match f {
+            // k8s 的 protobuf 会把空字符串也编码进去；空值等于没写
+            F::Str => match text(last)? {
+                t if t.is_empty() => continue,
+                t => Json::Str(t),
+            },
+            F::Int => match last {
+                V::Int(i) => Json::Num(i as f64),
+                V::Bytes(_) => return Err(format!("{name}: expected an integer")),
+            },
+            F::Bool => Json::Bool(matches!(last, V::Int(i) if i != 0)),
+            F::RepStr => Json::Arr(
+                vals.into_iter()
+                    .map(|v| text(v).map(Json::Str))
+                    .collect::<Result<_, _>>()?,
+            ),
+            F::MapStr => Json::Obj(
+                vals.into_iter()
+                    .map(|v| {
+                        let (k, val) = map_entry(v)?;
+                        Ok((k, Json::Str(String::from_utf8_lossy(val).into_owned())))
+                    })
+                    .collect::<Result<_, String>>()?,
+            ),
+            F::MapB64 => Json::Obj(
+                vals.into_iter()
+                    .map(|v| {
+                        let (k, val) = map_entry(v)?;
+                        Ok((k, Json::Str(json::b64_encode(val))))
+                    })
+                    .collect::<Result<_, String>>()?,
+            ),
+            F::Msg(sub) => decode(bytes(last)?, sub)?,
+            F::RepMsg(sub) => Json::Arr(
+                vals.into_iter()
+                    .map(|v| decode(bytes(v)?, sub))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        out.push((name.to_string(), j));
+    }
+    Ok(Json::Obj(out))
+}
+
+/// 解开 `k8s\0` 信封，返回 (kind, 原始对象字节)。
+pub fn envelope(body: &[u8]) -> Result<(String, String, &[u8]), String> {
+    let rest = body
+        .strip_prefix(b"k8s\0")
+        .ok_or("protobuf body without the k8s envelope")?;
+    let (mut api_version, mut kind, mut raw) = (String::new(), String::new(), &[][..]);
+    for (n, v) in fields(rest)? {
+        match n {
+            1 => {
+                for (m, x) in fields(bytes(v)?)? {
+                    match m {
+                        1 => api_version = text(x)?,
+                        2 => kind = text(x)?,
+                        _ => {}
+                    }
+                }
+            }
+            2 => raw = bytes(v)?,
+            _ => {}
+        }
+    }
+    Ok((api_version, kind, raw))
+}
+
+/// protobuf 请求体转成 JSON 文本；不认识的类型返回 None。
+pub fn to_json(body: &[u8]) -> Option<Result<String, String>> {
+    let (api_version, kind, raw) = match envelope(body) {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    let s = schema(&kind)?;
+    Some(decode(raw, s).map(|j| {
+        let mut obj = vec![
+            ("apiVersion".to_string(), Json::Str(api_version)),
+            ("kind".to_string(), Json::Str(kind)),
+        ];
+        if let Json::Obj(rest) = j {
+            obj.extend(rest);
+        }
+        Json::Obj(obj).to_string()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ld(field: u64, b: &[u8]) -> Vec<u8> {
+        let mut v = vec![(field << 3 | 2) as u8];
+        let mut n = b.len();
+        loop {
+            let c = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                v.push(c);
+                break;
+            }
+            v.push(c | 0x80);
+        }
+        v.extend_from_slice(b);
+        v
+    }
+
+    #[test]
+    fn rolebinding_and_token_request() {
+        let meta = ld(1, b"ci-view");
+        let subj = [
+            ld(1, b"ServiceAccount"),
+            ld(3, b"ci-bot"),
+            ld(4, b"default"),
+        ]
+        .concat();
+        let rr = [
+            ld(1, b"rbac.authorization.k8s.io"),
+            ld(2, b"ClusterRole"),
+            ld(3, b"view"),
+        ]
+        .concat();
+        let obj = [ld(1, &meta), ld(2, &subj), ld(3, &rr)].concat();
+        let tm = [
+            ld(1, b"rbac.authorization.k8s.io/v1"),
+            ld(2, b"RoleBinding"),
+        ]
+        .concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &obj)].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(j.at(&["roleRef", "name"]).and_then(Json::str), Some("view"));
+        assert_eq!(
+            j.at(&["metadata", "name"]).and_then(Json::str),
+            Some("ci-view")
+        );
+        let s = &j.get("subjects").and_then(Json::arr).unwrap()[0];
+        assert_eq!(s.get("namespace").and_then(Json::str), Some("default"));
+
+        // TokenRequest：expirationSeconds 是 varint（字段 4）
+        let spec = [ld(1, b"https://x"), vec![4 << 3, 0xd8, 0x04]].concat(); // 600
+        let tm = [ld(1, b"authentication.k8s.io/v1"), ld(2, b"TokenRequest")].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &ld(2, &spec))].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            j.at(&["spec", "expirationSeconds"]).and_then(Json::u64),
+            Some(600)
+        );
+
+        // Secret.data 是 bytes，转成 base64
+        let entry = [ld(1, b"k"), ld(2, b"hi")].concat();
+        let tm = [ld(1, b"v1"), ld(2, b"Secret")].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &ld(2, &entry))].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(j.at(&["data", "k"]).and_then(Json::str), Some("aGk="));
+
+        // 不认识的类型
+        let tm = [ld(1, b"apps/v1"), ld(2, b"Deployment")].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, b"")].concat();
+        assert!(to_json(&body).is_none());
+    }
+}

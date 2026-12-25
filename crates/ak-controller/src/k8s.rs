@@ -274,6 +274,11 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             ));
         }
     }
+    let service_account = spec
+        .get("serviceAccountName")
+        .and_then(Json::str)
+        .filter(|n| !n.is_empty() && *n != crate::serviceaccount::DEFAULT)
+        .map(String::from);
     Ok(TaskSpec {
         src: program.into(),
         fuel,
@@ -282,6 +287,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         node,
         selector,
         runtime,
+        service_account,
         env: parse_env(spec)?,
     })
 }
@@ -349,6 +355,12 @@ pub fn spec_json(s: &TaskSpec) -> String {
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref())
         .opt_s("runtimeClassName", s.runtime.as_deref())
+        .s(
+            "serviceAccountName",
+            s.service_account
+                .as_deref()
+                .unwrap_or(crate::serviceaccount::DEFAULT),
+        )
         .raw("nodeSelector", &{
             let mut o = Obj::new();
             if s.require_vmx {

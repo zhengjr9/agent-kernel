@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 const MAX_BODY: usize = 256 * 1024;
 const MAX_WAIT: u64 = 300;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Req {
     pub method: String,
     pub path: String,
@@ -226,7 +226,14 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
         let s = st.lock().unwrap();
-        let Some(user) = s.auth.authenticate(req.auth.as_deref()) else {
+        // 先认静态令牌，再认 ServiceAccount 令牌
+        let user = s.auth.authenticate(req.auth.as_deref()).or_else(|| {
+            req.auth
+                .as_deref()
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .and_then(|t| crate::serviceaccount::verify(&s, t.trim()))
+        });
+        let Some(user) = user else {
             drop(s);
             // 只记录有没有带、是什么方案，不记录令牌本身
             let scheme = req
@@ -264,6 +271,39 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     }
     let resp = route(&req, &st);
     write_resp(stream, &resp)
+}
+
+/// 以某个身份执行一次 API 请求（RBAC 检查 + 路由），给 Agent 的 `api` 工具用。
+/// 返回 (HTTP 状态码, 响应体)。
+pub fn call_as(st: &Shared, user: crate::auth::User, mut req: Req) -> (u16, String) {
+    if req.query.get("watch").map(|w| w == "true" || w == "1") == Some(true) {
+        return (400, "watch is not available through the api tool".into());
+    }
+    {
+        let s = st.lock().unwrap();
+        if let Some(a) = attr_for(&req) {
+            if !crate::auth::authorize(&s, &user, &a) {
+                return (403, crate::auth::deny_message(&user, &a));
+            }
+        }
+    }
+    req.user = Some(user);
+    let r = route(&req, st);
+    (r.code, r.body)
+}
+
+/// 把 `路径?a=b&c=d` 拆成路径和查询参数（给 api 工具用）。
+pub fn split_target(target: &str) -> (String, HashMap<String, String>) {
+    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
+    let query = qs
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (url_decode(k), url_decode(v))
+        })
+        .collect();
+    (path.to_string(), query)
 }
 
 /// 原生接口也映射到 RBAC（API 组 ak.agent）。
@@ -403,6 +443,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 node: req.query.get("node").filter(|n| !n.is_empty()).cloned(),
                 selector: Vec::new(),
                 runtime: req.query.get("runtime").filter(|r| *r == "l2").cloned(),
+                service_account: None,
                 env: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);

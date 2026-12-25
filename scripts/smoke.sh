@@ -150,6 +150,24 @@ has '"backends":\["echo-agent"\]' $A get service echo && pass "service lists its
 printf '"nope" "x" call emit' | $A run - --caps call --wait > target/smoke-call.out || true
 grep -q 'service \\"nope\\" not found\|service "nope" not found' target/smoke-call.out && pass "call to missing service fails cleanly" || fail "missing service: $(cat target/smoke-call.out)"
 
+echo "== ServiceAccount: agents act on the cluster under RBAC"
+$A apply -f examples/manifests/serviceaccount.yaml
+wait_for "inspector pod (view role) reads a pod through the api tool" 40 has "inspector read pod hello" $A logs inspector
+wait_for "inspector-delete pod is refused (403)" 40 has '"phase":"Failed"' $A get pod inspector-delete
+has "403.*system:serviceaccount:default:inspector.{0,3} cannot delete" $A get pod inspector-delete -o json \
+  && pass "deny message names the ServiceAccount" || fail "inspector-delete: $($A get pod inspector-delete -o json)"
+has '"phase":"Succeeded"' $A get pod hello && pass "pod hello was not deleted" || fail "hello deleted"
+wait_for "reporter pod (edit role) writes a ConfigMap" 40 has '"writtenBy":"kernel-[12]"' $A get configmap report -o json
+wait_for "pod with the default ServiceAccount gets 403" 40 has '"phase":"Failed"' $A get pod anonymous
+has 'system:serviceaccount:default:default' $A get pod anonymous -o json && pass "default ServiceAccount has no permissions" || fail "anonymous"
+has 'api.*GET /api/v1/namespaces/default/pods/hello as default/inspector' $A events \
+  && pass "api calls show up in the event stream" || fail "api event"
+SATOK=$($A create token inspector --duration 600)
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SATOK" "http://$API/api/v1/namespaces/default/pods")
+[[ "$code" == 200 ]] && pass "TokenRequest token lists pods from outside the cluster" || fail "sa token list: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $SATOK" "http://$API/api/v1/namespaces/default/pods/hello")
+[[ "$code" == 403 ]] && pass "the same token cannot delete (403)" || fail "sa token delete: $code"
+
 echo "== DaemonSet, StatefulSet, CronJob"
 $A apply -f examples/manifests/workloads.yaml
 wait_for "DaemonSet runs a pod on every kernel node" 60 bash -c \
@@ -181,6 +199,8 @@ has "echo: ping" $A logs caller && pass "pod output survived restart" || fail "p
 has 'bob-view' $A get clusterrolebindings -o json && pass "RBAC bindings survived restart" || fail "rbac persisted"
 has '"suspend":true' $A get cronjob tick -o json && pass "suspended CronJob survived restart" || fail "cronjob persisted"
 [[ $(AK_TOKEN=$VIEW $A auth can-i delete pods) == no ]] && pass "RBAC still enforced after restart" || fail "rbac after restart"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SATOK" "http://$API/api/v1/namespaces/default/pods")
+[[ "$code" == 200 ]] && pass "ServiceAccount token still valid after restart (signing key persisted)" || fail "sa token after restart: $code"
 $A delete pod caller >/dev/null
 $A apply -f examples/manifests/service.yaml >/dev/null
 wait_for "new work runs after restart" 40 has '"phase":"Succeeded"' $A get pod caller

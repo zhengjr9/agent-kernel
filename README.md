@@ -4,8 +4,8 @@
 
 - **内核即节点**：x86_64 小内核，PVH 直启（QEMU / KVM），开机即注册到集群；kubelet 的能力内置在内核里。
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
-- **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 HTTPS 用的 rustls 外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
+- **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）、`call`（调用另一个 Agent）、`api`（以 Pod 的 ServiceAccount 身份在 RBAC 允许的范围内操作集群）。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / ServiceAccount / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、ServiceAccount 和签名令牌（TokenRequest）、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 HTTPS 用的 rustls 外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
 - **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 用 VMCB + 嵌套页表、Intel 用 VMCS + EPT，跑起一个内存被隔离的 L2 guest 并处理退出（CI 在真实 KVM 上验证）。Pod 写 `runtimeClassName: l2` 时，节点内核把自己 fork 一份放进 L2 里执行这个 Agent，工具调用经 hypercall 回到 L1 的 Hook。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -54,6 +54,8 @@ akctl rollout status deployment greeter
 akctl get pods -l app=greeter -w                    # watch
 akctl apply -f examples/manifests/service.yaml      # Service：一个 Agent 用 call 调用另一个
 akctl apply -f examples/manifests/rbac.yaml         # RBAC：只读用户、AI Agent 角色、命名空间 Role
+akctl apply -f examples/manifests/serviceaccount.yaml  # Agent 用 api 工具以 ServiceAccount 身份读写集群
+akctl create token inspector                        # 给 ServiceAccount 签发令牌（kubectl create token 也行）
 akctl auth can-i delete pods --token <bob 的令牌>
 akctl apply -f examples/manifests/job.json         # Job：6 次完成，并行 2
 akctl apply -f examples/manifests/deployment.json  # Deployment：2 个持续运行的 Agent 循环
@@ -88,6 +90,7 @@ curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
 "step done" notify           \ 发到集群事件流（--caps notify）
 "TOKEN" env@                 \ 读 Pod 环境变量（来自 env / ConfigMap / Secret）
 "echo" "ping" call           \ 调用 Service echo 背后的 Agent（--caps call）
+"GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调用集群 API（--caps api）
 ```
 
 ## 目录

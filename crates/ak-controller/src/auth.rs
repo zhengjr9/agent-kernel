@@ -156,6 +156,11 @@ fn subject_matches(b: &Binding, u: &User) -> bool {
     b.subjects.iter().any(|(kind, name)| match kind.as_str() {
         "User" => *name == u.name,
         "Group" => u.groups.contains(name),
+        // ServiceAccount 的 subject 存成 "命名空间/名字"
+        "ServiceAccount" => name
+            .split_once('/')
+            .map(|(ns, n)| u.name == format!("system:serviceaccount:{ns}:{n}"))
+            .unwrap_or(false),
         _ => false,
     })
 }
@@ -243,6 +248,7 @@ pub fn bootstrap(s: &mut State) {
                         "namespaces",
                         "configmaps",
                         "services",
+                        "serviceaccounts",
                         "jobs",
                         "deployments",
                         "daemonsets",
@@ -265,6 +271,8 @@ pub fn bootstrap(s: &mut State) {
                         "configmaps",
                         "secrets",
                         "services",
+                        "serviceaccounts",
+                        "serviceaccounts/token",
                         "jobs",
                         "deployments",
                         "deployments/scale",
@@ -347,6 +355,7 @@ pub fn parse_rules(j: &Json) -> Result<Vec<Rule>, String> {
 pub fn parse_binding(
     j: &Json,
     namespaced: bool,
+    binding_ns: &str,
 ) -> Result<(String, String, Vec<(String, String)>), String> {
     let rr = j.get("roleRef").ok_or("roleRef is required")?;
     let kind = rr
@@ -366,18 +375,27 @@ pub fn parse_binding(
             .get("kind")
             .and_then(Json::str)
             .ok_or("subjects[].kind is required")?;
-        if k != "User" && k != "Group" {
-            return Err(format!(
-                "subject kind {k} is not supported (use User or Group)"
-            ));
+        let name = sj
+            .get("name")
+            .and_then(Json::str)
+            .ok_or("subjects[].name is required")?;
+        match k {
+            "User" | "Group" => subjects.push((k.to_string(), name.to_string())),
+            "ServiceAccount" => {
+                let ns = sj
+                    .get("namespace")
+                    .and_then(Json::str)
+                    .filter(|n| !n.is_empty())
+                    .or((!binding_ns.is_empty()).then_some(binding_ns))
+                    .ok_or("subjects[].namespace is required for a ServiceAccount")?;
+                subjects.push(("ServiceAccount".into(), format!("{ns}/{name}")));
+            }
+            _ => {
+                return Err(format!(
+                    "subject kind {k} is not supported (use User, Group or ServiceAccount)"
+                ))
+            }
         }
-        subjects.push((
-            k.to_string(),
-            sj.get("name")
-                .and_then(Json::str)
-                .ok_or("subjects[].name is required")?
-                .to_string(),
-        ));
     }
     Ok((kind.into(), name.into(), subjects))
 }
@@ -433,11 +451,16 @@ pub fn binding_json(b: &Binding) -> String {
         )
         .raw(
             "subjects",
-            &json::arr(
-                b.subjects
-                    .iter()
-                    .map(|(k, n)| Obj::new().s("kind", k).s("name", n).finish()),
-            ),
+            &json::arr(b.subjects.iter().map(|(k, n)| {
+                match (k.as_str(), n.split_once('/')) {
+                    ("ServiceAccount", Some((ns, name))) => Obj::new()
+                        .s("kind", k)
+                        .s("name", name)
+                        .s("namespace", ns)
+                        .finish(),
+                    _ => Obj::new().s("kind", k).s("name", n).finish(),
+                }
+            })),
         )
         .finish()
 }

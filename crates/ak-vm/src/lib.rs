@@ -63,6 +63,8 @@ pub enum Tool {
     Env,
     /// `call` ( service request -- response ) 调用集群里的另一个 Agent 服务，需要 caps=call
     Call,
+    /// `api` ( method path body -- response ) 以 Pod 的 ServiceAccount 身份调用集群 API，需要 caps=api
+    Api,
 }
 
 impl Tool {
@@ -76,6 +78,7 @@ impl Tool {
             Tool::Notify => "notify",
             Tool::Env => "env@",
             Tool::Call => "call",
+            Tool::Api => "api",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -86,6 +89,7 @@ impl Tool {
             Tool::Ask => Some("ask"),
             Tool::Notify => Some("notify"),
             Tool::Call => Some("call"),
+            Tool::Api => Some("api"),
         }
     }
     fn arity(self) -> usize {
@@ -93,6 +97,7 @@ impl Tool {
             Tool::Node | Tool::Clock => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call => 2,
+            Tool::Api => 3,
         }
     }
     pub fn from_word(w: &str) -> Option<Tool> {
@@ -105,6 +110,7 @@ impl Tool {
             "notify" => Tool::Notify,
             "env@" => Tool::Env,
             "call" => Tool::Call,
+            "api" => Tool::Api,
             _ => return None,
         })
     }

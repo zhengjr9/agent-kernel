@@ -75,6 +75,10 @@ fn handle(stream: TcpStream, st: Shared) {
                 if let Some(node) = s.nodes.get_mut(&n) {
                     node.last_seen = Instant::now();
                 }
+                if m.verb == "API" {
+                    api_request(&mut s, &st, &n, &m, &tx);
+                    continue;
+                }
                 on_message(&mut s, &n, &m, &tx);
             }
         }
@@ -92,6 +96,85 @@ fn handle(stream: TcpStream, st: Shared) {
             eprintln!("[gateway] node {n} disconnected");
         }
     }
+}
+
+const MAX_API_RESPONSE: usize = 96 * 1024;
+
+/// Agent 的 `api` 工具：以任务所在 Pod 的 ServiceAccount 身份执行一次 API 请求，结果用 ANSWER 返回。
+fn api_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
+    let Some(id) = m.get_u64("task") else { return };
+    let answer = move |text: Result<String, String>| {
+        let l = Line::new("ANSWER").num("task", id);
+        match text {
+            Ok(t) => l.text("text", &t).finish(),
+            Err(e) => l.text("error", &e).finish(),
+        }
+    };
+    // 只认真正跑在这个节点上的任务，节点不能冒充别的 Pod 的身份
+    let Some(t) = s
+        .tasks
+        .get(&id)
+        .filter(|t| t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running)
+    else {
+        let _ = tx.send(answer(Err("task is not running on this node".into())));
+        return;
+    };
+    let ns = t.meta.namespace.clone();
+    let sa = t
+        .spec
+        .service_account
+        .clone()
+        .unwrap_or_else(|| crate::serviceaccount::DEFAULT.into());
+    if crate::serviceaccount::lookup(s, &ns, &sa).is_none() {
+        let _ = tx.send(answer(Err(format!(
+            "serviceaccount \"{sa}\" not found in {ns}"
+        ))));
+        return;
+    }
+    let method = m.get("method").unwrap_or("GET").to_uppercase();
+    let (path, query) = crate::api::split_target(&m.get_text("path").unwrap_or_default());
+    let body = m.get_text("body").unwrap_or_default();
+    s.event(
+        node,
+        &format!("task:{id}"),
+        "api",
+        &format!("{method} {path} as {ns}/{sa}"),
+    );
+    let user = crate::serviceaccount::user_of(&ns, &sa);
+    let req = crate::api::Req {
+        method,
+        path,
+        query,
+        raw: body.clone().into_bytes(),
+        body,
+        ctype: "application/merge-patch+json".into(),
+        ..Default::default()
+    };
+    // 在独立线程里执行：路由要自己拿状态锁
+    let (st, tx) = (st.clone(), tx.clone());
+    thread::spawn(move || {
+        let (code, body) = crate::api::call_as(&st, user, req);
+        // 节点一行最多 256 KiB（十六进制编码后），太大的响应不往回送
+        let r = if code < 300 && body.len() > MAX_API_RESPONSE {
+            Err(format!(
+                "response is {} bytes, more than {MAX_API_RESPONSE}; narrow it with a label or field selector",
+                body.len()
+            ))
+        } else if code < 300 {
+            Ok(body)
+        } else {
+            let msg = crate::json::Json::parse(&body)
+                .ok()
+                .and_then(|j| {
+                    j.get("message")
+                        .and_then(crate::json::Json::str)
+                        .map(String::from)
+                })
+                .unwrap_or(body);
+            Err(format!("HTTP {code}: {msg}"))
+        };
+        let _ = tx.send(answer(r));
+    });
 }
 
 fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<String>) {

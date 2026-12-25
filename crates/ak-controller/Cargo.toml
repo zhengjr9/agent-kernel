@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 ak-proto = { path = "../ak-proto" }
+# ServiceAccount 令牌的 HMAC 签名和随机密钥（rustls 本来就依赖它）
+ring = "0.17"
 # HTTPS（kubectl 不会在明文 HTTP 上发送令牌）；用 ring 做密码学后端，不需要 cmake
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 

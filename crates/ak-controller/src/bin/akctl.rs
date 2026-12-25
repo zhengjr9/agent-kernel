@@ -17,8 +17,11 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   scale deployment|statefulset <名字> --replicas N
   rollout status|undo deployment <名字>
   create configmap|secret <名字> --from-literal k=v [--from-literal ...]
+  create serviceaccount <名字>
+  create token <ServiceAccount> [--duration 秒]
+                                      给 ServiceAccount 签发令牌
   auth can-i <verb> <资源[/子资源]>     检查当前令牌有没有权限
-  资源还包括：services roles clusterroles rolebindings clusterrolebindings
+  资源还包括：services serviceaccounts roles clusterroles rolebindings clusterrolebindings
   全局选项：--server 地址、--token 令牌（或环境变量 AK_SERVER、AK_TOKEN）
 
   原生命令：
@@ -135,6 +138,9 @@ fn res(word: &str) -> Option<Res> {
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
         "service" | "services" | "svc" | "Service" => r("Service", "services", "", true),
+        "serviceaccount" | "serviceaccounts" | "sa" | "ServiceAccount" => {
+            r("ServiceAccount", "serviceaccounts", "", true)
+        }
         "role" | "roles" | "Role" => r("Role", "roles", "rbac.authorization.k8s.io", true),
         "clusterrole" | "clusterroles" | "ClusterRole" => r(
             "ClusterRole",
@@ -609,6 +615,52 @@ fn main() {
                 "",
             ) {
                 Ok((200, _)) => println!("deployment/{name} rolled back"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["create", "serviceaccount" | "sa", name] => {
+            let obj = json::Obj::new()
+                .s("apiVersion", "v1")
+                .s("kind", "ServiceAccount")
+                .raw("metadata", &json::Obj::new().s("name", name).finish())
+                .finish();
+            match http(
+                &server,
+                "POST",
+                &format!("/api/v1/namespaces/{nsv}/serviceaccounts"),
+                &obj,
+            ) {
+                Ok((201, _)) => println!("serviceaccount/{name} created"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["create", "token", name, rest @ ..] => {
+            let secs = match rest {
+                [] => 3600,
+                ["--duration", d] => d
+                    .trim_end_matches('s')
+                    .parse()
+                    .unwrap_or_else(|_| die("--duration needs seconds")),
+                _ => die("usage: create token <serviceaccount> [--duration 秒]"),
+            };
+            let body = format!(
+                r#"{{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{{"expirationSeconds":{secs}}}}}"#
+            );
+            match http(
+                &server,
+                "POST",
+                &format!("/api/v1/namespaces/{nsv}/serviceaccounts/{name}/token"),
+                &body,
+            ) {
+                Ok((201, b)) => {
+                    let j = Json::parse(&b).unwrap_or(Json::Null);
+                    println!(
+                        "{}",
+                        j.at(&["status", "token"]).and_then(Json::str).unwrap_or("")
+                    );
+                }
                 Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
                 Err(e) => die(&e),
             }

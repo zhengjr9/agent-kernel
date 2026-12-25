@@ -35,6 +35,7 @@ pub enum Kind {
     ConfigMap,
     Secret,
     Service,
+    ServiceAccount,
     Role,
     ClusterRole,
     RoleBinding,
@@ -42,13 +43,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
         Kind::ConfigMap,
         Kind::Secret,
         Kind::Service,
+        Kind::ServiceAccount,
         Kind::Job,
         Kind::CronJob,
         Kind::Deployment,
@@ -66,6 +68,7 @@ impl Kind {
             Kind::Namespace => &["ns"],
             Kind::ConfigMap => &["cm"],
             Kind::Service => &["svc"],
+            Kind::ServiceAccount => &["sa"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -81,6 +84,7 @@ impl Kind {
             ("", "configmaps") => Kind::ConfigMap,
             ("", "secrets") => Kind::Secret,
             ("", "services") => Kind::Service,
+            ("", "serviceaccounts") => Kind::ServiceAccount,
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -106,6 +110,7 @@ impl Kind {
             Kind::ConfigMap => "ConfigMap",
             Kind::Secret => "Secret",
             Kind::Service => "Service",
+            Kind::ServiceAccount => "ServiceAccount",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -125,6 +130,7 @@ impl Kind {
             Kind::ConfigMap => "configmaps",
             Kind::Secret => "secrets",
             Kind::Service => "services",
+            Kind::ServiceAccount => "serviceaccounts",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -461,6 +467,38 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 )
             })
             .collect(),
+        Kind::ServiceAccount => {
+            let mut v: Vec<View> = s
+                .serviceaccounts
+                .values()
+                .filter(|a| in_ns(&a.meta.namespace))
+                .map(|a| {
+                    view(
+                        &a.meta.namespace,
+                        &a.meta.name,
+                        a.meta.labels.clone(),
+                        crate::serviceaccount::sa_json(a),
+                    )
+                })
+                .collect();
+            // 每个命名空间都有隐含的 default
+            for n in namespaces(s).into_iter().filter(|n| in_ns(n)) {
+                if !s
+                    .serviceaccounts
+                    .contains_key(&(n.clone(), crate::serviceaccount::DEFAULT.into()))
+                {
+                    let a = crate::serviceaccount::lookup(s, &n, crate::serviceaccount::DEFAULT)
+                        .unwrap();
+                    v.push(view(
+                        &n,
+                        &a.meta.name,
+                        vec![],
+                        crate::serviceaccount::sa_json(&a),
+                    ));
+                }
+            }
+            v
+        }
         Kind::DaemonSet => s
             .daemonsets
             .values()
@@ -853,6 +891,21 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::ServiceAccount => {
+            let _ = writeln!(o, "{:<24} {:>7} {:>5}", "NAME", "SECRETS", "AGE");
+            for v in items {
+                let created = crate::serviceaccount::lookup(s, &v.ns, &v.name)
+                    .map(|a| a.created)
+                    .unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "{:<24} {:>7} {:>5}",
+                    v.name,
+                    0,
+                    if created == 0 { "-".into() } else { age(created) }
+                );
+            }
+        }
         Kind::DaemonSet => {
             let _ = writeln!(
                 o,
@@ -1021,6 +1074,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Secret => s.secrets.contains_key(&k),
         Kind::Service => s.services.contains_key(&k),
         Kind::DaemonSet => s.daemonsets.contains_key(&k),
+        Kind::ServiceAccount => s.serviceaccounts.contains_key(&k),
         Kind::StatefulSet => s.statefulsets.contains_key(&k),
         Kind::CronJob => s.cronjobs.contains_key(&k),
         Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
@@ -1136,6 +1190,18 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             let d = crate::workloads::DaemonSet::parse(meta, j, now).map_err(e400)?;
             s.daemonsets.insert(key, d);
         }
+        Kind::ServiceAccount => {
+            s.next_sa_uid += 1;
+            let uid = s.next_sa_uid;
+            s.serviceaccounts.insert(
+                key,
+                crate::serviceaccount::ServiceAccount {
+                    meta,
+                    created: now,
+                    uid,
+                },
+            );
+        }
         Kind::StatefulSet => {
             let d = crate::workloads::StatefulSet::parse(meta, j, now).map_err(e400)?;
             s.statefulsets.insert(key, d);
@@ -1174,7 +1240,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         }
         Kind::RoleBinding | Kind::ClusterRoleBinding => {
             let (role_kind, role_name, subjects) =
-                crate::auth::parse_binding(j, kind == Kind::RoleBinding).map_err(e400)?;
+                crate::auth::parse_binding(j, kind == Kind::RoleBinding, ns).map_err(e400)?;
             s.bindings.insert(
                 key,
                 crate::auth::Binding {
@@ -1308,6 +1374,13 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             }
             c.meta.labels = labels;
         }
+        Kind::ServiceAccount => {
+            let a = s
+                .serviceaccounts
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "serviceaccount not found"))?;
+            a.meta.labels = labels;
+        }
         Kind::DaemonSet => {
             let d = s
                 .daemonsets
@@ -1355,7 +1428,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
         }
         Kind::RoleBinding | Kind::ClusterRoleBinding => {
             let (role_kind, role_name, subjects) =
-                crate::auth::parse_binding(j, kind == Kind::RoleBinding).map_err(e400)?;
+                crate::auth::parse_binding(j, kind == Kind::RoleBinding, ns).map_err(e400)?;
             let b = s
                 .bindings
                 .get_mut(&key)
@@ -1401,6 +1474,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
         Kind::Service => s.services.remove(&key).is_some(),
+        Kind::ServiceAccount => s.serviceaccounts.remove(&key).is_some(),
         Kind::DaemonSet => {
             let ok = s.daemonsets.remove(&key).is_some();
             if ok {
@@ -1491,6 +1565,7 @@ fn resource_list(group_version: &str) -> Option<String> {
             Kind::Deployment | Kind::StatefulSet => {
                 &[("scale", "Scale", r#"["get","patch","update"]"#)]
             }
+            Kind::ServiceAccount => &[("token", "TokenRequest", r#"["create"]"#)],
             _ => &[],
         };
         for (sub, kind, verbs) in subs {
@@ -1799,11 +1874,22 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         return self_review(req, st);
     }
     if req.ctype.contains("protobuf") && !req.raw.is_empty() {
-        return status_err(
-            415,
-            "UnsupportedMediaType",
-            "protobuf request bodies are not supported; send JSON (kubectl: --content-type isn't needed for apply/patch)",
-        );
+        // kubectl 的 typed 命令：认识的类型转成 JSON 再走同一条路
+        return match crate::pb::to_json(&req.raw) {
+            Some(Ok(body)) => {
+                let mut r = req.clone();
+                r.raw = body.clone().into_bytes();
+                r.body = body;
+                r.ctype = "application/json".into();
+                route(&r, st)
+            }
+            Some(Err(e)) => status_err(400, "BadRequest", &e),
+            None => status_err(
+                415,
+                "UnsupportedMediaType",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret and RBAC objects; send JSON (kubectl apply does)",
+            ),
+        };
     }
     let Some(t) = parse_path(&req.path) else {
         return status_err(
@@ -1972,6 +2058,19 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     )
                 }
                 Err(f) => fail_resp(f),
+            }
+        }
+        ("POST", Some(name), Some("token")) if t.kind == Kind::ServiceAccount => {
+            let secs = parse_body(&req.body)
+                .ok()
+                .and_then(|j| j.at(&["spec", "expirationSeconds"]).and_then(Json::u64))
+                .unwrap_or(crate::serviceaccount::DEFAULT_TOKEN_SECS);
+            match crate::serviceaccount::issue(&mut s, &ns, name, secs) {
+                Ok((tok, exp)) => Resp::json(
+                    201,
+                    crate::serviceaccount::token_request_json(&ns, name, &tok, exp),
+                ),
+                Err(e) => status_err(404, "NotFound", &e),
             }
         }
         ("GET" | "PUT" | "PATCH", Some(name), Some("scale"))

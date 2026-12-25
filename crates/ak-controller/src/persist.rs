@@ -231,6 +231,13 @@ pub fn snapshot(s: &State) -> String {
             .n("skipped", c.skipped)
             .finish()
     }));
+    let sas = json::arr(s.serviceaccounts.values().map(|a| {
+        Obj::new()
+            .raw("meta", &meta_obj(&a.meta))
+            .n("created", a.created)
+            .n("uid", a.uid)
+            .finish()
+    }));
     let anns = json::arr(s.annotations.iter().map(|((k, ns, n), a)| {
         Obj::new()
             .s("kind", k)
@@ -250,6 +257,9 @@ pub fn snapshot(s: &State) -> String {
         .raw("statefulsets", &stss)
         .raw("cronjobs", &cjs)
         .raw("annotations", &anns)
+        .raw("serviceaccounts", &sas)
+        .n("next_sa_uid", s.next_sa_uid)
+        .s("sa_key", &ak_proto::hex_encode(&s.sa_key))
         .raw("configmaps", &cms)
         .raw("secrets", &secrets)
         .raw("services", &svcs)
@@ -447,6 +457,24 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         c.skipped = u(x, "skipped");
         s.cronjobs.insert(key, c);
     }
+    for x in items(&j, "serviceaccounts") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.serviceaccounts.insert(
+            key,
+            crate::serviceaccount::ServiceAccount {
+                meta,
+                created: u(x, "created"),
+                uid: u(x, "uid"),
+            },
+        );
+    }
+    s.next_sa_uid = u(&j, "next_sa_uid");
+    s.sa_key = j
+        .get("sa_key")
+        .and_then(Json::str)
+        .and_then(ak_proto::hex_decode)
+        .unwrap_or_default();
     for x in items(&j, "annotations") {
         let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
         s.annotations.insert(

@@ -117,6 +117,8 @@ pub struct TaskSpec {
     pub selector: Vec<(String, String)>,
     /// `runtimeClassName`：`l2` 表示任务要放进节点内核的 L2 guest 里执行
     pub runtime: Option<String>,
+    /// `serviceAccountName`（None 即 `default`）
+    pub service_account: Option<String>,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
 }
@@ -279,6 +281,10 @@ pub struct State {
     pub cronjobs: BTreeMap<(String, String), crate::workloads::CronJob>,
     /// metadata.annotations：(kind, 命名空间, 名字) → 键值（kubectl apply 的 last-applied-configuration 存在这里）
     pub annotations: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    pub serviceaccounts: BTreeMap<(String, String), crate::serviceaccount::ServiceAccount>,
+    /// ServiceAccount 令牌的签名密钥（随状态持久化）
+    pub sa_key: Vec<u8>,
+    pub next_sa_uid: u64,
     /// Role / ClusterRole（ClusterRole 的命名空间为空）
     pub roles: BTreeMap<(String, String), crate::auth::Role>,
     /// RoleBinding / ClusterRoleBinding（ClusterRoleBinding 的命名空间为空）

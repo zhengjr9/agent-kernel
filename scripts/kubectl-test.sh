@@ -91,6 +91,20 @@ has "No resources found|NAME" kubectl get cronjobs && pass "kubectl get cronjobs
 
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
+
+echo "== ServiceAccount"
+has "serviceaccount/ci-bot created" kubectl create serviceaccount ci-bot && pass "kubectl create serviceaccount" || fail "create sa: $(kubectl create serviceaccount ci-bot 2>&1)"
+has "^ci-bot " kubectl get sa && has "^default " kubectl get sa && pass "kubectl get sa lists ci-bot and the implicit default" || fail "get sa: $(kubectl get sa 2>&1)"
+SATOK=$(kubectl create token ci-bot --duration=10m 2>&1) || fail "create token: $SATOK"
+has "Forbidden|forbidden" kubectl --token="$SATOK" get pods && pass "fresh ServiceAccount token has no permissions" || fail "sa forbidden: $(kubectl --token="$SATOK" get pods 2>&1)"
+has "rolebinding.rbac.authorization.k8s.io/ci-view created" kubectl create rolebinding ci-view --clusterrole=view --serviceaccount=default:ci-bot \
+  && pass "kubectl create rolebinding --serviceaccount" || fail "rolebinding: $(kubectl create rolebinding ci-view --clusterrole=view --serviceaccount=default:ci-bot 2>&1)"
+has "kubectl-hello" kubectl --token="$SATOK" get pods && pass "the token can list pods once bound to view" || fail "sa list: $(kubectl --token="$SATOK" get pods 2>&1)"
+has "^no" kubectl --token="$SATOK" auth can-i delete pods && pass "and still cannot delete them" || fail "sa can-i delete"
+has "configmap/kc created" kubectl create configmap kc --from-literal=greeting=hi && has '"greeting": "hi"' kubectl get configmap kc -o json \
+  && pass "kubectl create configmap (protobuf body)" || fail "create cm: $(kubectl create configmap kc2 --from-literal=a=b 2>&1)"
+has "secret/ks created" kubectl create secret generic ks --from-literal=pw=s3cret && has '"pw": "czNjcmV0"' kubectl get secret ks -o json \
+  && pass "kubectl create secret generic (bytes become base64)" || fail "create secret: $(kubectl get secret ks -o json 2>&1)"
 has 'pod "kubectl-hello" deleted' kubectl delete pod kubectl-hello && pass "kubectl delete (waits via fieldSelector watch)" || fail "delete: $(kubectl delete pod kubectl-hello 2>&1)"
 has 'deployment.apps "kubectl-loop" deleted' kubectl delete deployment kubectl-loop && pass "kubectl delete deployment" || fail "delete deploy"
 has "NotFound|not found" kubectl get pod kubectl-hello && pass "deleted pod is gone" || fail "still there"
