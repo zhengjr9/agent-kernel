@@ -62,10 +62,13 @@ pub enum Kind {
     PriorityClass,
     /// policy/v1 PodDisruptionBudget（见 `pdb.rs`）
     PodDisruptionBudget,
+    /// certificates.k8s.io/v1 CertificateSigningRequest（见 `certs.rs`）
+    CertificateSigningRequest,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 33] = [
+    pub const ALL: [Kind; 34] = [
+        Kind::CertificateSigningRequest,
         Kind::PodDisruptionBudget,
         Kind::PriorityClass,
         Kind::ControllerRevision,
@@ -114,6 +117,7 @@ impl Kind {
             Kind::StorageClass => &["sc"],
             Kind::PriorityClass => &["pc"],
             Kind::PodDisruptionBudget => &["pdb"],
+            Kind::CertificateSigningRequest => &["csr"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -142,6 +146,9 @@ impl Kind {
             ("storage.k8s.io", "storageclasses") => Kind::StorageClass,
             ("scheduling.k8s.io", "priorityclasses") => Kind::PriorityClass,
             ("policy", "poddisruptionbudgets") => Kind::PodDisruptionBudget,
+            ("certificates.k8s.io", "certificatesigningrequests") => {
+                Kind::CertificateSigningRequest
+            }
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -185,6 +192,7 @@ impl Kind {
             Kind::StorageClass => "StorageClass",
             Kind::PriorityClass => "PriorityClass",
             Kind::PodDisruptionBudget => "PodDisruptionBudget",
+            Kind::CertificateSigningRequest => "CertificateSigningRequest",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -221,6 +229,7 @@ impl Kind {
             Kind::StorageClass => "storageclasses",
             Kind::PriorityClass => "priorityclasses",
             Kind::PodDisruptionBudget => "poddisruptionbudgets",
+            Kind::CertificateSigningRequest => "certificatesigningrequests",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -255,6 +264,7 @@ impl Kind {
             Kind::StorageClass => "storage.k8s.io",
             Kind::PriorityClass => "scheduling.k8s.io",
             Kind::PodDisruptionBudget => "policy",
+            Kind::CertificateSigningRequest => "certificates.k8s.io",
             _ => "",
         }
     }
@@ -287,6 +297,7 @@ impl Kind {
             Kind::StorageClass => "storage.k8s.io/v1",
             Kind::PriorityClass => "scheduling.k8s.io/v1",
             Kind::PodDisruptionBudget => "policy/v1",
+            Kind::CertificateSigningRequest => "certificates.k8s.io/v1",
             _ => "v1",
         }
     }
@@ -301,6 +312,7 @@ impl Kind {
                 | Kind::StorageClass
                 | Kind::IngressClass
                 | Kind::PriorityClass
+                | Kind::CertificateSigningRequest
         )
     }
 }
@@ -864,6 +876,18 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                     &p.meta.name,
                     p.meta.labels.clone(),
                     crate::pdb::to_json(s, p),
+                )
+            })
+            .collect(),
+        Kind::CertificateSigningRequest => s
+            .csrs
+            .values()
+            .map(|c| {
+                view(
+                    "",
+                    &c.meta.name,
+                    c.meta.labels.clone(),
+                    crate::certs::to_json(c),
                 )
             })
             .collect(),
@@ -1783,6 +1807,29 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::CertificateSigningRequest => {
+            let _ = writeln!(
+                o,
+                "{:<20} {:>5} {:<40} {:<28} {:<18} {}",
+                "NAME", "AGE", "SIGNERNAME", "REQUESTOR", "REQUESTEDDURATION", "CONDITION"
+            );
+            for c in s
+                .csrs
+                .values()
+                .filter(|c| items.iter().any(|v| v.name == c.meta.name))
+            {
+                let _ = writeln!(
+                    o,
+                    "{:<20} {:>5} {:<40} {:<28} {:<18} {}",
+                    c.meta.name,
+                    age(c.created),
+                    c.signer,
+                    c.username,
+                    crate::certs::duration_text(c),
+                    crate::certs::condition_text(c)
+                );
+            }
+        }
         Kind::PriorityClass => {
             let _ = writeln!(
                 o,
@@ -2204,6 +2251,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolume => s.pvs.contains_key(name),
         Kind::StorageClass => s.storage_classes.contains_key(name),
         Kind::PriorityClass => crate::priority::get(s, name).is_some(),
+        Kind::CertificateSigningRequest => s.csrs.contains_key(name),
         Kind::PodDisruptionBudget => s.pdbs.contains_key(&k),
         Kind::Pod => s.find_pod(ns, name).is_some(),
         Kind::Job => s.jobs.contains_key(&k),
@@ -2389,6 +2437,10 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         Kind::PodDisruptionBudget => {
             let p = crate::pdb::parse(meta, j, now, None).map_err(|e| fail(422, "Invalid", e))?;
             s.pdbs.insert(key, p);
+        }
+        Kind::CertificateSigningRequest => {
+            let c = crate::certs::parse(meta, j, now).map_err(|e| fail(422, "Invalid", e))?;
+            s.csrs.insert(c.meta.name.clone(), c);
         }
         Kind::Pod => {
             let spec = parse_pod_spec(
@@ -2707,6 +2759,19 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             let p = crate::pdb::parse(meta, j, unix_now(), Some(&old))
                 .map_err(|e| fail(422, "Invalid", e))?;
             s.pdbs.insert(key, p);
+        }
+        Kind::CertificateSigningRequest => {
+            let c = s
+                .csrs
+                .get_mut(name)
+                .ok_or_else(|| fail(404, "NotFound", "certificatesigningrequest not found"))?;
+            // spec 不能改；status 只能经 approval 子资源改
+            if let Some(req) = j.at(&["spec", "request"]).and_then(Json::str) {
+                if req != c.request {
+                    return Err(fail(422, "Invalid", "spec: Forbidden: field is immutable"));
+                }
+            }
+            c.meta.labels = labels;
         }
         Kind::PriorityClass => {
             let old = s.priority_classes.get(name).cloned().ok_or_else(|| {
@@ -3115,6 +3180,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolume => s.pvs.remove(name).is_some(),
         Kind::StorageClass => s.storage_classes.remove(name).is_some(),
         Kind::PriorityClass => s.priority_classes.remove(name).is_some(),
+        Kind::CertificateSigningRequest => s.csrs.remove(name).is_some(),
         Kind::PodDisruptionBudget => s.pdbs.remove(&key).is_some(),
         Kind::Pod => s
             .find_pod(ns, name)
@@ -3273,6 +3339,11 @@ fn resource_list(group_version: &str) -> Option<String> {
                 &[("scale", "Scale", r#"["get","patch","update"]"#)]
             }
             Kind::ServiceAccount => &[("token", "TokenRequest", r#"["create"]"#)],
+            Kind::CertificateSigningRequest => &[(
+                "approval",
+                "CertificateSigningRequest",
+                r#"["get","patch","update"]"#,
+            )],
             _ => &[],
         };
         for (sub, kind, verbs) in subs {
@@ -3334,6 +3405,7 @@ fn group_list(s: &State) -> String {
         "events.k8s.io",
         "scheduling.k8s.io",
         "policy",
+        "certificates.k8s.io",
         "authentication.k8s.io",
         "authorization.k8s.io",
     ]
@@ -3772,7 +3844,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota and RBAC objects; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest and RBAC objects; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -3868,6 +3940,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             };
             match create(&mut s, t.kind, &ns, &j) {
                 Ok(()) => {
+                    // CSR 的申请人由服务端按发请求的用户填
+                    if t.kind == Kind::CertificateSigningRequest {
+                        let name = j.at(&["metadata", "name"]).and_then(Json::str).unwrap_or("");
+                        let u = req.user.clone().unwrap_or_else(crate::auth::User::admin);
+                        if let Some(c) = s.csrs.get_mut(name) {
+                            c.username = u.name;
+                            c.groups = u.groups;
+                        }
+                    }
                     set_annotations(
                         &mut s,
                         t.kind,
@@ -3973,6 +4054,54 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
         }
         // 节点的 status 子资源：只认 status.capacity 里的扩展资源（kubectl patch node --subresource=status）
+        ("GET", Some(name), Some("approval")) if t.kind == Kind::CertificateSigningRequest => {
+            match find_view(&s, t.kind, None, name) {
+                Some(v) => Resp::json(200, v.json),
+                None => not_found(t.kind, name),
+            }
+        }
+        ("PUT" | "PATCH", Some(name), Some("approval"))
+            if t.kind == Kind::CertificateSigningRequest =>
+        {
+            let Some(cur) = find_view(&s, t.kind, None, name) else {
+                return not_found(t.kind, name);
+            };
+            let body = match parse_body(&req.body) {
+                Ok(j) => j,
+                Err(e) => return bad(&e),
+            };
+            let new = if req.method == "PATCH" {
+                let mut base = Json::parse(&cur.json).unwrap_or(Json::Null);
+                if req.ctype.contains("json-patch") {
+                    if let Err(e) = json_patch(&mut base, &body) {
+                        return invalid(&e);
+                    }
+                } else {
+                    merge_patch(&mut base, &body);
+                }
+                base
+            } else {
+                body
+            };
+            let signer = s.csr_signer.clone();
+            let c = s.csrs.get_mut(name).unwrap();
+            if let Err(e) = crate::certs::approve(c, &new, signer.as_deref(), unix_now()) {
+                return invalid(&e);
+            }
+            let what = crate::certs::condition_text(c);
+            s.event(
+                "control-plane",
+                "csr",
+                "csr.approval",
+                &format!("{name}: {what}"),
+            );
+            Resp::json(
+                200,
+                find_view(&s, t.kind, None, name)
+                    .map(|v| v.json)
+                    .unwrap_or_default(),
+            )
+        }
         ("GET", Some(name), Some("status")) if t.kind == Kind::Node => {
             match find_view(&s, Kind::Node, None, name) {
                 Some(v) => Resp::json(200, v.json),

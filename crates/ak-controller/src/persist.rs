@@ -401,6 +401,7 @@ pub fn snapshot(s: &State) -> String {
         .n("version", VERSION)
         .raw("priorityclasses", &crate::priority::persist_json(s))
         .raw("pdbs", &crate::pdb::persist_json(s))
+        .raw("csrs", &crate::certs::persist_json(s))
         .raw(
             "nodeusers",
             &crate::json::arr(s.node_users.iter().map(|(n, u)| {
@@ -905,6 +906,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         .unwrap_or_default();
     crate::priority::restore(s, &j)?;
     crate::pdb::restore(s, &j)?;
+    crate::certs::restore(s, &j)?;
     for x in items(&j, "nodeusers") {
         let name = x.get("name").and_then(Json::str).unwrap_or("").to_string();
         let taints = crate::placement::parse_taints(x.get("taints"), &[], 0)?

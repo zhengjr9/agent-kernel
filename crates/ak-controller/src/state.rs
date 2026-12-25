@@ -428,6 +428,10 @@ pub struct State {
     pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
     /// 用户建的 PriorityClass（内置的两个见 `priority::builtins`）
     pub priority_classes: BTreeMap<String, crate::priority::PriorityClass>,
+    /// CertificateSigningRequest（见 `certs.rs`），按名字
+    pub csrs: BTreeMap<String, crate::certs::Csr>,
+    /// `--client-ca` + `--client-ca-key`：签发客户端证书用的 CA
+    pub csr_signer: Option<std::sync::Arc<crate::certs::Signer>>,
     /// 节点经 API 改的部分（标签、污点、cordon），节点重连时带上
     pub node_users: BTreeMap<String, crate::placement::NodeUser>,
     /// PodDisruptionBudget：(命名空间, 名字)

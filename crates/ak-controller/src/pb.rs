@@ -54,6 +54,8 @@ enum F {
     MapStr,
     /// map<string, bytes>，值转成 base64（Secret.data）
     MapB64,
+    /// bytes，转成 base64（CertificateSigningRequest.spec.request）
+    B64,
     /// map<string, Quantity>（Quantity 是只有一个 string 字段的消息），值转成字符串（ResourceQuota.spec.hard）
     MapQty,
     Msg(&'static [(u64, &'static str, F)]),
@@ -169,6 +171,38 @@ const LABEL_SELECTOR: Schema = &[
 
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
+        "CertificateSigningRequest" => &[
+            (1, "metadata", F::Msg(META)),
+            (
+                2,
+                "spec",
+                F::Msg(&[
+                    (1, "request", F::B64),
+                    (2, "username", F::Str),
+                    (4, "groups", F::RepStr),
+                    (5, "usages", F::RepStr),
+                    (7, "signerName", F::Str),
+                    (8, "expirationSeconds", F::Int),
+                ]),
+            ),
+            (
+                3,
+                "status",
+                F::Msg(&[
+                    (
+                        1,
+                        "conditions",
+                        F::RepMsg(&[
+                            (1, "type", F::Str),
+                            (2, "reason", F::Str),
+                            (3, "message", F::Str),
+                            (6, "status", F::Str),
+                        ]),
+                    ),
+                    (2, "certificate", F::B64),
+                ]),
+            ),
+        ],
         "PodDisruptionBudget" => &[
             (1, "metadata", F::Msg(META)),
             (
@@ -287,6 +321,7 @@ fn decode(b: &[u8], s: Schema) -> Result<Json, String> {
                     })
                     .collect::<Result<_, String>>()?,
             ),
+            F::B64 => Json::Str(json::b64_encode(bytes(last)?)),
             F::MapB64 => Json::Obj(
                 vals.into_iter()
                     .map(|v| {

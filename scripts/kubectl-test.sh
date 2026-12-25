@@ -51,7 +51,7 @@ mkcert() { # 名字 subject 签发的CA
 mkcert jane "/O=devs/O=qa/CN=jane" ca
 mkcert mallory "/O=system:masters/CN=mallory" rogue
 ./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 \
-  --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key --client-ca $CC/ca.crt \
+  --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key --client-ca $CC/ca.crt --client-ca-key $CC/ca.key \
   --ingress 127.0.0.1:38081 --ingress-https 127.0.0.1:38444 \
   2>target/kubectl-akd.log &
 PIDS+=($!)
@@ -529,6 +529,32 @@ wait_for "a rolebinding to the certificate's O group lets jane list pods" 5 has 
 has "certificate|tls|bad certificate|unknown authority" kubectl --user=mallory get pods \
   && pass "a certificate from another CA is refused in the handshake" || fail "rogue cert: $(kubectl --user=mallory get pods 2>&1)"
 kubectl delete rolebinding devs-view >/dev/null
+
+echo "== CertificateSigningRequest"
+csr() { # 名字 subject 用途 [文件]
+  [[ -n ${4:-} ]] || openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "$2" -keyout $CC/$1.key -out $CC/$1.csr 2>/dev/null
+  printf 'apiVersion: certificates.k8s.io/v1\nkind: CertificateSigningRequest\nmetadata: {name: %s}\nspec:\n  request: %s\n  signerName: kubernetes.io/kube-apiserver-client\n  expirationSeconds: 86400\n  usages: [%s]\n' "$1" "$(base64 -w0 < ${4:-$CC/$1.csr})" "$3" | kubectl apply -f - 2>&1
+}
+csr kim "/O=devs/CN=kim" "client auth" >/dev/null
+has "^kim +[0-9]+s +kubernetes.io/kube-apiserver-client +alice +1d +Pending" kubectl get csr \
+  && pass "kubectl get csr shows the signer, the requestor and Pending" || fail "csr table: $(kubectl get csr 2>&1)"
+has "certificatesigningrequest.certificates.k8s.io/kim approved" kubectl certificate approve kim \
+  && has "Approved,Issued" kubectl get csr kim && pass "kubectl certificate approve issues the certificate" || fail "approve: $(kubectl get csr kim -o json 2>&1 | tail -20)"
+kubectl get csr kim -o jsonpath='{.status.certificate}' | base64 -d > $CC/kim.crt
+openssl verify -CAfile $CC/ca.crt $CC/kim.crt >/dev/null 2>&1 && has "CN ?= ?kim" openssl x509 -in $CC/kim.crt -noout -subject \
+  && pass "the issued certificate is signed by --client-ca and keeps the request's subject" || fail "issued cert: $(openssl x509 -in $CC/kim.crt -noout -text 2>&1 | head -20)"
+kubectl config set-credentials kim --client-certificate=$ROOT/$CC/kim.crt --client-key=$ROOT/$CC/kim.key >/dev/null
+out=$(kubectl --user=kim auth whoami 2>&1)
+[[ $out == *kim* && $out == *devs* ]] && pass "the issued certificate logs in as kim in group devs" || fail "kim whoami: $out"
+csr srv "/CN=srv" "server auth" >/dev/null
+kubectl certificate approve srv >/dev/null
+has "Approved,Failed" kubectl get csr srv && pass "the client signer refuses a request for server auth" || fail "srv: $(kubectl get csr srv 2>&1)"
+csr nope "/CN=nope" "client auth" >/dev/null
+has "denied" kubectl certificate deny nope && has "Denied" kubectl get csr nope && ! has "." kubectl get csr nope -o jsonpath='{.status.certificate}' \
+  && pass "kubectl certificate deny records Denied and issues nothing" || fail "deny: $(kubectl get csr nope -o json 2>&1 | tail)"
+openssl req -in $CC/kim.csr -outform DER 2>/dev/null | python3 -c 'import sys,base64; d=bytearray(sys.stdin.buffer.read()); d[-3]^=1; print("-----BEGIN CERTIFICATE REQUEST-----\n"+base64.encodebytes(bytes(d)).decode()+"-----END CERTIFICATE REQUEST-----")' > $CC/bad.csr
+has "signature does not verify" csr badsig "" "client auth" $CC/bad.csr && pass "a request whose signature does not verify is rejected" || fail "bad sig: $(csr badsig '' 'client auth' $CC/bad.csr)"
+kubectl delete csr kim srv nope >/dev/null
 
 echo "== kubectl attach"
 python3 - <<'PY' >/dev/null 2>&1 &

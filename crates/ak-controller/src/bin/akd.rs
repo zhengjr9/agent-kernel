@@ -11,6 +11,8 @@ const HELP: &str = "akd [选项]
   --tls-cert FILE     HTTPS 证书链（PEM）
   --tls-key FILE      HTTPS 私钥（PEM，PKCS#8 / RSA / EC）
   --client-ca FILE    HTTPS 上认客户端证书：这个 CA（PEM）签的证书，CN 是用户名，O 是组
+  --client-ca-key FILE  上面那个 CA 的私钥（PKCS#8 PEM，EC P-256 或 RSA）：批准的
+                      CertificateSigningRequest（kubernetes.io/kube-apiserver-client）由它签发
   --cluster-ca FILE   签发 HTTPS 证书的 CA（PEM）：Pod 在 /var/run/secrets/kubernetes.io/serviceaccount/ca.crt 读到它
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
@@ -37,6 +39,7 @@ fn main() {
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
     let mut client_ca: Option<PathBuf> = None;
+    let mut client_ca_key: Option<PathBuf> = None;
     let mut cluster_ca: Option<String> = None;
     let mut node_token = std::env::var("AK_NODE_TOKEN")
         .ok()
@@ -65,6 +68,7 @@ fn main() {
             "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
             "--tls-key" => tls_key = Some(val("--tls-key").into()),
             "--client-ca" => client_ca = Some(val("--client-ca").into()),
+            "--client-ca-key" => client_ca_key = Some(val("--client-ca-key").into()),
             "--cluster-ca" => {
                 let f = val("--cluster-ca");
                 cluster_ca =
@@ -238,6 +242,22 @@ fn main() {
     if let Some(dir) = data_dir {
         let st = st.clone();
         thread::spawn(move || persist::run(st, dir));
+    }
+    if let Some(k) = &client_ca_key {
+        let Some(ca) = &client_ca else {
+            die("--client-ca-key needs --client-ca");
+        };
+        let read = |p: &PathBuf| {
+            std::fs::read_to_string(p)
+                .unwrap_or_else(|e| die(&format!("read {}: {e}", p.display())))
+        };
+        let signer =
+            ak_controller::certs::Signer::load(&read(ca), &read(k)).unwrap_or_else(|e| die(&e));
+        st.lock().unwrap().csr_signer = Some(std::sync::Arc::new(signer));
+        eprintln!(
+            "[akd] signing approved CertificateSigningRequests with {}",
+            ca.display()
+        );
     }
     if let Some(addr) = https {
         let (Some(cert), Some(key)) = (&tls_cert, &tls_key) else {

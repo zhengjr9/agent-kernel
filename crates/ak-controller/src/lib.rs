@@ -14,6 +14,7 @@
 pub mod api;
 pub mod auth;
 pub mod cel;
+pub mod certs;
 pub mod crd;
 pub mod exec;
 pub mod gateway;
