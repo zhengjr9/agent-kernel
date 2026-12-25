@@ -61,12 +61,15 @@ pub fn tick(s: &mut State) -> usize {
     }
     s.expire_adoptions();
 
-    let pending: Vec<u64> = s
+    // 优先级高的先调度，同优先级按创建顺序（PriorityClass）
+    let mut pending: Vec<(i64, u64)> = s
         .tasks
         .values()
         .filter(|t| t.phase == Phase::Pending)
-        .map(|t| t.id)
+        .map(|t| (t.spec.priority, t.id))
         .collect();
+    pending.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let pending: Vec<u64> = pending.into_iter().map(|(_, id)| id).collect();
     let mut bound = 0;
     for &id in &pending {
         let t = &s.tasks[&id];
@@ -107,6 +110,22 @@ pub fn tick(s: &mut State) -> usize {
             })
             .map(|n| n.name.clone());
         let Some(name) = best else {
+            // 抢占：只因为更低优先级的 Pod 占着任务槽或端口而放不下时，让出位置
+            if let Some(msg) = preempt(s, id, pin.as_deref(), disk) {
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = msg;
+                continue;
+            }
+            let t = &s.tasks[&id];
+            let port_busy = |n: &Node| {
+                !t.spec.ports.is_empty()
+                    && s.tasks.values().any(|o| {
+                        o.id != t.id
+                            && o.phase == Phase::Running
+                            && o.node.as_deref() == Some(n.name.as_str())
+                            && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
+                    })
+            };
             let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();
             if disk && !ready.is_empty() && ready.iter().all(|n| n.disk_mb == 0) {
                 let total = s.nodes.len();
@@ -288,6 +307,7 @@ pub fn tick(s: &mut State) -> usize {
         let p_ip = node.pod_ip.clone();
         let t = s.tasks.get_mut(&id).unwrap();
         t.phase = Phase::Running;
+        t.nominated = None;
         t.node = Some(name.clone());
         t.attempts += 1;
         t.reason.clear();
@@ -309,6 +329,101 @@ pub fn tick(s: &mut State) -> usize {
     }
     scheduling_events(s, &pending);
     bound
+}
+
+/// 给放不下的 Pod `id` 找一个能靠抢占腾出来的节点：挡着它的（非服务型 Pod 占的任务槽；服务型 Pod
+/// 冲突的端口）全是优先级更低的 Pod。选要删的 Pod 里最高优先级最低、个数最少的节点，删掉它们
+/// （事件 `Preempted`），记下 nominatedNodeName。返回给 Pod 的状态说明；不能抢占时返回 None。
+fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<String> {
+    let t = s.tasks.get(&id)?;
+    if t.spec.preempt_never {
+        return None;
+    }
+    let prio = t.spec.priority;
+    // 已经抢占过、被删的 Pod 还在节点上收尾：等着，不再删别的
+    if let Some(n) = t.nominated.clone() {
+        if let Some(node) = s.nodes.get(&n) {
+            let freeing = node.running.is_some_and(|r| !s.tasks.contains_key(&r));
+            if freeing && node.ready() {
+                return Some(format!(
+                    "Unschedulable: waiting for preempted pods on {n} to finish"
+                ));
+            }
+        }
+    }
+    let serving = !t.spec.ports.is_empty();
+    let mut best: Option<(i64, usize, String, Vec<u64>)> = None;
+    for n in s.nodes.values() {
+        let base = n.ready()
+            && (!serving || n.pod_ip.is_some())
+            && t.spec.node.as_ref().is_none_or(|w| *w == n.name)
+            && fits(n, &t.spec)
+            && crate::resources::fits(n, &t.spec.resources).is_ok()
+            && pin.is_none_or(|p| p == n.name)
+            && (!disk || n.disk_mb > 0);
+        if !base {
+            continue;
+        }
+        let victims: Vec<u64> = if serving {
+            s.tasks
+                .values()
+                .filter(|o| {
+                    o.id != id
+                        && o.phase == Phase::Running
+                        && o.node.as_deref() == Some(n.name.as_str())
+                        && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
+                })
+                .map(|o| o.id)
+                .collect()
+        } else {
+            n.running.into_iter().collect()
+        };
+        // 任务槽里的 Pod 已经被删、还没收尾：不算可抢占
+        if victims.is_empty() || victims.iter().any(|v| !s.tasks.contains_key(v)) {
+            continue;
+        }
+        let top = victims
+            .iter()
+            .map(|v| s.tasks[v].spec.priority)
+            .max()
+            .unwrap_or(i64::MIN);
+        if top >= prio {
+            continue;
+        }
+        let cand = (top, victims.len(), n.name.clone(), victims);
+        if best
+            .as_ref()
+            .is_none_or(|b| (cand.0, cand.1, &cand.2) < (b.0, b.1, &b.2))
+        {
+            best = Some(cand);
+        }
+    }
+    let (_, _, node, victims) = best?;
+    let (pns, pname) = (t.meta.namespace.clone(), t.meta.name.clone());
+    for v in &victims {
+        let obj = s.tasks.get(v).map(crate::state::ObjRef::pod);
+        let msg = format!("Preempted by pod {pns}/{pname} on node {node}");
+        s.event_for(obj, "scheduler", "default-scheduler", "Preempted", &msg);
+        s.delete_pod(*v);
+    }
+    let obj = s.tasks.get(&id).map(crate::state::ObjRef::pod);
+    s.event_for(
+        obj,
+        "scheduler",
+        "default-scheduler",
+        "Preempting",
+        &format!(
+            "preempting {} lower-priority pod(s) on node {node}",
+            victims.len()
+        ),
+    );
+    if let Some(t) = s.tasks.get_mut(&id) {
+        t.nominated = Some(node.clone());
+    }
+    Some(format!(
+        "Unschedulable: preempting {} lower-priority pod(s) on {node}",
+        victims.len()
+    ))
 }
 
 /// 和 kube-scheduler 一样，放不下的 Pod 有 FailedScheduling 事件（取不到 ConfigMap / Secret 的是 Failed）。

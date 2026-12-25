@@ -644,6 +644,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 mounts: Vec::new(),
                 resources: Default::default(),
                 ports: Vec::new(),
+                ..Default::default()
             };
             let r = st.lock().unwrap().try_submit(spec);
             match r {

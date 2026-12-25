@@ -10,7 +10,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 pub const ADOPT_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 /// 节点连接断了以后等它重连的宽限期（重连时报告了的 Pod 不重跑）
 pub const RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-const MAX_EVENTS: usize = 2000;
+const MAX_EVENTS: usize = 10_000;
 
 pub fn unix_now() -> u64 {
     SystemTime::now()
@@ -151,6 +151,11 @@ pub struct TaskSpec {
     pub resources: crate::resources::Resources,
     /// `ports[].containerPort`：写了就是服务型 Pod（一直 Running，在 Pod 网络上接请求）
     pub ports: Vec<u16>,
+    /// `priorityClassName` 和准入时填上的 `priority`（见 `priority.rs`）
+    pub priority_class: Option<String>,
+    pub priority: i64,
+    /// `preemptionPolicy: Never`：只排队、不抢占别的 Pod
+    pub preempt_never: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +217,8 @@ pub struct Task {
     pub adopt_by: Option<std::time::Instant>,
     /// 上次为这个 Pod 发 FailedScheduling 事件的时间（每 10 秒最多一次，内容一样的由事件聚合计数）
     pub sched_event_at: Option<std::time::Instant>,
+    /// 抢占后选中的节点（status.nominatedNodeName），等它空出来
+    pub nominated: Option<String>,
 }
 
 impl Task {
@@ -412,6 +419,8 @@ pub struct State {
     pub managed: BTreeMap<(String, String, String), Vec<crate::ssa::Entry>>,
     pub serviceaccounts: BTreeMap<(String, String), crate::serviceaccount::ServiceAccount>,
     pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
+    /// 用户建的 PriorityClass（内置的两个见 `priority::builtins`）
+    pub priority_classes: BTreeMap<String, crate::priority::PriorityClass>,
     pub pvs: BTreeMap<String, crate::storage::Pv>,
     pub pvcs: BTreeMap<(String, String), crate::storage::Pvc>,
     pub next_pvc_uid: u64,
@@ -530,7 +539,9 @@ impl State {
         }
         // LimitRange 的默认值和范围、ResourceQuota（API 和控制器建的 Pod 都要过这一关）
         let mut spec = spec;
-        if let Err(e) = crate::quota::admit_pod(self, &meta.namespace, &mut spec) {
+        let admitted = crate::priority::admit(self, &mut spec)
+            .and_then(|()| crate::quota::admit_pod(self, &meta.namespace, &mut spec));
+        if let Err(e) = admitted {
             let msg = format!("{}/{}: {e}", meta.namespace, meta.name);
             let owner = meta.owner.clone();
             if let Some((k, n)) = owner {
@@ -570,6 +581,7 @@ impl State {
                 policy_sent: None,
                 adopt_by: None,
                 sched_event_at: None,
+                nominated: None,
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);

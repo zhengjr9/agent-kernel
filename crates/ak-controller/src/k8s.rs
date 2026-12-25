@@ -623,7 +623,28 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     if !ports.is_empty() && runtime.is_some() {
         return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
     }
+    let priority_class = spec
+        .get("priorityClassName")
+        .and_then(Json::str)
+        .filter(|x| !x.is_empty())
+        .map(String::from);
+    let preempt_never = match spec.get("preemptionPolicy").and_then(Json::str) {
+        None | Some("PreemptLowerPriority") => false,
+        Some("Never") => true,
+        Some(o) => {
+            return Err(format!(
+                "spec.preemptionPolicy: Unsupported value: {o:?}: supported values: \"Never\", \"PreemptLowerPriority\""
+            ))
+        }
+    };
+    let priority = match spec.get("priority") {
+        Some(Json::Num(n)) => *n as i64,
+        _ => 0,
+    };
     Ok(TaskSpec {
+        priority_class,
+        priority,
+        preempt_never,
         ports,
         resources,
         volumes,
@@ -712,6 +733,12 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref().or(bound))
         .opt_s("runtimeClassName", s.runtime.as_deref())
+        .opt_s("priorityClassName", s.priority_class.as_deref())
+        .n("priority", s.priority)
+        .s(
+            "preemptionPolicy",
+            if s.preempt_never { "Never" } else { "PreemptLowerPriority" },
+        )
         .s(
             "serviceAccountName",
             s.service_account
@@ -960,6 +987,7 @@ pub fn pod_json(t: &Task) -> String {
         )
         .opt_s("startTime", t.started.map(rfc3339).as_deref())
         .opt_s("hostIP", t.host_ip.as_deref())
+        .opt_s("nominatedNodeName", t.nominated.as_deref())
         .opt_s("podIP", t.pod_ip.as_deref().or(t.host_ip.as_deref()))
         .raw(
             "podIPs",

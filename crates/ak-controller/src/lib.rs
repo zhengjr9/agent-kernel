@@ -31,6 +31,7 @@ pub mod openapi;
 pub mod pb;
 pub mod persist;
 pub mod portforward;
+pub mod priority;
 pub mod quota;
 pub mod regex;
 pub mod replicaset;

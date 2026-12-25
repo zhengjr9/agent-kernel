@@ -483,6 +483,21 @@ fn kind_schema(k: Kind) -> String {
                 ),
             ));
         }
+        Kind::PriorityClass => {
+            props.push((
+                "value",
+                int("Priority of pods that use this class (at most 1000000000 for user classes)."),
+            ));
+            props.push((
+                "globalDefault",
+                boolean("Use this class for pods that name none (only one may be default)."),
+            ));
+            props.push((
+                "preemptionPolicy",
+                s("PreemptLowerPriority (default) or Never."),
+            ));
+            props.push(("description", s("What the class is for.")));
+        }
         Kind::StorageClass => {
             props.push(("provisioner", s("ak.agent/akd for dynamic volumes.")));
             props.push(("reclaimPolicy", s("Delete or Retain.")));

@@ -10,6 +10,12 @@
 //!   `count/<资源>` 的写法。配额里有 CPU / 内存项时，没写对应 requests / limits 的 Pod 会被拒绝。
 //!   只算没结束的 Pod（Succeeded / Failed 的不算）。`status.used` 每次读时现算。
 //!
+//! - 作用范围（`spec.scopes` / `spec.scopeSelector`）：带范围的配额只管匹配的 Pod，只能写 Pod 相关的项
+//!   （`pods`、cpu、内存；`BestEffort` 只能写 `pods`）。`BestEffort` / `NotBestEffort` 看 Pod 有没有写
+//!   requests / limits，`PriorityClass` 按 `priorityClassName` 匹配（In / NotIn / Exists / DoesNotExist），
+//!   `Terminating` / `NotTerminating` 看 `activeDeadlineSeconds`：akd 的 Pod 没有这个字段，所以所有 Pod
+//!   都算 NotTerminating。
+//!
 //! 和 Kubernetes 一样，配额和限制只在创建时检查（已经存在的对象不会因为改了配额被删掉）；
 //! 控制器（Job、Deployment……）建 Pod 时也一样检查，被拒绝时记一条事件并在下一轮重试。
 use crate::json::{self, Json, Obj};
@@ -23,6 +29,34 @@ pub struct ResourceQuota {
     /// 原样保存的 `spec.hard`（键, 写法）
     pub hard: Vec<(String, String)>,
     pub created: u64,
+    /// `spec.scopes`
+    pub scopes: Vec<String>,
+    /// `spec.scopeSelector.matchExpressions`：(scopeName, operator, values)
+    pub selector: Vec<(String, String, Vec<String>)>,
+}
+
+const SCOPES: [&str; 5] = [
+    "Terminating",
+    "NotTerminating",
+    "BestEffort",
+    "NotBestEffort",
+    "PriorityClass",
+];
+
+fn best_effort(r: &Resources) -> bool {
+    r.cpu_req == 0 && r.mem_req == 0 && r.cpu_lim == 0 && r.mem_lim == 0
+}
+
+/// 一个范围对这个 Pod 成不成立（akd 的 Pod 没有 activeDeadlineSeconds，都是 NotTerminating）。
+fn scope_holds(scope: &str, spec: &TaskSpec) -> bool {
+    match scope {
+        "Terminating" => false,
+        "NotTerminating" => true,
+        "BestEffort" => best_effort(&spec.resources),
+        "NotBestEffort" => !best_effort(&spec.resources),
+        "PriorityClass" => spec.priority_class.is_some(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -122,11 +156,144 @@ impl ResourceQuota {
             parse_amount(&c, &s).map_err(|e| format!("spec.hard.{k}: {e}"))?;
             hard.push((k.clone(), s));
         }
+        let scopes: Vec<String> = j
+            .at(&["spec", "scopes"])
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|x| x.str().map(String::from))
+            .collect();
+        let mut selector = Vec::new();
+        for e in j
+            .at(&["spec", "scopeSelector", "matchExpressions"])
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+        {
+            let name = e
+                .get("scopeName")
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            let op = e
+                .get("operator")
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            let values: Vec<String> = e
+                .get("values")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|x| x.str().map(String::from))
+                .collect();
+            if !matches!(op.as_str(), "In" | "NotIn" | "Exists" | "DoesNotExist") {
+                return Err(format!("spec.scopeSelector.matchExpressions.operator: Unsupported value: {op:?}: supported values: \"DoesNotExist\", \"Exists\", \"In\", \"NotIn\""));
+            }
+            if matches!(op.as_str(), "In" | "NotIn") != !values.is_empty() {
+                return Err(format!("spec.scopeSelector.matchExpressions.values: Invalid value: must be {} for operator {op}", if values.is_empty() { "set" } else { "empty" }));
+            }
+            if name != "PriorityClass" && matches!(op.as_str(), "In" | "NotIn") {
+                return Err(format!("spec.scopeSelector.matchExpressions.operator: Invalid value: {op:?}: must be 'Exists' or 'DoesNotExist' when scope is any of ResourceQuotaScopeTerminating, ResourceQuotaScopeNotTerminating, ResourceQuotaScopeBestEffort, ResourceQuotaScopeNotBestEffort"));
+            }
+            selector.push((name, op, values));
+        }
+        let all: Vec<&str> = scopes
+            .iter()
+            .map(String::as_str)
+            .chain(selector.iter().map(|(n, _, _)| n.as_str()))
+            .collect();
+        for sc in &all {
+            if !SCOPES.contains(sc) {
+                return Err(format!(
+                    "spec.scopes: Unsupported value: {sc:?}: supported values: {}",
+                    SCOPES.map(|x| format!("{x:?}")).join(", ")
+                ));
+            }
+        }
+        for (a, b) in [
+            ("Terminating", "NotTerminating"),
+            ("BestEffort", "NotBestEffort"),
+        ] {
+            if all.contains(&a) && all.contains(&b) {
+                return Err(format!(
+                    "spec.scopes: Invalid value: conflicting scopes {a} and {b}"
+                ));
+            }
+        }
+        if !all.is_empty() {
+            let pod_keys = [
+                "pods",
+                "requests.cpu",
+                "requests.memory",
+                "limits.cpu",
+                "limits.memory",
+            ];
+            for (k, _) in &hard {
+                let c = canonical(k);
+                if !pod_keys.contains(&c.as_str()) || (all.contains(&"BestEffort") && c != "pods") {
+                    return Err(format!(
+                        "spec.hard[{k}]: Invalid value: {k:?}: unsupported scope applied to resource"
+                    ));
+                }
+            }
+        }
         Ok(ResourceQuota {
             meta,
             hard,
             created: now,
+            scopes,
+            selector,
         })
+    }
+
+    pub fn scoped(&self) -> bool {
+        !self.scopes.is_empty() || !self.selector.is_empty()
+    }
+
+    /// 这个配额管不管这个 Pod。
+    pub fn matches(&self, spec: &TaskSpec) -> bool {
+        self.scopes.iter().all(|sc| scope_holds(sc, spec))
+            && self.selector.iter().all(|(name, op, values)| {
+                let holds = scope_holds(name, spec);
+                match op.as_str() {
+                    "Exists" => holds,
+                    "DoesNotExist" => !holds,
+                    "In" => spec
+                        .priority_class
+                        .as_ref()
+                        .is_some_and(|c| values.contains(c)),
+                    "NotIn" => !spec
+                        .priority_class
+                        .as_ref()
+                        .is_some_and(|c| values.contains(c)),
+                    _ => false,
+                }
+            })
+    }
+
+    pub fn spec_json(&self) -> String {
+        let mut hard = Obj::new();
+        for (k, v) in &self.hard {
+            hard = hard.s(k, v);
+        }
+        let mut o = Obj::new().raw("hard", &hard.finish());
+        if !self.scopes.is_empty() {
+            o = o.raw("scopes", &json::str_arr(&self.scopes));
+        }
+        if !self.selector.is_empty() {
+            let ex = json::arr(self.selector.iter().map(|(n, op, v)| {
+                let mut e = Obj::new().s("scopeName", n).s("operator", op);
+                if !v.is_empty() {
+                    e = e.raw("values", &json::str_arr(v));
+                }
+                e.finish()
+            }));
+            o = o.raw(
+                "scopeSelector",
+                &Obj::new().raw("matchExpressions", &ex).finish(),
+            );
+        }
+        o.finish()
     }
 
     fn limits(&self) -> Vec<(String, u64)> {
@@ -140,7 +307,7 @@ impl ResourceQuota {
     }
 
     pub fn to_json(&self, s: &State) -> String {
-        let used = usage(s, &self.meta.namespace);
+        let used = usage_for(s, self);
         let mut hard = Obj::new();
         let mut u = Obj::new();
         for (k, v) in &self.hard {
@@ -160,7 +327,7 @@ impl ResourceQuota {
                     self.created,
                 ),
             )
-            .raw("spec", &Obj::new().raw("hard", &hard).finish())
+            .raw("spec", &self.spec_json())
             .raw(
                 "status",
                 &Obj::new().raw("hard", &hard).raw("used", &u).finish(),
@@ -170,7 +337,7 @@ impl ResourceQuota {
 
     /// `kubectl get quota` 的 REQUEST / LIMIT 列：`pods: 1/2, requests.cpu: 500m/1`
     pub fn columns(&self, s: &State) -> (String, String) {
-        let used = usage(s, &self.meta.namespace);
+        let used = usage_for(s, self);
         let (mut req, mut lim) = (Vec::new(), Vec::new());
         for (k, v) in &self.hard {
             let c = canonical(k);
@@ -244,6 +411,27 @@ pub fn usage(s: &State, ns: &str) -> Usage {
     u
 }
 
+/// 一个配额已用的量：带范围的只算匹配的 Pod。
+pub fn usage_for(s: &State, q: &ResourceQuota) -> Usage {
+    if !q.scoped() {
+        return usage(s, &q.meta.namespace);
+    }
+    let mut u = Usage::default();
+    for t in s.tasks.values().filter(|t| {
+        t.meta.namespace == q.meta.namespace
+            && !matches!(t.phase, Phase::Succeeded | Phase::Failed)
+            && q.matches(&t.spec)
+    }) {
+        u.add("pods", 1);
+        let r = &t.spec.resources;
+        u.add("requests.cpu", r.cpu_req);
+        u.add("requests.memory", r.mem_req);
+        u.add("limits.cpu", r.cpu_lim);
+        u.add("limits.memory", r.mem_lim);
+    }
+    u
+}
+
 fn exceeded(q: &ResourceQuota, k: &str, want: u64, used: u64, limit: u64) -> String {
     format!(
         "exceeded quota: {}, requested: {k}={}, used: {k}={}, limited: {k}={}",
@@ -254,18 +442,25 @@ fn exceeded(q: &ResourceQuota, k: &str, want: u64, used: u64, limit: u64) -> Str
     )
 }
 
-/// 新对象要占的量能不能放进命名空间的所有配额（`add` 是 (项, 增量)）。
-pub fn check(s: &State, ns: &str, add: &[(&str, u64)]) -> Result<(), String> {
+/// 新对象要占的量能不能放进命名空间的所有配额（`add` 是 (项, 增量)）。`pod` 是新 Pod 的规格：
+/// 带范围的配额只管匹配的 Pod，别的对象不归它们管。
+pub fn check(
+    s: &State,
+    ns: &str,
+    add: &[(&str, u64)],
+    pod: Option<&TaskSpec>,
+) -> Result<(), String> {
     let quotas: Vec<&ResourceQuota> = s
         .quotas
         .values()
         .filter(|q| q.meta.namespace == ns)
+        .filter(|q| !q.scoped() || pod.is_some_and(|p| q.matches(p)))
         .collect();
     if quotas.is_empty() {
         return Ok(());
     }
-    let used = usage(s, ns);
     for q in quotas {
+        let used = usage_for(s, q);
         for (k, limit) in q.limits() {
             let Some(&(_, want)) = add.iter().find(|(a, _)| *a == k) else {
                 continue;
@@ -279,10 +474,10 @@ pub fn check(s: &State, ns: &str, add: &[(&str, u64)]) -> Result<(), String> {
 }
 
 /// 命名空间的配额里有没有这一项（Pod 没写对应的 requests / limits 时要拒绝）
-fn quota_has(s: &State, ns: &str, k: &str) -> Option<String> {
+fn quota_has(s: &State, ns: &str, k: &str, pod: &TaskSpec) -> Option<String> {
     s.quotas
         .values()
-        .filter(|q| q.meta.namespace == ns)
+        .filter(|q| q.meta.namespace == ns && (!q.scoped() || q.matches(pod)))
         .find(|q| q.limits().iter().any(|(x, _)| x == k))
         .map(|q| q.meta.name.clone())
 }
@@ -422,7 +617,7 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
         ("limits.memory", r.mem_lim, "limits.memory"),
     ] {
         if v == 0 {
-            if let Some(q) = quota_has(s, ns, k) {
+            if let Some(q) = quota_has(s, ns, k, spec) {
                 return Err(format!("failed quota: {q}: must specify {field}"));
             }
         }
@@ -437,6 +632,7 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
             ("limits.cpu", r.cpu_lim),
             ("limits.memory", r.mem_lim),
         ],
+        Some(spec),
     )
 }
 
@@ -444,6 +640,7 @@ pub fn quotas_json(s: &State) -> String {
     json::arr(s.quotas.values().map(|q| {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&q.meta))
+            .raw("spec", &q.spec_json())
             .raw("hard", &{
                 let mut o = Obj::new();
                 for (k, v) in &q.hard {
@@ -532,7 +729,7 @@ mod tests {
         let e = admit_pod(&s, "team", &mut sp).unwrap_err();
         assert!(e.contains("exceeded quota: q"), "{e}");
         // 对象个数配额
-        assert!(check(&s, "team", &[("configmaps", 1)]).is_ok());
+        assert!(check(&s, "team", &[("configmaps", 1)], None).is_ok());
         assert!(ResourceQuota::parse(
             meta("x"),
             &Json::parse(r#"{"spec":{"hard":{"gpus":"1"}}}"#).unwrap(),

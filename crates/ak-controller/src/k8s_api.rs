@@ -58,10 +58,13 @@ pub enum Kind {
     IngressClass,
     /// StatefulSet / DaemonSet 的模板历史（只读，控制器维护）
     ControllerRevision,
+    /// scheduling.k8s.io/v1 PriorityClass（见 `priority.rs`）
+    PriorityClass,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 31] = [
+    pub const ALL: [Kind; 32] = [
+        Kind::PriorityClass,
         Kind::ControllerRevision,
         Kind::Ingress,
         Kind::IngressClass,
@@ -106,6 +109,7 @@ impl Kind {
             Kind::PersistentVolumeClaim => &["pvc"],
             Kind::PersistentVolume => &["pv"],
             Kind::StorageClass => &["sc"],
+            Kind::PriorityClass => &["pc"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -132,6 +136,7 @@ impl Kind {
             ("", "persistentvolumeclaims") => Kind::PersistentVolumeClaim,
             ("", "persistentvolumes") => Kind::PersistentVolume,
             ("storage.k8s.io", "storageclasses") => Kind::StorageClass,
+            ("scheduling.k8s.io", "priorityclasses") => Kind::PriorityClass,
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -173,6 +178,7 @@ impl Kind {
             Kind::PersistentVolumeClaim => "PersistentVolumeClaim",
             Kind::PersistentVolume => "PersistentVolume",
             Kind::StorageClass => "StorageClass",
+            Kind::PriorityClass => "PriorityClass",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -207,6 +213,7 @@ impl Kind {
             Kind::PersistentVolumeClaim => "persistentvolumeclaims",
             Kind::PersistentVolume => "persistentvolumes",
             Kind::StorageClass => "storageclasses",
+            Kind::PriorityClass => "priorityclasses",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -239,6 +246,7 @@ impl Kind {
                 "rbac.authorization.k8s.io"
             }
             Kind::StorageClass => "storage.k8s.io",
+            Kind::PriorityClass => "scheduling.k8s.io",
             _ => "",
         }
     }
@@ -270,6 +278,7 @@ impl Kind {
                 "rbac.authorization.k8s.io/v1"
             }
             Kind::StorageClass => "storage.k8s.io/v1",
+            Kind::PriorityClass => "scheduling.k8s.io/v1",
             _ => "v1",
         }
     }
@@ -283,6 +292,7 @@ impl Kind {
                 | Kind::PersistentVolume
                 | Kind::StorageClass
                 | Kind::IngressClass
+                | Kind::PriorityClass
         )
     }
 }
@@ -835,6 +845,17 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
             .storage_classes
             .values()
             .map(|c| view("", &c.name, c.labels.clone(), crate::storage::class_json(c)))
+            .collect(),
+        Kind::PriorityClass => crate::priority::all(s)
+            .iter()
+            .map(|c| {
+                view(
+                    "",
+                    &c.meta.name,
+                    c.meta.labels.clone(),
+                    crate::priority::to_json(c),
+                )
+            })
             .collect(),
         Kind::ReplicaSet => crate::replicaset::all(s, ns)
             .into_iter()
@@ -1708,6 +1729,31 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::PriorityClass => {
+            let _ = writeln!(
+                o,
+                "{:<26} {:>12} {:<15} {:>5} {}",
+                "NAME", "VALUE", "GLOBAL-DEFAULT", "AGE", "PREEMPTIONPOLICY"
+            );
+            for c in crate::priority::all(s)
+                .iter()
+                .filter(|c| items.iter().any(|v| v.name == c.meta.name))
+            {
+                let _ = writeln!(
+                    o,
+                    "{:<26} {:>12} {:<15} {:>5} {}",
+                    c.meta.name,
+                    c.value,
+                    c.global_default,
+                    if c.created == 0 {
+                        "-".to_string()
+                    } else {
+                        age(c.created)
+                    },
+                    c.preemption
+                );
+            }
+        }
         Kind::PersistentVolumeClaim | Kind::PersistentVolume | Kind::StorageClass => {
             let names: Vec<(String, String)> = items
                 .iter()
@@ -2099,6 +2145,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolumeClaim => s.pvcs.contains_key(&k),
         Kind::PersistentVolume => s.pvs.contains_key(name),
         Kind::StorageClass => s.storage_classes.contains_key(name),
+        Kind::PriorityClass => crate::priority::get(s, name).is_some(),
         Kind::Pod => s.find_pod(ns, name).is_some(),
         Kind::Job => s.jobs.contains_key(&k),
         Kind::Deployment => s.deployments.contains_key(&k),
@@ -2240,7 +2287,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         } else {
             0
         };
-        crate::quota::check(s, ns, &[(counted, 1), ("requests.storage", storage)]).map_err(
+        crate::quota::check(s, ns, &[(counted, 1), ("requests.storage", storage)], None).map_err(
             |e| {
                 fail(
                     403,
@@ -2274,6 +2321,11 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         Kind::StorageClass => {
             let c = crate::storage::parse_class(&meta.name, j, now).map_err(e400)?;
             s.storage_classes.insert(meta.name.clone(), c);
+        }
+        Kind::PriorityClass => {
+            let c = crate::priority::parse(meta, j, now, s, None)
+                .map_err(|e| fail(422, "Invalid", e))?;
+            s.priority_classes.insert(c.meta.name.clone(), c);
         }
         Kind::Pod => {
             let spec = parse_pod_spec(
@@ -2580,6 +2632,24 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .get_mut(name)
                 .ok_or_else(|| fail(404, "NotFound", "storageclass not found"))?;
             c.labels = labels;
+        }
+        Kind::PriorityClass => {
+            let old = s.priority_classes.get(name).cloned().ok_or_else(|| {
+                if crate::priority::get(s, name).is_some() {
+                    fail(
+                        403,
+                        "Forbidden",
+                        "system priority classes cannot be changed",
+                    )
+                } else {
+                    fail(404, "NotFound", "priorityclass not found")
+                }
+            })?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let c = crate::priority::parse(meta, j, unix_now(), s, Some(&old))
+                .map_err(|e| fail(422, "Invalid", e))?;
+            s.priority_classes.insert(name.to_string(), c);
         }
         Kind::Pod => {
             let id = s
@@ -2904,6 +2974,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolumeClaim => crate::storage::delete_pvc(s, ns, name),
         Kind::PersistentVolume => s.pvs.remove(name).is_some(),
         Kind::StorageClass => s.storage_classes.remove(name).is_some(),
+        Kind::PriorityClass => s.priority_classes.remove(name).is_some(),
         Kind::Pod => s
             .find_pod(ns, name)
             .map(|id| s.delete_pod(id))
@@ -3107,6 +3178,7 @@ fn group_list(s: &State) -> String {
         "networking.k8s.io",
         "discovery.k8s.io",
         "events.k8s.io",
+        "scheduling.k8s.io",
         "authentication.k8s.io",
         "authorization.k8s.io",
     ]
@@ -3834,6 +3906,17 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 find_view(&s, t.kind, Some(&ns), name)
                     .map(|v| v.json)
                     .unwrap_or_default(),
+            )
+        }
+        ("DELETE", Some(name), None)
+            if t.kind == Kind::PriorityClass
+                && !s.priority_classes.contains_key(name)
+                && crate::priority::get(&s, name).is_some() =>
+        {
+            status_err(
+                403,
+                "Forbidden",
+                &format!("priorityclasses.scheduling.k8s.io \"{name}\" is forbidden: the system priority class cannot be deleted"),
             )
         }
         ("DELETE", Some(name), None) if t.kind == Kind::Namespace => {

@@ -21,6 +21,10 @@ pub fn meta_obj_pub(m: &Meta) -> String {
     meta_obj(m)
 }
 
+pub fn meta_from_pub(j: Option<&Json>) -> Result<Meta, String> {
+    meta_from(j)
+}
+
 fn meta_obj(m: &Meta) -> String {
     let owner = match &m.owner {
         Some((k, n)) => json::str_arr(&[k.clone(), n.clone()]),
@@ -395,6 +399,7 @@ pub fn snapshot(s: &State) -> String {
     }));
     Obj::new()
         .n("version", VERSION)
+        .raw("priorityclasses", &crate::priority::persist_json(s))
         .raw("managed", &managed)
         .n("next_task", s.next_task)
         .n("next_hook", s.next_hook)
@@ -498,6 +503,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 adopt_by: (ph == Phase::Running)
                     .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE),
                 sched_event_at: None,
+                nominated: None,
             },
         );
         s.next_task = s.next_task.max(id);
@@ -610,12 +616,15 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         let body = Obj::new()
             .raw(
                 "spec",
-                &Obj::new()
-                    .raw(
-                        "hard",
-                        &x.get("hard").map(|h| h.to_string()).unwrap_or("{}".into()),
-                    )
-                    .finish(),
+                &match x.get("spec") {
+                    Some(sp) => sp.to_string(),
+                    None => Obj::new()
+                        .raw(
+                            "hard",
+                            &x.get("hard").map(|h| h.to_string()).unwrap_or("{}".into()),
+                        )
+                        .finish(),
+                },
             )
             .finish();
         let q = crate::quota::ResourceQuota::parse(meta, &Json::parse(&body)?, u(x, "created"))?;
@@ -873,6 +882,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         .and_then(Json::str)
         .and_then(ak_proto::hex_decode)
         .unwrap_or_default();
+    crate::priority::restore(s, &j)?;
     for x in items(&j, "managed") {
         let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
         let e = crate::ssa::entries_from(x.get("fields"));

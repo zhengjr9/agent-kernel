@@ -546,6 +546,64 @@ has "Container +cpu +- +1 +400m +500m" kubectl describe limits defaults -n quota
 kubectl delete namespace quota-ns >/dev/null
 kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
 
+echo "== PriorityClass and preemption"
+kubectl apply -f - >/dev/null <<'PC'
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: kubectl-high}
+value: 1000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: kubectl-low}
+value: 10
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: kubectl-queue}
+value: 1000
+preemptionPolicy: Never
+PC
+has "kubectl-high +1000 +false" kubectl get pc && has "system-node-critical +2000001000" kubectl get priorityclasses \
+  && pass "kubectl get priorityclasses (with the built-in system classes)" || fail "pc: $(kubectl get pc 2>&1)"
+ppod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  priorityClassName: %s\n  containers: [{name: agent, ports: [{containerPort: 8650}]}]\n  program: x\n' "$1" "$2" | kubectl apply ${3:+-n $3} -f - 2>&1; }
+ppod prio-lo1 kubectl-low >/dev/null; ppod prio-lo2 kubectl-low >/dev/null
+wait_for "two low-priority serving pods hold port 8650 on both nodes" 20 bash -c '[[ $(kubectl get pods prio-lo1 prio-lo2 -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
+has "^kubectl-low 10$" kubectl get pod prio-lo1 -o jsonpath='{.spec.priorityClassName} {.spec.priority}' \
+  && pass "admission fills spec.priority from the PriorityClass" || fail "priority: $(kubectl get pod prio-lo1 -o jsonpath='{.spec}')"
+ppod prio-queue kubectl-queue >/dev/null; sleep 2
+[[ $(kubectl get pods prio-queue prio-lo1 prio-lo2 -o jsonpath='{.items[*].status.phase}') == "Pending Running Running" ]] \
+  && pass "preemptionPolicy: Never waits instead of preempting" || fail "never: $(kubectl get pods 2>&1)"
+kubectl delete pod prio-queue >/dev/null
+ppod prio-hi kubectl-high >/dev/null
+wait_for "a high-priority pod preempts a low-priority one and runs" 20 has "^Running$" kubectl get pod prio-hi -o jsonpath='{.status.phase}'
+has "Preempted by pod default/prio-hi on node sim-[ab]" kubectl get events --field-selector reason=Preempted \
+  && [[ $(kubectl get pods prio-lo1 prio-lo2 --no-headers 2>/dev/null | wc -l) -eq 1 ]] \
+  && pass "the victim got a Preempted event and was removed" || fail "preempted: $(kubectl get events 2>&1 | tail -5)"
+has "no PriorityClass with name nope was found" ppod prio-bad nope && pass "an unknown priorityClassName is refused" || fail "unknown pc"
+has "the system priority class cannot be deleted" kubectl delete pc system-node-critical \
+  && has "value: Forbidden: may not be changed" kubectl patch pc kubectl-high --type=merge -p '{"value":5}' \
+  && pass "system classes cannot be deleted and value is immutable" || fail "pc guards"
+kubectl delete pod prio-hi prio-lo1 prio-lo2 --ignore-not-found >/dev/null
+kubectl create namespace prio-ns >/dev/null
+kubectl apply -n prio-ns -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: high-pods}
+spec:
+  hard: {pods: "1"}
+  scopeSelector:
+    matchExpressions: [{scopeName: PriorityClass, operator: In, values: [kubectl-high]}]
+Q
+has "pod/sq1 created" ppod sq1 kubectl-high prio-ns && has "exceeded quota: high-pods" ppod sq2 kubectl-high prio-ns \
+  && has "pod/sq3 created" ppod sq3 kubectl-low prio-ns \
+  && has "^1$" kubectl get quota high-pods -n prio-ns -o jsonpath='{.status.used.pods}' \
+  && pass "a ResourceQuota with a PriorityClass scopeSelector only counts matching pods" || fail "scoped quota: $(ppod sq2 kubectl-high prio-ns; kubectl get quota -n prio-ns -o yaml 2>&1 | tail -15)"
+has "unsupported scope applied to resource" bash -c "printf 'apiVersion: v1\nkind: ResourceQuota\nmetadata: {name: bad}\nspec:\n  hard: {configmaps: \"1\"}\n  scopes: [BestEffort]\n' | kubectl apply -n prio-ns -f - 2>&1" \
+  && pass "a scoped quota on a non-pod resource is refused" || fail "scope validation"
+kubectl delete namespace prio-ns >/dev/null
+kubectl delete pc kubectl-high kubectl-low kubectl-queue >/dev/null
+
 echo "== node-local volumes (hostPath, local-path)"
 has "local-path +ak.agent/local-path +Delete +WaitForFirstConsumer" kubectl get storageclass && pass "kubectl get sc shows local-path with WaitForFirstConsumer" || fail "sc: $(kubectl get sc 2>&1)"
 kubectl apply -f examples/manifests/local-disk.yaml >/dev/null
