@@ -2,7 +2,9 @@
 //!
 //! - 开机时找 virtio-net 网卡，用 DHCP 拿地址（QEMU user 网络是 10.0.2.15/24，网关 10.0.2.2）；
 //! - 内核命令行带 `cp=IP:端口` 时，节点和控制面之间的链路走 TCP（[`TcpLink`]），不再用 COM2；
-//! - Agent 的 `http` 工具在这里发 HTTP/1.1 请求（[`http`]）。
+//! - Agent 的 `http` 工具在这里发 HTTP/1.1 请求（[`http`]）；
+//! - 域名用 UDP 查 DNS（[`resolve`]）：控制面开了集群 DNS 时（WELCOME 带 `dns=端口`）查控制面，
+//!   否则查 DHCP 给的 DNS 服务器。
 //!
 //! 内核是单核轮询的，网络栈放在一个全局里，谁要用就先 `poll` 一下。
 use crate::clock;
@@ -15,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
@@ -61,6 +63,13 @@ pub struct Net {
     dhcp: SocketHandle,
     pub ip: Option<Ipv4Address>,
     next_port: u16,
+    /// DHCP 给的 DNS 服务器
+    dhcp_dns: Option<Ipv4Address>,
+    /// 集群 DNS（控制面地址 + WELCOME 里的端口）
+    pub cluster_dns: Option<IpEndpoint>,
+    dns_id: u16,
+    /// 当前连着的控制面地址（集群 DNS 在同一台机器上）
+    pub cp: Option<IpAddress>,
 }
 
 static mut NET: Option<Net> = None;
@@ -91,6 +100,10 @@ pub fn init(wait_ms: u64) -> Option<&'static mut Net> {
         dhcp,
         ip: None,
         next_port: 49152 + (clock::rdtsc() % 8192) as u16,
+        dhcp_dns: None,
+        cluster_dns: None,
+        dns_id: clock::rdtsc() as u16,
+        cp: None,
     };
     unsafe { *core::ptr::addr_of_mut!(NET) = Some(net) };
     let n = get()?;
@@ -120,6 +133,7 @@ impl Net {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(r);
                     }
                     self.ip = Some(c.address.address());
+                    self.dhcp_dns = c.dns_servers.first().copied();
                     println!("[net]  dhcp: {} via {:?}", c.address, c.router);
                 }
                 dhcpv4::Event::Deconfigured => {
@@ -172,6 +186,66 @@ impl Net {
         self.tcp(h).abort();
         self.poll();
         self.sockets.remove(h);
+    }
+}
+
+const DNS_TIMEOUT_MS: u64 = 2_000;
+
+impl Net {
+    /// 查一个名字的 A 记录（UDP，超时重试一次）。
+    pub fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
+        let server = self
+            .cluster_dns
+            .or_else(|| self.dhcp_dns.map(|d| IpEndpoint::new(IpAddress::Ipv4(d), 53)))
+            .ok_or("no DNS server (no cluster DNS and none from DHCP)")?;
+        if self.ip.is_none() {
+            return Err("network is not configured (no DHCP lease)".into());
+        }
+        let mut sock = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+        );
+        let port = self.port();
+        sock.bind(port).map_err(|e| format!("dns bind: {e:?}"))?;
+        let h = self.sockets.add(sock);
+        let mut result = Err(format!("DNS server {server} did not answer"));
+        'tries: for _ in 0..2 {
+            self.dns_id = self.dns_id.wrapping_add(1);
+            let id = self.dns_id;
+            let q = match ak_proto::dns::query(id, name) {
+                Ok(q) => q,
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
+            };
+            if let Err(e) = self.sockets.get_mut::<udp::Socket>(h).send_slice(&q, server) {
+                result = Err(format!("dns send: {e:?}"));
+                break;
+            }
+            let deadline = clock::millis() + DNS_TIMEOUT_MS;
+            while clock::millis() < deadline {
+                self.poll();
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                let mut buf = [0u8; 1500];
+                if let Ok((n, _)) = s.recv_slice(&mut buf) {
+                    match ak_proto::dns::parse_response(&buf[..n], id) {
+                        Ok(a) => {
+                            result = Ok(a[0]);
+                            break 'tries;
+                        }
+                        // 别的查询的响应（id 不对）就接着等
+                        Err("bad DNS response") => continue,
+                        Err(e) => {
+                            result = Err(format!("{name}: {e}"));
+                            break 'tries;
+                        }
+                    }
+                }
+            }
+        }
+        self.sockets.remove(h);
+        result
     }
 }
 
@@ -231,6 +305,7 @@ impl TcpLink {
                     return;
                 }
                 self.to = self.eps[self.idx % self.eps.len()];
+                n.cp = Some(self.to.addr);
                 match n.connect(self.to, 64 * 1024, 64 * 1024) {
                     Ok(h) => {
                         self.sock = Some(h);
@@ -308,8 +383,9 @@ impl ak_agent::Link for TcpLink {
 const HTTP_MAX: usize = 96 * 1024;
 const HTTP_TIMEOUT_MS: u64 = 15_000;
 
-/// 发一个 HTTP/1.1 请求，返回 (状态码, 响应体)。只支持 `http://IPv4[:端口]/路径`。
-pub fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+/// 发一个 HTTP/1.1 请求，返回 (状态码, 响应体)。`http://主机[:端口]/路径`：主机是域名时
+/// `ip` 是 agent 解析出的地址（Host 头仍然写域名）。
+pub fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<(u16, String), String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or("only http:// URLs are supported")?;
@@ -317,12 +393,17 @@ pub fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let ep = if hostport.contains(':') {
-        parse_endpoint(hostport)
-    } else {
-        parse_endpoint(&format!("{hostport}:80"))
-    }
-    .ok_or_else(|| format!("host must be an IPv4 address: {hostport}"))?;
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?),
+        None => (hostport, 80),
+    };
+    let addr = match ip {
+        Some(a) => Ipv4Address::new(a[0], a[1], a[2], a[3]),
+        None => host
+            .parse()
+            .map_err(|_| format!("cannot resolve {host}"))?,
+    };
+    let ep = IpEndpoint::new(IpAddress::Ipv4(addr), port);
     let n = get().ok_or("this node has no network")?;
     if n.ip.is_none() {
         return Err("network is not configured (no DHCP lease)".into());

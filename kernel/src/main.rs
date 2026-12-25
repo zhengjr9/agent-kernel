@@ -54,8 +54,22 @@ impl Platform for KernelPlatform {
             .and_then(|n| n.ip)
             .map(|ip| alloc::format!("{ip}"))
     }
-    fn http(&mut self, method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
-        net::http(method, url, body)
+    fn http(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+    ) -> Result<(u16, String), String> {
+        net::http(method, url, body, ip)
+    }
+    fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
+        net::get().ok_or("this node has no network")?.resolve(name)
+    }
+    fn set_dns(&mut self, port: u16) {
+        if let Some(n) = net::get() {
+            n.cluster_dns = n.cp.map(|a| smoltcp::wire::IpEndpoint::new(a, port));
+        }
     }
 }
 

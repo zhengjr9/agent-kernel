@@ -1,5 +1,5 @@
 //! akd：控制面守护进程（API server + 控制器 + 调度器 + 节点网关）。
-use ak_controller::{api, auth, gateway, ha, new_state, persist, scheduler};
+use ak_controller::{api, auth, gateway, ha, netsvc, new_state, persist, scheduler};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
@@ -16,6 +16,9 @@ const HELP: &str = "akd [选项]
   --id N              高可用：本副本的编号
   --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）
   --ha-token TOKEN    高可用：副本之间互相认证的共享令牌（也可用环境变量 AK_HA_TOKEN）
+  --dns ADDR          集群 DNS（UDP，比如 0.0.0.0:5353）：Service 名字解析成 ClusterIP，其他名字转发上游
+  --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
+  --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）";
 
@@ -33,6 +36,8 @@ fn main() {
     let mut ha_id: Option<u64> = None;
     let mut peers: Option<String> = None;
     let mut ha_token = std::env::var("AK_HA_TOKEN").ok().filter(|t| !t.is_empty());
+    let mut dns: Option<String> = None;
+    let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -57,6 +62,27 @@ fn main() {
             }
             "--peers" => peers = Some(val("--peers")),
             "--ha-token" => ha_token = Some(val("--ha-token")),
+            "--dns" => dns = Some(val("--dns")),
+            "--dns-upstream" => {
+                let v = val("--dns-upstream");
+                let v = if v.contains(':') {
+                    v
+                } else {
+                    format!("{v}:53")
+                };
+                dns_upstream = Some(
+                    v.parse()
+                        .unwrap_or_else(|_| die("--dns-upstream needs IP[:port]")),
+                );
+            }
+            "--egress-ca" => {
+                let f = PathBuf::from(val("--egress-ca"));
+                let n = netsvc::add_egress_ca(&f).unwrap_or_else(|e| die(&e));
+                eprintln!(
+                    "[akd] egress trusts {n} extra CA certificate(s) from {}",
+                    f.display()
+                );
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;
@@ -120,6 +146,15 @@ fn main() {
         }));
         let st = st.clone();
         thread::spawn(move || ha::run(st));
+    }
+    if let Some(addr) = &dns {
+        let sock =
+            std::net::UdpSocket::bind(addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+        let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        st.lock().unwrap().dns_port = Some(port);
+        eprintln!("[akd] cluster DNS on udp://{addr} (cluster.local)");
+        let st = st.clone();
+        thread::spawn(move || netsvc::serve_dns(st, sock, dns_upstream));
     }
     let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
     let http =

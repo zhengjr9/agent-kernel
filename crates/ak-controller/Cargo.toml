@@ -11,6 +11,8 @@ ak-proto = { path = "../ak-proto" }
 ring = "0.17"
 # HTTPS（kubectl 不会在明文 HTTP 上发送令牌）；用 ring 做密码学后端，不需要 cmake
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Agent 的 https:// 请求由控制面代发，证书按 Mozilla 根证书校验
+webpki-roots = "1"
 
 [[bin]]
 name = "akd"

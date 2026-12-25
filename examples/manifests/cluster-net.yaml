@@ -1,0 +1,37 @@
+# 集群网络：Agent 用 http 工具按 Service 名字访问别的 Agent。
+#  - 短名 greeter 按 search 规则补成 greeter.default.svc.cluster.local，集群 DNS（akd --dns）解析成 ClusterIP；
+#  - 发往 ClusterIP 的请求由控制面转给 Service 的后端：用后端 Deployment 的模板起一个 Pod 处理，
+#    请求体在 REQUEST，方法和路径在 REQUEST_METHOD / REQUEST_PATH，Pod 的输出就是响应体。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeter-agent
+spec:
+  replicas: 0
+  template:
+    metadata:
+      labels: {app: greeter}
+    spec:
+      fuel: 20000
+      program: |
+        "REQUEST_METHOD" env@ " " cat "REQUEST_PATH" env@ cat ": " cat "REQUEST" env@ cat " (from " cat node cat ")" cat emit
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: greeter
+spec:
+  selector: {app: greeter}
+  ports:
+  - {name: http, port: 80, targetPort: 8080}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: greet-client
+spec:
+  caps: [http]
+  program: |
+    "POST" "http://greeter/greet" "hi" http emit
+    " | " emit
+    "GET" "http://greeter.default.svc.cluster.local/status" "" http emit

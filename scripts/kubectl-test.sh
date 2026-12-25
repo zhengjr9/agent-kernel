@@ -36,7 +36,7 @@ TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n' "$TOKEN" > target/kubectl-tokens.csv
 # kubectl 只在 HTTPS 上发送令牌：生成自签名 CA + 证书，akd 同时开 HTTPS
 scripts/gen-cert.sh target/kubectl-tls 127.0.0.1 >/dev/null
-./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv \
+./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 \
   --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key \
   2>target/kubectl-akd.log &
 PIDS+=($!)
@@ -117,6 +117,13 @@ out=$(envdep "kv,ask" "      - {name: B, value: \"3\"}\n" | kubectl apply -f - 2
 envj=$(kubectl get deploy kubectl-env -o jsonpath='{.spec.template.spec.env[*].name}={.spec.template.spec.env[*].value} {.spec.template.spec.caps}')
 [[ "$out" == *configured* && "$envj" == 'B=3 ["kv","ask"]' ]] && pass "second kubectl apply replaces the env and caps lists" || fail "re-apply lists: $out / $envj"
 kubectl delete deploy kubectl-env >/dev/null
+
+echo "== cluster DNS and services/proxy"
+has "service/greeter created" kubectl apply -f examples/manifests/cluster-net.yaml && pass "kubectl apply a Service with ports and its backend" || fail "cluster-net apply"
+wait_for "agent on a sim node reaches the Service by name (DNS over UDP to akd)" 40 has "POST /greet: hi \(from sim-[ab]\)" kubectl logs greet-client
+has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello \
+  && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
+has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
 
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"

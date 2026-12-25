@@ -48,10 +48,22 @@ pub trait Platform {
     fn ip(&mut self) -> Option<String> {
         None
     }
-    /// `http` 工具：发一个 HTTP 请求，返回 (状态码, 响应体)。
-    fn http(&mut self, _method: &str, _url: &str, _body: &str) -> Result<(u16, String), String> {
+    /// `http` 工具：发一个 `http://` 请求，返回 (状态码, 响应体)。主机是域名时 `ip` 是解析好的地址。
+    fn http(
+        &mut self,
+        _method: &str,
+        _url: &str,
+        _body: &str,
+        _ip: Option<[u8; 4]>,
+    ) -> Result<(u16, String), String> {
         Err("this node has no network".into())
     }
+    /// 查一个完整域名的 A 记录（集群 DNS 或节点的 DNS 服务器）。
+    fn resolve(&mut self, _name: &str) -> Result<[u8; 4], String> {
+        Err("this node has no network".into())
+    }
+    /// 控制面在 WELCOME 里告诉节点集群 DNS 的端口（和控制面同一台机器）。
+    fn set_dns(&mut self, _port: u16) {}
 }
 
 /// 把一个 Agent 任务放进隔离环境（内核里是 L2 guest）执行。
@@ -287,6 +299,9 @@ impl Agent {
         let Some(m) = Msg::parse(line) else { return };
         match m.verb {
             "WELCOME" => {
+                if let Some(p) = m.get_u64("dns") {
+                    plat.set_dns(p as u16);
+                }
                 if !self.registered {
                     self.registered = true;
                     self.last_hb = plat.uptime_secs();
@@ -739,7 +754,7 @@ impl Host for TaskHost<'_> {
             }
             Tool::Http => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
-                let (code, body) = self.plat.http(&get(0).to_uppercase(), &get(1), &get(2))?;
+                let (code, body) = self.http(&get(0).to_uppercase(), &get(1), &get(2))?;
                 if (200..300).contains(&code) {
                     Ok(Some(Value::Str(body)))
                 } else {
@@ -777,6 +792,83 @@ fn heartbeat_line(node: &str, busy: u64, free_mb: u64, done: u64, hooks: u64) ->
 }
 
 impl TaskHost<'_> {
+    /// `http` 工具：
+    /// - `https://`：经控制面出站（控制面做 TLS 和证书校验，节点内核里没有 TLS）；
+    /// - 主机是域名：按 k8s 的 search 规则查 DNS（`web` → `web.<ns>.svc.cluster.local`）；
+    /// - 地址落在 Service 段（10.96.0.0/16，也就是 ClusterIP）：交给控制面转给 Service 的后端；
+    /// - 其他：节点自己连过去。
+    fn http(&mut self, method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or("URL must start with http:// or https://")?;
+        if scheme == "https" {
+            return self.http_via_cp("egress", method, url, body, None);
+        }
+        if scheme != "http" {
+            return Err(format!("unsupported URL scheme {scheme}"));
+        }
+        let hostport = rest.split('/').next().unwrap_or("");
+        let host = match hostport.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => hostport,
+        };
+        let literal = ak_proto::dns::parse_ipv4(host);
+        let ip = match literal {
+            Some(ip) => ip,
+            None => {
+                let ns = self
+                    .env
+                    .get("POD_NAMESPACE")
+                    .cloned()
+                    .unwrap_or_else(|| "default".into());
+                let mut last = format!("cannot resolve {host}");
+                let mut found = None;
+                for name in ak_proto::dns::candidates(host, &ns) {
+                    match self.plat.resolve(&name) {
+                        Ok(ip) => {
+                            found = Some(ip);
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                }
+                found.ok_or(last)?
+            }
+        };
+        if ak_proto::dns::is_service_ip(ip) {
+            return self.http_via_cp("service", method, url, body, Some(ip));
+        }
+        self.plat
+            .http(method, url, body, literal.is_none().then_some(ip))
+    }
+
+    fn http_via_cp(
+        &mut self,
+        mode: &str,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+    ) -> Result<(u16, String), String> {
+        let mut line = Line::new("HTTP")
+            .num("task", self.task)
+            .kv("mode", mode)
+            .kv("method", method)
+            .text("url", url)
+            .text("body", body);
+        if let Some(a) = ip {
+            line = line.kv("ip", &format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]));
+        }
+        // 回答是 "状态码\n响应体"
+        let a = self.wait_answer(line.finish())?;
+        let (code, rest) = a.split_once('\n').unwrap_or((a.as_str(), ""));
+        let code = code
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "malformed answer from the control plane".to_string())?;
+        Ok((code, rest.into()))
+    }
+
     fn heartbeat(&mut self) {
         let now = self.plat.uptime_secs();
         if now >= *self.last_hb + HB_EVERY {
@@ -969,11 +1061,25 @@ mod tests {
                 100
             }
             fn console(&mut self, _: &str) {}
-            fn http(&mut self, m: &str, url: &str, _b: &str) -> Result<(u16, String), String> {
-                Ok(match url {
-                    "http://10.0.2.2/ok" => (200, alloc::format!("{m} ok")),
+            fn http(
+                &mut self,
+                m: &str,
+                url: &str,
+                _b: &str,
+                ip: Option<[u8; 4]>,
+            ) -> Result<(u16, String), String> {
+                Ok(match (url, ip) {
+                    ("http://10.0.2.2/ok", None) => (200, alloc::format!("{m} ok")),
+                    ("http://files.example.com/a", Some([10, 0, 2, 2])) => (200, "by name".into()),
                     _ => (404, "not found".into()),
                 })
+            }
+            fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
+                match name {
+                    "web.default.svc.cluster.local" => Ok([10, 96, 0, 10]),
+                    "files.example.com" => Ok([10, 0, 2, 2]),
+                    _ => Err("no such host".into()),
+                }
             }
         }
         let mut a = agent();
@@ -1009,6 +1115,38 @@ mod tests {
         let (st, out) = result_of(&p.take(), 2);
         assert_eq!(st, "err");
         assert!(out.contains("HTTP 404"), "{out}");
+        // 域名：先查 DNS，Host 还是域名
+        p.feed(&run(3, "http://files.example.com/a"));
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 3), ("ok".into(), "by name".into()));
+        // Service 名解析到 ClusterIP：交给控制面，回答是 "状态码\n响应体"
+        p.feed(&run(4, "http://web/hi"));
+        p.feed(
+            &ak_proto::Line::new("ANSWER")
+                .num("task", 4)
+                .text("text", "200\nfrom web")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert!(out.contains("HTTP task=4 mode=service method=GET"), "{out}");
+        assert!(out.contains("ip=10.96.0.10"), "{out}");
+        assert_eq!(result_of(&out, 4), ("ok".into(), "from web".into()));
+        // https 经控制面出站
+        p.feed(&run(5, "https://secure.example.com/"));
+        p.feed(
+            &ak_proto::Line::new("ANSWER")
+                .num("task", 5)
+                .text("text", "503\ndown")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert!(out.contains("HTTP task=5 mode=egress"), "{out}");
+        assert!(result_of(&out, 5).1.contains("HTTP 503: down"), "{out}");
+        p.feed(&run(6, "http://nowhere/"));
+        a.poll(&mut p, &mut w);
+        assert!(result_of(&p.take(), 6).1.contains("no such host"));
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
 pub mod llm;
+pub mod netsvc;
 pub mod openapi;
 pub mod pb;
 pub mod persist;

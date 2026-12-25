@@ -32,7 +32,12 @@ impl Link for TcpLink {
     }
 }
 
-struct Host(Instant, Option<String>);
+struct Host(
+    Instant,
+    Option<String>,
+    std::net::SocketAddr,
+    Option<std::net::SocketAddr>,
+);
 
 impl Platform for Host {
     fn uptime_secs(&mut self) -> u64 {
@@ -50,13 +55,52 @@ impl Platform for Host {
     fn ip(&mut self) -> Option<String> {
         self.1.clone()
     }
-    fn http(&mut self, method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
-        http(method, url, body)
+    fn http(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+    ) -> Result<(u16, String), String> {
+        http(method, url, body, ip)
+    }
+    /// 和内核一样用 UDP 查集群 DNS（控制面在 WELCOME 里给端口）；没有集群 DNS 时用宿主的解析器。
+    fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
+        let Some(dns) = self.3 else {
+            use std::net::ToSocketAddrs;
+            return (name, 0)
+                .to_socket_addrs()
+                .map_err(|e| format!("{name}: {e}"))?
+                .find_map(|a| match a.ip() {
+                    std::net::IpAddr::V4(v) => Some(v.octets()),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("{name}: no such host"));
+        };
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let id = (self.0.elapsed().as_nanos() & 0xffff) as u16;
+        let q = ak_proto::dns::query(id, name)?;
+        for _ in 0..2 {
+            sock.send_to(&q, dns).map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 1500];
+            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                match ak_proto::dns::parse_response(&buf[..n], id) {
+                    Ok(a) => return Ok(a[0]),
+                    Err("bad DNS response") => continue,
+                    Err(e) => return Err(format!("{name}: {e}")),
+                }
+            }
+        }
+        Err(format!("DNS server {dns} did not answer"))
+    }
+    fn set_dns(&mut self, port: u16) {
+        self.3 = Some(std::net::SocketAddr::new(self.2.ip(), port));
     }
 }
 
-/// 和内核里一样的极简 HTTP/1.1 客户端：只支持 http://IP[:端口]/路径。
-fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+/// 和内核里一样的极简 HTTP/1.1 客户端：`http://主机[:端口]/路径`，主机是域名时用 agent 解析出的 `ip`。
+fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let rest = url
         .strip_prefix("http://")
@@ -65,14 +109,18 @@ fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let addr = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{hostport}:80")
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
+        ),
+        None => (hostport, 80),
     };
-    let sa: std::net::SocketAddr = addr
-        .parse()
-        .map_err(|_| format!("host must be an IPv4 address: {hostport}"))?;
+    let v4: std::net::Ipv4Addr = match ip {
+        Some(a) => a.into(),
+        None => host.parse().map_err(|_| format!("cannot resolve {host}"))?,
+    };
+    let sa = std::net::SocketAddr::new(v4.into(), port);
     let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
         .map_err(|e| format!("connection to {sa} failed: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
@@ -146,7 +194,8 @@ fn main() {
                     closed: false,
                 };
                 let ip = link.s.local_addr().ok().map(|a| a.ip().to_string());
-                let mut plat = Host(Instant::now(), ip);
+                let peer = link.s.peer_addr().expect("connected socket");
+                let mut plat = Host(Instant::now(), ip, peer, None);
                 let info = NodeInfo {
                     name: name.clone(),
                     cpus: 1,

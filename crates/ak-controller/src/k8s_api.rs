@@ -220,6 +220,92 @@ pub struct Target {
     pub sub: Option<String>,
 }
 
+/// `/api/v1/namespaces/{ns}/services/{name}[:端口]/proxy[/路径]` → (ns, name, 端口, /路径)
+pub fn parse_proxy(path: &str) -> Option<(String, String, Option<u16>, String)> {
+    let rest = path.strip_prefix("/api/v1/namespaces/")?;
+    let (ns, rest) = rest.split_once('/')?;
+    let rest = rest.strip_prefix("services/")?;
+    let (name, rest) = rest.split_once('/')?;
+    let tail = rest.strip_prefix("proxy")?;
+    if !(tail.is_empty() || tail.starts_with('/')) {
+        return None;
+    }
+    let (name, port) = match name.split_once(':') {
+        Some((n, p)) => (n, Some(p.parse().ok()?)),
+        None => (name, None),
+    };
+    let tail = if tail.is_empty() { "/" } else { tail };
+    Some((ns.to_string(), name.to_string(), port, tail.to_string()))
+}
+
+/// Service 的 proxy 子资源：集群外的客户端（`kubectl get --raw …/services/web/proxy/hi`）访问 Service，
+/// 和 Agent 用 http 工具访问 ClusterIP 走同一条路：起一个后端 Pod 处理请求，等它的输出。
+fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
+    let (ns, name, port, path) = parse_proxy(&req.path)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = {
+        let mut s = st.lock().unwrap();
+        let ok_port = s.services.get(&(ns.clone(), name.clone())).map(|sv| {
+            port.is_none_or(|p| {
+                sv.ports.is_empty() || sv.ports.iter().any(|x| x.port == u64::from(p))
+            })
+        });
+        match ok_port {
+            None => {
+                return Some(status_err(
+                    404,
+                    "NotFound",
+                    &format!("services \"{name}\" not found"),
+                ))
+            }
+            Some(false) => {
+                return Some(status_err(
+                    503,
+                    "ServiceUnavailable",
+                    &format!("service {ns}/{name} has no port {}", port.unwrap_or(0)),
+                ))
+            }
+            Some(true) => {}
+        }
+        let mut q: Vec<String> = req.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        q.sort();
+        let full = if q.is_empty() {
+            path
+        } else {
+            format!("{path}?{}", q.join("&"))
+        };
+        let hr = crate::netsvc::HttpReq {
+            method: req.method.clone(),
+            url: format!("http://{name}.{ns}.svc.cluster.local{full}"),
+            body: req.body.clone(),
+        };
+        let who = req
+            .user
+            .as_ref()
+            .map(|u| u.name.clone())
+            .unwrap_or_else(|| "anonymous".into());
+        crate::netsvc::start_service_http(&mut s, &ns, &name, &hr, &format!("proxy:{who}"), 0).map(
+            |id| {
+                if let Some(c) = s.calls.get_mut(&id) {
+                    c.waiter = Some(tx);
+                }
+            },
+        )
+    };
+    if let Err(e) = started {
+        return Some(status_err(503, "ServiceUnavailable", &e));
+    }
+    Some(match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok((true, out)) => Resp::text(out),
+        Ok((false, out)) => status_err(
+            502,
+            "BadGateway",
+            &format!("service backend failed: {}", out.trim_end()),
+        ),
+        Err(_) => status_err(504, "Timeout", "service backend did not answer in 120s"),
+    })
+}
+
 pub fn parse_path(path: &str) -> Option<Target> {
     let segs: Vec<&str> = path
         .trim_matches('/')
@@ -2350,6 +2436,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             ),
         };
     }
+    if let Some(r) = service_proxy(req, st) {
+        return r;
+    }
     let Some(t) = parse_path(&req.path) else {
         return status_err(
             404,
@@ -2713,6 +2802,23 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         || (p.starts_with("/apis/") && p.matches('/').count() == 3);
     if discovery || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
         return None;
+    }
+    if let Some((ns, name, _, _)) = parse_proxy(&req.path) {
+        let verb = match req.method.as_str() {
+            "GET" | "HEAD" => "get",
+            "POST" => "create",
+            "PUT" => "update",
+            "PATCH" => "patch",
+            "DELETE" => "delete",
+            _ => "unknown",
+        };
+        return Some(crate::auth::Attr {
+            verb: verb.into(),
+            group: String::new(),
+            resource: "services/proxy".into(),
+            ns: Some(ns),
+            name: Some(name),
+        });
     }
     let Some(t) = parse_path(&req.path) else {
         // 未知路径：交给路由返回 404，但仍然要求是集群管理员才能探测

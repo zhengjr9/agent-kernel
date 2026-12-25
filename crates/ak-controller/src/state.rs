@@ -317,6 +317,17 @@ impl Event {
     }
 }
 
+/// 一次 Service 调用的调用方。
+pub struct Call {
+    /// 调用方节点和任务（`call` 工具、`http` 工具）
+    pub node: String,
+    pub task: u64,
+    /// 来自 `http` 工具：回答写成 "状态码\n响应体"
+    pub http: bool,
+    /// 集群外的调用方（`services/<名>/proxy`）在这里等结果
+    pub waiter: Option<std::sync::mpsc::Sender<(bool, String)>>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub nodes: BTreeMap<String, Node>,
@@ -350,8 +361,10 @@ pub struct State {
     pub roles: BTreeMap<(String, String), crate::auth::Role>,
     /// RoleBinding / ClusterRoleBinding（ClusterRoleBinding 的命名空间为空）
     pub bindings: BTreeMap<(String, String), crate::auth::Binding>,
-    /// Service 调用：被调用的 Pod id → (调用方节点, 调用方任务 id)
-    pub calls: BTreeMap<u64, (String, u64)>,
+    /// Service 调用：被调用的 Pod id → 调用方
+    pub calls: BTreeMap<u64, Call>,
+    /// 集群 DNS 的 UDP 端口（`akd --dns`），在 WELCOME 里告诉节点
+    pub dns_port: Option<u16>,
     pub auth: crate::auth::AuthConfig,
     /// 多副本高可用（`akd --peers` 时）
     pub ha: Option<crate::ha::HaState>,
@@ -584,11 +597,25 @@ impl State {
 
     /// Pod 是某次 Service 调用的被调用方时，把结果作为 ANSWER 发回调用方任务。
     pub fn resolve_call(&mut self, callee: u64, ok: bool, text: &str) {
-        let Some((node, task)) = self.calls.remove(&callee) else {
+        let Some(c) = self.calls.remove(&callee) else {
             return;
         };
+        if let Some(w) = c.waiter {
+            let _ = w.send((ok, text.to_string()));
+            return;
+        }
+        let (node, task) = (c.node, c.task);
         let line = ak_proto::Line::new("ANSWER").num("task", task);
-        let line = if ok {
+        let line = if c.http {
+            line.text(
+                "text",
+                &if ok {
+                    format!("200\n{text}")
+                } else {
+                    format!("502\nservice backend failed: {}", text.trim_end())
+                },
+            )
+        } else if ok {
             line.text("text", text)
         } else {
             line.text(

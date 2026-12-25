@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 ak-agent = { path = "../ak-agent" }
+ak-proto = { path = "../ak-proto" }

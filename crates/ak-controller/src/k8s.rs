@@ -1160,6 +1160,19 @@ pub fn start_call(
     caller_node: &str,
     caller_task: u64,
 ) -> Result<u64, String> {
+    start_call_with(s, ns, svc_name, request, caller_node, caller_task, &[])
+}
+
+/// 同上，再给处理请求的 Pod 加几个环境变量（`http` 工具的 `REQUEST_METHOD`、`REQUEST_PATH`）。
+pub fn start_call_with(
+    s: &mut State,
+    ns: &str,
+    svc_name: &str,
+    request: &str,
+    caller_node: &str,
+    caller_task: u64,
+    extra: &[(String, String)],
+) -> Result<u64, String> {
     let key = (ns.to_string(), svc_name.to_string());
     let svc = s
         .services
@@ -1187,6 +1200,12 @@ pub fn start_call(
         name: "CALLER".into(),
         value: format!("{caller_node}/task-{caller_task}"),
     });
+    for (k, v) in extra {
+        spec.env.push(EnvVar::Value {
+            name: k.clone(),
+            value: v.clone(),
+        });
+    }
     let mut labels = tmpl.labels.clone();
     labels.push(("service-name".into(), svc_name.into()));
     let meta = Meta {
@@ -1196,7 +1215,15 @@ pub fn start_call(
         owner: Some(("Service".into(), svc_name.into())),
     };
     let id = s.create_pod(meta, spec)?;
-    s.calls.insert(id, (caller_node.into(), caller_task));
+    s.calls.insert(
+        id,
+        crate::state::Call {
+            node: caller_node.into(),
+            task: caller_task,
+            http: false,
+            waiter: None,
+        },
+    );
     s.event(
         caller_node,
         &format!("task:{caller_task}"),

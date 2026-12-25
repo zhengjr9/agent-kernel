@@ -106,7 +106,18 @@ pub fn tick(s: &mut State) -> usize {
         };
         // 绑定前解析 env（ConfigMap / Secret 取当时的最新值）
         let env = match crate::k8s::resolve_env(s, &t.meta.namespace, &t.spec.env) {
-            Ok(e) => e,
+            Ok(mut e) => {
+                // 和 downward API 一样，Pod 总能读到自己的名字和命名空间（http 工具按它补全短域名）
+                for (k, v) in [
+                    ("POD_NAMESPACE", &t.meta.namespace),
+                    ("POD_NAME", &t.meta.name),
+                ] {
+                    if !e.iter().any(|(x, _)| x == k) {
+                        e.insert(0, (k.to_string(), v.clone()));
+                    }
+                }
+                e
+            }
             Err(why) => {
                 let t = s.tasks.get_mut(&id).unwrap();
                 t.reason = format!("CreateContainerConfigError: {why}");

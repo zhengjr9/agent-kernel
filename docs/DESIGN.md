@@ -81,7 +81,12 @@
 3. 节点 agent 用 TCP 连控制面网关，HELLO 里带 `ip=`；连接断了每秒重连一次，控制面在新连接上发 `RESYNC`，节点重新注册（和串口链路一样）；
 4. 有 IP 的节点才在 HELLO 的 `caps` 里宣称 `http`，所以 `caps: [http]` 的 Pod 只会调度到有网卡的节点上。
 
-Agent 的 `http` 工具：`"GET" "http://10.0.2.2:8000/x" "" http`（方法、URL、请求体），返回响应体；非 2xx 时任务以 `HTTP 404: …` 失败。只支持 IPv4 地址（没有 DNS）、明文 HTTP/1.1（没有 TLS），响应最多 96 KiB，15 秒超时。在 L2 沙箱里跑的任务调 `http` 也会经 hypercall 回到 L1 由这里发出。
+Agent 的 `http` 工具：`"GET" "http://10.0.2.2:8000/x" "" http`（方法、URL、请求体），返回响应体；非 2xx 时任务以 `HTTP 404: …` 失败。响应最多 96 KiB，15 秒超时。在 L2 沙箱里跑的任务调 `http` 也会经 hypercall 回到 L1 由这里发出。
+
+- **域名**：内核用 UDP（smoltcp）查 DNS，报文编解码在 `ak-proto::dns`（内核、模拟节点和控制面共用）。控制面开了集群 DNS（`akd --dns`）时，WELCOME 带 `dns=端口`，节点向控制面所在的地址查询；没有集群 DNS 时查 DHCP 给的 DNS 服务器（QEMU user 网络是 10.0.2.3）。短名按 k8s 的 search 规则补全：`web` → `web.<ns>.svc.cluster.local`（`<ns>` 是 Pod 的命名空间，节点从 `POD_NAMESPACE` 拿到），`web.other` 先试 `web.other.svc.cluster.local` 再按原样，三段以上的名字按原样。只查 A 记录，没有缓存。
+- **Service**：解析出来的地址落在 Service 段（10.96.0.0/16）时，请求经链路交给控制面（`HTTP mode=service`），由控制面转给 Service 的后端（见 6 节“集群网络”）。
+- **HTTPS**：内核里没有 TLS。`https://` 的请求经链路交给控制面代发（`HTTP mode=egress`）：rustls 做 TLS，证书按 Mozilla 根证书（webpki-roots）校验，`akd --egress-ca` 可以再加信任的 CA。所以 TLS 终止在控制面，控制面能看到请求内容。
+- 其他（IPv4 地址、解析到普通地址的域名）由节点自己连过去，`Host` 头写原来的主机名。
 
 控制面一侧：Node 的 `status.addresses` 有 `InternalIP`，Pod 绑定后 `status.podIP` / `hostIP` 是节点地址（Pod 和节点共用网络栈，相当于 `hostNetwork: true`）。
 
@@ -214,7 +219,14 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - **merge PATCH**：RFC 7386；PUT 是整对象替换。
 - **环境变量注入**：Pod 的 `env`（`value`、`valueFrom.configMapKeyRef/secretKeyRef`）和 `envFrom`（`configMapRef/secretRef`、`prefix`、`optional`）在绑定节点时解析，随 RUN 下发到内核，任务用 `env@` 读取。引用缺失时 Pod 停在 Pending，原因写 `CreateContainerConfigError`。
 
-**Service（Agent 之间互相调用）**：任务用 `"服务名" "请求" call` 调用另一个 Agent（需要 `caps: [call]`）。请求经节点链路送到控制面，控制面按 Service 的选择器找到后端 Deployment，用它的模板起一个一次性 Pod，请求放在 `REQUEST` 环境变量、调用方放在 `CALLER`，这个 Pod 的输出就是响应，经 `ANSWER` 回到调用方。后端 Deployment 可以是 `replicas: 0`（纯按需，类似 serverless）。调用方会占着自己的节点等结果，所以被调用的 Pod 总是落在别的空闲节点上；集群只有一个节点时调用会等到超时（120 秒）。每个 Service 有 ClusterIP（`kubectl get svc` 能看到），但目前只是分配和展示：访问 Service 仍然走 `call`，还没有 kube-proxy 那样把发往 ClusterIP 的流量转给后端（见“还没有覆盖的部分”）。
+**Service（Agent 之间互相调用）**：任务用 `"服务名" "请求" call` 调用另一个 Agent（需要 `caps: [call]`）。请求经节点链路送到控制面，控制面按 Service 的选择器找到后端 Deployment，用它的模板起一个一次性 Pod，请求放在 `REQUEST` 环境变量、调用方放在 `CALLER`，这个 Pod 的输出就是响应，经 `ANSWER` 回到调用方。后端 Deployment 可以是 `replicas: 0`（纯按需，类似 serverless）。调用方会占着自己的节点等结果，所以被调用的 Pod 总是落在别的空闲节点上；集群只有一个节点时调用会等到超时（120 秒）。每个 Service 有 ClusterIP，也能按名字用 HTTP 访问（下面“集群网络”）。
+
+**集群网络**（`netsvc.rs`）：
+
+- 集群 DNS（`akd --dns 0.0.0.0:5353`，相当于 CoreDNS，UDP）：`<svc>.<ns>.svc.cluster.local` 解析成 ClusterIP；无头服务（`clusterIP: None`）解析成后端里正在运行的 Pod 的 IP；`<pod>.<svc>.<ns>.svc.cluster.local` 解析成那个 Pod 的 IP（StatefulSet 的固定名字）；`kubernetes.default.svc.cluster.local` 是 10.96.0.1；别的名字转发给上游（`--dns-upstream`，默认取 `/etc/resolv.conf`）；集群里没有的名字回 NXDOMAIN。高可用时每个副本都按自己复制到的状态回答。
+- ClusterIP（相当于 kube-proxy，只做 HTTP）：Agent 用 `http` 工具访问 `http://greeter/greet` 这样的地址时，控制面按 ClusterIP 和端口（`spec.ports` 里没有的端口是 connection refused）找到 Service，像 `call` 一样用后端 Deployment 的模板起一个一次性 Pod：请求体在 `REQUEST`，方法、路径、完整 URL 在 `REQUEST_METHOD`、`REQUEST_PATH`、`REQUEST_URL`，Pod 的输出就是 200 响应体，Pod 失败是 502。每次请求记一条 `service.http` 事件。示例 `examples/manifests/cluster-net.yaml`。
+- `services/<名>[:端口]/proxy/<路径>` 子资源：集群外的客户端走同一条路，比如 `kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello`（RBAC 资源是 `services/proxy`，内置的 `edit` 角色有，`view` 没有），最多等 120 秒。
+- 每个 Pod 都能用 `env@` 读到 `POD_NAME` 和 `POD_NAMESPACE`（相当于 downward API）。
 
 **资源请求和限制**（`resources.rs`）：Pod 的 `resources`（写在 `containers[0]` 下，和 k8s 一样，或直接写在 spec 下）支持 `cpu` 和 `memory`。
 
@@ -278,15 +290,15 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`describe`（对象 YAML + 相关事件）、`logs`、`delete`、`patch -p`、`scale deployment|statefulset|replicaset`、`rollout status|undo`、`create configmap|secret --from-literal`、`create serviceaccount`、`create token`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Pod 自己的网络命名空间和 Pod 之间的网络（Pod 用节点的地址，相当于 hostNetwork；QEMU user 网络里节点之间互相看不到，没有 CNI）、发往 ClusterIP 的流量转发（kube-proxy；ClusterIP 现在只分配不转发）、集群 DNS、Endpoints、Ingress、NetworkPolicy、进入节点的连接（节点只主动往外连；Service 仍然只做 Agent 间请求/响应）、节点本地的块设备和文件系统（卷在控制面里，没有 virtio-blk 驱动；`hostPath`、`local`、CSI 插件、快照、`WaitForFirstConsumer` 都没有）、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、JWT 格式的 ServiceAccount 令牌和 audience、令牌自动挂载进 Pod、`kubectl --as` 身份伪装、准入 webhook（由内核 Hook 替代）、etcd 那样的强一致存储（高可用复制的是整份状态快照，不是 Raft 日志；见上面“高可用”）、ControllerRevision 对象（DaemonSet / StatefulSet 的版本历史）、Deployment 的 `maxSurge` / `maxUnavailable`（滚动更新按 Agent 跑完一轮就换的方式进行）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `persistentVolumeClaimRetentionPolicy`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源配额 ResourceQuota / LimitRange、扩展资源（GPU 等）和 `ephemeral-storage`、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对嵌套字段的严格校验（只查顶层字段）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
+**还没有覆盖的部分**：Pod 自己的网络命名空间和 Pod 之间的网络（Pod 用节点的地址，相当于 hostNetwork；QEMU user 网络里节点之间互相看不到，没有 CNI）、发往 ClusterIP 的非 HTTP 流量（ClusterIP 只转 Agent `http` 工具的请求，没有 iptables/IPVS 那样的任意 TCP/UDP 转发）、DNS 的 AAAA/SRV/PTR 记录和缓存、Endpoints / EndpointSlice 对象、Ingress、NetworkPolicy、进入节点的连接（节点只主动往外连，Service 的后端是按请求起的 Agent Pod，不是一直在监听的进程）、内核里的 TLS（`https://` 由控制面代发）、节点本地的块设备和文件系统（卷在控制面里，没有 virtio-blk 驱动；`hostPath`、`local`、CSI 插件、快照、`WaitForFirstConsumer` 都没有）、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、JWT 格式的 ServiceAccount 令牌和 audience、令牌自动挂载进 Pod、`kubectl --as` 身份伪装、准入 webhook（由内核 Hook 替代）、etcd 那样的强一致存储（高可用复制的是整份状态快照，不是 Raft 日志；见上面“高可用”）、ControllerRevision 对象（DaemonSet / StatefulSet 的版本历史）、Deployment 的 `maxSurge` / `maxUnavailable`（滚动更新按 Agent 跑完一轮就换的方式进行）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `persistentVolumeClaimRetentionPolicy`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源配额 ResourceQuota / LimitRange、扩展资源（GPU 等）和 `ephemeral-storage`、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对嵌套字段的严格校验（只查顶层字段）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
 
 ## 7. 线协议
 
 一行一条消息，`VERB k=v …`，任意文本十六进制编码（见 `crates/ak-proto/src/lib.rs` 顶部注释）。
 
 ```
-节点 → 控制面: HELLO HB ASK RESULT EVENT HOOKED PONG
-控制面 → 节点: WELCOME RUN ANSWER HOOK UNHOOK PING
+节点 → 控制面: HELLO HB ASK CALL API FILE HTTP RESULT EVENT HOOKED PONG
+控制面 → 节点: WELCOME RUN ANSWER HOOK UNHOOK PING RESYNC
 ```
 
 链路有两种实现：COM2 串口（所有 hypervisor 都有，QEMU 把它接到 TCP）和 virtio-net 上的 TCP 连接（`net::TcpLink`）。协议本身一样，换链路只需要实现 `Link`。文本协议方便抓包调试。
@@ -297,8 +309,8 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
-- `scripts/smoke.sh`（冒烟测试，95 项，kernel-1 用 virtio-net + TCP 连控制面、kernel-2 用串口，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；kernel-1 用 DHCP 拿到 10.0.2.15 并经 TCP 注册，Node 状态里有 InternalIP，`caps: [http]` 的 Pod 调度到 kernel-1、用 `http` 工具从宿主机的 Web 服务器取回页面、podIP 是 10.0.2.15，404 让任务带着状态码失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；PVC 由默认存储类动态绑定 PV，一个 Pod 往卷里写文件、另一个 Pod 只读挂载读出来，StatefulSet 的副本有自己的 PVC 并在里面计数，控制面重启后接着计数，删除 StatefulSet 后 PVC 保留，删除 PVC 后 PV 跟着删掉；`limits.memory: 4Ki` 的 Pod 在内核节点上被虚拟机按 OOMKilled 终止（退出码 137），在 L2 沙箱里也一样，`limits.cpu: 10m` 把燃料封顶在一万条指令，请求 64Gi 内存的 Pod 因 Insufficient memory 保持 Pending；
-- `scripts/kubectl-test.sh`：akd 开 HTTPS + 两个模拟节点，用官方 kubectl（CI 里是 1.37）跑 version、api-resources、get nodes/pods/statefulsets/cronjobs、apply（创建和 unchanged）、logs、label、label 选择器、`-o json`、Deployment 的 apply 和 scale、auth can-i、create serviceaccount、get sa、create token（新令牌无权限 → create rolebinding --serviceaccount 后能列 Pod、仍不能删）、create configmap、create secret generic、apply/get/describe/delete pvc、get pv、get storageclass、describe pod（节点、退出码、事件）、get events、describe node、describe deployment、get -w（表头、新 Pod 逐行出现、不重放 list 已有的对象）、get rs、describe deployment 的 NewReplicaSet、rollout history、单独的 ReplicaSet 的 apply/scale/delete、explain、服务端字段校验、改 env 和 caps 后第二次 apply、资源限制（OOMKilled、Guaranteed、Insufficient cpu）、create service clusterip 和 ClusterIP、describe node 的 Lease、用户 Lease、delete，apply 全程不加 `--validate=false`，全部通过；
+- `scripts/smoke.sh`（冒烟测试，103 项，kernel-1 用 virtio-net + TCP 连控制面、kernel-2 用串口，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；kernel-1 用 DHCP 拿到 10.0.2.15 并经 TCP 注册，Node 状态里有 InternalIP，`caps: [http]` 的 Pod 调度到 kernel-1、用 `http` 工具从宿主机的 Web 服务器取回页面、podIP 是 10.0.2.15，404 让任务带着状态码失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；PVC 由默认存储类动态绑定 PV，一个 Pod 往卷里写文件、另一个 Pod 只读挂载读出来，StatefulSet 的副本有自己的 PVC 并在里面计数，控制面重启后接着计数，删除 StatefulSet 后 PVC 保留，删除 PVC 后 PV 跟着删掉；kernel-1 上的 Agent 用 `http` 工具按短名和完整域名访问 Service（集群 DNS → ClusterIP → kernel-2 上起的后端 Agent），控制面的集群 DNS 给出和 `kubectl get svc` 一样的 ClusterIP，不存在的名字报 no such host，集群外用 `services/greeter/proxy` 访问到后端、view 角色被 403 拒绝，`https://` 经控制面出站拿到页面、不受信任的证书被拒绝；`limits.memory: 4Ki` 的 Pod 在内核节点上被虚拟机按 OOMKilled 终止（退出码 137），在 L2 沙箱里也一样，`limits.cpu: 10m` 把燃料封顶在一万条指令，请求 64Gi 内存的 Pod 因 Insufficient memory 保持 Pending；
+- `scripts/kubectl-test.sh`：akd 开 HTTPS + 两个模拟节点，用官方 kubectl（CI 里是 1.37）跑 version、api-resources、get nodes/pods/statefulsets/cronjobs、apply（创建和 unchanged）、logs、label、label 选择器、`-o json`、Deployment 的 apply 和 scale、auth can-i、create serviceaccount、get sa、create token（新令牌无权限 → create rolebinding --serviceaccount 后能列 Pod、仍不能删）、create configmap、create secret generic、apply/get/describe/delete pvc、get pv、get storageclass、describe pod（节点、退出码、事件）、get events、describe node、describe deployment、get -w（表头、新 Pod 逐行出现、不重放 list 已有的对象）、get rs、describe deployment 的 NewReplicaSet、rollout history、单独的 ReplicaSet 的 apply/scale/delete、explain、服务端字段校验、改 env 和 caps 后第二次 apply、资源限制（OOMKilled、Guaranteed、Insufficient cpu）、create service clusterip 和 ClusterIP、模拟节点上的 Agent 经集群 DNS 按名字访问 Service、`kubectl get --raw …/services/greeter/proxy/hello`、describe node 的 Lease、用户 Lease、delete，apply 全程不加 `--validate=false`，全部通过；
 - `scripts/ha-test.sh`：3 个 akd 副本 + 2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点（给了 3 个控制面地址）：选出且只选出一个主副本，经跟随者写入的对象落到主副本并复制到跟随者，Pod 在内核节点上跑完；`kill -9` 主副本后剩下的两个在几秒内选出新主副本，之前写的 ConfigMap 和 Pod 输出都在，3 个节点（包括内核节点）都连到新主副本，新 Pod 照常调度；旧主副本重启后作为跟随者追上状态；再杀掉两个副本后剩下的一个不会自己当主副本，API 返回 503，多数副本回来后重新选出主副本、数据完整；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
@@ -306,7 +318,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 ## 9. 路线图
 
 1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
-2. virtio-vsock 链路；网卡中断代替轮询；DNS 和 TLS（让 `http` 工具能访问域名和 HTTPS）。
+2. virtio-vsock 链路；网卡中断代替轮询；内核里的 TLS（现在 `https://` 由控制面代发）。
 3. L2 沙箱：按需复制（写时复制）代替整份复制；多个 L2 并发（多 vCPU / 多核）；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 高可用改成复制操作日志（真正的 Raft），增量复制代替整份快照。

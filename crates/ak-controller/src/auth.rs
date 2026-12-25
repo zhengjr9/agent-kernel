@@ -284,6 +284,7 @@ pub fn bootstrap(s: &mut State) {
                         "deployments/rollback",
                         "replicasets",
                         "replicasets/scale",
+                        "services/proxy",
                         "daemonsets",
                         "statefulsets",
                         "statefulsets/scale",

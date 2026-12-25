@@ -254,7 +254,11 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .map(|n| n.joined)
             .unwrap_or_else(crate::state::unix_now),
     };
-    let welcome = Line::new("WELCOME").kv("node", name).finish();
+    let mut welcome = Line::new("WELCOME").kv("node", name);
+    if let Some(p) = s.dns_port {
+        welcome = welcome.num("dns", u64::from(p));
+    }
+    let welcome = welcome.finish();
     node.send(welcome);
     // 集群里登记过的 AI Agent Hook 全部下发给新节点（类似 DaemonSet）
     for h in s.hooks.values() {
@@ -316,6 +320,60 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                         .text("error", &e)
                         .finish(),
                 );
+            }
+        }
+        "HTTP" => {
+            // Agent 的 http 工具：发往 ClusterIP 的请求（转给 Service 的后端）和 https:// 出站
+            let Some(id) = m.get_u64("task") else { return };
+            let req = crate::netsvc::HttpReq {
+                method: m.get("method").unwrap_or("GET").to_string(),
+                url: m.get_text("url").unwrap_or_default(),
+                body: m.get_text("body").unwrap_or_default(),
+            };
+            let reply = move |tx: &std::sync::mpsc::Sender<String>,
+                              r: Result<(u16, String), String>| {
+                let l = Line::new("ANSWER").num("task", id);
+                let _ = tx.send(match r {
+                    Ok((code, body)) => l.text("text", &format!("{code}\n{body}")).finish(),
+                    Err(e) => l.text("error", &e).finish(),
+                });
+            };
+            let running_here = s.tasks.get(&id).is_some_and(|t| {
+                t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running
+            });
+            if !running_here {
+                return reply(tx, Err("task is not running on this node".into()));
+            }
+            match m.get("mode") {
+                Some("service") => {
+                    let ip = m.get("ip").unwrap_or("");
+                    let port = crate::netsvc::port_of(&req.url);
+                    let r = crate::netsvc::service_by_ip(s, ip, port).and_then(|(ns, svc)| {
+                        s.event(
+                            node,
+                            &format!("task:{id}"),
+                            "service.http",
+                            &format!("{} {} -> {ns}/{svc}", req.method, req.url),
+                        );
+                        crate::netsvc::start_service_http(s, &ns, &svc, &req, node, id)
+                    });
+                    if let Err(e) = r {
+                        reply(tx, Err(e));
+                    }
+                }
+                Some("egress") => {
+                    s.event(
+                        node,
+                        &format!("task:{id}"),
+                        "egress",
+                        &format!("{} {}", req.method, req.url),
+                    );
+                    let tx = tx.clone();
+                    thread::spawn(move || {
+                        reply(&tx, crate::netsvc::https(&req.method, &req.url, &req.body));
+                    });
+                }
+                _ => reply(tx, Err("unknown http mode".into())),
             }
         }
         "ASK" => {

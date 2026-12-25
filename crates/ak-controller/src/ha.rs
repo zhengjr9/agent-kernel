@@ -180,6 +180,7 @@ fn apply_snapshot(s: &mut State, snap: &str) -> Result<(), String> {
     fresh.ha = s.ha.take();
     fresh.nodes = std::mem::take(&mut s.nodes);
     fresh.events = std::mem::take(&mut s.events);
+    fresh.dns_port = s.dns_port;
     fresh.copy_counters_from(s);
     *s = fresh;
     Ok(())

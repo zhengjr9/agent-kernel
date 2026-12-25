@@ -8,12 +8,13 @@
 //! - `CALL task=<id> svc=<Service 名> req=<hex>`（任务调用另一个 Agent 服务，结果用 ANSWER 返回）
 //! - `API task=<id> method=<GET|POST|…> path=<hex> body=<hex>`（任务用 api 工具以 Pod 的 ServiceAccount 身份调集群 API，结果用 ANSWER 返回）
 //! - `FILE task=<id> op=<read|write|delete|list> path=<hex> data=<hex>`（任务读写挂载的卷，结果用 ANSWER 返回）
+//! - `HTTP task=<id> mode=<service|egress> method=<…> url=<hex> body=<hex> [ip=<ClusterIP>]`（http 工具发往 ClusterIP 的请求、`https://` 出站，由控制面处理；ANSWER 的 text 是 `状态码\n响应体`）
 //! - `HB node=<名> busy=<0|1> free_mb=<n> done=<n>`
 //! - `ASK task=<id> prompt=<hex>`            （任务调用 ask 工具，由控制面回答）
 //! - `RESULT task=<id> status=<ok|err> fuel=<n> out=<hex>`
 //!
 //! 控制面 → 节点：
-//! - `WELCOME node=<名>`
+//! - `WELCOME node=<名> [dns=<集群 DNS 的 UDP 端口>]`
 //! - `RUN task=<id> fuel=<n> caps=<a,b> prog=<hex>`
 //! - `ANSWER task=<id> text=<hex>` 或 `ANSWER task=<id> error=<hex>`
 //! - `PING`
@@ -21,6 +22,8 @@
 //! - `REJECT reason=<..>`（引导令牌不对）
 #![no_std]
 extern crate alloc;
+
+pub mod dns;
 
 use alloc::string::String;
 use alloc::vec::Vec;

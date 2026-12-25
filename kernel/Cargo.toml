@@ -10,7 +10,7 @@ ak-proto = { path = "../crates/ak-proto" }
 ak-vm = { path = "../crates/ak-vm" }
 ak-agent = { path = "../crates/ak-agent" }
 # TCP/IP 协议栈（no_std）：DHCP 拿地址、控制面链路和 Agent 的 http 工具走 TCP
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 
 [profile.dev]
 panic = "abort"

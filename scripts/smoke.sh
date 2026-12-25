@@ -50,8 +50,11 @@ BOT=bot-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 NODE_TOKEN=node-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n%s,bob,devs\n%s,agent-bot,agents\n' "$ADMIN" "$VIEW" "$BOT" > "$DATA/tokens.csv"
 export AK_TOKEN=$ADMIN
+# 给 https:// 出站测试用的网站证书（akd --egress-ca 信任这个 CA）
+scripts/gen-cert.sh "$ROOT/target/smoke-tls" localhost 127.0.0.1 >/dev/null
 start_akd() {
-  ./target/release/akd --api $API --nodes $GW --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" 2>>target/smoke-akd.log &
+  ./target/release/akd --api $API --nodes $GW --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
+    --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" 2>>target/smoke-akd.log &
   AKD=$!
   PIDS+=($AKD)
   sleep 0.5
@@ -249,6 +252,64 @@ has '"podIP":"10.0.2.15"' $A get pod fetch -o json && has '"nodeName":"kernel-1"
   && pass "http pod was scheduled on the node with a network card and got its IP" || fail "fetch pod: $($A get pod fetch -o json)"
 printf '"GET" "http://10.0.2.2:28099/missing" "" http emit' | $A run - --caps http --wait > target/smoke-http404.out 2>&1 || true
 grep -q "HTTP 404" target/smoke-http404.out && pass "HTTP errors fail the task with the status code" || fail "http 404: $(cat target/smoke-http404.out)"
+
+echo "== cluster DNS, ClusterIP, HTTPS egress"
+$A apply -f examples/manifests/cluster-net.yaml
+wait_for "agent reaches a Service by short name and FQDN (cluster DNS -> ClusterIP -> backend agent)" 90 \
+  has "POST /greet: hi \(from kernel-2\) \| GET /status:  \(from kernel-2\)" $A logs greet-client
+has '"service.http"' $A get events -o json && pass "the ClusterIP request shows up in the event stream" || fail "service.http event"
+dig_out=$(python3 - <<'PY'
+import socket, struct
+q = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0)
+for l in "greeter.default.svc.cluster.local".split("."):
+    q += bytes([len(l)]) + l.encode()
+q += b"\0" + struct.pack(">HH", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+s.sendto(q, ("127.0.0.1", 27053)); r = s.recv(512)
+print(".".join(str(b) for b in r[-4:]))
+PY
+)
+CIP=$($A get svc greeter -o json | sed -nE 's/.*"clusterIP":"([0-9.]+)".*/\1/p' | head -1)
+[[ -n "$CIP" && "$dig_out" == "$CIP" ]] && pass "cluster DNS answers greeter.default.svc.cluster.local with the ClusterIP ($CIP)" || fail "dns: got $dig_out, want $CIP"
+printf '"GET" "http://no-such-svc/" "" http emit' | $A run - --caps http --wait > target/smoke-nxdomain.out 2>&1 || true
+grep -q "no such host" target/smoke-nxdomain.out && pass "unknown service names fail with no such host" || fail "nxdomain: $(cat target/smoke-nxdomain.out)"
+code=$(curl -s -o target/smoke-proxy.out -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -X POST -d 'from outside' \
+  "http://$API/api/v1/namespaces/default/services/greeter/proxy/ext")
+[[ "$code" == 200 ]] && grep -q "POST /ext: from outside" target/smoke-proxy.out \
+  && pass "services/greeter/proxy reaches the backend agent from outside the cluster" || fail "proxy $code: $(cat target/smoke-proxy.out)"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $VIEW" "http://$API/api/v1/namespaces/default/services/greeter/proxy/ext")
+[[ "$code" == 403 ]] && pass "the view role cannot use services/proxy (403)" || fail "view proxy returned $code"
+mkdir -p "$ROOT/target/smoke-https" && echo "hello over tls" > "$ROOT/target/smoke-https/hello.txt"
+python3 - "$ROOT/target/smoke-tls" "$ROOT/target/smoke-https" <<'PY' >/dev/null 2>&1 &
+import http.server, ssl, sys, os, functools
+os.chdir(sys.argv[2])
+srv = http.server.HTTPServer(("127.0.0.1", 28443), http.server.SimpleHTTPRequestHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[1] + "/server.crt", sys.argv[1] + "/server.key")
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PY
+PIDS+=($!)
+sleep 0.5
+printf '"GET" "https://localhost:28443/hello.txt" "" http emit' | $A run - --caps http --wait > target/smoke-https.out 2>&1 || true
+grep -q "hello over tls" target/smoke-https.out && pass "https:// goes out through the control plane with certificate checks" || fail "https: $(cat target/smoke-https.out)"
+python3 - "$ROOT/target/smoke-tls" <<'PY' >/dev/null 2>&1 &
+import http.server, ssl, sys
+srv = http.server.HTTPServer(("127.0.0.1", 28444), http.server.SimpleHTTPRequestHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+# 自签名、不是 --egress-ca 签的证书
+import subprocess, tempfile
+d = tempfile.mkdtemp()
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+  "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", d + "/k", "-out", d + "/c"], check=True, capture_output=True)
+ctx.load_cert_chain(d + "/c", d + "/k")
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PY
+PIDS+=($!)
+sleep 1
+printf '"GET" "https://localhost:28444/" "" http emit' | $A run - --caps http --wait > target/smoke-https-bad.out 2>&1 || true
+grep -qiE "certificate|UnknownIssuer" target/smoke-https-bad.out && pass "an untrusted certificate is rejected" || fail "bad cert: $(cat target/smoke-https-bad.out)"
 
 echo "== scheduling constraints"
 [[ $($A get nodes -l virt=svm,l2=pass | grep -c ' Ready') -ge 2 ]] \
