@@ -11,7 +11,10 @@
 //!   参与计算的域只来自满足 Pod 的 nodeSelector / nodeAffinity 的节点（`nodeAffinityPolicy: Honor`，
 //!   不看污点，和 k8s 默认一样）。`ScheduleAnyway` 时只按本域的匹配数扣分。
 //! - 命名空间：`namespaces` 和 `namespaceSelector` 都没写时只看这个 Pod 自己的命名空间。
-//! - 不做：`matchLabelKeys` / `mismatchLabelKeys`、`nodeTaintsPolicy`、抢占时为了满足亲和去删 Pod。
+//! - `matchLabelKeys`（分布和亲和都有）：按这个 Pod 自己这些标签的值再收窄选择器（比如按
+//!   `pod-template-hash` 只算同一版本的 Pod）；`mismatchLabelKeys`（亲和）：值相同的 Pod 不算。
+//!   分布的 `nodeAffinityPolicy: Ignore` 时域来自所有节点，`nodeTaintsPolicy: Honor` 时不算不容忍其污点的节点。
+//! - 不做：抢占时为了满足亲和去删 Pod。
 use crate::json::{self, Json, Obj};
 use crate::netpol::Selector;
 use crate::state::{Node, Phase, State, Task};
@@ -22,6 +25,8 @@ pub struct PodTerm {
     pub namespaces: Vec<String>,
     pub ns_selector: Option<Selector>,
     pub key: String,
+    pub match_keys: Vec<String>,
+    pub mismatch_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -48,6 +53,19 @@ pub struct Spread {
     pub hard: bool,
     pub selector: Option<Selector>,
     pub min_domains: Option<u64>,
+    pub match_keys: Vec<String>,
+    /// nodeAffinityPolicy: Ignore
+    pub ignore_affinity: bool,
+    /// nodeTaintsPolicy: Honor
+    pub honor_taints: bool,
+}
+
+fn str_list(j: Option<&Json>) -> Vec<String> {
+    j.and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|x| x.str().map(String::from))
+        .collect()
 }
 
 fn sel(j: Option<&Json>, at: &str) -> Result<Option<Selector>, String> {
@@ -89,6 +107,8 @@ fn parse_term(j: &Json, at: &str) -> Result<PodTerm, String> {
             &format!("{at}.namespaceSelector"),
         )?,
         key,
+        match_keys: str_list(j.get("matchLabelKeys")),
+        mismatch_keys: str_list(j.get("mismatchLabelKeys")),
     })
 }
 
@@ -162,6 +182,12 @@ fn term_json(t: &PodTerm) -> String {
     }
     if let Some(n) = &t.ns_selector {
         o = o.raw("namespaceSelector", &n.json());
+    }
+    if !t.match_keys.is_empty() {
+        o = o.raw("matchLabelKeys", &json::str_arr(&t.match_keys));
+    }
+    if !t.mismatch_keys.is_empty() {
+        o = o.raw("mismatchLabelKeys", &json::str_arr(&t.mismatch_keys));
     }
     o.s("topologyKey", &t.key).finish()
 }
@@ -242,12 +268,31 @@ pub fn parse_spread(spec: &Json) -> Result<Vec<Spread>, String> {
                 "{at}.minDomains: Invalid value: 0: must be greater than zero"
             ));
         }
+        let policy = |k: &str, default: &str| -> Result<String, String> {
+            let v = c.get(k).and_then(Json::str).unwrap_or(default);
+            if !matches!(v, "Honor" | "Ignore") {
+                return Err(format!(
+                    "{at}.{k}: Unsupported value: \"{v}\": supported values: \"Honor\", \"Ignore\""
+                ));
+            }
+            Ok(v.to_string())
+        };
+        let selector = sel(c.get("labelSelector"), &format!("{at}.labelSelector"))?;
+        let match_keys = str_list(c.get("matchLabelKeys"));
+        if !match_keys.is_empty() && selector.is_none() {
+            return Err(format!(
+                "{at}.matchLabelKeys: Forbidden: must not be specified when labelSelector is not set"
+            ));
+        }
         out.push(Spread {
             max_skew,
             key: key.to_string(),
             hard,
-            selector: sel(c.get("labelSelector"), &format!("{at}.labelSelector"))?,
+            selector,
             min_domains,
+            match_keys,
+            ignore_affinity: policy("nodeAffinityPolicy", "Honor")? == "Ignore",
+            honor_taints: policy("nodeTaintsPolicy", "Ignore")? == "Honor",
         });
     }
     Ok(out)
@@ -272,7 +317,18 @@ pub fn spread_json(v: &[Spread]) -> String {
         if let Some(m) = c.min_domains {
             o = o.n("minDomains", m);
         }
-        o.finish()
+        if !c.match_keys.is_empty() {
+            o = o.raw("matchLabelKeys", &json::str_arr(&c.match_keys));
+        }
+        o.s(
+            "nodeAffinityPolicy",
+            if c.ignore_affinity { "Ignore" } else { "Honor" },
+        )
+        .s(
+            "nodeTaintsPolicy",
+            if c.honor_taints { "Honor" } else { "Ignore" },
+        )
+        .finish()
     }))
 }
 
@@ -286,8 +342,29 @@ fn value(s: &State, node: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-/// `term` 是 `owner_ns` 里的 Pod 写的；`pod` 在不在它看的命名空间里、标签是否被选中。
-fn term_selects(s: &State, term: &PodTerm, owner_ns: &str, pod: &Task) -> bool {
+fn label<'a>(t: &'a Task, k: &str) -> Option<&'a str> {
+    t.meta
+        .labels
+        .iter()
+        .find(|(x, _)| x == k)
+        .map(|(_, v)| v.as_str())
+}
+
+/// `term` 是 `owner` 写的；`pod` 在不在它看的命名空间里、标签是否被选中
+/// （再按 matchLabelKeys / mismatchLabelKeys 和 owner 的标签比较）。
+fn term_selects(s: &State, term: &PodTerm, owner: &Task, pod: &Task) -> bool {
+    let owner_ns = owner.meta.namespace.as_str();
+    let keys_ok = term
+        .match_keys
+        .iter()
+        .all(|k| label(owner, k).is_none_or(|v| label(pod, k) == Some(v)))
+        && term
+            .mismatch_keys
+            .iter()
+            .all(|k| label(owner, k).is_none_or(|v| label(pod, k) != Some(v)));
+    if !keys_ok {
+        return false;
+    }
     let ns = &pod.meta.namespace;
     let ns_ok = if term.namespaces.is_empty() && term.ns_selector.is_none() {
         ns == owner_ns
@@ -314,7 +391,7 @@ fn domain_has(s: &State, t: &Task, term: &PodTerm, node: &str) -> bool {
     };
     placed(s).any(|o| {
         o.id != t.id
-            && term_selects(s, term, &t.meta.namespace, o)
+            && term_selects(s, term, t, o)
             && value(s, o.node.as_deref().unwrap(), &term.key).as_deref() == Some(v.as_str())
     })
 }
@@ -331,13 +408,19 @@ fn spread_selects(c: &Spread, t: &Task, o: &Task) -> bool {
         && c.selector
             .as_ref()
             .is_some_and(|sel| sel.matches(&o.meta.labels))
+        && c.match_keys
+            .iter()
+            .all(|k| label(t, k).is_none_or(|v| label(o, k) == Some(v)))
 }
 
 /// 每个域（`key` 的值）里被 `c` 选中的 Pod 数；域来自满足 Pod 节点约束的就绪节点。
 fn domains(s: &State, t: &Task, c: &Spread) -> Vec<(String, u64)> {
     let mut d: Vec<(String, u64)> = Vec::new();
     for n in s.nodes.values().filter(|n| n.ready()) {
-        if !crate::scheduler::fits_labels_pub(n, &t.spec) {
+        if !c.ignore_affinity && !crate::scheduler::fits_labels_pub(n, &t.spec) {
+            continue;
+        }
+        if c.honor_taints && crate::scheduler::untolerated(n, &t.spec).is_some() {
             continue;
         }
         if let Some(v) = value(s, &n.name, &c.key) {
@@ -365,10 +448,9 @@ pub fn check(s: &State, t: &Task, n: &Node) -> Result<(), &'static str> {
     for term in &a.aff_req {
         if !domain_has(s, t, term, &n.name) {
             // 一组的第一个 Pod：集群里还没有选中的 Pod，而它自己就被选中
-            let none_anywhere =
-                !placed(s).any(|o| o.id != t.id && term_selects(s, term, &t.meta.namespace, o));
+            let none_anywhere = !placed(s).any(|o| o.id != t.id && term_selects(s, term, t, o));
             if !(none_anywhere
-                && term_selects(s, term, &t.meta.namespace, t)
+                && term_selects(s, term, t, t)
                 && value(s, &n.name, &term.key).is_some())
             {
                 return Err(AFFINITY);
@@ -386,7 +468,7 @@ pub fn check(s: &State, t: &Task, n: &Node) -> Result<(), &'static str> {
             continue;
         }
         for term in &o.spec.affinity.pod.anti_req {
-            if term_selects(s, term, &o.meta.namespace, t) {
+            if term_selects(s, term, o, t) {
                 let mine = value(s, &n.name, &term.key);
                 if mine.is_some() && mine == value(s, o.node.as_deref().unwrap(), &term.key) {
                     return Err(EXISTING_ANTI);

@@ -7,8 +7,10 @@
 //! - 驱逐：选中这个 Pod 的预算还允许中断（或者 Pod 本身不健康）时删掉 Pod（事件 `Evicted`）；不允许时回
 //!   429 `Cannot evict pod as it would violate the pod's disruption budget`（kubectl drain 会重试），
 //!   选中它的预算多于一个时回 500（和 k8s 一样不支持）。请求体（Eviction，JSON 或 protobuf）只看路径里的名字。
-//! - 不做：`unhealthyPodEvictionPolicy`（总是按 IfHealthyBudget：不健康的 Pod 直接能驱逐）、
-//!   优雅终止期、`status.disruptedPods` 的在途记录。
+//! - `unhealthyPodEvictionPolicy`：`IfHealthyBudget`（默认）或 `AlwaysAllow`，原样保存。akd 的 Pod 一跑起来
+//!   就是就绪的，没有“在跑但没就绪”的 Pod，所以两种写法效果一样：没在跑的 Pod 总能驱逐。
+//! - 抢占选受害者时尽量选不违反 PDB 的节点（`violations`），实在没有才违反，和 k8s 一样。
+//! - 不做：优雅终止期、`status.disruptedPods` 的在途记录。
 use crate::json::{Json, Obj};
 use crate::netpol::Selector;
 use crate::state::{Meta, Phase, State, Task};
@@ -21,6 +23,8 @@ pub struct Pdb {
     pub budget: (bool, String),
     pub created: u64,
     pub generation: u64,
+    /// unhealthyPodEvictionPolicy；空表示没写
+    pub unhealthy: String,
 }
 
 fn ios(v: &Json) -> Option<String> {
@@ -70,6 +74,14 @@ pub fn parse(meta: Meta, j: &Json, now: u64, old: Option<&Pdb>) -> Result<Pdb, S
             return Err("spec: Invalid value: must not be greater than 100%".into());
         }
     }
+    let unhealthy = spec
+        .get("unhealthyPodEvictionPolicy")
+        .and_then(Json::str)
+        .unwrap_or("")
+        .to_string();
+    if !matches!(unhealthy.as_str(), "" | "IfHealthyBudget" | "AlwaysAllow") {
+        return Err(format!("spec.unhealthyPodEvictionPolicy: Unsupported value: \"{unhealthy}\": supported values: \"AlwaysAllow\", \"IfHealthyBudget\""));
+    }
     let changed = old.is_some_and(|o| o.selector != selector || o.budget != budget);
     Ok(Pdb {
         meta,
@@ -77,6 +89,7 @@ pub fn parse(meta: Meta, j: &Json, now: u64, old: Option<&Pdb>) -> Result<Pdb, S
         budget,
         created: old.map(|o| o.created).unwrap_or(now),
         generation: old.map(|o| o.generation + u64::from(changed)).unwrap_or(1),
+        unhealthy,
     })
 }
 
@@ -128,6 +141,9 @@ pub fn to_json(s: &State, p: &Pdb) -> String {
         },
         &v,
     );
+    if !p.unhealthy.is_empty() {
+        spec = spec.s("unhealthyPodEvictionPolicy", &p.unhealthy);
+    }
     let cond = format!(
         r#"[{{"type":"DisruptionAllowed","status":"{}","reason":"{}","observedGeneration":{},"lastTransitionTime":"{}","message":""}}]"#,
         if allowed > 0 { "True" } else { "False" },
@@ -200,6 +216,24 @@ pub fn evict(s: &mut State, ns: &str, name: &str) -> Result<Outcome, String> {
     Ok(Outcome::Evicted)
 }
 
+/// 删掉这些 Pod 会超出多少个 PDB 允许的中断（抢占挑节点用）。
+pub fn violations(s: &State, victims: &[u64]) -> usize {
+    let mut n = 0;
+    for p in s.pdbs.values() {
+        let hit = victims
+            .iter()
+            .filter_map(|v| s.tasks.get(v))
+            .filter(|t| {
+                t.meta.namespace == p.meta.namespace
+                    && healthy(t)
+                    && p.selector.matches(&t.meta.labels)
+            })
+            .count() as u64;
+        n += hit.saturating_sub(status(s, p).3) as usize;
+    }
+    n
+}
+
 pub fn persist_json(s: &State) -> String {
     crate::json::arr(s.pdbs.values().map(|p| {
         Obj::new()
@@ -209,6 +243,7 @@ pub fn persist_json(s: &State) -> String {
             .s("value", &p.budget.1)
             .n("created", p.created)
             .n("generation", p.generation)
+            .s("unhealthy", &p.unhealthy)
             .finish()
     }))
 }
@@ -227,6 +262,11 @@ pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
             ),
             created: x.get("created").and_then(Json::u64).unwrap_or(0),
             generation: x.get("generation").and_then(Json::u64).unwrap_or(1),
+            unhealthy: x
+                .get("unhealthy")
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string(),
             meta,
         };
         s.pdbs

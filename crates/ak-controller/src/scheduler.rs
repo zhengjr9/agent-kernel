@@ -442,7 +442,7 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
         }
     }
     let serving = !t.spec.ports.is_empty();
-    let mut best: Option<(i64, usize, String, Vec<u64>)> = None;
+    let mut best: Option<(usize, i64, usize, String, Vec<u64>)> = None;
     for n in s.nodes.values() {
         let base = n.ready()
             && (!serving || n.pod_ip.is_some())
@@ -482,15 +482,17 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
         if top >= prio {
             continue;
         }
-        let cand = (top, victims.len(), n.name.clone(), victims);
+        // 和 kube-scheduler 一样：先选违反 PDB 最少的，再选受害者优先级最低、个数最少的
+        let viol = crate::pdb::violations(s, &victims);
+        let cand = (viol, top, victims.len(), n.name.clone(), victims);
         if best
             .as_ref()
-            .is_none_or(|b| (cand.0, cand.1, &cand.2) < (b.0, b.1, &b.2))
+            .is_none_or(|b| (cand.0, cand.1, cand.2, &cand.3) < (b.0, b.1, b.2, &b.3))
         {
             best = Some(cand);
         }
     }
-    let (_, _, node, victims) = best?;
+    let (_, _, _, node, victims) = best?;
     let (pns, pname) = (t.meta.namespace.clone(), t.meta.name.clone());
     for v in &victims {
         let obj = s.tasks.get(v).map(crate::state::ObjRef::pod);

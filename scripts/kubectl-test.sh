@@ -755,6 +755,33 @@ has "maxSkew: Invalid value: 0" tpod bad-spread kbad 8696 '  topologySpreadConst
 kubectl delete pod spread-1 spread-2 spread-3 spread-4 spread-rack --wait=false >/dev/null
 kubectl label node sim-a sim-b kubectl-region- >/dev/null
 
+echo "== topology spread: matchLabelKeys and node policies"
+kpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {app: %s, ver: "%s"}}\nspec:\n  containers: [{name: agent, ports: [{containerPort: %s}]}]\n%s\n  program: x\n' "$1" "$2" "$3" "$4" "$5" | kubectl apply -f - 2>&1; }
+pin_a='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-a]}]}]}}}'
+pref_a='  affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [{weight: 100, preference: {matchFields: [{key: metadata.name, operator: In, values: [sim-a]}]}}]}}'
+kpod mk-old1 kmk v1 8721 "$pin_a" >/dev/null; kpod mk-old2 kmk v1 8722 "$pin_a" >/dev/null
+wait_for "two old-version pods run on sim-a" 20 bash -c '[[ $(kubectl get pods mk-old1 mk-old2 -o jsonpath="{.items[*].spec.nodeName}") == "sim-a sim-a" ]]'
+kpod mk-new kmk v2 8723 "$pref_a
+  topologySpreadConstraints: [{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: kmk}}, matchLabelKeys: [ver]}]" >/dev/null
+kpod mk-all kmk v3 8724 "$pref_a
+  topologySpreadConstraints: [{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: kmk}}}]" >/dev/null
+wait_for "matchLabelKeys counts only the new version, so the new pod may go to sim-a" 20 has "^Running sim-a$" kubectl get pod mk-new -o jsonpath='{.status.phase} {.spec.nodeName}'
+wait_for "without matchLabelKeys the old pods count and the pod goes to sim-b" 20 has "^Running sim-b$" kubectl get pod mk-all -o jsonpath='{.status.phase} {.spec.nodeName}'
+kubectl delete pod mk-old1 mk-old2 mk-new mk-all --wait=false >/dev/null
+kubectl taint node sim-b kubectl-tp=x:NoSchedule >/dev/null
+tspread="  topologySpreadConstraints: [{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: ktp}}, nodeTaintsPolicy: POLICY}]"
+kpod tp-1 ktp a 8731 "$pref_a
+${tspread/POLICY/Honor}" >/dev/null
+wait_for "the first spread pod runs on sim-a" 20 has "^Running sim-a$" kubectl get pod tp-1 -o jsonpath='{.status.phase} {.spec.nodeName}'
+kpod tp-ignore ktp a 8732 "$pref_a
+${tspread/POLICY/Ignore}" >/dev/null
+kpod tp-honor ktp a 8733 "$pref_a
+${tspread/POLICY/Honor}" >/dev/null
+wait_for "nodeTaintsPolicy: Honor leaves the tainted node out of the domains" 20 has "^Running sim-a$" kubectl get pod tp-honor -o jsonpath='{.status.phase} {.spec.nodeName}'
+wait_for "nodeTaintsPolicy: Ignore counts the tainted node, so the pod cannot be placed" 10 has "didn't match pod topology spread constraints" kubectl get pod tp-ignore -o jsonpath='{.status.reason}'
+kubectl delete pod tp-1 tp-ignore tp-honor --wait=false >/dev/null
+kubectl taint node sim-b kubectl-tp- >/dev/null
+
 echo "== PriorityClass and preemption"
 kubectl apply -f - >/dev/null <<'PC'
 apiVersion: scheduling.k8s.io/v1
@@ -794,6 +821,14 @@ has "the system priority class cannot be deleted" kubectl delete pc system-node-
   && has "value: Forbidden: may not be changed" kubectl patch pc kubectl-high --type=merge -p '{"value":5}' \
   && pass "system classes cannot be deleted and value is immutable" || fail "pc guards"
 kubectl delete pod prio-hi prio-lo1 prio-lo2 --ignore-not-found >/dev/null
+# 抢占尽量不违反 PDB：两个节点上各一个低优先级 Pod，sim-a 上那个有预算保护，抢占应选 sim-b
+lpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {kpdb: "%s"}}\nspec:\n  priorityClassName: kubectl-low\n  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [%s]}]}]}}}\n  containers: [{name: agent, ports: [{containerPort: 8651}]}]\n  program: x\n' "$1" "$2" "$3" | kubectl apply -f - >/dev/null; }
+lpod guarded yes sim-a; lpod plain no sim-b
+kubectl create pdb guard-pdb --selector=kpdb=yes --min-available=1 >/dev/null
+wait_for "two low-priority pods run, the one on sim-a under a PDB" 20 bash -c '[[ $(kubectl get pods guarded plain -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: prio-pdb}\nspec:\n  priorityClassName: kubectl-high\n  containers: [{name: agent, ports: [{containerPort: 8651}]}]\n  program: x\n' | kubectl apply -f - >/dev/null
+wait_for "preemption picks the node whose victim no PDB protects" 20 bash -c '[[ $(kubectl get pod prio-pdb -o jsonpath="{.status.phase} {.spec.nodeName}") == "Running sim-b" ]] && kubectl get pod guarded >/dev/null 2>&1'
+kubectl delete pod prio-pdb guarded plain --ignore-not-found >/dev/null; kubectl delete pdb guard-pdb >/dev/null
 kubectl create namespace prio-ns >/dev/null
 kubectl apply -n prio-ns -f - >/dev/null <<'Q'
 apiVersion: v1
