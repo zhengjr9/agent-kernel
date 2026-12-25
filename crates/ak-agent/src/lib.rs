@@ -48,15 +48,37 @@ pub trait Platform {
     fn ip(&mut self) -> Option<String> {
         None
     }
-    /// `http` 工具：发一个 `http://` 请求，返回 (状态码, 响应体)。主机是域名时 `ip` 是解析好的地址。
+    /// `http` 工具：发一个 `http://` 请求，返回 (状态码, 响应体)。主机是域名时 `ip` 是解析好的地址；
+    /// `source` 是发起请求的 Pod（`命名空间/名字`），写进 `X-AK-Source` 头，接收方节点按它执行 NetworkPolicy。
     fn http(
         &mut self,
         _method: &str,
         _url: &str,
         _body: &str,
         _ip: Option<[u8; 4]>,
+        _source: &str,
     ) -> Result<(u16, String), String> {
         Err("this node has no network".into())
+    }
+    /// 平台支持不阻塞的 `http`（[`Platform::http_begin`] / [`Platform::http_poll`]）时返回 true。
+    /// 这样等对方回应时节点还能接自己服务型 Pod 的请求，两个节点互相调用时不会互相卡住。
+    fn http_async(&self) -> bool {
+        false
+    }
+    /// 发出请求，返回一个编号。
+    fn http_begin(
+        &mut self,
+        _method: &str,
+        _url: &str,
+        _body: &str,
+        _ip: Option<[u8; 4]>,
+        _source: &str,
+    ) -> Result<u32, String> {
+        Err("non-blocking http is not supported here".into())
+    }
+    /// 推进一次；完成时返回结果（之后这个编号就无效了）。
+    fn http_poll(&mut self, _id: u32) -> Option<Result<(u16, String), String>> {
+        Some(Err("non-blocking http is not supported here".into()))
     }
     /// 查一个完整域名的 A 记录（集群 DNS 或节点的 DNS 服务器）。
     fn resolve(&mut self, _name: &str) -> Result<[u8; 4], String> {
@@ -64,6 +86,19 @@ pub trait Platform {
     }
     /// 控制面在 WELCOME 里告诉节点集群 DNS 的端口（和控制面同一台机器）。
     fn set_dns(&mut self, _port: u16) {}
+    /// 控制面分配的 Pod 网络地址（WELCOME 的 `podip=`）。
+    fn set_pod_ip(&mut self, _ip: &str) {}
+    /// 服务型 Pod：在 Pod 网络上监听一个端口。
+    fn listen(&mut self, _port: u16) -> Result<(), String> {
+        Err("this node has no pod network".into())
+    }
+    fn unlisten(&mut self, _port: u16) {}
+    /// 取一个已经收完的入站请求。
+    fn accept(&mut self) -> Option<Incoming> {
+        None
+    }
+    /// 给入站请求回响应并关掉连接。
+    fn respond(&mut self, _conn: u32, _code: u16, _body: &str) {}
 }
 
 /// 把一个 Agent 任务放进隔离环境（内核里是 L2 guest）执行。
@@ -100,6 +135,36 @@ pub struct NodeInfo {
     pub token: Option<String>,
     /// 节点的 IPv4 地址；有地址的节点才提供 `http` 工具
     pub ip: Option<String>,
+    /// Pod 网络：`l2`（内核接在控制面提供的二层网段上）、`host`（模拟节点，用宿主的回环地址），空表示没有
+    pub podnet: Option<&'static str>,
+}
+
+/// 服务型 Pod 收到的一个请求（Pod 网络上的入站连接）。
+#[derive(Debug, Clone, Default)]
+pub struct Incoming {
+    /// 平台内部的连接号，回响应时用
+    pub conn: u32,
+    pub port: u16,
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    /// 发起方节点上的 agent 写的 `X-AK-Source`（`命名空间/Pod 名`），NetworkPolicy 按它判断
+    pub source: String,
+}
+
+/// 节点上一个服务型 Pod（Pod 规格里写了 `ports`）：一直处于 Running，每来一个请求跑一次程序。
+struct Server {
+    id: u64,
+    port: u16,
+    fuel: u64,
+    mem: usize,
+    caps: Vec<String>,
+    env: BTreeMap<String, String>,
+    src: String,
+    /// NetworkPolicy：允许访问的来源（`命名空间/Pod 名`）；None 表示不限
+    allow: Option<Vec<String>>,
+    /// NetworkPolicy：这个 Pod 自己发请求时的出站白名单
+    egress: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +245,12 @@ pub struct Agent {
     pub isolator: Option<alloc::boxed::Box<dyn Isolator>>,
     /// 下一个任务的内存上限（RUN 的 `mem=`，来自 Pod 的 `limits.memory`；0 不限）
     task_mem: usize,
+    /// 本节点上的服务型 Pod
+    servers: Vec<Server>,
+    /// 下一个任务的 NetworkPolicy 出站白名单（RUN 的 `egress=`；None 不限）
+    task_egress: Option<String>,
+    /// 控制面分配的 Pod IP
+    pod_ip: Option<String>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -224,6 +295,9 @@ impl Agent {
             boot_fired: false,
             isolator: None,
             task_mem: 0,
+            servers: Vec::new(),
+            task_egress: None,
+            pod_ip: None,
         }
     }
 
@@ -245,7 +319,9 @@ impl Agent {
                 "caps",
                 &TASK_CAPS
                     .iter()
-                    .filter(|c| **c != "http" || self.info.ip.is_some())
+                    .filter(|c| {
+                        **c != "http" || self.info.ip.is_some() || self.info.podnet.is_some()
+                    })
                     .copied()
                     .collect::<Vec<_>>()
                     .join(","),
@@ -253,6 +329,10 @@ impl Agent {
             .kv("ver", ak_proto::VERSION);
         let l = match &self.info.ip {
             Some(ip) => l.kv("ip", ip),
+            None => l,
+        };
+        let l = match self.info.podnet {
+            Some(p) => l.kv("podnet", p),
             None => l,
         };
         match &self.info.token {
@@ -290,9 +370,71 @@ impl Agent {
             handled = true;
             self.handle(&line, link, plat);
         }
+        // 服务型 Pod 的入站请求：在两个任务之间处理（单核，一次一个）
+        if !self.servers.is_empty() {
+            while let Some(req) = plat.accept() {
+                handled = true;
+                self.serve(req, link, plat);
+            }
+        }
         if !handled {
             plat.idle();
         }
+    }
+
+    fn serve(&mut self, req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
+        let Some(i) = self.servers.iter().position(|s| s.port == req.port) else {
+            plat.respond(req.conn, 404, "no pod is serving this port\n");
+            return;
+        };
+        let conn = req.conn;
+        let (code, out) = self.run_request(i, &req, link, plat);
+        plat.respond(conn, code, &out);
+    }
+
+    /// 服务型 Pod 处理一个请求：按 NetworkPolicy 检查来源，跑一次程序，返回 (状态码, 响应体)。
+    fn run_request(
+        &mut self,
+        i: usize,
+        req: &Incoming,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) -> (u16, String) {
+        let s = &self.servers[i];
+        if let Some(allow) = &s.allow {
+            if !allow.iter().any(|a| *a == req.source) {
+                let id = s.id;
+                link.write_str(
+                    &Line::new("SERVED")
+                        .num("task", id)
+                        .kv("status", "denied")
+                        .text("source", &req.source)
+                        .finish(),
+                );
+                return (403, "denied by NetworkPolicy\n".into());
+            }
+        }
+        let (id, fuel, mem, caps, src) = (s.id, s.fuel, s.mem, s.caps.clone(), s.src.clone());
+        self.task_egress = s.egress.clone();
+        let mut env = s.env.clone();
+        env.insert("REQUEST".into(), req.body.clone());
+        env.insert("REQUEST_METHOD".into(), req.method.clone());
+        env.insert("REQUEST_PATH".into(), req.path.clone());
+        env.insert("REQUEST_SOURCE".into(), req.source.clone());
+        let exec = self.exec_program(id, fuel, mem, &caps, &env, None, &src, link, plat);
+        let (code, status, out) = match &exec.result {
+            Ok(()) => (200, "ok", exec.out.clone()),
+            Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
+        };
+        link.write_str(
+            &Line::new("SERVED")
+                .num("task", id)
+                .kv("status", status)
+                .num("fuel", exec.fuel_used)
+                .text("source", &req.source)
+                .finish(),
+        );
+        (code, out)
     }
 
     fn handle(&mut self, line: &str, link: &mut dyn Link, plat: &mut dyn Platform) {
@@ -301,6 +443,14 @@ impl Agent {
             "WELCOME" => {
                 if let Some(p) = m.get_u64("dns") {
                     plat.set_dns(p as u16);
+                }
+                if let Some(ip) = m.get("podip") {
+                    self.pod_ip = Some(ip.to_string());
+                    plat.set_pod_ip(ip);
+                }
+                // 控制面换了（重启或切换主副本）：服务型 Pod 由控制面重新下发
+                for s in core::mem::take(&mut self.servers) {
+                    plat.unlisten(s.port);
                 }
                 if !self.registered {
                     self.registered = true;
@@ -335,7 +485,106 @@ impl Agent {
                 let env = parse_env(&m.get_text("env").unwrap_or_default());
                 let iso = m.get("iso").filter(|s| !s.is_empty()).map(String::from);
                 self.task_mem = m.get_u64("mem").unwrap_or(0) as usize;
+                self.task_egress = m.get_text("egress");
+                if let Some(port) = m.get_u64("serve") {
+                    // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
+                    let port = port as u16;
+                    let reply = |st: &str, msg: &str| {
+                        Line::new("SERVING")
+                            .num("task", id)
+                            .num("port", port as u64)
+                            .kv("status", st)
+                            .text("msg", msg)
+                            .finish()
+                    };
+                    // 控制面按节点检查端口冲突，它说用这个端口就以它为准：同一端口上旧的服务型 Pod
+                    // 是控制面已经放弃的（比如节点短暂失联后被重新调度），换成新的
+                    if let Some(i) = self.servers.iter().position(|s| s.port == port) {
+                        let old = self.servers.remove(i);
+                        plat.unlisten(old.port);
+                        plat.console(&format!(
+                            "[agent] pod task {}: replaced by task {id} on port {port}\n",
+                            old.id
+                        ));
+                    }
+                    match plat.listen(port) {
+                        Ok(()) => {
+                            plat.console(&format!(
+                                "[agent] pod task {id}: serving on port {port}\n"
+                            ));
+                            self.servers.push(Server {
+                                id,
+                                port,
+                                fuel,
+                                mem: core::mem::take(&mut self.task_mem),
+                                caps,
+                                env,
+                                src,
+                                allow: m.get_text("allow").map(|a| {
+                                    a.split(',')
+                                        .filter(|x| !x.is_empty())
+                                        .map(String::from)
+                                        .collect()
+                                }),
+                                egress: self.task_egress.take(),
+                            });
+                            link.write_str(&reply("ok", ""));
+                        }
+                        Err(e) => link.write_str(&reply("err", &e)),
+                    }
+                    return;
+                }
                 self.run_task_iso(id, fuel, &caps, &env, iso.as_deref(), &src, link, plat);
+            }
+            "INVOKE" => {
+                // 控制面转来的请求（调用方不在同一个 Pod 网络上，或者来自集群外）
+                let (Some(id), Some(call)) = (m.get_u64("task"), m.get_u64("call")) else {
+                    return;
+                };
+                let (code, body) = match self.servers.iter().position(|s| s.id == id) {
+                    None => (404, String::from("this pod is not serving on this node\n")),
+                    Some(i) => {
+                        let req = Incoming {
+                            conn: 0,
+                            port: self.servers[i].port,
+                            method: m.get("method").unwrap_or("GET").into(),
+                            path: m.get_text("path").unwrap_or_else(|| "/".into()),
+                            body: m.get_text("body").unwrap_or_default(),
+                            source: m.get_text("source").unwrap_or_default(),
+                        };
+                        self.run_request(i, &req, link, plat)
+                    }
+                };
+                link.write_str(
+                    &Line::new("INVOKED")
+                        .num("call", call)
+                        .num("code", code as u64)
+                        .text("body", &body)
+                        .finish(),
+                );
+            }
+            "UNSERVE" => {
+                let Some(id) = m.get_u64("task") else { return };
+                if let Some(i) = self.servers.iter().position(|s| s.id == id) {
+                    let s = self.servers.remove(i);
+                    plat.unlisten(s.port);
+                    plat.console(&format!(
+                        "[agent] pod task {id}: stopped serving port {}\n",
+                        s.port
+                    ));
+                }
+            }
+            "POLICY" => {
+                // NetworkPolicy 变了：控制面重新下发某个服务型 Pod 允许的来源
+                let Some(id) = m.get_u64("task") else { return };
+                if let Some(s) = self.servers.iter_mut().find(|s| s.id == id) {
+                    s.allow = m.get_text("allow").map(|a| {
+                        a.split(',')
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect()
+                    });
+                }
             }
             "HOOK" => {
                 let (Some(id), Some(point), Some(src)) =
@@ -458,6 +707,25 @@ impl Agent {
             caps.join(","),
             iso.map(|i| format!(", runtime={i}")).unwrap_or_default()
         ));
+        let mem = core::mem::take(&mut self.task_mem);
+        let exec = self.exec_program(id, fuel, mem, caps, env, iso, src, link, plat);
+        self.finish_task(id, exec, link, plat);
+    }
+
+    /// 跑一段程序（任务或者服务型 Pod 的一次请求），不发 RESULT。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_program(
+        &mut self,
+        id: u64,
+        fuel: u64,
+        mem: usize,
+        caps: &[String],
+        env: &BTreeMap<String, String>,
+        iso: Option<&str>,
+        src: &str,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) -> ak_vm::Exec {
         // 先把隔离器拿出来，免得和下面 TaskHost 对 self 的借用冲突
         let mut isolator = match iso {
             None => None,
@@ -465,13 +733,7 @@ impl Agent {
                 Some(i) if i.kind() == kind => Some(i),
                 other => {
                     self.isolator = other;
-                    self.finish_task(
-                        id,
-                        failed(format!("runtime {kind} is not available on this node")),
-                        link,
-                        plat,
-                    );
-                    return;
+                    return failed(format!("runtime {kind} is not available on this node"));
                 }
             },
         };
@@ -489,12 +751,18 @@ impl Agent {
                 Ok(p) => {
                     let lim = Limits {
                         fuel,
-                        max_mem: core::mem::take(&mut self.task_mem),
+                        max_mem: mem,
                         ..Limits::default()
                     };
                     let nhooks = self.hooks.len() as u64;
+                    let egress = self.task_egress.take();
                     let mut host = TaskHost {
                         task: id,
+                        local: &self.servers,
+                        pod_ip: self.pod_ip.as_deref(),
+                        depth: 0,
+                        node_ip: self.info.ip.is_some(),
+                        egress: egress.as_deref(),
                         env,
                         last_hb: &mut self.last_hb,
                         done: self.tasks_done,
@@ -519,7 +787,7 @@ impl Agent {
         if isolator.is_some() {
             self.isolator = isolator;
         }
-        self.finish_task(id, exec, link, plat);
+        exec
     }
 
     fn finish_task(
@@ -680,6 +948,15 @@ impl Host for HookHost<'_> {
 }
 
 struct TaskHost<'a> {
+    /// 本节点的服务型 Pod：请求发给自己节点上的 Pod 时就地运行（单核轮询的 agent 不能自己连自己）
+    local: &'a [Server],
+    pod_ip: Option<&'a str>,
+    /// 就地调用的嵌套深度（防止 Pod 自己调用自己没完没了）
+    depth: u8,
+    /// 节点有上联网卡（有自己的 IP）
+    node_ip: bool,
+    /// NetworkPolicy 出站白名单（None 不限）
+    egress: Option<&'a str>,
     task: u64,
     env: &'a BTreeMap<String, String>,
     last_hb: &'a mut u64,
@@ -823,23 +1100,254 @@ impl TaskHost<'_> {
                     .unwrap_or_else(|| "default".into());
                 let mut last = format!("cannot resolve {host}");
                 let mut found = None;
-                for name in ak_proto::dns::candidates(host, &ns) {
-                    match self.plat.resolve(&name) {
-                        Ok(ip) => {
-                            found = Some(ip);
-                            break;
+                if !self.node_ip && self.pod_ip.is_some() {
+                    // 节点没有上联网卡（只有 Pod 网卡）：经控制面解析
+                    let a = self.wait_answer(
+                        Line::new("RESOLVE")
+                            .num("task", self.task)
+                            .text("name", host)
+                            .text("ns", &ns)
+                            .finish(),
+                    )?;
+                    found = ak_proto::dns::parse_ipv4(a.trim());
+                } else {
+                    for name in ak_proto::dns::candidates(host, &ns) {
+                        match self.plat.resolve(&name) {
+                            Ok(ip) => {
+                                found = Some(ip);
+                                break;
+                            }
+                            Err(e) => last = e,
                         }
-                        Err(e) => last = e,
                     }
                 }
                 found.ok_or(last)?
             }
         };
+        let source = format!(
+            "{}/{}",
+            self.env
+                .get("POD_NAMESPACE")
+                .map(String::as_str)
+                .unwrap_or("default"),
+            self.env.get("POD_NAME").map(String::as_str).unwrap_or("")
+        );
         if ak_proto::dns::is_service_ip(ip) {
-            return self.http_via_cp("service", method, url, body, Some(ip));
+            // 发往 ClusterIP 的请求由控制面按 NetworkPolicy 检查
+            let (code, body2) = self.http_via_cp("service", method, url, body, Some(ip))?;
+            // 状态码 0：后端是服务型 Pod，控制面给出它在 Pod 网络上的地址（kube-proxy 选好的端点），节点直接连过去
+            if code == 0 {
+                let ep = body2.trim();
+                let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+                let target = format!("http://{ep}{path}");
+                let a = ep.split(':').next().and_then(ak_proto::dns::parse_ipv4);
+                let p = ep
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(80);
+                if let Some(a) = a {
+                    self.check_egress(a, p)?;
+                    if let Some(r) = self.local_call(a, p, method, path, body, &source) {
+                        return r;
+                    }
+                }
+                return self.net_http(method, &target, body, a, &source);
+            }
+            return Ok((code, body2));
         }
-        self.plat
-            .http(method, url, body, literal.is_none().then_some(ip))
+        let port = hostport
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(80);
+        self.check_egress(ip, port)?;
+        let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+        if let Some(r) = self.local_call(ip, port, method, path, body, &source) {
+            return r;
+        }
+        // 别的 Pod 网络上的 Pod IP（比如模拟节点访问内核节点的 Pod）：连不过去，经控制面转发
+        let own = self.pod_ip.and_then(ak_proto::dns::parse_ipv4);
+        if ak_proto::dns::is_pod_ip(ip) && own.map(|o| o[..2] != ip[..2]).unwrap_or(true) {
+            return self.http_via_cp("pod", method, url, body, Some(ip));
+        }
+        self.net_http(method, url, body, literal.is_none().then_some(ip), &source)
+    }
+
+    /// 目标是本节点 Pod IP 上的服务型 Pod：直接在这里跑它的程序（和从网络进来的请求一样检查来源、记 SERVED）。
+    fn local_call(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+        method: &str,
+        path: &str,
+        body: &str,
+        source: &str,
+    ) -> Option<Result<(u16, String), String>> {
+        let own = self.pod_ip.and_then(ak_proto::dns::parse_ipv4)?;
+        if own != ip {
+            return None;
+        }
+        let Some(idx) = self.local.iter().position(|s| s.port == port) else {
+            return Some(Err(format!(
+                "connection to {}.{}.{}.{}:{port} refused",
+                ip[0], ip[1], ip[2], ip[3]
+            )));
+        };
+        if self.depth >= 4 {
+            return Some(Err("too many nested pod-to-pod calls on this node".into()));
+        }
+        let (code, out) = self.serve_local(idx, method, path, body, source);
+        Some(Ok((code, out)))
+    }
+
+    /// 在等待中（等控制面回答、等对方节点回应）照样处理本节点服务型 Pod 的请求：
+    /// 从 Pod 网络进来的连接、控制面转来的 INVOKE。别的消息留给主循环。
+    fn serve_while_waiting(&mut self, line: Option<String>) {
+        if let Some(line) = line {
+            let mut handled = false;
+            if let Some(m) = Msg::parse(&line) {
+                if m.verb == "INVOKE" && self.depth < 4 {
+                    if let (Some(id), Some(call)) = (m.get_u64("task"), m.get_u64("call")) {
+                        if let Some(idx) = self.local.iter().position(|s| s.id == id) {
+                            let (code, out) = self.serve_local(
+                                idx,
+                                m.get("method").unwrap_or("GET"),
+                                &m.get_text("path").unwrap_or_else(|| "/".into()),
+                                &m.get_text("body").unwrap_or_default(),
+                                &m.get_text("source").unwrap_or_default(),
+                            );
+                            self.link.write_str(
+                                &Line::new("INVOKED")
+                                    .num("call", call)
+                                    .num("code", code as u64)
+                                    .text("body", &out)
+                                    .finish(),
+                            );
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                self.io.backlog.push_back(line);
+            }
+        }
+        if self.depth < 4 {
+            if let Some(req) = self.plat.accept() {
+                let (code, out) = match self.local.iter().position(|s| s.port == req.port) {
+                    Some(idx) => {
+                        self.serve_local(idx, &req.method, &req.path, &req.body, &req.source)
+                    }
+                    None => (404, "no pod is serving this port\n".into()),
+                };
+                self.plat.respond(req.conn, code, &out);
+            }
+        }
+    }
+
+    /// 发请求到网络上；平台支持时一边等一边服务本节点的 Pod。
+    fn net_http(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+        source: &str,
+    ) -> Result<(u16, String), String> {
+        if !self.plat.http_async() {
+            return self.plat.http(method, url, body, ip, source);
+        }
+        let h = self.plat.http_begin(method, url, body, ip, source)?;
+        loop {
+            if let Some(r) = self.plat.http_poll(h) {
+                return r;
+            }
+            self.heartbeat();
+            let line = self.io.read_line(self.link);
+            self.serve_while_waiting(line);
+        }
+    }
+
+    /// 跑本节点一个服务型 Pod 的程序处理一个请求（检查来源、记 SERVED），返回 (状态码, 响应体)。
+    fn serve_local(
+        &mut self,
+        idx: usize,
+        method: &str,
+        path: &str,
+        body: &str,
+        source: &str,
+    ) -> (u16, String) {
+        let srv = &self.local[idx];
+        if let Some(allow) = &srv.allow {
+            if !allow.iter().any(|a| a == source) {
+                self.link.write_str(
+                    &Line::new("SERVED")
+                        .num("task", srv.id)
+                        .kv("status", "denied")
+                        .text("source", source)
+                        .finish(),
+                );
+                return (403, "denied by NetworkPolicy\n".into());
+            }
+        }
+        let caps: Vec<&str> = srv.caps.iter().map(String::as_str).collect();
+        let mut env = srv.env.clone();
+        env.insert("REQUEST".into(), body.into());
+        env.insert("REQUEST_METHOD".into(), method.into());
+        env.insert("REQUEST_PATH".into(), path.into());
+        env.insert("REQUEST_SOURCE".into(), source.into());
+        let exec = match ak_vm::compile(&srv.src, &caps) {
+            Err(e) => failed(format!("compile: {e}")),
+            Ok(p) => {
+                let lim = Limits {
+                    fuel: srv.fuel,
+                    max_mem: srv.mem,
+                    ..Limits::default()
+                };
+                let mut host = TaskHost {
+                    local: self.local,
+                    pod_ip: self.pod_ip,
+                    depth: self.depth + 1,
+                    node_ip: self.node_ip,
+                    egress: srv.egress.as_deref(),
+                    task: srv.id,
+                    env: &env,
+                    last_hb: self.last_hb,
+                    done: self.done,
+                    nhooks: self.nhooks,
+                    node: self.node,
+                    kv: self.kv,
+                    hooks: self.hooks,
+                    io: self.io,
+                    link: self.link,
+                    plat: self.plat,
+                };
+                ak_vm::run(&p, Vec::new(), &lim, &mut host)
+            }
+        };
+        let (code, status, out) = match &exec.result {
+            Ok(()) => (200, "ok", exec.out.clone()),
+            Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
+        };
+        self.link.write_str(
+            &Line::new("SERVED")
+                .num("task", srv.id)
+                .kv("status", status)
+                .num("fuel", exec.fuel_used)
+                .text("source", source)
+                .finish(),
+        );
+        (code, out)
+    }
+
+    fn check_egress(&self, ip: [u8; 4], port: u16) -> Result<(), String> {
+        match self.egress {
+            Some(list) if !ak_proto::policy::allows(list, ip, port) => Err(format!(
+                "connection to {}.{}.{}.{}:{port} denied by NetworkPolicy",
+                ip[0], ip[1], ip[2], ip[3]
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn http_via_cp(
@@ -905,10 +1413,16 @@ impl TaskHost<'_> {
                         }
                         return m.get_text("text").ok_or_else(|| "bad answer".into());
                     }
+                    // 控制面重启或换了副本：新的控制面不知道这个请求，不会回答。留给主循环重新注册。
+                    if m.verb == "RESYNC" {
+                        self.io.backlog.push_back(line);
+                        return Err("control plane restarted while waiting for an answer".into());
+                    }
                 }
-                self.io.backlog.push_back(line);
+                self.serve_while_waiting(Some(line));
                 continue;
             }
+            self.serve_while_waiting(None);
             if self.plat.uptime_secs() > deadline {
                 return Err("timeout waiting for answer".into());
             }
@@ -968,6 +1482,7 @@ mod tests {
             arch: "x86_64",
             token: None,
             ip: None,
+            podnet: None,
         })
     }
 
@@ -1067,6 +1582,7 @@ mod tests {
                 url: &str,
                 _b: &str,
                 ip: Option<[u8; 4]>,
+                _source: &str,
             ) -> Result<(u16, String), String> {
                 Ok(match (url, ip) {
                     ("http://10.0.2.2/ok", None) => (200, alloc::format!("{m} ok")),
@@ -1147,6 +1663,152 @@ mod tests {
         p.feed(&run(6, "http://nowhere/"));
         a.poll(&mut p, &mut w);
         assert!(result_of(&p.take(), 6).1.contains("no such host"));
+    }
+
+    #[test]
+    fn serving_pods_policy_and_egress() {
+        #[derive(Default)]
+        struct PodPlat {
+            ip: String,
+            listening: Vec<u16>,
+            incoming: Q<Incoming>,
+            responses: Vec<(u32, u16, String)>,
+        }
+        impl Platform for PodPlat {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn set_pod_ip(&mut self, ip: &str) {
+                self.ip = ip.into();
+            }
+            fn listen(&mut self, port: u16) -> Result<(), String> {
+                self.listening.push(port);
+                Ok(())
+            }
+            fn unlisten(&mut self, port: u16) {
+                self.listening.retain(|p| *p != port);
+            }
+            fn accept(&mut self) -> Option<Incoming> {
+                self.incoming.pop_front()
+            }
+            fn respond(&mut self, conn: u32, code: u16, body: &str) {
+                self.responses.push((conn, code, body.into()));
+            }
+            fn http(
+                &mut self,
+                _m: &str,
+                _u: &str,
+                _b: &str,
+                _ip: Option<[u8; 4]>,
+                _s: &str,
+            ) -> Result<(u16, String), String> {
+                Ok((200, "remote".into()))
+            }
+        }
+        let mut a = agent();
+        a.info.podnet = Some("l2");
+        let (mut p, mut w) = (Pipe::default(), PodPlat::default());
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("podnet=l2"));
+        p.feed("WELCOME node=n1 podip=10.244.0.5\n");
+        a.poll(&mut p, &mut w);
+        p.take();
+        assert_eq!(w.ip, "10.244.0.5");
+        // 服务型 Pod：只允许 default/good 访问
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .num("serve", 8080)
+                .text("allow", "default/good")
+                .text("prog", "\"from \" emit \"REQUEST_SOURCE\" env@ emit")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("SERVING task=1 port=8080 status=ok"));
+        assert_eq!(w.listening, [8080]);
+        let req = |conn: u32, src: &str| Incoming {
+            conn,
+            port: 8080,
+            method: "GET".into(),
+            path: "/".into(),
+            body: String::new(),
+            source: src.into(),
+        };
+        w.incoming.push_back(req(7, "default/good"));
+        w.incoming.push_back(req(8, "default/bad"));
+        a.poll(&mut p, &mut w);
+        a.poll(&mut p, &mut w);
+        assert_eq!(w.responses[0], (7, 200, "from default/good".into()));
+        assert_eq!(w.responses[1].1, 403);
+        let out = p.take();
+        assert!(out.contains("SERVED task=1 status=ok"), "{out}");
+        assert!(out.contains("SERVED task=1 status=denied"), "{out}");
+        // 控制面转来的请求
+        p.feed(
+            &Line::new("INVOKE")
+                .num("task", 1)
+                .num("call", 3)
+                .kv("method", "GET")
+                .text("path", "/")
+                .text("body", "")
+                .text("source", "default/good")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("INVOKED call=3 code=200"));
+        // 本节点的 Pod 访问本节点的 Pod IP：就地运行，照样检查来源（这个任务没有 POD_NAME，来源是 "default/"）
+        let run = |id: u64, extra: Option<&str>, url: &str| {
+            let mut l = Line::new("RUN").num("task", id).kv("caps", "http");
+            if let Some(e) = extra {
+                l = l.text("egress", e);
+            }
+            l.text("prog", &alloc::format!("\"GET\" \"{url}\" \"\" http emit"))
+                .finish()
+        };
+        p.feed(&run(2, None, "http://10.244.0.5:8080/"));
+        a.poll(&mut p, &mut w);
+        let (st, out) = result_of(&p.take(), 2);
+        assert_eq!(st, "err");
+        assert!(out.contains("HTTP 403"), "{out}");
+        p.feed(
+            &Line::new("POLICY")
+                .num("task", 1)
+                .text("allow", "default/good,default/")
+                .finish(),
+        );
+        p.feed(&run(3, None, "http://10.244.0.5:8080/"));
+        a.poll(&mut p, &mut w);
+        a.poll(&mut p, &mut w);
+        assert_eq!(
+            result_of(&p.take(), 3),
+            ("ok".into(), "from default/".into())
+        );
+        // 出站白名单
+        p.feed(&run(4, Some("10.0.2.0/24:80"), "http://10.0.2.2/x"));
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 4), ("ok".into(), "remote".into()));
+        p.feed(&run(5, Some("10.0.2.0/24:80"), "http://10.0.3.2/x"));
+        a.poll(&mut p, &mut w);
+        let (st, out) = result_of(&p.take(), 5);
+        assert_eq!(st, "err");
+        assert!(out.contains("denied by NetworkPolicy"), "{out}");
+        // 同一端口换新任务（控制面重新调度过）：旧的让位
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 9)
+                .num("serve", 8080)
+                .text("prog", "\"v2\" emit")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("SERVING task=9 port=8080 status=ok"));
+        p.feed("UNSERVE task=9\n");
+        a.poll(&mut p, &mut w);
+        assert!(w.listening.is_empty());
     }
 
     #[test]

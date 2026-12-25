@@ -253,10 +253,25 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .get(name)
             .map(|n| n.joined)
             .unwrap_or_else(crate::state::unix_now),
+        podnet: m
+            .get("podnet")
+            .filter(|p| matches!(*p, "l2" | "host"))
+            .map(String::from),
+        pod_ip: None,
     };
+    let mut node = node;
+    // Pod 网络：每个节点一个编号（持久化），地址是 10.244.<编号>.1（内核的二层网段）或 127.10.<编号>.1（模拟节点）
+    if let Some(kind) = node.podnet.clone() {
+        let next = s.pod_index.values().max().copied().unwrap_or(0) + 1;
+        let k = *s.pod_index.entry(name.to_string()).or_insert(next);
+        node.pod_ip = Some(crate::netsvc::pod_ip(&kind, k));
+    }
     let mut welcome = Line::new("WELCOME").kv("node", name);
     if let Some(p) = s.dns_port {
         welcome = welcome.num("dns", u64::from(p));
+    }
+    if let Some(ip) = &node.pod_ip {
+        welcome = welcome.kv("podip", ip);
     }
     let welcome = welcome.finish();
     node.send(welcome);
@@ -313,7 +328,9 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 .get(&id)
                 .map(|t| t.meta.namespace.clone())
                 .unwrap_or_else(|| "default".into());
-            if let Err(e) = crate::k8s::start_call(s, &ns, svc, &req, node, id) {
+            let r = crate::netpol::check_service(s, id, &ns, svc)
+                .and_then(|_| crate::k8s::start_call(s, &ns, svc, &req, node, id));
+            if let Err(e) = r {
                 let _ = tx.send(
                     Line::new("ANSWER")
                         .num("task", id)
@@ -348,6 +365,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 Some("service") => {
                     let ip = m.get("ip").unwrap_or("");
                     let port = crate::netsvc::port_of(&req.url);
+                    let source = crate::netsvc::pod_ref(s, id);
                     let r = crate::netsvc::service_by_ip(s, ip, port).and_then(|(ns, svc)| {
                         s.event(
                             node,
@@ -355,8 +373,81 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                             "service.http",
                             &format!("{} {} -> {ns}/{svc}", req.method, req.url),
                         );
-                        crate::netsvc::start_service_http(s, &ns, &svc, &req, node, id)
+                        crate::netpol::check_service(s, id, &ns, &svc)?;
+                        // 后端有服务型 Pod：选一个端点（kube-proxy）。调用方和端点在同一个 Pod 网络上就让
+                        // 节点直连，否则经控制面转过去；没有服务型 Pod 时按请求起一个后端 Pod（和 call 一样）。
+                        if let Some((pod, ep_node, ep_ip, ep_port)) =
+                            crate::netsvc::pick_endpoint(s, &ns, &svc)
+                        {
+                            let net = |n: &str| s.nodes.get(n).and_then(|x| x.podnet.clone());
+                            let direct = net(node).is_some() && net(node) == net(&ep_node);
+                            s.event(
+                                node,
+                                &format!("task:{id}"),
+                                "service.route",
+                                &format!(
+                                    "{ns}/{svc} -> {ep_ip}:{ep_port} on {ep_node} ({})",
+                                    if direct {
+                                        "direct over the pod network"
+                                    } else {
+                                        "via the control plane"
+                                    }
+                                ),
+                            );
+                            if direct {
+                                reply(tx, Ok((0, format!("{ep_ip}:{ep_port}"))));
+                                return Ok(());
+                            }
+                            let to = crate::state::Invoke::Task {
+                                node: node.to_string(),
+                                task: id,
+                            };
+                            return crate::netsvc::invoke(s, pod, &ep_node, &req, &source, to);
+                        }
+                        crate::netsvc::start_service_http(s, &ns, &svc, &req, node, id).map(|_| ())
                     });
+                    if let Err(e) = r {
+                        reply(tx, Err(e));
+                    }
+                }
+                Some("pod") => {
+                    // 按 Pod IP 访问别的 Pod 网络上的服务型 Pod：控制面检查 NetworkPolicy 后转过去
+                    let ip = m.get("ip").unwrap_or("").to_string();
+                    let port = crate::netsvc::port_of(&req.url);
+                    let source = crate::netsvc::pod_ref(s, id);
+                    let r = match crate::netsvc::pod_by_ip(s, &ip, port) {
+                        None => Err(format!(
+                            "connection to {ip}:{port} refused: no pod is serving there"
+                        )),
+                        Some((pod, ep_node)) => {
+                            let ends = s.tasks.get(&id).zip(s.tasks.get(&pod)).map(|(a, b)| {
+                                (
+                                    crate::netpol::End::of_task(a),
+                                    crate::netpol::End::of_task(b),
+                                )
+                            });
+                            let ok = match &ends {
+                                Some((a, b)) => crate::netpol::check(s, a, b, port),
+                                None => Ok(()),
+                            };
+                            s.event(
+                                node,
+                                &format!("task:{id}"),
+                                "pod.http",
+                                &format!(
+                                    "{} {} -> {ip}:{port} on {ep_node} (via the control plane)",
+                                    req.method, req.url
+                                ),
+                            );
+                            ok.and_then(|_| {
+                                let to = crate::state::Invoke::Task {
+                                    node: node.to_string(),
+                                    task: id,
+                                };
+                                crate::netsvc::invoke(s, pod, &ep_node, &req, &source, to)
+                            })
+                        }
+                    };
                     if let Err(e) = r {
                         reply(tx, Err(e));
                     }
@@ -368,13 +459,99 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                         "egress",
                         &format!("{} {}", req.method, req.url),
                     );
+                    // NetworkPolicy 的出站规则：控制面代发 https:// 时同样检查（按解析出的地址和端口）
+                    let allow = s
+                        .tasks
+                        .get(&id)
+                        .and_then(|t| crate::netpol::egress_list(s, t))
+                        .map(|l| l.join(","));
                     let tx = tx.clone();
                     thread::spawn(move || {
-                        reply(&tx, crate::netsvc::https(&req.method, &req.url, &req.body));
+                        reply(
+                            &tx,
+                            crate::netsvc::https(
+                                &req.method,
+                                &req.url,
+                                &req.body,
+                                allow.as_deref(),
+                            ),
+                        );
                     });
                 }
                 _ => reply(tx, Err("unknown http mode".into())),
             }
+        }
+        "SERVING" => {
+            // 服务型 Pod 开始（或没能开始）在 Pod 网络上监听
+            let Some(id) = m.get_u64("task") else { return };
+            let ok = m.get("status") == Some("ok");
+            let port = m.get_u64("port").unwrap_or(0);
+            let Some(t) = s.tasks.get_mut(&id) else {
+                return;
+            };
+            if t.node.as_deref() != Some(node) || t.phase != crate::state::Phase::Running {
+                return;
+            }
+            if ok {
+                t.reason.clear();
+                let ip = t.pod_ip.clone().unwrap_or_default();
+                let obj = Some(crate::state::ObjRef::pod(t));
+                s.event_for(
+                    obj,
+                    node,
+                    "kubelet",
+                    "pod.serving",
+                    &format!("serving on {ip}:{port}"),
+                );
+            } else {
+                let why = format!("ServeError: {}", m.get_text("msg").unwrap_or_default());
+                s.requeue(id, &why);
+            }
+        }
+        "SERVED" => {
+            let Some(id) = m.get_u64("task") else { return };
+            let Some(t) = s.tasks.get_mut(&id) else {
+                return;
+            };
+            match m.get("status") {
+                Some("ok") => t.served += 1,
+                Some("denied") => {
+                    t.denied += 1;
+                    let src = m.get_text("source").unwrap_or_default();
+                    let obj = Some(crate::state::ObjRef::pod(t));
+                    s.event_for(
+                        obj,
+                        node,
+                        "kubelet",
+                        "networkpolicy.deny",
+                        &format!("request from {src:?} denied by NetworkPolicy"),
+                    );
+                    return;
+                }
+                _ => t.serve_errors += 1,
+            }
+            if let Some(f) = m.get_u64("fuel") {
+                t.fuel_used += f;
+            }
+        }
+        "INVOKED" => {
+            // 控制面转给服务型 Pod 的请求的结果
+            let Some(n) = m.get_u64("call") else { return };
+            let code = m.get_u64("code").unwrap_or(502) as u16;
+            let body = m.get_text("body").unwrap_or_default();
+            crate::netsvc::finish_invoke(s, n, code, &body);
+        }
+        "RESOLVE" => {
+            let Some(id) = m.get_u64("task") else { return };
+            let name = m.get_text("name").unwrap_or_default();
+            let ns = m.get_text("ns").unwrap_or_else(|| "default".into());
+            let l = Line::new("ANSWER").num("task", id);
+            let _ = tx.send(match crate::netsvc::resolve_for_node(s, &name, &ns) {
+                Ok(a) => l
+                    .text("text", &format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+                    .finish(),
+                Err(e) => l.text("error", &e).finish(),
+            });
         }
         "ASK" => {
             let (Some(id), Some(prompt)) = (m.get_u64("task"), m.get_text("prompt")) else {

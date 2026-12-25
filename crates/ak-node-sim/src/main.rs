@@ -37,7 +37,69 @@ struct Host(
     Option<String>,
     std::net::SocketAddr,
     Option<std::net::SocketAddr>,
+    PodNet,
 );
+
+/// 模拟节点的 Pod 网络：控制面分配一个 127.x 的回环地址，服务型 Pod 在上面监听（同一台机器上的模拟节点之间互通）。
+#[derive(Default)]
+struct PodNet {
+    ip: Option<std::net::Ipv4Addr>,
+    listeners: Vec<(u16, std::net::TcpListener)>,
+    conns: std::collections::BTreeMap<u32, TcpStream>,
+    next: u32,
+    /// 不阻塞的 http：每个请求一个线程，结果从通道取
+    pending:
+        std::collections::BTreeMap<u32, std::sync::mpsc::Receiver<Result<(u16, String), String>>>,
+}
+
+type Request = (String, String, Vec<(String, String)>, String);
+
+/// 读一个 HTTP/1.1 请求：(方法, 路径, 头, 请求体)。
+fn read_request(s: &mut TcpStream) -> Option<Request> {
+    s.set_nonblocking(false).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 || buf.len() > 64 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next()?.split_whitespace();
+    let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0usize)
+        .min(96 * 1024);
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    Some((
+        method,
+        path,
+        headers,
+        String::from_utf8_lossy(&body).into_owned(),
+    ))
+}
 
 impl Platform for Host {
     fn uptime_secs(&mut self) -> u64 {
@@ -61,8 +123,49 @@ impl Platform for Host {
         url: &str,
         body: &str,
         ip: Option<[u8; 4]>,
+        source: &str,
     ) -> Result<(u16, String), String> {
-        http(method, url, body, ip)
+        http(method, url, body, ip, source)
+    }
+    fn http_async(&self) -> bool {
+        true
+    }
+    fn http_begin(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+        source: &str,
+    ) -> Result<u32, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (m, u, b, s) = (
+            method.to_string(),
+            url.to_string(),
+            body.to_string(),
+            source.to_string(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(http(&m, &u, &b, ip, &s));
+        });
+        self.4.next += 1;
+        let id = self.4.next;
+        self.4.pending.insert(id, rx);
+        Ok(id)
+    }
+    fn http_poll(&mut self, id: u32) -> Option<Result<(u16, String), String>> {
+        let rx = self.4.pending.get(&id)?;
+        match rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(r) => {
+                self.4.pending.remove(&id);
+                Some(r)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(_) => {
+                self.4.pending.remove(&id);
+                Some(Err("http request thread died".into()))
+            }
+        }
     }
     /// 和内核一样用 UDP 查集群 DNS（控制面在 WELCOME 里给端口）；没有集群 DNS 时用宿主的解析器。
     fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
@@ -97,10 +200,67 @@ impl Platform for Host {
     fn set_dns(&mut self, port: u16) {
         self.3 = Some(std::net::SocketAddr::new(self.2.ip(), port));
     }
+    fn set_pod_ip(&mut self, ip: &str) {
+        self.4.ip = ip.parse().ok();
+    }
+    fn listen(&mut self, port: u16) -> Result<(), String> {
+        let ip = self.4.ip.ok_or("no pod IP assigned yet")?;
+        let l = std::net::TcpListener::bind((ip, port))
+            .map_err(|e| format!("listen {ip}:{port}: {e}"))?;
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        self.4.listeners.push((port, l));
+        Ok(())
+    }
+    fn unlisten(&mut self, port: u16) {
+        self.4.listeners.retain(|(p, _)| *p != port);
+    }
+    fn accept(&mut self) -> Option<ak_agent::Incoming> {
+        let pn = &mut self.4;
+        for (port, l) in &pn.listeners {
+            if let Ok((mut s, _)) = l.accept() {
+                let Some((method, path, headers, body)) = read_request(&mut s) else {
+                    continue;
+                };
+                pn.next += 1;
+                let conn = pn.next;
+                pn.conns.insert(conn, s);
+                let source = headers
+                    .iter()
+                    .find(|(k, _)| k == "x-ak-source")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                return Some(ak_agent::Incoming {
+                    conn,
+                    port: *port,
+                    method,
+                    path,
+                    body,
+                    source,
+                });
+            }
+        }
+        None
+    }
+    fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if let Some(mut s) = self.4.conns.remove(&conn) {
+            let _ = write!(
+                s,
+                "HTTP/1.1 {code} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if code < 400 { "OK" } else { "Error" },
+                body.len()
+            );
+        }
+    }
 }
 
 /// 和内核里一样的极简 HTTP/1.1 客户端：`http://主机[:端口]/路径`，主机是域名时用 agent 解析出的 `ip`。
-fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<(u16, String), String> {
+fn http(
+    method: &str,
+    url: &str,
+    body: &str,
+    ip: Option<[u8; 4]>,
+    source: &str,
+) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let rest = url
         .strip_prefix("http://")
@@ -131,7 +291,7 @@ fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<(u16
     };
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-node-sim\r\nConnection: close\r\nContent-Length: {}\r\n{ctype}\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-node-sim\r\nX-AK-Source: {source}\r\nConnection: close\r\nContent-Length: {}\r\n{ctype}\r\n{body}",
         body.len()
     )
     .map_err(|e| e.to_string())?;
@@ -195,7 +355,7 @@ fn main() {
                 };
                 let ip = link.s.local_addr().ok().map(|a| a.ip().to_string());
                 let peer = link.s.peer_addr().expect("connected socket");
-                let mut plat = Host(Instant::now(), ip, peer, None);
+                let mut plat = Host(Instant::now(), ip, peer, None, PodNet::default());
                 let info = NodeInfo {
                     name: name.clone(),
                     cpus: 1,
@@ -213,6 +373,7 @@ fn main() {
                     arch: "x86_64",
                     token: token.clone(),
                     ip: plat.1.clone(),
+                    podnet: Some("host"),
                 };
                 let mut agent = Agent::new(info);
                 while !link.closed {

@@ -15,6 +15,7 @@ mod io;
 mod l2;
 mod net;
 mod pci;
+mod podnet;
 mod pvh;
 mod rtc;
 mod sandbox;
@@ -30,6 +31,9 @@ use core::panic::PanicInfo;
 
 struct KernelPlatform {
     uptime: rtc::Uptime,
+    /// 进行中的不阻塞 http 请求
+    conns: alloc::vec::Vec<(u32, net::HttpConn)>,
+    next_conn: u32,
 }
 
 impl Platform for KernelPlatform {
@@ -47,6 +51,9 @@ impl Platform for KernelPlatform {
         if let Some(n) = net::get() {
             n.poll();
         }
+        if let Some(p) = podnet::get() {
+            p.poll();
+        }
         core::hint::spin_loop();
     }
     fn ip(&mut self) -> Option<String> {
@@ -60,8 +67,33 @@ impl Platform for KernelPlatform {
         url: &str,
         body: &str,
         ip: Option<[u8; 4]>,
+        source: &str,
     ) -> Result<(u16, String), String> {
-        net::http(method, url, body, ip)
+        net::http(method, url, body, ip, source)
+    }
+    fn http_async(&self) -> bool {
+        true
+    }
+    fn http_begin(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<[u8; 4]>,
+        source: &str,
+    ) -> Result<u32, String> {
+        let c = net::http_begin(method, url, body, ip, source)?;
+        self.next_conn += 1;
+        self.conns.push((self.next_conn, c));
+        Ok(self.next_conn)
+    }
+    fn http_poll(&mut self, id: u32) -> Option<Result<(u16, String), String>> {
+        let Some(i) = self.conns.iter().position(|(k, _)| *k == id) else {
+            return Some(Err("unknown http request".into()));
+        };
+        let r = self.conns[i].1.step()?;
+        self.conns.remove(i);
+        Some(r)
     }
     fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
         net::get().ok_or("this node has no network")?.resolve(name)
@@ -69,6 +101,29 @@ impl Platform for KernelPlatform {
     fn set_dns(&mut self, port: u16) {
         if let Some(n) = net::get() {
             n.cluster_dns = n.cp.map(|a| smoltcp::wire::IpEndpoint::new(a, port));
+        }
+    }
+    fn set_pod_ip(&mut self, ip: &str) {
+        if let Some(p) = podnet::get() {
+            p.set_ip(ip);
+        }
+    }
+    fn listen(&mut self, port: u16) -> Result<(), String> {
+        podnet::get()
+            .ok_or_else(|| String::from("this node has no pod network"))?
+            .listen(port)
+    }
+    fn unlisten(&mut self, port: u16) {
+        if let Some(p) = podnet::get() {
+            p.unlisten(port);
+        }
+    }
+    fn accept(&mut self) -> Option<ak_agent::Incoming> {
+        podnet::get()?.accept()
+    }
+    fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if let Some(p) = podnet::get() {
+            p.respond(conn, code, body);
         }
     }
 }
@@ -190,6 +245,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
         None => println!("[net]  no network card"),
     }
+    let podnet = podnet::init();
     let ip = net
         .as_ref()
         .and_then(|n| n.ip)
@@ -206,6 +262,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         arch: "x86_64",
         token: boot.arg("token").map(String::from),
         ip,
+        podnet: podnet.then_some("l2"),
     };
     match &cp {
         Some(eps) => println!(
@@ -233,6 +290,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
     let mut plat = KernelPlatform {
         uptime: rtc::Uptime::new(),
+        conns: alloc::vec::Vec::new(),
+        next_conn: 0,
     };
     match cp {
         Some(eps) if net::get().is_some() => {

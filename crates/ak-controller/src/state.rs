@@ -41,6 +41,10 @@ pub struct Node {
     pub assigned: u64,
     /// 节点注册的时间（unix 秒）
     pub joined: u64,
+    /// Pod 网络：`l2`（内核接在 akd 的二层网段上）或 `host`（模拟节点）
+    pub podnet: Option<String>,
+    /// 控制面分配的 Pod 网络地址
+    pub pod_ip: Option<String>,
 }
 
 impl Node {
@@ -131,6 +135,8 @@ pub struct TaskSpec {
     pub mounts: Vec<crate::storage::Mount>,
     /// `resources.requests` / `resources.limits`
     pub resources: crate::resources::Resources,
+    /// `ports[].containerPort`：写了就是服务型 Pod（一直 Running，在 Pod 网络上接请求）
+    pub ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +187,13 @@ pub struct Task {
     pub started: Option<u64>,
     /// 绑定时节点的 IP（Pod 和节点共用网络，相当于 hostNetwork）
     pub host_ip: Option<String>,
+    /// 服务型 Pod：Pod 网络上的地址（节点的 Pod IP）和处理过的请求数
+    pub pod_ip: Option<String>,
+    pub served: u64,
+    pub serve_errors: u64,
+    pub denied: u64,
+    /// 上次下发给节点的 NetworkPolicy 来源白名单（变了才重发）
+    pub policy_sent: Option<String>,
 }
 
 impl Task {
@@ -317,6 +330,14 @@ impl Event {
     }
 }
 
+/// 控制面经节点链路转给服务型 Pod 的一次请求，结果交给谁。
+pub enum Invoke {
+    /// 节点上的任务（http 工具）：回 `ANSWER`，text 是 "状态码\n响应体"
+    Task { node: String, task: u64 },
+    /// 集群外的调用方（services/proxy）
+    Waiter(std::sync::mpsc::Sender<(u16, String)>),
+}
+
 /// 一次 Service 调用的调用方。
 pub struct Call {
     /// 调用方节点和任务（`call` 工具、`http` 工具）
@@ -339,6 +360,7 @@ pub struct State {
     /// 单独创建的 ReplicaSet（Deployment 名下的 ReplicaSet 是从 Deployment 推出来的，不在这里）
     pub replicasets: BTreeMap<(String, String), crate::k8s::Deployment>,
     pub leases: BTreeMap<(String, String), crate::lease::Lease>,
+    pub netpols: BTreeMap<(String, String), crate::netpol::NetworkPolicy>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
     pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
     pub services: BTreeMap<(String, String), crate::k8s::Service>,
@@ -365,6 +387,11 @@ pub struct State {
     pub calls: BTreeMap<u64, Call>,
     /// 集群 DNS 的 UDP 端口（`akd --dns`），在 WELCOME 里告诉节点
     pub dns_port: Option<u16>,
+    /// Pod 网络：节点名 → 编号（Pod IP 是 10.244.<编号>.1 或 127.10.<编号>.1），随状态持久化
+    pub pod_index: BTreeMap<String, u32>,
+    /// 控制面转给服务型 Pod 的请求（`INVOKE`）：编号 → 等结果的一方
+    pub invokes: BTreeMap<u64, Invoke>,
+    pub next_invoke: u64,
     pub auth: crate::auth::AuthConfig,
     /// 多副本高可用（`akd --peers` 时）
     pub ha: Option<crate::ha::HaState>,
@@ -418,6 +445,12 @@ impl State {
         };
         // emptyDir 跟着 Pod 走
         self.empty_dirs.retain(|(task, _), _| *task != id);
+        // 服务型 Pod：让节点停止监听
+        if !t.spec.ports.is_empty() && t.phase == Phase::Running {
+            if let Some(n) = t.node.as_ref().and_then(|n| self.nodes.get(n)) {
+                n.send(ak_proto::Line::new("UNSERVE").num("task", id).finish());
+            }
+        }
         let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);
         self.event_for(
             Some(ObjRef::pod(&t)),
@@ -452,6 +485,11 @@ impl State {
                 finished: None,
                 started: None,
                 host_ip: None,
+                pod_ip: None,
+                served: 0,
+                serve_errors: 0,
+                denied: 0,
+                policy_sent: None,
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);
@@ -632,6 +670,27 @@ impl State {
     pub fn node_lost(&mut self, name: &str, why: &str) {
         let running = self.nodes.get_mut(name).and_then(|n| n.running.take());
         if let Some(id) = running {
+            self.requeue(id, &format!("node {name} {why}"));
+        }
+        // 节点上的服务型 Pod 也要重新调度（attempts 不算，节点掉线不是 Pod 的错）
+        let servers: Vec<u64> = self
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.spec.ports.is_empty()
+                    && t.phase == Phase::Running
+                    && t.node.as_deref() == Some(name)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in servers {
+            if let Some(t) = self.tasks.get_mut(&id) {
+                t.attempts = t.attempts.saturating_sub(1);
+            }
+            // 连接还在（只是心跳超时）的话让节点停掉它，免得节点恢复后同一个 Pod 两处在跑
+            if let Some(n) = self.nodes.get(name) {
+                n.send(ak_proto::Line::new("UNSERVE").num("task", id).finish());
+            }
             self.requeue(id, &format!("node {name} {why}"));
         }
     }

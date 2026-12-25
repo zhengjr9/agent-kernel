@@ -1,0 +1,49 @@
+# Pod 网络和服务型 Pod：
+#  - counter 的 Pod 写了 ports，是服务型 Pod：一直处于 Running，在 Pod 网络上（节点的 Pod IP:8080）接请求，
+#    每个请求跑一次程序（请求体在 REQUEST，方法和路径在 REQUEST_METHOD / REQUEST_PATH），
+#    kv 记忆跟着 Pod 所在的节点，所以能计数；
+#  - Service counter 的端点（kubectl get endpoints）就是这些 Pod，发往它的请求由调用方节点直接连过去；
+#  - NetworkPolicy 只允许带 role=client 标签的 Pod 访问 counter。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: counter
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels: {app: counter}
+    spec:
+      caps: [kv]
+      fuel: 20000
+      containers:
+      - name: agent
+        ports:
+        - {containerPort: 8080}
+      program: |
+        "hits" kv@ dup len 0 = if drop "0" then num 1 + dup "hits" swap kv!
+        "hit " emit . "on " emit node emit " from " emit "REQUEST_SOURCE" env@ emit
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: counter
+spec:
+  selector: {app: counter}
+  ports:
+  - {name: http, port: 80, targetPort: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: counter-clients
+spec:
+  podSelector:
+    matchLabels: {app: counter}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels: {role: client}
+    ports:
+    - {port: 8080}

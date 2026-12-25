@@ -21,10 +21,10 @@ use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
-struct Dev(VirtioNet);
+pub(crate) struct Dev(pub(crate) VirtioNet);
 
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut VirtioNet);
+pub(crate) struct Rx(Vec<u8>);
+pub(crate) struct Tx<'a>(&'a mut VirtioNet);
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -79,13 +79,14 @@ pub fn get() -> Option<&'static mut Net> {
     unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }
 }
 
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     Instant::from_millis(clock::millis() as i64)
 }
 
 /// 找网卡、起 DHCP，最多等 `wait_ms` 拿地址。没有网卡返回 None。
 pub fn init(wait_ms: u64) -> Option<&'static mut Net> {
-    let nic = VirtioNet::probe()?;
+    // Pod 网卡（MAC 52:54:00:a4:..）留给 podnet
+    let nic = VirtioNet::probe_where(|m| !crate::virtio_net::is_pod_mac(m))?;
     let mac = nic.mac;
     let mut dev = Dev(nic);
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
@@ -189,6 +190,29 @@ impl Net {
     }
 }
 
+/// http 用的 TCP 栈：上联网卡（[`Net`]）或 Pod 网卡（[`crate::podnet::PodNet`]）。
+pub(crate) trait TcpStack {
+    fn connect(&mut self, to: IpEndpoint, rx: usize, tx: usize) -> Result<SocketHandle, String>;
+    fn poll(&mut self);
+    fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static>;
+    fn close(&mut self, h: SocketHandle);
+}
+
+impl TcpStack for Net {
+    fn connect(&mut self, to: IpEndpoint, rx: usize, tx: usize) -> Result<SocketHandle, String> {
+        Net::connect(self, to, rx, tx)
+    }
+    fn poll(&mut self) {
+        Net::poll(self)
+    }
+    fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {
+        Net::tcp(self, h)
+    }
+    fn close(&mut self, h: SocketHandle) {
+        Net::close(self, h)
+    }
+}
+
 const DNS_TIMEOUT_MS: u64 = 2_000;
 
 impl Net {
@@ -196,7 +220,10 @@ impl Net {
     pub fn resolve(&mut self, name: &str) -> Result<[u8; 4], String> {
         let server = self
             .cluster_dns
-            .or_else(|| self.dhcp_dns.map(|d| IpEndpoint::new(IpAddress::Ipv4(d), 53)))
+            .or_else(|| {
+                self.dhcp_dns
+                    .map(|d| IpEndpoint::new(IpAddress::Ipv4(d), 53))
+            })
             .ok_or("no DNS server (no cluster DNS and none from DHCP)")?;
         if self.ip.is_none() {
             return Err("network is not configured (no DHCP lease)".into());
@@ -219,7 +246,11 @@ impl Net {
                     break;
                 }
             };
-            if let Err(e) = self.sockets.get_mut::<udp::Socket>(h).send_slice(&q, server) {
+            if let Err(e) = self
+                .sockets
+                .get_mut::<udp::Socket>(h)
+                .send_slice(&q, server)
+            {
                 result = Err(format!("dns send: {e:?}"));
                 break;
             }
@@ -383,9 +414,50 @@ impl ak_agent::Link for TcpLink {
 const HTTP_MAX: usize = 96 * 1024;
 const HTTP_TIMEOUT_MS: u64 = 15_000;
 
+/// 一个进行中的 HTTP/1.1 请求（不阻塞：[`HttpConn::step`] 推进一次）。
+pub struct HttpConn {
+    pod: bool,
+    h: SocketHandle,
+    ep: IpEndpoint,
+    req: Vec<u8>,
+    sent: usize,
+    resp: Vec<u8>,
+    deadline: u64,
+}
+
+fn stack(pod: bool) -> Option<&'static mut dyn TcpStack> {
+    if pod {
+        crate::podnet::get().map(|p| p as &mut dyn TcpStack)
+    } else {
+        get().map(|n| n as &mut dyn TcpStack)
+    }
+}
+
 /// 发一个 HTTP/1.1 请求，返回 (状态码, 响应体)。`http://主机[:端口]/路径`：主机是域名时
 /// `ip` 是 agent 解析出的地址（Host 头仍然写域名）。
-pub fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<(u16, String), String> {
+pub fn http(
+    method: &str,
+    url: &str,
+    body: &str,
+    ip: Option<[u8; 4]>,
+    source: &str,
+) -> Result<(u16, String), String> {
+    let mut c = http_begin(method, url, body, ip, source)?;
+    loop {
+        if let Some(r) = c.step() {
+            return r;
+        }
+    }
+}
+
+/// 发起请求（建 TCP 连接），之后反复 [`HttpConn::step`]。
+pub fn http_begin(
+    method: &str,
+    url: &str,
+    body: &str,
+    ip: Option<[u8; 4]>,
+    source: &str,
+) -> Result<HttpConn, String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or("only http:// URLs are supported")?;
@@ -394,22 +466,27 @@ pub fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?),
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
+        ),
         None => (hostport, 80),
     };
     let addr = match ip {
         Some(a) => Ipv4Address::new(a[0], a[1], a[2], a[3]),
-        None => host
-            .parse()
-            .map_err(|_| format!("cannot resolve {host}"))?,
+        None => host.parse().map_err(|_| format!("cannot resolve {host}"))?,
     };
     let ep = IpEndpoint::new(IpAddress::Ipv4(addr), port);
-    let n = get().ok_or("this node has no network")?;
-    if n.ip.is_none() {
-        return Err("network is not configured (no DHCP lease)".into());
+    // 10.244.0.0/16 是 Pod 网络，走第二块网卡直连对端节点
+    let pod = crate::podnet::get().is_some_and(|p| p.covers(addr));
+    if !pod {
+        let n = get().ok_or("this node has no network")?;
+        if n.ip.is_none() {
+            return Err("network is not configured (no DHCP lease)".into());
+        }
     }
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-kernel\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-kernel\r\nX-AK-Source: {source}\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n{body}",
         body.len(),
         if body.is_empty() {
             ""
@@ -417,56 +494,71 @@ pub fn http(method: &str, url: &str, body: &str, ip: Option<[u8; 4]>) -> Result<
             "Content-Type: application/json\r\n"
         }
     );
+    let n = stack(pod).ok_or("this node has no network")?;
     let h = n.connect(ep, 16 * 1024, 16 * 1024)?;
-    let deadline = clock::millis() + HTTP_TIMEOUT_MS;
-    let mut sent = 0usize;
-    let mut resp: Vec<u8> = Vec::new();
-    let mut err = None;
-    loop {
+    Ok(HttpConn {
+        pod,
+        h,
+        ep,
+        req: req.into_bytes(),
+        sent: 0,
+        resp: Vec::new(),
+        deadline: clock::millis() + HTTP_TIMEOUT_MS,
+    })
+}
+
+impl HttpConn {
+    /// 推进一次；完成（成功或失败）时返回结果并关掉连接。
+    pub fn step(&mut self) -> Option<Result<(u16, String), String>> {
+        let Some(n) = stack(self.pod) else {
+            return Some(Err("network went away".into()));
+        };
         n.poll();
-        let s = n.tcp(h);
-        if sent < req.len() && s.can_send() {
-            match s.send_slice(&req.as_bytes()[sent..]) {
-                Ok(k) => sent += k,
-                Err(e) => {
-                    err = Some(format!("send: {e:?}"));
-                    break;
-                }
+        let s = n.tcp(self.h);
+        let mut err = None;
+        let mut done = false;
+        if self.sent < self.req.len() && s.can_send() {
+            match s.send_slice(&self.req[self.sent..]) {
+                Ok(k) => self.sent += k,
+                Err(e) => err = Some(format!("send: {e:?}")),
             }
         }
-        while s.can_recv() {
+        while err.is_none() && s.can_recv() {
             let mut buf = [0u8; 2048];
             match s.recv_slice(&mut buf) {
-                Ok(k) => resp.extend_from_slice(&buf[..k]),
+                Ok(k) => self.resp.extend_from_slice(&buf[..k]),
                 Err(_) => break,
             }
-            if resp.len() > HTTP_MAX + 4096 {
+            if self.resp.len() > HTTP_MAX + 4096 {
                 err = Some(format!("response is larger than {HTTP_MAX} bytes"));
-                break;
             }
         }
-        if err.is_some() {
-            break;
-        }
-        // 对端发完并关闭了
-        if !s.may_recv() && sent == req.len() {
-            break;
-        }
-        if !s.is_open() {
-            if resp.is_empty() {
-                err = Some(format!("connection to {ep} failed"));
+        if err.is_none() {
+            // 对端发完并关闭了
+            if !s.may_recv() && self.sent == self.req.len() {
+                done = true;
+            } else if !s.is_open() {
+                if self.resp.is_empty() {
+                    err = Some(format!("connection to {} failed", self.ep));
+                } else {
+                    done = true;
+                }
+            } else if clock::millis() > self.deadline {
+                err = Some(format!("timed out talking to {}", self.ep));
             }
-            break;
         }
-        if clock::millis() > deadline {
-            err = Some(format!("timed out talking to {ep}"));
-            break;
+        if !done && err.is_none() {
+            return None;
         }
+        n.close(self.h);
+        if let Some(e) = err {
+            return Some(Err(e));
+        }
+        Some(parse_response(&self.resp))
     }
-    n.close(h);
-    if let Some(e) = err {
-        return Err(e);
-    }
+}
+
+fn parse_response(resp: &[u8]) -> Result<(u16, String), String> {
     let split = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

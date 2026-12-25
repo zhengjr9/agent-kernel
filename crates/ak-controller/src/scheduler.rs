@@ -12,7 +12,9 @@ use std::time::Duration;
 
 pub fn feasible(n: &Node, t: &Task) -> bool {
     n.ready()
-        && n.running.is_none()
+        && (n.running.is_none() || !t.spec.ports.is_empty())
+        // 服务型 Pod 只能去有 Pod 网络的节点，不占任务槽
+        && (t.spec.ports.is_empty() || n.pod_ip.is_some())
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
         && fits(n, &t.spec)
         && crate::resources::fits(n, &t.spec.resources).is_ok()
@@ -42,7 +44,16 @@ pub fn tick(s: &mut State) -> usize {
     let stale: Vec<String> = s
         .nodes
         .values()
-        .filter(|n| n.connected && !n.ready() && n.running.is_some())
+        .filter(|n| {
+            n.connected
+                && !n.ready()
+                && (n.running.is_some()
+                    || s.tasks.values().any(|t| {
+                        !t.spec.ports.is_empty()
+                            && t.phase == Phase::Running
+                            && t.node.as_deref() == Some(n.name.as_str())
+                    }))
+        })
         .map(|n| n.name.clone())
         .collect();
     for n in stale {
@@ -67,15 +78,53 @@ pub fn tick(s: &mut State) -> usize {
                 continue;
             }
         };
+        // 服务型 Pod：同一个节点上端口不能冲突（大家共用节点的 Pod IP，相当于 hostPort）
+        let port_busy = |n: &Node| {
+            !t.spec.ports.is_empty()
+                && s.tasks.values().any(|o| {
+                    o.id != t.id
+                        && o.phase == Phase::Running
+                        && o.node.as_deref() == Some(n.name.as_str())
+                        && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
+                })
+        };
         let best = s
             .nodes
             .values()
-            .filter(|n| feasible(n, t) && pin.as_ref().is_none_or(|p| *p == n.name))
+            .filter(|n| {
+                feasible(n, t) && !port_busy(n) && pin.as_ref().is_none_or(|p| *p == n.name)
+            })
             .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
             .map(|n| n.name.clone());
         let Some(name) = best else {
-            // 没有节点放得下请求的资源（不看忙不忙）时，和 kube-scheduler 一样说明缺什么
             let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();
+            // 服务型 Pod 要节点在 Pod 网络里（内核节点要接 akd --pod-net，模拟节点自带）
+            if !t.spec.ports.is_empty()
+                && !ready.is_empty()
+                && ready.iter().all(|n| n.pod_ip.is_none())
+            {
+                let total = s.nodes.len();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!(
+                    "Unschedulable: 0/{total} nodes are available: {total} node(s) are not on the pod network"
+                );
+                continue;
+            }
+            if !t.spec.ports.is_empty()
+                && !ready.is_empty()
+                && ready
+                    .iter()
+                    .filter(|n| n.pod_ip.is_some())
+                    .all(|n| port_busy(n))
+            {
+                let total = s.nodes.len();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!(
+                    "Unschedulable: 0/{total} nodes are available: node(s) didn't have free ports for the requested pod ports"
+                );
+                continue;
+            }
+            // 没有节点放得下请求的资源（不看忙不忙）时，和 kube-scheduler 一样说明缺什么
             let short: Vec<&str> = ready
                 .iter()
                 .filter(|n| fits(n, &t.spec))
@@ -145,19 +194,42 @@ pub fn tick(s: &mut State) -> usize {
         if !env.is_empty() {
             line = line.text("env", &crate::k8s::env_wire(&env));
         }
+        // NetworkPolicy：直连 IP 时的出站白名单；服务型 Pod 允许的来源
+        if let Some(list) = crate::netpol::egress_list(s, t) {
+            line = line.text("egress", &list.join(","));
+        }
+        let serving = t.spec.ports.first().copied();
+        let mut allow_sent = None;
+        if let Some(port) = serving {
+            line = line.num("serve", u64::from(port));
+            let allow = crate::netpol::allow_list(s, t);
+            if let Some(a) = &allow {
+                line = line.text("allow", &a.join(","));
+            }
+            allow_sent = Some(allow.map(|a| a.join(",")).unwrap_or_else(|| "-".into()));
+        }
         let line = line.text("prog", &t.spec.src).finish();
         let node = s.nodes.get_mut(&name).unwrap();
         if !node.send(line) {
             continue;
         }
-        node.running = Some(id);
+        if serving.is_none() {
+            node.running = Some(id);
+        }
         node.assigned += 1;
         let s_ip = node.ip.clone();
+        let p_ip = node.pod_ip.clone();
         let t = s.tasks.get_mut(&id).unwrap();
         t.phase = Phase::Running;
         t.node = Some(name.clone());
         t.attempts += 1;
         t.reason.clear();
+        t.pod_ip = p_ip;
+        t.policy_sent = allow_sent;
+        if serving.is_some() {
+            // 节点回 SERVING 之后才算就绪（Endpoints 才会列出它）
+            t.reason = "Starting".into();
+        }
         t.started = Some(crate::state::unix_now());
         t.host_ip = s_ip.clone();
         let msg = format!(
@@ -212,6 +284,8 @@ mod tests {
                 },
                 nested: false,
                 ip: None,
+                podnet: None,
+                pod_ip: None,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
                 free_mb: free,

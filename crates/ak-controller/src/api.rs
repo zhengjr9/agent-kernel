@@ -583,6 +583,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 volumes: Vec::new(),
                 mounts: Vec::new(),
                 resources: Default::default(),
+                ports: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);
             Resp::json(201, Obj::new().n("id", id).finish())

@@ -89,6 +89,9 @@ pub fn snapshot(s: &State) -> String {
             .raw("finished", &opt_num(t.finished))
             .raw("started", &opt_num(t.started))
             .opt_s("host_ip", t.host_ip.as_deref())
+            .n("served", t.served)
+            .n("serve_errors", t.serve_errors)
+            .n("denied", t.denied)
             .finish()
     }));
     let jobs = json::arr(s.jobs.values().map(|j| {
@@ -125,6 +128,20 @@ pub fn snapshot(s: &State) -> String {
     };
     let deps = json::arr(s.deployments.values().map(set_json));
     let rss = json::arr(s.replicasets.values().map(set_json));
+    let netpols = json::arr(s.netpols.values().map(|p| {
+        Obj::new()
+            .raw("meta", &meta_obj(&p.meta))
+            .raw("spec", &p.spec)
+            .n("created", p.created)
+            .finish()
+    }));
+    let pod_index = {
+        let mut o = Obj::new();
+        for (k, v) in &s.pod_index {
+            o = o.n(k, *v);
+        }
+        o.finish()
+    };
     let leases = json::arr(s.leases.values().map(|l| {
         Obj::new()
             .raw("meta", &meta_obj(&l.meta))
@@ -317,6 +334,8 @@ pub fn snapshot(s: &State) -> String {
         .raw("deployments", &deps)
         .raw("replicasets", &rss)
         .raw("leases", &leases)
+        .raw("networkpolicies", &netpols)
+        .raw("pod_index", &pod_index)
         .raw("daemonsets", &dss)
         .raw("statefulsets", &stss)
         .raw("cronjobs", &cjs)
@@ -381,6 +400,11 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 finished: opt_u(p, "finished"),
                 started: opt_u(p, "started"),
                 host_ip: p.get("host_ip").and_then(Json::str).map(String::from),
+                pod_ip: None,
+                served: u(p, "served"),
+                serve_errors: u(p, "serve_errors"),
+                denied: u(p, "denied"),
+                policy_sent: None,
             },
         );
         s.next_task = s.next_task.max(id);
@@ -441,6 +465,25 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                     gc_failed: u(x, "gc_failed"),
                 },
             );
+        }
+    }
+    for x in items(&j, "networkpolicies") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let wrapped = Json::Obj(vec![(
+            "spec".into(),
+            x.get("spec").cloned().unwrap_or(Json::Null),
+        )]);
+        s.netpols.insert(
+            key,
+            crate::netpol::NetworkPolicy::parse(meta, &wrapped, u(x, "created"))?,
+        );
+    }
+    if let Some(Json::Obj(m)) = j.get("pod_index") {
+        for (k, v) in m {
+            if let Some(n) = v.u64() {
+                s.pod_index.insert(k.clone(), n as u32);
+            }
         }
     }
     for x in items(&j, "leases") {

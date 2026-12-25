@@ -7,6 +7,11 @@ pub fn is_service_ip(ip: [u8; 4]) -> bool {
     ip[0] == 10 && ip[1] == 96
 }
 
+/// Pod 网络的地址：内核节点在 10.244.0.0/16，模拟节点在 127.10.0.0/16。
+pub fn is_pod_ip(ip: [u8; 4]) -> bool {
+    (ip[0] == 10 && ip[1] == 244) || (ip[0] == 127 && ip[1] == 10)
+}
+
 pub const TYPE_A: u16 = 1;
 pub const CLASS_IN: u16 = 1;
 /// 响应码

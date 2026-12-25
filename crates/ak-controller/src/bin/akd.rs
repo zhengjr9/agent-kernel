@@ -19,6 +19,8 @@ const HELP: &str = "akd [选项]
   --dns ADDR          集群 DNS（UDP，比如 0.0.0.0:5353）：Service 名字解析成 ClusterIP，其他名字转发上游
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
+  --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
+                      （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）";
 
@@ -37,6 +39,7 @@ fn main() {
     let mut peers: Option<String> = None;
     let mut ha_token = std::env::var("AK_HA_TOKEN").ok().filter(|t| !t.is_empty());
     let mut dns: Option<String> = None;
+    let mut pod_net: Option<String> = None;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -63,6 +66,7 @@ fn main() {
             "--peers" => peers = Some(val("--peers")),
             "--ha-token" => ha_token = Some(val("--ha-token")),
             "--dns" => dns = Some(val("--dns")),
+            "--pod-net" => pod_net = Some(val("--pod-net")),
             "--dns-upstream" => {
                 let v = val("--dns-upstream");
                 let v = if v.contains(':') {
@@ -155,6 +159,12 @@ fn main() {
         eprintln!("[akd] cluster DNS on udp://{addr} (cluster.local)");
         let st = st.clone();
         thread::spawn(move || netsvc::serve_dns(st, sock, dns_upstream));
+    }
+    if let Some(addr) = &pod_net {
+        let sock =
+            std::net::UdpSocket::bind(addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+        eprintln!("[akd] pod network switch on udp://{addr} (10.244.0.0/16)");
+        thread::spawn(move || netsvc::serve_pod_switch(sock));
     }
     let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
     let http =

@@ -28,10 +28,19 @@ struct QueueMem([u8; 4096 * 4]);
 #[repr(C, align(4096))]
 struct Bufs([[u8; BUF]; QSIZE_MAX]);
 
-static mut RXQ: QueueMem = QueueMem([0; 4096 * 4]);
-static mut TXQ: QueueMem = QueueMem([0; 4096 * 4]);
-static mut RXBUF: Bufs = Bufs([[0; BUF]; QSIZE_MAX]);
-static mut TXBUF: Bufs = Bufs([[0; BUF]; QSIZE_MAX]);
+/// 最多两块网卡：上联（QEMU user 网络）和 Pod 网络。每块一套静态的队列和缓冲区。
+const MAX_NICS: usize = 2;
+static mut RXQ: [QueueMem; MAX_NICS] = [const { QueueMem([0; 4096 * 4]) }; MAX_NICS];
+static mut TXQ: [QueueMem; MAX_NICS] = [const { QueueMem([0; 4096 * 4]) }; MAX_NICS];
+static mut RXBUF: [Bufs; MAX_NICS] = [const { Bufs([[0; BUF]; QSIZE_MAX]) }; MAX_NICS];
+static mut TXBUF: [Bufs; MAX_NICS] = [const { Bufs([[0; BUF]; QSIZE_MAX]) }; MAX_NICS];
+/// 已经用掉的槽位
+static mut USED: usize = 0;
+
+/// Pod 网卡的 MAC 前缀（scripts/run-node.sh 给 Pod 网卡的 MAC 是 52:54:00:a4:xx:xx）。
+pub fn is_pod_mac(mac: &[u8; 6]) -> bool {
+    mac[..4] == [0x52, 0x54, 0x00, 0xa4]
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -100,6 +109,7 @@ impl Queue {
 
 pub struct VirtioNet {
     io: u16,
+    slot: usize,
     pub mac: [u8; 6],
     rx: Queue,
     tx: Queue,
@@ -108,10 +118,37 @@ pub struct VirtioNet {
 }
 
 impl VirtioNet {
-    /// 找到并初始化网卡；没有网卡时返回 None。
-    pub fn probe() -> Option<VirtioNet> {
-        let dev = pci::find(0x1af4, 0x1000)?;
+    /// 找第一块 MAC 满足 `want` 的网卡（区分上联网卡和 Pod 网卡）。
+    pub fn probe_where(want: impl Fn(&[u8; 6]) -> bool) -> Option<VirtioNet> {
+        for nth in 0..4 {
+            let dev = pci::find_nth(0x1af4, 0x1000, nth)?;
+            let Some(io) = pci::io_bar0(&dev) else {
+                continue;
+            };
+            pci::enable(&dev);
+            // 先只读 MAC（不复位设备），看是不是要找的那块
+            let mac = unsafe {
+                let mut m = [0u8; 6];
+                for (i, b) in m.iter_mut().enumerate() {
+                    *b = in8(io + MAC + i as u16);
+                }
+                m
+            };
+            if !want(&mac) {
+                continue;
+            }
+            return Self::init_dev(dev);
+        }
+        None
+    }
+
+    fn init_dev(dev: pci::Dev) -> Option<VirtioNet> {
         let io = pci::io_bar0(&dev)?;
+        let slot = unsafe { *core::ptr::addr_of!(USED) };
+        if slot >= MAX_NICS {
+            return None;
+        }
+        unsafe { *core::ptr::addr_of_mut!(USED) += 1 };
         pci::enable(&dev);
         unsafe {
             out8(io + STATUS, 0); // 复位
@@ -119,8 +156,8 @@ impl VirtioNet {
             out8(io + STATUS, 1 | 2); // DRIVER
             let feats = in32(io + DEV_FEATURES);
             out32(io + GUEST_FEATURES, feats & F_MAC);
-            let rx = Self::setup_queue(io, 0, core::ptr::addr_of_mut!(RXQ) as *mut u8)?;
-            let tx = Self::setup_queue(io, 1, core::ptr::addr_of_mut!(TXQ) as *mut u8)?;
+            let rx = Self::setup_queue(io, 0, core::ptr::addr_of_mut!(RXQ[slot]) as *mut u8)?;
+            let tx = Self::setup_queue(io, 1, core::ptr::addr_of_mut!(TXQ[slot]) as *mut u8)?;
             let mut mac = [0u8; 6];
             if feats & F_MAC != 0 {
                 for (i, m) in mac.iter_mut().enumerate() {
@@ -131,6 +168,7 @@ impl VirtioNet {
             }
             let mut n = VirtioNet {
                 io,
+                slot,
                 mac,
                 rx,
                 tx,
@@ -143,7 +181,7 @@ impl VirtioNet {
                 write_volatile(
                     d,
                     Desc {
-                        addr: core::ptr::addr_of!(RXBUF.0[i]) as u64,
+                        addr: core::ptr::addr_of!(RXBUF[slot].0[i]) as u64,
                         len: BUF as u32,
                         flags: DESC_WRITE,
                         next: 0,
@@ -184,7 +222,7 @@ impl VirtioNet {
             self.rx.last_used = self.rx.last_used.wrapping_add(1);
             let id = id as usize % self.rx.size;
             let len = (len as usize).min(BUF);
-            let buf = &*core::ptr::addr_of!(RXBUF.0[id]);
+            let buf = &*core::ptr::addr_of!(RXBUF[self.slot].0[id]);
             let r = f(&buf[HDR.min(len)..len]);
             // 缓冲区还给设备
             self.rx.push(id as u16);
@@ -218,7 +256,7 @@ impl VirtioNet {
         }
         unsafe {
             let i = self.tx.next_avail as usize % self.tx.size;
-            let buf = &mut *core::ptr::addr_of_mut!(TXBUF.0[i]);
+            let buf = &mut *core::ptr::addr_of_mut!(TXBUF[self.slot].0[i]);
             buf[..HDR].fill(0);
             let r = f(&mut buf[HDR..HDR + len]);
             write_volatile(

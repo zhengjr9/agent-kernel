@@ -1,0 +1,687 @@
+//! `networking.k8s.io/v1` NetworkPolicy：按 Pod 标签、命名空间、IP 段和端口放行流量，没放行的拒绝。
+//!
+//! 语义和 k8s 一样：一个 Pod 只要被某条带 Ingress（Egress）类型的策略选中，它的入站（出站）流量就只剩
+//! 这些策略的规则放行的部分；没被任何策略选中的 Pod 不受限制。规则之间是“或”。
+//!
+//! 在哪里执行：
+//! - Agent 之间的 `call`、发往 ClusterIP 的 `http` 请求、`services/<名>/proxy`：控制面在转发之前检查
+//!   （调用方的出站 + 后端 Pod 模板标签的入站）；
+//! - 服务型 Pod 在 Pod 网络上被直连：控制面把允许的来源 Pod 列表随 RUN / POLICY 下发给它所在的节点，
+//!   节点按请求头 `X-AK-Source`（由发起方节点上的 agent 写，不是 Pod 程序写的）判断；
+//! - Agent 的 `http` 工具直接连 IP：控制面把出站白名单（IP 段和端口）随 RUN 下发，节点连之前检查；
+//!   `https://` 出站由控制面检查。
+//!
+//! 和 k8s 的区别：集群 DNS 查询总是放行（相当于默认放行 kube-dns）；同一个节点上的 Pod 共用节点地址，
+//! 所以 `ipBlock` 看到的是节点的地址；集群外经 `services/proxy` 进来的请求只有规则不限来源、或者
+//! `ipBlock` 包含 0.0.0.0/0 时才放行；只认 TCP（Agent 只发 HTTP）。
+use crate::json::{self, Json, Obj};
+use crate::state::{Meta, State, Task};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selector {
+    pub labels: Vec<(String, String)>,
+    /// (键, In/NotIn/Exists/DoesNotExist, 值)
+    pub exprs: Vec<(String, String, Vec<String>)>,
+}
+
+impl Selector {
+    fn parse(j: &Json) -> Result<Selector, String> {
+        let labels = crate::k8s::labels_of(j.get("matchLabels"));
+        let mut exprs = Vec::new();
+        for e in j.get("matchExpressions").and_then(Json::arr).unwrap_or(&[]) {
+            let key = e
+                .get("key")
+                .and_then(Json::str)
+                .ok_or("matchExpressions[].key is required")?;
+            let op = e.get("operator").and_then(Json::str).unwrap_or("In");
+            if !matches!(op, "In" | "NotIn" | "Exists" | "DoesNotExist") {
+                return Err(format!("unknown selector operator {op}"));
+            }
+            let values = e
+                .get("values")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|v| v.str().map(String::from))
+                .collect();
+            exprs.push((key.to_string(), op.to_string(), values));
+        }
+        Ok(Selector { labels, exprs })
+    }
+    pub fn matches(&self, l: &[(String, String)]) -> bool {
+        let get = |k: &str| l.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+        self.labels.iter().all(|(k, v)| get(k) == Some(v.as_str()))
+            && self.exprs.iter().all(|(k, op, vals)| match op.as_str() {
+                "In" => get(k).is_some_and(|v| vals.iter().any(|x| x == v)),
+                "NotIn" => get(k).is_none_or(|v| !vals.iter().any(|x| x == v)),
+                "Exists" => get(k).is_some(),
+                _ => get(k).is_none(),
+            })
+    }
+    fn json(&self) -> String {
+        let mut o = Obj::new().raw("matchLabels", &crate::k8s::labels_json(&self.labels));
+        if !self.exprs.is_empty() {
+            o = o.raw(
+                "matchExpressions",
+                &json::arr(self.exprs.iter().map(|(k, op, v)| {
+                    Obj::new()
+                        .s("key", k)
+                        .s("operator", op)
+                        .raw("values", &json::str_arr(v))
+                        .finish()
+                })),
+            );
+        }
+        o.finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Peer {
+    Pods {
+        pods: Option<Selector>,
+        namespaces: Option<Selector>,
+    },
+    IpBlock {
+        cidr: (u32, u8),
+        except: Vec<(u32, u8)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortSpec {
+    pub port: Option<u16>,
+    pub end: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rule {
+    /// None：不限对端
+    pub peers: Option<Vec<Peer>>,
+    /// 空：不限端口
+    pub ports: Vec<PortSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkPolicy {
+    pub meta: Meta,
+    pub created: u64,
+    pub pods: Selector,
+    pub ingress_type: bool,
+    pub egress_type: bool,
+    pub ingress: Vec<Rule>,
+    pub egress: Vec<Rule>,
+    /// 原样保存的 spec（GET 时返回）
+    pub spec: String,
+}
+
+pub fn parse_cidr(s: &str) -> Result<(u32, u8), String> {
+    let (ip, len) = s
+        .split_once('/')
+        .ok_or_else(|| format!("invalid CIDR {s:?}"))?;
+    let a =
+        ak_proto::dns::parse_ipv4(ip).ok_or_else(|| format!("invalid CIDR {s:?} (only IPv4)"))?;
+    let len: u8 = len
+        .parse()
+        .ok()
+        .filter(|l| *l <= 32)
+        .ok_or_else(|| format!("invalid CIDR {s:?}"))?;
+    Ok((u32::from_be_bytes(a), len))
+}
+
+pub fn in_cidr(ip: u32, (net, len): (u32, u8)) -> bool {
+    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+    ip & mask == net & mask
+}
+
+fn parse_rules(j: Option<&Json>, peer_key: &str) -> Result<Vec<Rule>, String> {
+    let mut out = Vec::new();
+    for r in j.and_then(Json::arr).unwrap_or(&[]) {
+        let peers = match r.get(peer_key).and_then(Json::arr) {
+            None => None,
+            Some(list) if list.is_empty() => None,
+            Some(list) => {
+                let mut v = Vec::new();
+                for p in list {
+                    if let Some(b) = p.get("ipBlock") {
+                        let cidr = parse_cidr(
+                            b.get("cidr")
+                                .and_then(Json::str)
+                                .ok_or("ipBlock.cidr is required")?,
+                        )?;
+                        let mut except = Vec::new();
+                        for e in b.get("except").and_then(Json::arr).unwrap_or(&[]) {
+                            except.push(parse_cidr(e.str().unwrap_or(""))?);
+                        }
+                        v.push(Peer::IpBlock { cidr, except });
+                    } else {
+                        let pods = p.get("podSelector").map(Selector::parse).transpose()?;
+                        let namespaces = p
+                            .get("namespaceSelector")
+                            .map(Selector::parse)
+                            .transpose()?;
+                        if pods.is_none() && namespaces.is_none() {
+                            return Err(format!(
+                                "{peer_key}[] needs podSelector, namespaceSelector or ipBlock"
+                            ));
+                        }
+                        v.push(Peer::Pods { pods, namespaces });
+                    }
+                }
+                Some(v)
+            }
+        };
+        let mut ports = Vec::new();
+        for p in r.get("ports").and_then(Json::arr).unwrap_or(&[]) {
+            if let Some(proto) = p.get("protocol").and_then(Json::str) {
+                if proto != "TCP" {
+                    return Err(format!(
+                        "protocol {proto} is not supported (agents only speak TCP)"
+                    ));
+                }
+            }
+            let port = match p.get("port") {
+                Some(Json::Num(_)) => p.get("port").and_then(Json::u64).map(|x| x as u16),
+                Some(Json::Str(s)) => Some(
+                    s.parse::<u16>()
+                        .map_err(|_| format!("named port {s:?} is not supported"))?,
+                ),
+                _ => None,
+            };
+            ports.push(PortSpec {
+                port,
+                end: p.get("endPort").and_then(Json::u64).map(|x| x as u16),
+            });
+        }
+        out.push(Rule { peers, ports });
+    }
+    Ok(out)
+}
+
+impl NetworkPolicy {
+    pub fn parse(meta: Meta, j: &Json, now: u64) -> Result<NetworkPolicy, String> {
+        let spec = j.get("spec").ok_or("spec is required")?;
+        let pods = Selector::parse(
+            spec.get("podSelector")
+                .ok_or("spec.podSelector is required")?,
+        )?;
+        let ingress = parse_rules(spec.get("ingress"), "from")?;
+        let egress = parse_rules(spec.get("egress"), "to")?;
+        let types: Vec<String> = spec
+            .get("policyTypes")
+            .and_then(Json::arr)
+            .map(|a| a.iter().filter_map(|t| t.str().map(String::from)).collect())
+            .unwrap_or_default();
+        for t in &types {
+            if t != "Ingress" && t != "Egress" {
+                return Err(format!("unknown policyType {t}"));
+            }
+        }
+        // 不写 policyTypes：总是有 Ingress，有 egress 规则时也有 Egress（和 k8s 一样）
+        let (ingress_type, egress_type) = if types.is_empty() {
+            (true, spec.get("egress").is_some())
+        } else {
+            (
+                types.iter().any(|t| t == "Ingress"),
+                types.iter().any(|t| t == "Egress"),
+            )
+        };
+        Ok(NetworkPolicy {
+            meta,
+            created: now,
+            pods,
+            ingress_type,
+            egress_type,
+            ingress,
+            egress,
+            spec: spec.to_string(),
+        })
+    }
+    pub fn to_json(&self) -> String {
+        let mut spec = Json::parse(&self.spec).unwrap_or(Json::Obj(vec![]));
+        spec.set(
+            "podSelector",
+            Json::parse(&self.pods.json()).unwrap_or(Json::Null),
+        );
+        let mut types = Vec::new();
+        if self.ingress_type {
+            types.push("Ingress".to_string());
+        }
+        if self.egress_type {
+            types.push("Egress".to_string());
+        }
+        spec.set(
+            "policyTypes",
+            Json::Arr(types.into_iter().map(Json::Str).collect()),
+        );
+        Obj::new()
+            .s("apiVersion", "networking.k8s.io/v1")
+            .s("kind", "NetworkPolicy")
+            .raw(
+                "metadata",
+                &crate::k8s::meta_json(
+                    &self.meta,
+                    &format!("netpol-{}-{}", self.meta.namespace, self.meta.name),
+                    self.created,
+                ),
+            )
+            .raw("spec", &spec.to_string())
+            .finish()
+    }
+}
+
+/// 流量的一端。
+#[derive(Debug, Clone)]
+pub struct End {
+    pub ns: String,
+    pub labels: Vec<(String, String)>,
+    pub ip: Option<u32>,
+    /// 是不是集群里的 Pod（集群外的客户端为 false）
+    pub pod: bool,
+}
+
+impl End {
+    pub fn of_task(t: &Task) -> End {
+        End {
+            ns: t.meta.namespace.clone(),
+            labels: t.meta.labels.clone(),
+            ip: t
+                .pod_ip
+                .as_deref()
+                .or(t.host_ip.as_deref())
+                .and_then(ak_proto::dns::parse_ipv4)
+                .map(u32::from_be_bytes),
+            pod: true,
+        }
+    }
+    pub fn outside() -> End {
+        End {
+            ns: String::new(),
+            labels: vec![],
+            ip: None,
+            pod: false,
+        }
+    }
+}
+
+fn ns_labels(ns: &str) -> Vec<(String, String)> {
+    vec![("kubernetes.io/metadata.name".into(), ns.into())]
+}
+
+fn peer_matches(p: &Peer, policy_ns: &str, other: &End) -> bool {
+    match p {
+        Peer::IpBlock { cidr, except } => match other.ip {
+            Some(ip) => in_cidr(ip, *cidr) && !except.iter().any(|e| in_cidr(ip, *e)),
+            // 集群外的客户端：只有 0.0.0.0/0 放行
+            None => !other.pod && cidr.1 == 0 && except.is_empty(),
+        },
+        Peer::Pods { pods, namespaces } => {
+            if !other.pod {
+                return false;
+            }
+            let ns_ok = match namespaces {
+                Some(sel) => sel.matches(&ns_labels(&other.ns)),
+                None => other.ns == policy_ns,
+            };
+            ns_ok && pods.as_ref().is_none_or(|sel| sel.matches(&other.labels))
+        }
+    }
+}
+
+fn port_matches(ports: &[PortSpec], port: u16) -> bool {
+    ports.is_empty()
+        || ports.iter().any(|p| match (p.port, p.end) {
+            (None, _) => true,
+            (Some(a), Some(b)) => (a..=b).contains(&port),
+            (Some(a), None) => a == port,
+        })
+}
+
+/// `pod` 这一端在这个方向上受不受策略约束；受约束时返回选中它的策略。
+fn selecting<'a>(s: &'a State, pod: &End, ingress: bool) -> Vec<&'a NetworkPolicy> {
+    if !pod.pod {
+        return vec![];
+    }
+    s.netpols
+        .values()
+        .filter(|p| {
+            p.meta.namespace == pod.ns
+                && (if ingress {
+                    p.ingress_type
+                } else {
+                    p.egress_type
+                })
+                && p.pods.matches(&pod.labels)
+        })
+        .collect()
+}
+
+/// `dst` 的入站是否放行来自 `src` 的、到 `port` 的流量。
+pub fn ingress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
+    let pols = selecting(s, dst, true);
+    pols.is_empty()
+        || pols.iter().any(|p| {
+            p.ingress.iter().any(|r| {
+                port_matches(&r.ports, port)
+                    && r.peers
+                        .as_ref()
+                        .is_none_or(|ps| ps.iter().any(|x| peer_matches(x, &p.meta.namespace, src)))
+            })
+        })
+}
+
+/// `src` 的出站是否放行到 `dst` 的 `port`。
+pub fn egress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
+    let pols = selecting(s, src, false);
+    pols.is_empty()
+        || pols.iter().any(|p| {
+            p.egress.iter().any(|r| {
+                port_matches(&r.ports, port)
+                    && r.peers
+                        .as_ref()
+                        .is_none_or(|ps| ps.iter().any(|x| peer_matches(x, &p.meta.namespace, dst)))
+            })
+        })
+}
+
+pub fn check(s: &State, src: &End, dst: &End, port: u16) -> Result<(), String> {
+    if !egress_allowed(s, src, dst, port) {
+        return Err(format!("egress to port {port} denied by NetworkPolicy"));
+    }
+    if !ingress_allowed(s, src, dst, port) {
+        return Err(format!("ingress on port {port} denied by NetworkPolicy"));
+    }
+    Ok(())
+}
+
+/// Service 的后端在策略看来是什么：后端 Deployment 模板的标签。
+fn backend_end(s: &State, ns: &str, svc: &str) -> Option<End> {
+    let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
+    let b = crate::k8s::service_backends(s, sv).into_iter().next()?;
+    let d = s.deployments.get(&(ns.to_string(), b))?;
+    Some(End {
+        ns: ns.into(),
+        labels: d.template.labels.clone(),
+        ip: None,
+        pod: true,
+    })
+}
+
+/// 策略里的端口是 Pod 的端口（Service 的 targetPort），不是 Service 的端口。
+fn service_port(s: &State, ns: &str, svc: &str) -> u16 {
+    s.services
+        .get(&(ns.to_string(), svc.to_string()))
+        .and_then(|v| v.ports.first())
+        .map(|p| p.target as u16)
+        .unwrap_or(80)
+}
+
+/// 任务 `caller` 调用 Service（`call` 或 ClusterIP 上的 `http`）。
+pub fn check_service(s: &State, caller: u64, ns: &str, svc: &str) -> Result<(), String> {
+    let Some(src) = s.tasks.get(&caller).map(End::of_task) else {
+        return Ok(());
+    };
+    let Some(dst) = backend_end(s, ns, svc) else {
+        return Ok(());
+    };
+    check(s, &src, &dst, service_port(s, ns, svc)).map_err(|e| format!("service {ns}/{svc}: {e}"))
+}
+
+/// 集群外的客户端经 `services/proxy` 访问。
+pub fn check_proxy(s: &State, ns: &str, svc: &str) -> Result<(), String> {
+    let Some(dst) = backend_end(s, ns, svc) else {
+        return Ok(());
+    };
+    check(s, &End::outside(), &dst, service_port(s, ns, svc))
+        .map_err(|e| format!("service {ns}/{svc}: {e}"))
+}
+
+/// 服务型 Pod 允许的来源（`命名空间/Pod 名`）；不受入站策略约束时是 None。
+pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
+    let dst = End::of_task(server);
+    if selecting(s, &dst, true).is_empty() {
+        return None;
+    }
+    let port = server.spec.ports.first().copied().unwrap_or(80);
+    let mut v: Vec<String> = s
+        .tasks
+        .values()
+        .filter(|t| !t.phase.finished() && t.id != server.id)
+        .filter(|t| {
+            let src = End::of_task(t);
+            ingress_allowed(s, &src, &dst, port) && egress_allowed(s, &src, &dst, port)
+        })
+        .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
+        .collect();
+    v.sort();
+    Some(v)
+}
+
+/// 任务直连 IP 时的出站白名单，写成 `网段[!例外…]:端口`（端口 `*` 表示不限，`a-b` 是范围）；不受出站策略约束时是 None。
+pub fn egress_list(s: &State, t: &Task) -> Option<Vec<String>> {
+    let src = End::of_task(t);
+    let pols = selecting(s, &src, false);
+    if pols.is_empty() {
+        return None;
+    }
+    let ip = |v: u32| {
+        let b = v.to_be_bytes();
+        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+    };
+    let mut out = Vec::new();
+    for p in pols {
+        for r in &p.egress {
+            let ports: Vec<String> = if r.ports.is_empty() {
+                vec!["*".into()]
+            } else {
+                r.ports
+                    .iter()
+                    .map(|x| match (x.port, x.end) {
+                        (None, _) => "*".into(),
+                        (Some(a), Some(b)) => format!("{a}-{b}"),
+                        (Some(a), None) => a.to_string(),
+                    })
+                    .collect()
+            };
+            let nets: Vec<String> = match &r.peers {
+                None => vec!["0.0.0.0/0".into()],
+                Some(peers) => peers
+                    .iter()
+                    .flat_map(|peer| match peer {
+                        Peer::IpBlock { cidr, except } => {
+                            let mut e = format!("{}/{}", ip(cidr.0), cidr.1);
+                            for x in except {
+                                e.push_str(&format!("!{}/{}", ip(x.0), x.1));
+                            }
+                            vec![e]
+                        }
+                        // Pod 对端：它们现在的地址
+                        Peer::Pods { .. } => s
+                            .tasks
+                            .values()
+                            .filter(|o| {
+                                !o.phase.finished()
+                                    && peer_matches(peer, &p.meta.namespace, &End::of_task(o))
+                            })
+                            .filter_map(|o| End::of_task(o).ip.map(|a| format!("{}/32", ip(a))))
+                            .collect(),
+                    })
+                    .collect(),
+            };
+            for n in &nets {
+                for pt in &ports {
+                    out.push(format!("{n}:{pt}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+/// 节点上检查出站白名单（实现在 `ak_proto::policy`，节点和控制面共用）。
+pub fn egress_entry_allows(entry: &str, ip: u32, port: u16) -> bool {
+    ak_proto::policy::entry_allows(entry, ip, port)
+}
+
+/// 策略或 Pod 变了：给正在服务的 Pod 所在节点重发允许的来源（只在变了的时候发）。
+pub fn refresh(s: &mut State) {
+    let serving: Vec<u64> = s
+        .tasks
+        .values()
+        .filter(|t| !t.spec.ports.is_empty() && t.phase == crate::state::Phase::Running)
+        .map(|t| t.id)
+        .collect();
+    for id in serving {
+        let t = &s.tasks[&id];
+        let allow = allow_list(s, t);
+        let now = allow
+            .as_ref()
+            .map(|a| a.join(","))
+            .unwrap_or_else(|| "-".into());
+        if t.policy_sent.as_deref() == Some(now.as_str()) {
+            continue;
+        }
+        let mut line = ak_proto::Line::new("POLICY").num("task", id);
+        if let Some(a) = &allow {
+            line = line.text("allow", &a.join(","));
+        }
+        let sent = t
+            .node
+            .as_ref()
+            .and_then(|n| s.nodes.get(n))
+            .is_some_and(|n| n.send(line.finish()));
+        if sent {
+            s.tasks.get_mut(&id).unwrap().policy_sent = Some(now);
+        }
+    }
+}
+
+pub fn table_row(p: &NetworkPolicy) -> (String, String) {
+    let sel = if p.pods.labels.is_empty() && p.pods.exprs.is_empty() {
+        "<none>".to_string()
+    } else {
+        p.pods
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut types = Vec::new();
+    if p.ingress_type {
+        types.push("Ingress");
+    }
+    if p.egress_type {
+        types.push("Egress");
+    }
+    (sel, types.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(ns: &str, name: &str) -> Meta {
+        Meta {
+            name: name.into(),
+            namespace: ns.into(),
+            labels: vec![],
+            owner: None,
+        }
+    }
+    fn end(ns: &str, l: &[(&str, &str)], ip: Option<&str>) -> End {
+        End {
+            ns: ns.into(),
+            labels: l
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ip: ip
+                .and_then(ak_proto::dns::parse_ipv4)
+                .map(u32::from_be_bytes),
+            pod: true,
+        }
+    }
+
+    #[test]
+    fn ingress_and_egress_rules() {
+        let mut s = State::default();
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"app":"db"}},
+                "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"api"}}}],"ports":[{"port":5432}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "db".into()),
+            NetworkPolicy::parse(meta("default", "db"), &np, 0).unwrap(),
+        );
+        let db = end("default", &[("app", "db")], None);
+        let api = end("default", &[("role", "api")], None);
+        let other = end("default", &[("role", "web")], None);
+        let far = end("other", &[("role", "api")], None);
+        assert!(check(&s, &api, &db, 5432).is_ok());
+        assert!(check(&s, &api, &db, 80).is_err());
+        assert!(check(&s, &other, &db, 5432).is_err());
+        // 不写 namespaceSelector 时只认策略所在的命名空间
+        assert!(check(&s, &far, &db, 5432).is_err());
+        // 没被选中的 Pod 不受限制
+        assert!(check(&s, &other, &api, 80).is_ok());
+        assert!(check(&s, &End::outside(), &db, 5432).is_err());
+
+        // 出站：只许连 10.0.2.0/24 的 8080 和标签 app=db 的 Pod
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"role":"api"}},"policyTypes":["Egress"],
+                "egress":[{"to":[{"ipBlock":{"cidr":"10.0.2.0/24","except":["10.0.2.9/32"]}}],"ports":[{"port":8080}]},
+                          {"to":[{"podSelector":{"matchLabels":{"app":"db"}}}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "api-out".into()),
+            NetworkPolicy::parse(meta("default", "api-out"), &np, 0).unwrap(),
+        );
+        assert!(egress_allowed(
+            &s,
+            &api,
+            &end("x", &[], Some("10.0.2.2")),
+            8080
+        ));
+        assert!(!egress_allowed(
+            &s,
+            &api,
+            &end("x", &[], Some("10.0.2.9")),
+            8080
+        ));
+        assert!(!egress_allowed(
+            &s,
+            &api,
+            &end("x", &[], Some("10.0.2.2")),
+            80
+        ));
+        assert!(egress_allowed(&s, &api, &db, 5432));
+        assert!(egress_allowed(
+            &s,
+            &other,
+            &end("x", &[], Some("1.1.1.1")),
+            80
+        ));
+        let ip = |x: &str| u32::from_be_bytes(ak_proto::dns::parse_ipv4(x).unwrap());
+        assert!(egress_entry_allows(
+            "10.0.2.0/24!10.0.2.9/32:8080",
+            ip("10.0.2.2"),
+            8080
+        ));
+        assert!(!egress_entry_allows(
+            "10.0.2.0/24!10.0.2.9/32:8080",
+            ip("10.0.2.9"),
+            8080
+        ));
+        assert!(egress_entry_allows("0.0.0.0/0:*", ip("8.8.8.8"), 1));
+        assert!(egress_entry_allows(
+            "10.0.0.0/8:8000-8100",
+            ip("10.1.2.3"),
+            8080
+        ));
+    }
+}

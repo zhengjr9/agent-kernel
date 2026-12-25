@@ -352,6 +352,33 @@ fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
     Ok(out)
 }
 
+/// `ports[].containerPort`（写在 spec 下或 containers[0] 下）。
+fn parse_container_ports(spec: &Json) -> Result<Vec<u16>, String> {
+    let list = spec.get("ports").or_else(|| {
+        spec.get("containers")
+            .and_then(Json::arr)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("ports"))
+    });
+    let mut out = Vec::new();
+    for (i, p) in list.and_then(Json::arr).unwrap_or(&[]).iter().enumerate() {
+        let port = p
+            .get("containerPort")
+            .and_then(Json::u64)
+            .filter(|x| (1..=65535).contains(x))
+            .ok_or_else(|| format!("ports[{i}].containerPort must be between 1 and 65535"))?;
+        if let Some(proto) = p.get("protocol").and_then(Json::str) {
+            if proto != "TCP" {
+                return Err(format!(
+                    "ports[{i}].protocol {proto} is not supported (only TCP)"
+                ));
+            }
+        }
+        out.push(port as u16);
+    }
+    Ok(out)
+}
+
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     let program = spec
         .get("program")
@@ -415,7 +442,12 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         .map(String::from);
     let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
     let resources = crate::resources::parse(spec)?;
+    let ports = parse_container_ports(spec)?;
+    if !ports.is_empty() && runtime.is_some() {
+        return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
+    }
     Ok(TaskSpec {
+        ports,
         resources,
         volumes,
         mounts,
@@ -524,9 +556,10 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "containers",
             &format!(
-                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{},"resources":{}}}]"#,
+                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{},"resources":{},"ports":{}}}]"#,
                 crate::storage::mounts_json(&s.mounts),
-                crate::resources::json(&s.resources)
+                crate::resources::json(&s.resources),
+                json::arr(s.ports.iter().map(|p| format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#)))
             ),
         )
         .finish()
@@ -737,11 +770,20 @@ pub fn pod_json(t: &Task) -> String {
         )
         .opt_s("startTime", t.started.map(rfc3339).as_deref())
         .opt_s("hostIP", t.host_ip.as_deref())
-        .opt_s("podIP", t.host_ip.as_deref())
+        .opt_s("podIP", t.pod_ip.as_deref().or(t.host_ip.as_deref()))
         .raw(
             "podIPs",
-            &json::arr(t.host_ip.iter().map(|ip| Obj::new().s("ip", ip).finish())),
+            &json::arr(
+                t.pod_ip
+                    .iter()
+                    .chain(t.host_ip.iter())
+                    .take(1)
+                    .map(|ip| Obj::new().s("ip", ip).finish()),
+            ),
         )
+        .n("requestsServed", t.served)
+        .n("requestsFailed", t.serve_errors)
+        .n("requestsDenied", t.denied)
         .s("qosClass", crate::resources::qos(&t.spec.resources))
         .raw("conditions", &pod_conditions(t))
         .raw("containerStatuses", &container_status(t))
@@ -906,6 +948,16 @@ pub fn node_json(n: &Node) -> String {
                 .raw("labels", &labels_json(&node_labels(n)))
                 .finish(),
         )
+        // Pod 网络：节点上所有服务型 Pod 共用一个 Pod IP（端口区分），所以是 /32
+        .raw("spec", &{
+            let mut o = Obj::new();
+            if let Some(ip) = &n.pod_ip {
+                o = o
+                    .s("podCIDR", &format!("{ip}/32"))
+                    .raw("podCIDRs", &json::str_arr([&format!("{ip}/32")]));
+            }
+            o.finish()
+        })
         .raw(
             "status",
             &Obj::new()
@@ -1376,6 +1428,7 @@ pub fn reconcile(s: &mut State) {
     reconcile_jobs(s);
     reconcile_deployments(s);
     reconcile_services(s);
+    crate::netpol::refresh(s);
 }
 
 /// 回收 Service 调用留下的已结束 Pod（每个 Service 保留最近几个），并累计调用统计。

@@ -43,18 +43,19 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
                 None => {
                     // 无头服务：后端 Deployment 正在运行的 Pod
                     let backends = crate::k8s::service_backends(s, sv);
-                    let ips: Vec<[u8; 4]> =
-                        s.tasks
-                            .values()
-                            .filter(|t| {
-                                t.meta.namespace == *ns
-                                    && t.phase == crate::state::Phase::Running
-                                    && t.meta.owner.as_ref().is_some_and(|(k, o)| {
-                                        k == "Deployment" && backends.contains(o)
-                                    })
-                            })
-                            .filter_map(|t| t.host_ip.as_deref().and_then(ip))
-                            .collect();
+                    let ips: Vec<[u8; 4]> = s
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            t.meta.namespace == *ns
+                                && t.phase == crate::state::Phase::Running
+                                && t.meta
+                                    .owner
+                                    .as_ref()
+                                    .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+                        })
+                        .filter_map(|t| t.pod_ip.as_deref().or(t.host_ip.as_deref()).and_then(ip))
+                        .collect();
                     if ips.is_empty() {
                         Err(())
                     } else {
@@ -66,11 +67,35 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
         [pod, svc, ns] if s.services.contains_key(&(ns.to_string(), svc.to_string())) => s
             .find_pod(ns, pod)
             .and_then(|id| s.tasks.get(&id))
-            .and_then(|t| t.host_ip.as_deref().and_then(ip))
+            .and_then(|t| t.pod_ip.as_deref().or(t.host_ip.as_deref()).and_then(ip))
             .map(|a| vec![a])
             .ok_or(()),
         _ => Err(()),
     })
+}
+
+/// 节点自己没有上联网卡（只有 Pod 网卡、链路走串口）时，agent 经控制面解析名字（RESOLVE）。
+/// 集群里的名字按 Pod 的命名空间补全；别的名字用控制面所在机器的解析器。
+pub fn resolve_for_node(s: &State, name: &str, ns: &str) -> Result<[u8; 4], String> {
+    if let Some(ip) = ak_proto::dns::parse_ipv4(name) {
+        return Ok(ip);
+    }
+    for c in ak_proto::dns::candidates(name, ns) {
+        if let Some(Ok(ips)) = cluster_lookup(s, &c) {
+            if let Some(ip) = ips.first() {
+                return Ok(*ip);
+            }
+        }
+    }
+    use std::net::ToSocketAddrs;
+    (name, 0)
+        .to_socket_addrs()
+        .map_err(|_| format!("{name}: no such host"))?
+        .find_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v) => Some(v.octets()),
+            _ => None,
+        })
+        .ok_or_else(|| format!("{name}: no such host"))
 }
 
 fn upstream_from_resolv_conf() -> Option<SocketAddr> {
@@ -196,6 +221,222 @@ pub fn start_service_http(
     Ok(id)
 }
 
+// ------------------------------------------------------------------ Pod 网络、服务型 Pod
+
+/// 节点的 Pod 网络地址：`l2` 是内核接的二层网段（10.244.0.0/16，akd 当交换机），`host` 是模拟节点（127.10.0.0/16）。
+pub fn pod_ip(kind: &str, k: u32) -> String {
+    let (a, b) = if kind == "l2" { (10, 244) } else { (127, 10) };
+    format!("{a}.{b}.{}.{}", (k >> 8) & 255, (k & 255).max(1))
+}
+
+/// Service 的端点：后端 Deployment 里正在服务的 Pod，(Pod 任务 id, 节点, Pod IP, 端口)。
+pub fn endpoints(
+    s: &State,
+    ns: &str,
+    svc: &crate::k8s::Service,
+) -> Vec<(u64, String, String, u16)> {
+    let backends = crate::k8s::service_backends(s, svc);
+    let target = svc.ports.first().map(|p| p.target as u16);
+    s.tasks
+        .values()
+        .filter(|t| {
+            t.meta.namespace == ns
+                && t.phase == crate::state::Phase::Running
+                && t.reason.is_empty()
+                && !t.spec.ports.is_empty()
+                && t.meta
+                    .owner
+                    .as_ref()
+                    .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+        })
+        .filter_map(|t| {
+            let port = target
+                .filter(|p| t.spec.ports.contains(p))
+                .unwrap_or(t.spec.ports[0]);
+            Some((t.id, t.node.clone()?, t.pod_ip.clone()?, port))
+        })
+        .collect()
+}
+
+/// v1 Endpoints：Service 的服务型 Pod 端点（按请求起 Pod 的后端没有常驻端点）。
+pub fn endpoints_json(s: &State, svc: &crate::k8s::Service) -> String {
+    use crate::json::Obj;
+    let ns = &svc.meta.namespace;
+    let eps = endpoints(s, ns, svc);
+    let subsets = if eps.is_empty() {
+        "[]".to_string()
+    } else {
+        let addrs = crate::json::arr(eps.iter().map(|(id, node, ip, _)| {
+            let name = s
+                .tasks
+                .get(id)
+                .map(|t| t.meta.name.clone())
+                .unwrap_or_default();
+            Obj::new()
+                .s("ip", ip)
+                .s("nodeName", node)
+                .raw(
+                    "targetRef",
+                    &Obj::new()
+                        .s("kind", "Pod")
+                        .s("namespace", ns)
+                        .s("name", &name)
+                        .s("uid", &format!("pod-{id}"))
+                        .finish(),
+                )
+                .finish()
+        }));
+        let port = eps[0].3;
+        let pname = svc
+            .ports
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let mut p = Obj::new();
+        if !pname.is_empty() {
+            p = p.s("name", &pname);
+        }
+        format!(
+            "[{}]",
+            Obj::new()
+                .raw("addresses", &addrs)
+                .raw(
+                    "ports",
+                    &format!("[{}]", p.n("port", port).s("protocol", "TCP").finish())
+                )
+                .finish()
+        )
+    };
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "Endpoints")
+        .raw(
+            "metadata",
+            &crate::k8s::meta_json(&svc.meta, &format!("ep-{}", svc.meta.name), svc.created),
+        )
+        .raw("subsets", &subsets)
+        .finish()
+}
+
+/// 选一个端点（轮流）。
+pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String, String, u16)> {
+    let svc = s.services.get(&(ns.to_string(), name.to_string()))?.clone();
+    let eps = endpoints(s, ns, &svc);
+    if eps.is_empty() {
+        return None;
+    }
+    let sv = s.services.get_mut(&(ns.to_string(), name.to_string()))?;
+    sv.seq += 1;
+    Some(eps[(sv.seq as usize) % eps.len()].clone())
+}
+
+/// 经节点链路把请求转给服务型 Pod（`INVOKE`），结果交给 `to`。
+/// 按 Pod IP 和端口找服务型 Pod（Pod IP 是节点级的，端口区分节点上的 Pod）。
+pub fn pod_by_ip(s: &State, ip: &str, port: u16) -> Option<(u64, String)> {
+    s.tasks.values().find_map(|t| {
+        let node = t.node.as_deref()?;
+        (t.phase == crate::state::Phase::Running
+            && t.spec.ports.contains(&port)
+            && s.nodes.get(node)?.pod_ip.as_deref() == Some(ip))
+        .then(|| (t.id, node.to_string()))
+    })
+}
+
+pub fn invoke(
+    s: &mut State,
+    pod: u64,
+    node: &str,
+    req: &HttpReq,
+    source: &str,
+    to: crate::state::Invoke,
+) -> Result<(), String> {
+    let n = s.nodes.get(node).ok_or("endpoint node is gone")?;
+    s.next_invoke += 1;
+    let call = s.next_invoke;
+    let (_, path) = port_and_path(&req.url);
+    let line = ak_proto::Line::new("INVOKE")
+        .num("task", pod)
+        .num("call", call)
+        .kv("method", &req.method)
+        .text("path", &path)
+        .text("body", &req.body)
+        .text("source", source)
+        .finish();
+    if !n.send(line) {
+        return Err("endpoint node is not connected".into());
+    }
+    s.invokes.insert(call, to);
+    Ok(())
+}
+
+pub fn finish_invoke(s: &mut State, call: u64, code: u16, body: &str) {
+    match s.invokes.remove(&call) {
+        Some(crate::state::Invoke::Task { node, task }) => {
+            if let Some(n) = s.nodes.get(&node) {
+                n.send(
+                    ak_proto::Line::new("ANSWER")
+                        .num("task", task)
+                        .text("text", &format!("{code}\n{body}"))
+                        .finish(),
+                );
+            }
+        }
+        Some(crate::state::Invoke::Waiter(w)) => {
+            let _ = w.send((code, body.to_string()));
+        }
+        None => {}
+    }
+}
+
+/// `命名空间/Pod 名`（NetworkPolicy 和 `X-AK-Source` 用的写法）。
+pub fn pod_ref(s: &State, task: u64) -> String {
+    s.tasks
+        .get(&task)
+        .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
+        .unwrap_or_default()
+}
+
+/// Pod 网络的二层交换机（`akd --pod-net 127.0.0.1:47100`）：内核节点的第二块网卡用 QEMU 的
+/// `-netdev dgram` 把以太网帧通过 UDP 发到这里，交换机按源 MAC 学习端口，单播转给目的 MAC 所在的节点，
+/// 广播 / 组播 / 还没学到的地址发给所有节点。相当于 CNI 的网桥，所有内核节点在同一个 10.244.0.0/16 网段里。
+pub fn serve_pod_switch(sock: UdpSocket) {
+    use std::collections::HashMap;
+    let mut table: HashMap<[u8; 6], SocketAddr> = HashMap::new();
+    let mut peers: Vec<SocketAddr> = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        if n < 14 {
+            continue;
+        }
+        let frame = &buf[..n];
+        let mut src = [0u8; 6];
+        src.copy_from_slice(&frame[6..12]);
+        let mut dst = [0u8; 6];
+        dst.copy_from_slice(&frame[0..6]);
+        table.insert(src, from);
+        if !peers.contains(&from) {
+            peers.push(from);
+        }
+        match table.get(&dst) {
+            Some(to) if dst[0] & 1 == 0 => {
+                if *to != from {
+                    let _ = sock.send_to(frame, to);
+                }
+            }
+            _ => {
+                for p in &peers {
+                    if *p != from {
+                        let _ = sock.send_to(frame, p);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ HTTPS 出站
 
 static EGRESS_CA: std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'static>>> =
@@ -231,7 +472,12 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// 代发一个 `https://` 请求，返回 (状态码, 响应体)。
-pub fn https(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+pub fn https(
+    method: &str,
+    url: &str,
+    body: &str,
+    egress: Option<&str>,
+) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let rest = url
         .strip_prefix("https://")
@@ -259,6 +505,20 @@ pub fn https(method: &str, url: &str, body: &str) -> Result<(u16, String), Strin
         .collect();
     if addrs.is_empty() {
         return Err(format!("{host}: no such host"));
+    }
+    // NetworkPolicy：只连白名单放行的地址
+    let addrs: Vec<SocketAddr> = match egress {
+        None => addrs,
+        Some(list) => addrs
+            .into_iter()
+            .filter(|a| match a.ip() {
+                std::net::IpAddr::V4(v) => ak_proto::policy::allows(list, v.octets(), port),
+                _ => false,
+            })
+            .collect(),
+    };
+    if addrs.is_empty() {
+        return Err(format!("egress to {host}:{port} denied by NetworkPolicy"));
     }
     let mut last = String::new();
     let mut tcp = None;

@@ -125,6 +125,23 @@ has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/defaul
   && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
 has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
 
+echo "== serving pods, Endpoints, NetworkPolicy"
+has "networkpolicy.networking.k8s.io/counter-clients created" kubectl apply -f examples/manifests/pod-net.yaml \
+  && pass "kubectl apply a Deployment with containerPort, a Service and a NetworkPolicy" || fail "pod-net apply: $(kubectl apply -f examples/manifests/pod-net.yaml 2>&1)"
+wait_for "kubectl get endpoints lists the serving pod on the sim's pod network" 30 has "counter +127\.10\.[0-9.]+:8080" kubectl get endpoints
+has "counter-clients +app=counter" kubectl get netpol && pass "kubectl get netpol" || fail "get netpol: $(kubectl get netpol 2>&1)"
+has '^Ingress counter client$' kubectl get networkpolicy counter-clients -o jsonpath='{.spec.policyTypes[0]} {.spec.podSelector.matchLabels.app} {.spec.ingress[0].from[0].podSelector.matchLabels.role}' \
+  && pass "kubectl get networkpolicy -o jsonpath reads the spec back" || fail "netpol jsonpath: $(kubectl get networkpolicy counter-clients -o json 2>&1)"
+kubectl apply -f examples/manifests/pod-net-clients.yaml >/dev/null
+wait_for "an allowed client pod reaches the serving pod twice" 30 has "hit [0-9]+ on sim-[ab] from default/allowed-client \| hit" kubectl logs allowed-client
+wait_for "a client the policy does not select is denied" 30 has "denied by NetworkPolicy" kubectl logs blocked-client
+has "denied by NetworkPolicy" kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/ 2>&1 \
+  || { kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/ 2>&1 | grep -q "Forbidden\|403"; } \
+  && pass "services/proxy from outside the cluster is denied by the ingress rule" || fail "proxy with policy: $(kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/ 2>&1)"
+has "networkpolicy.networking.k8s.io \"counter-clients\" deleted" kubectl delete netpol counter-clients && pass "kubectl delete netpol" || fail "delete netpol"
+wait_for "without the policy, services/proxy reaches the serving pod" 10 has "hit [0-9]+ on sim-" kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/
+kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
+
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
 

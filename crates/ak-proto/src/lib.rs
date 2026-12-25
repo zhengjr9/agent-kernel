@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub mod dns;
+pub mod policy;
 
 use alloc::string::String;
 use alloc::vec::Vec;

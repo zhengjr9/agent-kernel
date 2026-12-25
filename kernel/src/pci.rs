@@ -63,8 +63,8 @@ pub fn write32(d: &Dev, off: u8, v: u32) {
     }
 }
 
-/// 找第一个 vendor:device 匹配的设备。
-pub fn find(vendor: u16, device: u16) -> Option<Dev> {
+/// 找第 `nth` 个（从 0 数）vendor:device 匹配的设备。
+pub fn find_nth(vendor: u16, device: u16, mut nth: usize) -> Option<Dev> {
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
             for func in 0..8u8 {
@@ -84,6 +84,10 @@ pub fn find(vendor: u16, device: u16) -> Option<Dev> {
                 }
                 let (v, d) = (id as u16, (id >> 16) as u16);
                 if v == vendor && d == device {
+                    if nth > 0 {
+                        nth -= 1;
+                        continue;
+                    }
                     return Some(Dev {
                         vendor: v,
                         device: d,

@@ -46,10 +46,12 @@ pub enum Kind {
     ClusterRoleBinding,
     ReplicaSet,
     Lease,
+    NetworkPolicy,
+    Endpoints,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 22] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
@@ -68,6 +70,8 @@ impl Kind {
         Kind::StatefulSet,
         Kind::ReplicaSet,
         Kind::Lease,
+        Kind::NetworkPolicy,
+        Kind::Endpoints,
         Kind::Role,
         Kind::ClusterRole,
         Kind::RoleBinding,
@@ -90,6 +94,8 @@ impl Kind {
             Kind::DaemonSet => &["ds"],
             Kind::StatefulSet => &["sts"],
             Kind::ReplicaSet => &["rs"],
+            Kind::NetworkPolicy => &["netpol"],
+            Kind::Endpoints => &["ep"],
             _ => &[],
         }
     }
@@ -117,6 +123,8 @@ impl Kind {
             ("batch", "cronjobs") => Kind::CronJob,
             ("apps", "replicasets") => Kind::ReplicaSet,
             ("coordination.k8s.io", "leases") => Kind::Lease,
+            ("networking.k8s.io", "networkpolicies") => Kind::NetworkPolicy,
+            ("", "endpoints") => Kind::Endpoints,
             _ => return None,
         })
     }
@@ -144,6 +152,8 @@ impl Kind {
             Kind::ClusterRoleBinding => "ClusterRoleBinding",
             Kind::ReplicaSet => "ReplicaSet",
             Kind::Lease => "Lease",
+            Kind::NetworkPolicy => "NetworkPolicy",
+            Kind::Endpoints => "Endpoints",
         }
     }
     pub(crate) fn plural(self) -> &'static str {
@@ -170,6 +180,8 @@ impl Kind {
             Kind::ClusterRoleBinding => "clusterrolebindings",
             Kind::ReplicaSet => "replicasets",
             Kind::Lease => "leases",
+            Kind::NetworkPolicy => "networkpolicies",
+            Kind::Endpoints => "endpoints",
         }
     }
     pub fn group(self) -> &'static str {
@@ -177,6 +189,7 @@ impl Kind {
             Kind::Job | Kind::CronJob => "batch",
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps",
             Kind::Lease => "coordination.k8s.io",
+            Kind::NetworkPolicy => "networking.k8s.io",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
@@ -185,13 +198,17 @@ impl Kind {
         }
     }
     pub(crate) fn writable(self) -> bool {
-        !matches!(self, Kind::Node | Kind::Namespace | Kind::Event)
+        !matches!(
+            self,
+            Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints
+        )
     }
     pub(crate) fn api(self) -> &'static str {
         match self {
             Kind::Job | Kind::CronJob => "batch/v1",
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps/v1",
             Kind::Lease => "coordination.k8s.io/v1",
+            Kind::NetworkPolicy => "networking.k8s.io/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
@@ -284,6 +301,36 @@ fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
             .as_ref()
             .map(|u| u.name.clone())
             .unwrap_or_else(|| "anonymous".into());
+        if let Err(e) = crate::netpol::check_proxy(&s, &ns, &name) {
+            return Some(status_err(403, "Forbidden", &e));
+        }
+        // 后端是服务型 Pod：经它所在节点的链路转过去（控制面不在 Pod 网络上）
+        if let Some((pod, ep_node, _, _)) = crate::netsvc::pick_endpoint(&mut s, &ns, &name) {
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let r = crate::netsvc::invoke(
+                &mut s,
+                pod,
+                &ep_node,
+                &hr,
+                "",
+                crate::state::Invoke::Waiter(tx2),
+            );
+            drop(s);
+            if let Err(e) = r {
+                return Some(status_err(503, "ServiceUnavailable", &e));
+            }
+            return Some(
+                match rx2.recv_timeout(std::time::Duration::from_secs(120)) {
+                    Ok((code, body)) if code < 300 => Resp::text(body),
+                    Ok((code, body)) => Resp {
+                        code,
+                        ctype: "text/plain",
+                        body,
+                    },
+                    Err(_) => status_err(504, "Timeout", "service backend did not answer in 120s"),
+                },
+            );
+        }
         crate::netsvc::start_service_http(&mut s, &ns, &name, &hr, &format!("proxy:{who}"), 0).map(
             |id| {
                 if let Some(c) = s.calls.get_mut(&id) {
@@ -551,6 +598,32 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
         Kind::ReplicaSet => crate::replicaset::all(s, ns)
             .into_iter()
             .map(|r| view(&r.ns, &r.name, r.labels, r.json))
+            .collect(),
+        Kind::NetworkPolicy => s
+            .netpols
+            .values()
+            .filter(|p| in_ns(&p.meta.namespace))
+            .map(|p| {
+                view(
+                    &p.meta.namespace,
+                    &p.meta.name,
+                    p.meta.labels.clone(),
+                    p.to_json(),
+                )
+            })
+            .collect(),
+        Kind::Endpoints => s
+            .services
+            .values()
+            .filter(|v| in_ns(&v.meta.namespace))
+            .map(|v| {
+                view(
+                    &v.meta.namespace,
+                    &v.meta.name,
+                    v.meta.labels.clone(),
+                    crate::netsvc::endpoints_json(s, v),
+                )
+            })
             .collect(),
         Kind::Lease => crate::lease::all(s, ns)
             .into_iter()
@@ -1051,6 +1124,59 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::NetworkPolicy => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<24} {:<28} {:<16} {:>5}",
+                "NAMESPACE", "NAME", "POD-SELECTOR", "TYPES", "AGE"
+            );
+            for p in s
+                .netpols
+                .values()
+                .filter(|p| keys.contains(&(p.meta.namespace.as_str(), p.meta.name.as_str())))
+            {
+                let (sel, types) = crate::netpol::table_row(p);
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<24} {:<28} {:<16} {:>5}",
+                    p.meta.namespace,
+                    p.meta.name,
+                    sel,
+                    types,
+                    age(p.created)
+                );
+            }
+        }
+        Kind::Endpoints => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<20} {:<40} {:>5}",
+                "NAMESPACE", "NAME", "ENDPOINTS", "AGE"
+            );
+            for v in s
+                .services
+                .values()
+                .filter(|v| keys.contains(&(v.meta.namespace.as_str(), v.meta.name.as_str())))
+            {
+                let eps: Vec<String> = crate::netsvc::endpoints(s, &v.meta.namespace, v)
+                    .into_iter()
+                    .map(|(_, _, ip, port)| format!("{ip}:{port}"))
+                    .collect();
+                let e = if eps.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    eps.join(",")
+                };
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<20} {:<40} {:>5}",
+                    v.meta.namespace,
+                    v.meta.name,
+                    e,
+                    age(v.created)
+                );
+            }
+        }
         Kind::Lease => {
             let _ = writeln!(
                 o,
@@ -1448,6 +1574,8 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Job => s.jobs.contains_key(&k),
         Kind::Deployment => s.deployments.contains_key(&k),
         Kind::ReplicaSet => s.replicasets.contains_key(&k),
+        Kind::NetworkPolicy => s.netpols.contains_key(&k),
+        Kind::Endpoints => s.services.contains_key(&k),
         Kind::Lease => {
             s.leases.contains_key(&k)
                 || (ns == crate::lease::NODE_LEASE_NS && s.nodes.contains_key(name))
@@ -1535,6 +1663,10 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         Kind::Lease => {
             let l = crate::lease::Lease::parse(meta, j, now).map_err(e400)?;
             s.leases.insert(key, l);
+        }
+        Kind::NetworkPolicy => {
+            let p = crate::netpol::NetworkPolicy::parse(meta, j, now).map_err(e400)?;
+            s.netpols.insert(key, p);
         }
         Kind::Deployment | Kind::ReplicaSet => {
             let template = template_of(j).map_err(e400)?;
@@ -1667,7 +1799,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                 },
             );
         }
-        Kind::Node | Kind::Namespace | Kind::Event => {
+        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -1787,6 +1919,17 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 job.backoff_limit = b;
             }
             job.meta.labels = labels;
+        }
+        Kind::NetworkPolicy => {
+            let old = s
+                .netpols
+                .get(&key)
+                .ok_or_else(|| fail(404, "NotFound", "networkpolicy not found"))?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let created = old.created;
+            let p = crate::netpol::NetworkPolicy::parse(meta, j, created).map_err(e400)?;
+            s.netpols.insert(key, p);
         }
         Kind::Lease => {
             if ns == crate::lease::NODE_LEASE_NS {
@@ -1944,7 +2087,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             b.subjects = subjects;
             b.meta.labels = labels;
         }
-        Kind::Node | Kind::Namespace | Kind::Event => {
+        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -1987,6 +2130,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
             ok
         }
         Kind::Lease => s.leases.remove(&key).is_some(),
+        Kind::NetworkPolicy => s.netpols.remove(&key).is_some(),
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
         Kind::Service => s.services.remove(&key).is_some(),
@@ -2014,7 +2158,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
-        Kind::Node | Kind::Namespace | Kind::Event => false,
+        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => false,
     };
     if ok {
         s.annotations
@@ -2123,6 +2267,7 @@ fn group_list() -> String {
         "rbac.authorization.k8s.io",
         "storage.k8s.io",
         "coordination.k8s.io",
+        "networking.k8s.io",
         "authorization.k8s.io",
     ]
     .map(|g| {
@@ -3054,6 +3199,8 @@ mod tests {
                 virt: "none".into(),
                 l2: "skip".into(),
                 ip: None,
+                podnet: None,
+                pod_ip: None,
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),

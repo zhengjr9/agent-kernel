@@ -22,7 +22,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   create token <ServiceAccount> [--duration 秒]
                                       给 ServiceAccount 签发令牌
   auth can-i <verb> <资源[/子资源]>     检查当前令牌有没有权限
-  资源还包括：services serviceaccounts events pvc pv storageclasses roles clusterroles rolebindings clusterrolebindings
+  资源还包括：services endpoints serviceaccounts events pvc pv storageclasses replicasets leases networkpolicies roles clusterroles rolebindings clusterrolebindings
   全局选项：--server 地址、--token 令牌（或环境变量 AK_SERVER、AK_TOKEN）
 
   原生命令：
@@ -166,6 +166,13 @@ fn res(word: &str) -> Option<Res> {
             r("ReplicaSet", "replicasets", "apps", true)
         }
         "lease" | "leases" | "Lease" => r("Lease", "leases", "coordination.k8s.io", true),
+        "networkpolicy" | "networkpolicies" | "netpol" | "NetworkPolicy" => r(
+            "NetworkPolicy",
+            "networkpolicies",
+            "networking.k8s.io",
+            true,
+        ),
+        "endpoints" | "ep" | "Endpoints" => r("Endpoints", "endpoints", "", true),
         "cronjob" | "cronjobs" | "cj" | "CronJob" => r("CronJob", "cronjobs", "batch", true),
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),

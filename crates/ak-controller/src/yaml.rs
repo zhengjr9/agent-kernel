@@ -325,33 +325,130 @@ fn scalar(v: &str) -> Json {
     Json::Str(v.to_string())
 }
 
-/// 行内 `[a, b]` / `{k: v}`：先试 JSON，再按逗号做简单切分。
+/// 行内 `[a, b]` / `{k: v}`，可以嵌套（`{labels: {app: web}, ports: [80, 443]}`）。
 fn flow(v: &str) -> Result<Json, String> {
     if let Ok(j) = Json::parse(v) {
         return Ok(j);
     }
-    let inner = &v[1..v.len().saturating_sub(1)];
-    let parts: Vec<&str> = inner
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    if v.starts_with('[') {
-        if !v.ends_with(']') {
-            return Err("unterminated [".into());
-        }
-        Ok(Json::Arr(parts.into_iter().map(scalar).collect()))
-    } else {
-        if !v.ends_with('}') {
-            return Err("unterminated {".into());
-        }
-        let mut o = Vec::new();
-        for p in parts {
-            let (k, val) = p.split_once(':').ok_or("bad flow mapping")?;
-            o.push((unquote(k.trim()), scalar(val)));
-        }
-        Ok(Json::Obj(o))
+    let b = v.as_bytes();
+    let mut i = 0;
+    let j = flow_value(b, &mut i)?;
+    skip_ws(b, &mut i);
+    if i != b.len() {
+        return Err(format!(
+            "unexpected text after flow collection: {}",
+            &v[i..]
+        ));
     }
+    Ok(j)
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn flow_value(b: &[u8], i: &mut usize) -> Result<Json, String> {
+    skip_ws(b, i);
+    match b.get(*i) {
+        Some(b'[') => {
+            *i += 1;
+            let mut out = Vec::new();
+            loop {
+                skip_ws(b, i);
+                match b.get(*i) {
+                    None => return Err("unterminated [".into()),
+                    Some(b']') => {
+                        *i += 1;
+                        return Ok(Json::Arr(out));
+                    }
+                    Some(b',') => *i += 1,
+                    _ => out.push(flow_value(b, i)?),
+                }
+            }
+        }
+        Some(b'{') => {
+            *i += 1;
+            let mut out = Vec::new();
+            loop {
+                skip_ws(b, i);
+                match b.get(*i) {
+                    None => return Err("unterminated {".into()),
+                    Some(b'}') => {
+                        *i += 1;
+                        return Ok(Json::Obj(out));
+                    }
+                    Some(b',') => *i += 1,
+                    _ => {
+                        let k = flow_scalar(b, i, true)?;
+                        skip_ws(b, i);
+                        if b.get(*i) != Some(&b':') {
+                            return Err("bad flow mapping".into());
+                        }
+                        *i += 1;
+                        skip_ws(b, i);
+                        let val = match b.get(*i) {
+                            Some(b',') | Some(b'}') => Json::Null,
+                            _ => flow_value(b, i)?,
+                        };
+                        let key = match k {
+                            Json::Str(s) => s,
+                            other => other.to_string(),
+                        };
+                        out.push((key, val));
+                    }
+                }
+            }
+        }
+        Some(_) => flow_scalar(b, i, false),
+        None => Err("missing value in flow collection".into()),
+    }
+}
+
+/// 引号字符串或者普通标量；普通标量到 `,` `]` `}`（作键时还有 `:`）为止。
+fn flow_scalar(b: &[u8], i: &mut usize, key: bool) -> Result<Json, String> {
+    skip_ws(b, i);
+    if let Some(&q) = b.get(*i).filter(|c| **c == b'"' || **c == b'\'') {
+        let start = *i;
+        *i += 1;
+        while *i < b.len() && b[*i] != q {
+            if q == b'"' && b[*i] == b'\\' {
+                *i += 1;
+            }
+            *i += 1;
+        }
+        if *i >= b.len() {
+            return Err("unterminated string".into());
+        }
+        *i += 1;
+        let raw = core::str::from_utf8(&b[start..*i]).map_err(|e| e.to_string())?;
+        return Ok(Json::Str(unquote(raw)));
+    }
+    let start = *i;
+    while *i < b.len() {
+        let c = b[*i];
+        if c == b',' || c == b']' || c == b'}' {
+            break;
+        }
+        // 键里的 `:` 后面跟空白或结束才算分隔（`http://x` 这样的值里也有冒号）
+        if key
+            && c == b':'
+            && b.get(*i + 1)
+                .is_none_or(|n| n.is_ascii_whitespace() || *n == b',' || *n == b'}')
+        {
+            break;
+        }
+        *i += 1;
+    }
+    let raw = core::str::from_utf8(&b[start..*i])
+        .map_err(|e| e.to_string())?
+        .trim();
+    Ok(if key {
+        Json::Str(unquote(raw))
+    } else {
+        scalar(raw)
+    })
 }
 
 #[cfg(test)]
@@ -409,6 +506,42 @@ spec:
             Some(": sq dup * ;\n\"x\" emit\n\n5 sq .\n")
         );
         assert_eq!(t.get("note").and_then(Json::str), Some("folded text"));
+    }
+
+    #[test]
+    fn nested_flow() {
+        let j = parse("metadata: {name: c, labels: {role: client, tier: \"a,b\"}}\nports: [{port: 80}, 443]\nurl: {u: http://x:1/y}\n").unwrap();
+        assert_eq!(
+            j.get("metadata")
+                .unwrap()
+                .get("labels")
+                .unwrap()
+                .get("role")
+                .unwrap()
+                .str(),
+            Some("client")
+        );
+        assert_eq!(
+            j.get("metadata")
+                .unwrap()
+                .get("labels")
+                .unwrap()
+                .get("tier")
+                .unwrap()
+                .str(),
+            Some("a,b")
+        );
+        assert_eq!(
+            j.get("ports").unwrap().arr().unwrap()[0]
+                .get("port")
+                .unwrap()
+                .u64(),
+            Some(80)
+        );
+        assert_eq!(
+            j.get("url").unwrap().get("u").unwrap().str(),
+            Some("http://x:1/y")
+        );
     }
 
     #[test]

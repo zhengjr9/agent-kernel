@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: allowed-client
+  labels: {role: client}
+spec:
+  caps: [http]
+  program: |
+    "GET" "http://counter/" "" http emit
+    " | " emit
+    "GET" "http://counter/" "" http emit
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: blocked-client
+spec:
+  caps: [http]
+  program: |
+    "GET" "http://counter/" "" http emit

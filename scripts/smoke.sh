@@ -54,17 +54,17 @@ export AK_TOKEN=$ADMIN
 scripts/gen-cert.sh "$ROOT/target/smoke-tls" localhost 127.0.0.1 >/dev/null
 start_akd() {
   ./target/release/akd --api $API --nodes $GW --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
-    --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" 2>>target/smoke-akd.log &
+    --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" --pod-net 127.0.0.1:27100 2>>target/smoke-akd.log &
   AKD=$!
   PIDS+=($AKD)
   sleep 0.5
 }
 : > target/smoke-akd.log
 start_akd
-# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口
+# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到 akd 的二层交换机
 for n in kernel-1 kernel-2; do
   NET=0; [[ $n == kernel-1 ]] && NET=1
-  AK_NET=$NET AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
+  AK_NET=$NET AK_PODNET=127.0.0.1:27100 AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
   PIDS+=($!)
 done
 wait_for "2 kernel nodes Ready" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
@@ -248,8 +248,8 @@ PIDS+=($!)
 sleep 0.5
 $A apply -f examples/manifests/http-pod.yaml
 wait_for "agent fetches a web page with the http tool" 60 has "hello over virtio-net" $A logs fetch
-has '"podIP":"10.0.2.15"' $A get pod fetch -o json && has '"nodeName":"kernel-1"' $A get pod fetch -o json \
-  && pass "http pod was scheduled on the node with a network card and got its IP" || fail "fetch pod: $($A get pod fetch -o json)"
+has '"hostIP":"10.0.2.15"' $A get pod fetch -o json && has '"podIP":"10.244\.' $A get pod fetch -o json && has '"nodeName":"kernel-1"' $A get pod fetch -o json \
+  && pass "http pod was scheduled on the node with a network card (hostIP) and has a pod network IP (podIP)" || fail "fetch pod: $($A get pod fetch -o json)"
 printf '"GET" "http://10.0.2.2:28099/missing" "" http emit' | $A run - --caps http --wait > target/smoke-http404.out 2>&1 || true
 grep -q "HTTP 404" target/smoke-http404.out && pass "HTTP errors fail the task with the status code" || fail "http 404: $(cat target/smoke-http404.out)"
 
@@ -310,6 +310,32 @@ PIDS+=($!)
 sleep 1
 printf '"GET" "https://localhost:28444/" "" http emit' | $A run - --caps http --wait > target/smoke-https-bad.out 2>&1 || true
 grep -qiE "certificate|UnknownIssuer" target/smoke-https-bad.out && pass "an untrusted certificate is rejected" || fail "bad cert: $(cat target/smoke-https-bad.out)"
+
+echo "== pod network, Endpoints, NetworkPolicy"
+$A apply -f examples/manifests/pod-net.yaml
+$A scale deployment counter --replicas 2
+# 两个 Pod 都要 8080 端口，所以一个节点一个；两个内核节点在 10.244.0.0/16 的二层网络上
+wait_for "serving pods on both kernel nodes show up as Endpoints on the pod network" 60 \
+  bash -c "$A get endpoints | grep -E '^default +counter ' | grep -qE '10\.244\.[0-9.]+:8080,10\.244\.[0-9.]+:8080'"
+$A get endpoints
+has '"podCIDR":"10.244.' $A get node kernel-2 -o json && pass "kernel nodes report their pod network address (spec.podCIDR)" || fail "podCIDR"
+has counter-clients $A get netpol && pass "kubectl-style get netpol lists the NetworkPolicy" || fail "get netpol"
+$A apply -f examples/manifests/pod-net-clients.yaml
+wait_for "an allowed client reaches the Service twice (counter keeps state between requests)" 60 \
+  has "hit [0-9]+ on kernel-[12] from default/allowed-client \| hit [0-9]+ on kernel-[12] from default/allowed-client" $A logs allowed-client
+wait_for "a client without role=client is denied by the NetworkPolicy" 30 has "denied by NetworkPolicy" $A logs blocked-client
+has "direct over the pod network" $A events && pass "requests between kernel nodes go node to node over the pod network" || fail "no direct route: $($A events | grep service.route)"
+IP2=$($A get node kernel-2 -o json | sed -nE 's/.*"podCIDR":"([0-9.]+)\/32".*/\1/p' | head -1)
+printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true
+grep -q "denied by NetworkPolicy" target/smoke-podip.out && pass "the receiving node enforces ingress rules on direct pod IP traffic" || fail "pod ip with policy: $(cat target/smoke-podip.out)"
+wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
+$A delete networkpolicy counter-clients
+printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true
+grep -q "hit [0-9]* on kernel-2" target/smoke-podip.out && pass "kernel-1 reaches a pod on kernel-2 by pod IP (10.244.x.y)" || fail "pod ip: $(cat target/smoke-podip.out)"
+code=$(curl -s -o target/smoke-proxy2.out -w '%{http_code}' -H "Authorization: Bearer $ADMIN" "http://$API/api/v1/namespaces/default/services/counter/proxy/")
+[[ "$code" == 200 ]] && grep -q "hit [0-9]* on kernel" target/smoke-proxy2.out && pass "services/proxy reaches a serving pod" || fail "proxy counter $code: $(cat target/smoke-proxy2.out)"
+$A delete deployment counter >/dev/null; $A delete service counter >/dev/null
+wait_for "deleting the Deployment removes the serving pods' Endpoints" 30 bash -c "! $A get pods | grep -q '^default *counter-'"
 
 echo "== scheduling constraints"
 [[ $($A get nodes -l virt=svm,l2=pass | grep -c ' Ready') -ge 2 ]] \

@@ -3,7 +3,8 @@
 # 用法：scripts/run-node.sh <节点名> [控制面地址:端口] [额外 qemu 参数...]
 # 环境变量：AK_KERNEL 内核路径，AK_LOGDIR 日志目录，AK_CONSOLE=stdio 控制台输出到 stdout，
 #           AK_NODE_TOKEN 加入集群的引导令牌（控制面开了 --node-token 时需要），
-#           AK_NET=1 用 virtio-net 网卡 + TCP/IP 连控制面（节点有 IP，Agent 能用 http 工具）。
+#           AK_NET=1 用 virtio-net 网卡 + TCP/IP 连控制面（节点有 IP，Agent 能用 http 工具），
+#           AK_PODNET=127.0.0.1:47100 再加一块网卡接到 akd --pod-net 的二层交换机（Pod 网络，节点之间直连）。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
 NAME=${1:?node name}
@@ -43,7 +44,18 @@ else
   LINK=(-chardev "socket,id=cp,host=$CPHOST,port=$CPPORT,reconnect=1" -serial chardev:cp)
   CMDLINE="node=$NAME"
 fi
+PODNET=()
+if [[ -n "${AK_PODNET:-}" ]]; then
+  # Pod 网络：QEMU 把以太网帧经 UDP 发给 akd 的交换机；本地端口和 MAC 都按节点名算，节点之间不冲突。
+  # MAC 前缀 52:54:00:a4 让内核认出这是 Pod 网卡。
+  H=$(printf '%s' "$NAME" | cksum | awk '{print $1}')
+  LPORT=${AK_PODNET_PORT:-$((47200 + H % 700))}
+  MAC=$(printf '52:54:00:a4:%02x:%02x' $(( (H >> 8) % 256 )) $(( H % 256 )))
+  SWHOST=${AK_PODNET%:*}; SWPORT=${AK_PODNET##*:}
+  PODNET=(-netdev "dgram,id=pod,local.type=inet,local.host=127.0.0.1,local.port=$LPORT,remote.type=inet,remote.host=$SWHOST,remote.port=$SWPORT"
+          -device "virtio-net-pci,netdev=pod,disable-modern=on,romfile=,mac=$MAC")
+fi
 exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -m 256M -display none -no-reboot \
-  -serial "$CONSOLE" "${LINK[@]}" \
+  -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel "$KERNEL" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"
