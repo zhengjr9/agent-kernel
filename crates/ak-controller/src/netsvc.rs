@@ -252,13 +252,26 @@ pub fn https(method: &str, url: &str, body: &str) -> Result<(u16, String), Strin
     let mut conn =
         rustls::ClientConnection::new(tls_config(), server).map_err(|e| format!("tls: {e}"))?;
     use std::net::ToSocketAddrs;
-    let addr = (host, port)
+    // 名字可能同时有 IPv6 和 IPv4 地址（localhost → ::1、127.0.0.1）：依次试，哪个连得上用哪个
+    let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("{host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("{host}: no such host"))?;
-    let mut tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("connection to {addr} failed: {e}"))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host}: no such host"));
+    }
+    let mut last = String::new();
+    let mut tcp = None;
+    for a in &addrs {
+        match std::net::TcpStream::connect_timeout(a, Duration::from_secs(5)) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => last = format!("connection to {a} failed: {e}"),
+        }
+    }
+    let mut tcp = tcp.ok_or(last)?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
     let ctype = if body.is_empty() {
