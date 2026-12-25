@@ -8,6 +8,9 @@
 //! - `limits.cpu`：Agent 的运行用燃料（指令数）计量，`limits.cpu` 按每核（1000m）一百万条指令
 //!   封顶这次运行的燃料，用完就是 `out of fuel`。
 //! - 只写 limits 不写 requests 时，requests 等于 limits（和 k8s 一样）。
+//! - 扩展资源（`example.com/gpu` 这样带域名的名字）：只能是整数，必须写在 limits 里，requests 要么不写
+//!   要么和 limits 相等（和 k8s 一样不能超卖）。节点的数量由 `PATCH nodes/{name}/status` 写进
+//!   `status.capacity`；调度器按节点上正在跑的 Pod 已经占用的数量算剩余，放不下时是 `Insufficient <名字>`。
 //! - QoS 等级照 k8s 的规则算：requests 和 limits 都写全且相等是 Guaranteed，什么都没写是
 //!   BestEffort，其余是 Burstable。
 use crate::json::{Json, Obj};
@@ -23,6 +26,27 @@ pub struct Resources {
     pub mem_req: u64,
     pub cpu_lim: u64,
     pub mem_lim: u64,
+    /// 扩展资源（名字, 数量），requests 等于 limits
+    pub extended: Vec<(String, u64)>,
+}
+
+/// 扩展资源的名字：带域名前缀（`example.com/gpu`），不在 kubernetes.io 下。
+pub fn is_extended(name: &str) -> bool {
+    match name.split_once('/') {
+        Some((domain, rest)) => {
+            !rest.is_empty()
+                && domain.contains('.')
+                && !domain.ends_with("kubernetes.io")
+                && !domain.ends_with("k8s.io")
+        }
+        None => false,
+    }
+}
+
+fn count(name: &str, q: &str) -> Result<u64, String> {
+    q.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("resources: {name} must be a whole number, got {q:?}"))
 }
 
 /// `500m`、`1`、`0.25` → 毫核
@@ -65,27 +89,31 @@ fn quantity(v: &Json) -> Option<String> {
     }
 }
 
-fn section(r: Option<&Json>, key: &str) -> Result<(u64, u64), String> {
+type Section = (u64, u64, Vec<(String, u64)>);
+
+fn section(r: Option<&Json>, key: &str) -> Result<Section, String> {
     let Some(m) = r.and_then(|r| r.get(key)) else {
-        return Ok((0, 0));
+        return Ok((0, 0, vec![]));
     };
     let mut cpu = 0;
     let mut mem = 0;
+    let mut ext = Vec::new();
     if let Json::Obj(items) = m {
         for (k, v) in items {
             let q = quantity(v).ok_or_else(|| format!("resources.{key}.{k} must be a quantity"))?;
             match k.as_str() {
                 "cpu" => cpu = parse_cpu(&q)?,
                 "memory" => mem = crate::storage::parse_quantity(&q)?,
+                other if is_extended(other) => ext.push((other.to_string(), count(other, &q)?)),
                 other => {
                     return Err(format!(
-                        "resources.{key}.{other} is not supported (cpu, memory)"
+                        "resources.{key}.{other} is not supported (cpu, memory, or an extended resource like example.com/gpu)"
                     ))
                 }
             }
         }
     }
-    Ok((cpu, mem))
+    Ok((cpu, mem, ext))
 }
 
 /// 从 Pod 规格解析（`spec.resources` 优先，其次 `spec.containers[0].resources`）。
@@ -96,8 +124,24 @@ pub fn parse(spec: &Json) -> Result<Resources, String> {
             .and_then(|c| c.first())
             .and_then(|c| c.get("resources"))
     });
-    let (mut cpu_req, mut mem_req) = section(r, "requests")?;
-    let (cpu_lim, mem_lim) = section(r, "limits")?;
+    let (mut cpu_req, mut mem_req, ext_req) = section(r, "requests")?;
+    let (cpu_lim, mem_lim, extended) = section(r, "limits")?;
+    // 扩展资源不能超卖：requests 只能不写或者等于 limits
+    for (k, v) in &ext_req {
+        match extended.iter().find(|(x, _)| x == k) {
+            None => {
+                return Err(format!(
+                    "resources.limits: Required value: Limit must be set for non overcommitable resources ({k})"
+                ))
+            }
+            Some((_, l)) if l != v => {
+                return Err(format!(
+                    "resources.requests: Invalid value: {v}: must be equal to {k} limit of {l}"
+                ))
+            }
+            _ => {}
+        }
+    }
     if cpu_req == 0 {
         cpu_req = cpu_lim;
     }
@@ -115,13 +159,17 @@ pub fn parse(spec: &Json) -> Result<Resources, String> {
         mem_req,
         cpu_lim,
         mem_lim,
+        extended,
     })
 }
 
-fn pair(cpu: u64, mem: u64) -> String {
+fn pair(cpu: u64, mem: u64, ext: &[(String, u64)]) -> String {
     let mut o = Obj::new();
     if cpu > 0 {
         o = o.s("cpu", &format_cpu(cpu));
+    }
+    for (k, v) in ext {
+        o = o.s(k, &v.to_string());
     }
     if mem > 0 {
         o = o.s("memory", &crate::storage::format_quantity(mem));
@@ -131,13 +179,40 @@ fn pair(cpu: u64, mem: u64) -> String {
 
 pub fn json(r: &Resources) -> String {
     let mut o = Obj::new();
-    if r.cpu_lim > 0 || r.mem_lim > 0 {
-        o = o.raw("limits", &pair(r.cpu_lim, r.mem_lim));
+    if r.cpu_lim > 0 || r.mem_lim > 0 || !r.extended.is_empty() {
+        o = o.raw("limits", &pair(r.cpu_lim, r.mem_lim, &r.extended));
     }
-    if r.cpu_req > 0 || r.mem_req > 0 {
-        o = o.raw("requests", &pair(r.cpu_req, r.mem_req));
+    if r.cpu_req > 0 || r.mem_req > 0 || !r.extended.is_empty() {
+        o = o.raw("requests", &pair(r.cpu_req, r.mem_req, &r.extended));
     }
     o.finish()
+}
+
+/// 节点上还剩多少个这种扩展资源：容量减去正在跑的 Pod 占用的。
+pub fn extended_free(s: &crate::state::State, node: &str, name: &str) -> u64 {
+    let cap = s
+        .nodes
+        .get(node)
+        .and_then(|n| n.user.extended.iter().find(|(k, _)| k == name))
+        .map(|(_, v)| *v)
+        .unwrap_or(0);
+    let used: u64 = s
+        .tasks
+        .values()
+        .filter(|t| t.phase == crate::state::Phase::Running && t.node.as_deref() == Some(node))
+        .flat_map(|t| t.spec.resources.extended.iter())
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| *v)
+        .sum();
+    cap.saturating_sub(used)
+}
+
+/// 节点上放不下的第一种扩展资源。
+pub fn extended_short(s: &crate::state::State, node: &str, r: &Resources) -> Option<String> {
+    r.extended
+        .iter()
+        .find(|(k, v)| extended_free(s, node, k) < *v)
+        .map(|(k, _)| k.clone())
 }
 
 pub fn qos(r: &Resources) -> &'static str {

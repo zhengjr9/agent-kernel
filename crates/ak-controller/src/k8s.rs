@@ -1229,6 +1229,12 @@ pub fn node_json(n: &Node) -> String {
                         .s("memory", &format!("{}Mi", n.mem_mb))
                         .s("pods", "1")
                         .s("ephemeral-storage", &format!("{}Mi", n.disk_mb))
+                        .raw_items(
+                            n.user
+                                .extended
+                                .iter()
+                                .map(|(k, v)| (k.clone(), crate::json::esc(&v.to_string()))),
+                        )
                         .finish(),
                 )
                 // 可分配：CPU 按核数，内存按节点当前上报的空闲内存（调度器用的就是它）
@@ -1238,6 +1244,12 @@ pub fn node_json(n: &Node) -> String {
                         .s("cpu", &n.cpus.to_string())
                         .s("memory", &format!("{}Mi", n.free_mb))
                         .s("pods", "1")
+                        .raw_items(
+                            n.user
+                                .extended
+                                .iter()
+                                .map(|(k, v)| (k.clone(), crate::json::esc(&v.to_string()))),
+                        )
                         .finish(),
                 )
                 .raw(

@@ -633,6 +633,23 @@ has "evicted" kubectl drain "$node" --pod-selector=app=pdb-web --timeout=30s \
 kubectl uncordon "$node" >/dev/null
 kubectl delete pdb pdb-web >/dev/null && kubectl delete deployment pdb-web >/dev/null
 
+echo "== extended resources"
+has "node/sim-b patched" kubectl patch node sim-b --subresource=status --type=json -p '[{"op":"add","path":"/status/capacity/example.com~1gpu","value":"1"}]' \
+  && has "^1$" kubectl get node sim-b -o jsonpath='{.status.allocatable.example\.com/gpu}' \
+  && pass "kubectl patch node --subresource=status adds an extended resource" || fail "ext patch: $(kubectl get node sim-b -o jsonpath='{.status}')"
+gp() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  containers: [{name: agent, ports: [{containerPort: %s}], resources: {limits: {example.com/gpu: 1}}}]\n  program: x\n' "$1" "$2" | kubectl apply -f - 2>&1; }
+gp gpu-1 8701 >/dev/null
+wait_for "a pod that asks for example.com/gpu lands on the node that has one" 20 has "^Running sim-b$" kubectl get pod gpu-1 -o jsonpath='{.status.phase} {.spec.nodeName}'
+gp gpu-2 8702 >/dev/null
+wait_for "a second gpu pod waits with Insufficient example.com/gpu" 10 has "2 Insufficient example\.com/gpu" kubectl get pod gpu-2 -o jsonpath='{.status.reason}'
+kubectl delete pod gpu-1 >/dev/null
+wait_for "the second gpu pod runs once the first one is gone" 20 has "^Running sim-b$" kubectl get pod gpu-2 -o jsonpath='{.status.phase} {.spec.nodeName}'
+has "Limit must be set for non overcommitable resources" kubectl apply -f - <<<'{"apiVersion":"v1","kind":"Pod","metadata":{"name":"gpu-bad"},"spec":{"resources":{"requests":{"example.com/gpu":1}},"program":"x"}}' \
+  && pass "an extended resource in requests without limits is rejected" || fail "ext requests only"
+kubectl delete pod gpu-2 >/dev/null
+kubectl patch node sim-b --subresource=status --type=json -p '[{"op":"remove","path":"/status/capacity/example.com~1gpu"}]' >/dev/null
+has "^$" kubectl get node sim-b -o jsonpath='{.status.capacity.example\.com/gpu}' && pass "removing the capacity takes the extended resource away" || fail "ext remove"
+
 echo "== pod affinity, anti-affinity and topology spread"
 tpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {app: %s}}\nspec:\n  containers: [{name: agent, ports: [{containerPort: %s}]}]\n%s\n  program: x\n' "$1" "$2" "$3" "$4" | kubectl apply -f - 2>&1; }
 onb='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-b]}]}]}}}'

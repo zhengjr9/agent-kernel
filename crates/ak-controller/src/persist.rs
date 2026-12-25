@@ -409,6 +409,15 @@ pub fn snapshot(s: &State) -> String {
                     .raw("labels", &kv_obj(&u.labels))
                     .raw("taints", &crate::placement::taints_json_full(&u.taints))
                     .b("unschedulable", u.unschedulable)
+                    .raw(
+                        "extended",
+                        &kv_obj(
+                            &u.extended
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.to_string()))
+                                .collect::<Vec<_>>(),
+                        ),
+                    )
                     .finish()
             })),
         )
@@ -911,6 +920,10 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             annotations: Vec::new(),
             taints,
             unschedulable: x.get("unschedulable").and_then(Json::bool).unwrap_or(false),
+            extended: kv_from(x.get("extended"))
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v.parse().ok()?)))
+                .collect(),
         };
         if let Some(n) = s.nodes.get_mut(&name) {
             n.user = u.clone();

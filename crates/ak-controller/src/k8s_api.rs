@@ -3073,6 +3073,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 annotations: Vec::new(),
                 taints,
                 unschedulable,
+                extended: old.extended.clone(),
             };
             if user.unschedulable != old.unschedulable {
                 let what = if user.unschedulable {
@@ -3970,6 +3971,71 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 }
                 Err(f) => fail_resp(f),
             }
+        }
+        // 节点的 status 子资源：只认 status.capacity 里的扩展资源（kubectl patch node --subresource=status）
+        ("GET", Some(name), Some("status")) if t.kind == Kind::Node => {
+            match find_view(&s, Kind::Node, None, name) {
+                Some(v) => Resp::json(200, v.json),
+                None => not_found(Kind::Node, name),
+            }
+        }
+        ("PUT" | "PATCH", Some(name), Some("status")) if t.kind == Kind::Node => {
+            let Some(cur) = find_view(&s, Kind::Node, None, name) else {
+                return not_found(Kind::Node, name);
+            };
+            let body = match parse_body(&req.body) {
+                Ok(j) => j,
+                Err(e) => return bad(&e),
+            };
+            let old = Json::parse(&cur.json).unwrap_or(Json::Null);
+            let new = if req.method == "PATCH" {
+                let mut base = old.clone();
+                if req.ctype.contains("json-patch") {
+                    if let Err(e) = json_patch(&mut base, &body) {
+                        return invalid(&e);
+                    }
+                } else if req.ctype.contains("strategic-merge-patch") {
+                    if let Err(e) = crate::smp::apply(&mut base, &body) {
+                        return invalid(&e);
+                    }
+                } else {
+                    merge_patch(&mut base, &body);
+                }
+                base
+            } else {
+                body
+            };
+            let mut ext = Vec::new();
+            if let Some(Json::Obj(items)) = new.at(&["status", "capacity"]) {
+                for (k, v) in items {
+                    if !crate::resources::is_extended(k) {
+                        continue;
+                    }
+                    let q = match v {
+                        Json::Str(x) => x.clone(),
+                        Json::Num(_) => v.to_string(),
+                        _ => return invalid(&format!("status.capacity.{k}: must be a quantity")),
+                    };
+                    match q.trim().parse::<u64>() {
+                        Ok(n) => ext.push((k.clone(), n)),
+                        Err(_) => {
+                            return invalid(&format!(
+                                "status.capacity.{k}: Invalid value: {q:?}: must be a whole number"
+                            ))
+                        }
+                    }
+                }
+            }
+            let mut u = s.nodes[name].user.clone();
+            u.extended = ext;
+            s.nodes.get_mut(name).unwrap().user = u.clone();
+            s.node_users.insert(name.to_string(), u);
+            Resp::json(
+                200,
+                find_view(&s, Kind::Node, None, name)
+                    .map(|v| v.json)
+                    .unwrap_or_default(),
+            )
         }
         ("POST", Some(name), Some("token")) if t.kind == Kind::ServiceAccount => {
             let body = parse_body(&req.body).ok();

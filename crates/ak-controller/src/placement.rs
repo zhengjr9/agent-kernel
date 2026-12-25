@@ -26,6 +26,8 @@ pub struct NodeUser {
     pub annotations: Vec<(String, String)>,
     pub taints: Vec<Taint>,
     pub unschedulable: bool,
+    /// 扩展资源的容量（`PATCH nodes/{name}/status` 写进 `status.capacity`）
+    pub extended: Vec<(String, u64)>,
 }
 
 pub const UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";

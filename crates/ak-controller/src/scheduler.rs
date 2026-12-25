@@ -151,6 +151,7 @@ pub fn tick(s: &mut State) -> usize {
                     && pin.as_ref().is_none_or(|p| *p == n.name)
                     && (!disk || n.disk_mb > 0)
                     && crate::topology::check(s, t, n).is_ok()
+                    && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none()
             })
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
@@ -271,16 +272,21 @@ pub fn tick(s: &mut State) -> usize {
                 continue;
             }
             // 没有节点放得下请求的资源（不看忙不忙）时，和 kube-scheduler 一样说明缺什么
-            let short: Vec<&str> = ready
+            let short: Vec<String> = ready
                 .iter()
                 .filter(|n| fits(n, &t.spec))
-                .filter_map(|n| crate::resources::fits(n, &t.spec.resources).err())
+                .filter_map(|n| {
+                    crate::resources::fits(n, &t.spec.resources)
+                        .err()
+                        .map(String::from)
+                        .or_else(|| crate::resources::extended_short(s, &n.name, &t.spec.resources))
+                })
                 .collect();
             if !ready.is_empty()
                 && !short.is_empty()
                 && short.len() == ready.iter().filter(|n| fits(n, &t.spec)).count()
             {
-                let mut kinds: Vec<&str> = short.clone();
+                let mut kinds: Vec<String> = short.clone();
                 kinds.sort();
                 kinds.dedup();
                 let why = kinds
@@ -445,7 +451,8 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
             && crate::resources::fits(n, &t.spec.resources).is_ok()
             && pin.is_none_or(|p| p == n.name)
             && (!disk || n.disk_mb > 0)
-            && crate::topology::check(s, t, n).is_ok();
+            && crate::topology::check(s, t, n).is_ok()
+            && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none();
         if !base {
             continue;
         }

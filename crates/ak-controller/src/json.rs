@@ -59,6 +59,13 @@ impl Obj {
         self.0.push_str(v);
         self
     }
+    /// 一串 (键, 原样的 JSON 值)。
+    pub fn raw_items(mut self, items: impl IntoIterator<Item = (String, String)>) -> Obj {
+        for (k, v) in items {
+            self = self.raw(&k, &v);
+        }
+        self
+    }
     pub fn finish(mut self) -> String {
         self.0.push('}');
         self.0
