@@ -26,6 +26,8 @@ pub struct Node {
     pub virt: String,
     /// 节点启动时 L2 guest 自检：pass / fail / skip
     pub l2: String,
+    /// 节点上报的 IPv4 地址（有网卡的内核节点）
+    pub ip: Option<String>,
     pub caps: Vec<String>,
     pub version: String,
     pub free_mb: u64,
@@ -171,6 +173,8 @@ pub struct Task {
     pub finished: Option<u64>,
     /// 最近一次开始运行（绑定到节点）的时间
     pub started: Option<u64>,
+    /// 绑定时节点的 IP（Pod 和节点共用网络，相当于 hostNetwork）
+    pub host_ip: Option<String>,
 }
 
 impl Task {
@@ -402,6 +406,7 @@ impl State {
                 created: unix_now(),
                 finished: None,
                 started: None,
+                host_ip: None,
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);

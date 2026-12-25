@@ -32,7 +32,7 @@ impl Link for TcpLink {
     }
 }
 
-struct Host(Instant);
+struct Host(Instant, Option<String>);
 
 impl Platform for Host {
     fn uptime_secs(&mut self) -> u64 {
@@ -47,6 +47,64 @@ impl Platform for Host {
     fn idle(&mut self) {
         std::thread::sleep(Duration::from_millis(5));
     }
+    fn ip(&mut self) -> Option<String> {
+        self.1.clone()
+    }
+    fn http(&mut self, method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+        http(method, url, body)
+    }
+}
+
+/// 和内核里一样的极简 HTTP/1.1 客户端：只支持 http://IP[:端口]/路径。
+fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("only http:// URLs are supported")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let addr = if hostport.contains(':') {
+        hostport.to_string()
+    } else {
+        format!("{hostport}:80")
+    };
+    let sa: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("host must be an IPv4 address: {hostport}"))?;
+    let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
+        .map_err(|e| format!("connection to {sa} failed: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-node-sim\r\nConnection: close\r\nContent-Length: {}\r\n{ctype}\r\n{body}",
+        body.len()
+    )
+    .map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    s.take(200 * 1024)
+        .read_to_end(&mut resp)
+        .map_err(|e| e.to_string())?;
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let head = String::from_utf8_lossy(&resp[..split]).into_owned();
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("malformed HTTP status line")?;
+    Ok((
+        code,
+        String::from_utf8_lossy(&resp[split + 4..]).into_owned(),
+    ))
 }
 
 fn main() {
@@ -82,7 +140,8 @@ fn main() {
                     pending: Default::default(),
                     closed: false,
                 };
-                let mut plat = Host(Instant::now());
+                let ip = link.s.local_addr().ok().map(|a| a.ip().to_string());
+                let mut plat = Host(Instant::now(), ip);
                 let info = NodeInfo {
                     name: name.clone(),
                     cpus: 1,
@@ -99,6 +158,7 @@ fn main() {
                     l2: "skip".into(),
                     arch: "x86_64",
                     token: token.clone(),
+                    ip: plat.1.clone(),
                 };
                 let mut agent = Agent::new(info);
                 while !link.closed {

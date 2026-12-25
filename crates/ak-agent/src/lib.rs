@@ -44,6 +44,14 @@ pub trait Platform {
     fn console(&mut self, s: &str);
     /// 没事可做时调用（内核里可以 `pause`）。
     fn idle(&mut self) {}
+    /// 节点的 IPv4 地址（有网卡时）。
+    fn ip(&mut self) -> Option<String> {
+        None
+    }
+    /// `http` 工具：发一个 HTTP 请求，返回 (状态码, 响应体)。
+    fn http(&mut self, _method: &str, _url: &str, _body: &str) -> Result<(u16, String), String> {
+        Err("this node has no network".into())
+    }
 }
 
 /// 把一个 Agent 任务放进隔离环境（内核里是 L2 guest）执行。
@@ -78,6 +86,8 @@ pub struct NodeInfo {
     pub arch: &'static str,
     /// 加入集群用的引导令牌（控制面开启 --node-token 时必须匹配）
     pub token: Option<String>,
+    /// 节点的 IPv4 地址；有地址的节点才提供 `http` 工具
+    pub ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +127,7 @@ impl HookPoint {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api"];
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http"];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -215,8 +225,20 @@ impl Agent {
             .kv("virt", &self.info.virt)
             .kv("l2", &self.info.l2)
             .kv("arch", self.info.arch)
-            .kv("caps", &TASK_CAPS.join(","))
+            .kv(
+                "caps",
+                &TASK_CAPS
+                    .iter()
+                    .filter(|c| **c != "http" || self.info.ip.is_some())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
             .kv("ver", ak_proto::VERSION);
+        let l = match &self.info.ip {
+            Some(ip) => l.kv("ip", ip),
+            None => l,
+        };
         match &self.info.token {
             Some(t) => l.kv("token", t).finish(),
             None => l.finish(),
@@ -688,6 +710,16 @@ impl Host for TaskHost<'_> {
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
+            Tool::Http => {
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let (code, body) = self.plat.http(&get(0).to_uppercase(), &get(1), &get(2))?;
+                if (200..300).contains(&code) {
+                    Ok(Some(Value::Str(body)))
+                } else {
+                    let snippet: String = body.chars().take(200).collect();
+                    Err(alloc::format!("HTTP {code}: {}", snippet.trim_end()))
+                }
+            }
             Tool::Api => {
                 // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
@@ -816,6 +848,7 @@ mod tests {
             nested: false,
             arch: "x86_64",
             token: None,
+            ip: None,
         })
     }
 
@@ -896,6 +929,59 @@ mod tests {
         assert_eq!(result_of(&p.take(), 2), ("ok".into(), "[l2] 7 ".into()));
         assert_eq!(a.kv.get("k").map(String::as_str), Some("7"));
         assert!(a.isolator.is_some());
+    }
+
+    #[test]
+    fn http_tool_goes_through_the_platform() {
+        struct Web;
+        impl Platform for Web {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn http(&mut self, m: &str, url: &str, _b: &str) -> Result<(u16, String), String> {
+                Ok(match url {
+                    "http://10.0.2.2/ok" => (200, alloc::format!("{m} ok")),
+                    _ => (404, "not found".into()),
+                })
+            }
+        }
+        let mut a = agent();
+        let (mut p, mut w) = (Pipe::default(), Web);
+        // 没有 IP 的节点不宣称有 http 工具
+        a.poll(&mut p, &mut w);
+        let hello = p.take();
+        assert!(
+            hello.contains("caps=kv,ask,notify,call,api ")
+                || hello.contains("caps=kv,ask,notify,call,api\n"),
+            "{hello}"
+        );
+        a.info.ip = Some("10.0.2.15".into());
+        assert!(
+            a.hello().contains("caps=kv,ask,notify,call,api,http")
+                && a.hello().contains("ip=10.0.2.15")
+        );
+        p.feed("WELCOME node=n1\n");
+        a.poll(&mut p, &mut w);
+        p.take();
+        let run = |id: u64, url: &str| {
+            Line::new("RUN")
+                .num("task", id)
+                .kv("caps", "http")
+                .text("prog", &alloc::format!("\"get\" \"{url}\" \"\" http emit"))
+                .finish()
+        };
+        p.feed(&run(1, "http://10.0.2.2/ok"));
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 1), ("ok".into(), "GET ok".into()));
+        p.feed(&run(2, "http://10.0.2.2/nope"));
+        a.poll(&mut p, &mut w);
+        let (st, out) = result_of(&p.take(), 2);
+        assert_eq!(st, "err");
+        assert!(out.contains("HTTP 404"), "{out}");
     }
 
     #[test]

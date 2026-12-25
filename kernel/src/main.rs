@@ -8,16 +8,20 @@
 extern crate alloc;
 
 mod boot;
+mod clock;
 mod heap;
 mod idt;
 mod io;
 mod l2;
+mod net;
+mod pci;
 mod pvh;
 mod rtc;
 mod sandbox;
 #[macro_use]
 mod serial;
 mod svm;
+mod virtio_net;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
@@ -39,7 +43,19 @@ impl Platform for KernelPlatform {
         print!("{s}");
     }
     fn idle(&mut self) {
+        // 没事做时推进网络栈（TCP 定时器、ARP、DHCP 续租）
+        if let Some(n) = net::get() {
+            n.poll();
+        }
         core::hint::spin_loop();
+    }
+    fn ip(&mut self) -> Option<String> {
+        net::get()
+            .and_then(|n| n.ip)
+            .map(|ip| alloc::format!("{ip}"))
+    }
+    fn http(&mut self, method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+        net::http(method, url, body)
     }
 }
 
@@ -54,6 +70,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     );
     idt::init();
     heap::HEAP.init();
+    clock::init();
     let boot = pvh::parse(start_info);
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
@@ -134,6 +151,36 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         );
     }
 
+    // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
+    let cp = boot.arg("cp").and_then(net::parse_endpoint);
+    let net = if boot.arg("selftest") == Some("1") && cp.is_none() {
+        None
+    } else {
+        net::init(if cp.is_some() { 30_000 } else { 5_000 })
+    };
+    match &net {
+        Some(n) => {
+            let m = n.mac();
+            println!(
+                "[net]  virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ip {}, tsc {} kHz",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                n.ip.map(|i| alloc::format!("{i}"))
+                    .unwrap_or_else(|| "none".into()),
+                clock::tsc_per_ms()
+            )
+        }
+        None => println!("[net]  no network card"),
+    }
+    let ip = net
+        .as_ref()
+        .and_then(|n| n.ip)
+        .map(|i| alloc::format!("{i}"));
+
     let info = NodeInfo {
         name,
         cpus: 1,
@@ -144,11 +191,18 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         l2: String::from(l2),
         arch: "x86_64",
         token: boot.arg("token").map(String::from),
+        ip,
     };
-    println!(
-        "[agent] node agent '{}' starting, control plane on COM2",
-        info.name
-    );
+    match &cp {
+        Some(ep) => println!(
+            "[agent] node agent '{}' starting, control plane on tcp {ep}",
+            info.name
+        ),
+        None => println!(
+            "[agent] node agent '{}' starting, control plane on COM2",
+            info.name
+        ),
+    }
     if boot.arg("selftest") == Some("1") {
         if vmtest && l2 != "pass" {
             io::qemu_exit(0x11);
@@ -159,12 +213,22 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     if let Some(rt) = runtime {
         agent.isolator = Some(alloc::boxed::Box::new(rt));
     }
-    let mut link = serial::Com2Link;
     let mut plat = KernelPlatform {
         uptime: rtc::Uptime::new(),
     };
-    loop {
-        agent.poll(&mut link, &mut plat);
+    match cp {
+        Some(ep) if net::get().is_some() => {
+            let mut link = net::TcpLink::new(ep);
+            loop {
+                agent.poll(&mut link, &mut plat);
+            }
+        }
+        _ => {
+            let mut link = serial::Com2Link;
+            loop {
+                agent.poll(&mut link, &mut plat);
+            }
+        }
     }
 }
 

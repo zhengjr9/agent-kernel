@@ -548,6 +548,12 @@ pub fn pod_json(t: &Task) -> String {
                 .unwrap_or("null".into()),
         )
         .opt_s("startTime", t.started.map(rfc3339).as_deref())
+        .opt_s("hostIP", t.host_ip.as_deref())
+        .opt_s("podIP", t.host_ip.as_deref())
+        .raw(
+            "podIPs",
+            &json::arr(t.host_ip.iter().map(|ip| Obj::new().s("ip", ip).finish())),
+        )
         .s("qosClass", "BestEffort")
         .raw("conditions", &pod_conditions(t))
         .raw("containerStatuses", &container_status(t))
@@ -722,6 +728,19 @@ pub fn node_json(n: &Node) -> String {
                             .finish()
                     ),
                 )
+                .raw("addresses", &{
+                    let mut a = vec![Obj::new()
+                        .s("type", "Hostname")
+                        .s("address", &n.name)
+                        .finish()];
+                    if let Some(ip) = &n.ip {
+                        a.insert(
+                            0,
+                            Obj::new().s("type", "InternalIP").s("address", ip).finish(),
+                        );
+                    }
+                    json::arr(a)
+                })
                 .raw(
                     "nodeInfo",
                     &Obj::new()

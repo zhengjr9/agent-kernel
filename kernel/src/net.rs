@@ -1,0 +1,405 @@
+//! 网络栈：virtio-net + smoltcp（IPv4、DHCP、TCP）。
+//!
+//! - 开机时找 virtio-net 网卡，用 DHCP 拿地址（QEMU user 网络是 10.0.2.15/24，网关 10.0.2.2）；
+//! - 内核命令行带 `cp=IP:端口` 时，节点和控制面之间的链路走 TCP（[`TcpLink`]），不再用 COM2；
+//! - Agent 的 `http` 工具在这里发 HTTP/1.1 请求（[`http`]）。
+//!
+//! 内核是单核轮询的，网络栈放在一个全局里，谁要用就先 `poll` 一下。
+use crate::clock;
+use crate::println;
+use crate::virtio_net::VirtioNet;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+
+struct Dev(VirtioNet);
+
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut VirtioNet);
+
+impl RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        self.0.send(len, f)
+    }
+}
+
+impl Device for Dev {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+    fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx<'_>)> {
+        let frame = self.0.recv(|f| f.to_vec())?;
+        Some((Rx(frame), Tx(&mut self.0)))
+    }
+    fn transmit(&mut self, _t: Instant) -> Option<Tx<'_>> {
+        self.0.can_send().then(|| Tx(&mut self.0))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c
+    }
+}
+
+pub struct Net {
+    dev: Dev,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    pub ip: Option<Ipv4Address>,
+    next_port: u16,
+}
+
+static mut NET: Option<Net> = None;
+
+/// 全局网络栈（单核内核，不会并发访问）。
+pub fn get() -> Option<&'static mut Net> {
+    unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }
+}
+
+fn now() -> Instant {
+    Instant::from_millis(clock::millis() as i64)
+}
+
+/// 找网卡、起 DHCP，最多等 `wait_ms` 拿地址。没有网卡返回 None。
+pub fn init(wait_ms: u64) -> Option<&'static mut Net> {
+    let nic = VirtioNet::probe()?;
+    let mac = nic.mac;
+    let mut dev = Dev(nic);
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    cfg.random_seed = clock::rdtsc();
+    let iface = Interface::new(cfg, &mut dev, now());
+    let mut sockets = SocketSet::new(vec![]);
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    let net = Net {
+        dev,
+        iface,
+        sockets,
+        dhcp,
+        ip: None,
+        next_port: 49152 + (clock::rdtsc() % 8192) as u16,
+    };
+    unsafe { *core::ptr::addr_of_mut!(NET) = Some(net) };
+    let n = get()?;
+    let deadline = clock::millis() + wait_ms;
+    while n.ip.is_none() && clock::millis() < deadline {
+        n.poll();
+    }
+    Some(n)
+}
+
+impl Net {
+    pub fn mac(&self) -> [u8; 6] {
+        self.dev.0.mac
+    }
+
+    /// 推进协议栈：收发帧、跑定时器、处理 DHCP。
+    pub fn poll(&mut self) {
+        self.iface.poll(now(), &mut self.dev, &mut self.sockets);
+        if let Some(ev) = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+            match ev {
+                dhcpv4::Event::Configured(c) => {
+                    self.iface.update_ip_addrs(|a| {
+                        a.clear();
+                        let _ = a.push(IpCidr::Ipv4(c.address));
+                    });
+                    if let Some(r) = c.router {
+                        let _ = self.iface.routes_mut().add_default_ipv4_route(r);
+                    }
+                    self.ip = Some(c.address.address());
+                    println!("[net]  dhcp: {} via {:?}", c.address, c.router);
+                }
+                dhcpv4::Event::Deconfigured => {
+                    self.iface.update_ip_addrs(|a| a.clear());
+                    self.iface.routes_mut().remove_default_ipv4_route();
+                    // 刚启动时 DHCP 也会先报一次 Deconfigured，那时本来就没有地址
+                    if self.ip.take().is_some() {
+                        println!("[net]  dhcp: lease lost");
+                    }
+                }
+            }
+        }
+    }
+
+    fn port(&mut self) -> u16 {
+        self.next_port = if self.next_port >= 65000 {
+            49152
+        } else {
+            self.next_port + 1
+        };
+        self.next_port
+    }
+
+    /// 开一个 TCP 连接（非阻塞，连上与否看 [`Net::tcp`] 的状态）。
+    pub fn connect(
+        &mut self,
+        to: IpEndpoint,
+        rx: usize,
+        tx: usize,
+    ) -> Result<SocketHandle, String> {
+        let s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; rx]),
+            tcp::SocketBuffer::new(vec![0; tx]),
+        );
+        let h = self.sockets.add(s);
+        let port = self.port();
+        let cx = self.iface.context();
+        self.sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, to, port)
+            .map_err(|e| format!("connect {to}: {e:?}"))?;
+        Ok(h)
+    }
+
+    pub fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {
+        self.sockets.get_mut::<tcp::Socket>(h)
+    }
+
+    pub fn close(&mut self, h: SocketHandle) {
+        self.tcp(h).abort();
+        self.poll();
+        self.sockets.remove(h);
+    }
+}
+
+pub fn parse_endpoint(s: &str) -> Option<IpEndpoint> {
+    let (host, port) = s.rsplit_once(':')?;
+    let ip: Ipv4Address = host.parse().ok()?;
+    Some(IpEndpoint::new(IpAddress::Ipv4(ip), port.parse().ok()?))
+}
+
+// ------------------------------------------------------------------ 控制面链路
+
+/// 走 TCP 的控制面链路：断了就重连，重连后控制面发 RESYNC，节点重新 HELLO。
+pub struct TcpLink {
+    to: IpEndpoint,
+    sock: Option<SocketHandle>,
+    out: VecDeque<u8>,
+    inb: VecDeque<u8>,
+    retry_at: u64,
+    connected_once: bool,
+}
+
+impl TcpLink {
+    pub fn new(to: IpEndpoint) -> TcpLink {
+        TcpLink {
+            to,
+            sock: None,
+            out: VecDeque::new(),
+            inb: VecDeque::new(),
+            retry_at: 0,
+            connected_once: false,
+        }
+    }
+
+    fn pump(&mut self) {
+        let Some(n) = get() else { return };
+        n.poll();
+        if n.ip.is_none() {
+            return;
+        }
+        let h = match self.sock {
+            Some(h) => h,
+            None => {
+                if clock::millis() < self.retry_at {
+                    return;
+                }
+                match n.connect(self.to, 64 * 1024, 64 * 1024) {
+                    Ok(h) => {
+                        self.sock = Some(h);
+                        h
+                    }
+                    Err(e) => {
+                        println!("[net]  {e}");
+                        self.retry_at = clock::millis() + 1000;
+                        return;
+                    }
+                }
+            }
+        };
+        let s = n.tcp(h);
+        if !s.is_open() {
+            // 连接断了（或没连上）：1 秒后重连
+            n.close(h);
+            self.sock = None;
+            self.retry_at = clock::millis() + 1000;
+            if self.connected_once {
+                println!("[net]  control plane connection lost, reconnecting");
+                self.connected_once = false;
+            }
+            return;
+        }
+        if s.may_send() && !self.connected_once {
+            self.connected_once = true;
+            println!("[net]  connected to control plane {}", self.to);
+        }
+        while s.can_send() && !self.out.is_empty() {
+            let (a, b) = self.out.as_slices();
+            let chunk = if a.is_empty() { b } else { a };
+            match s.send_slice(chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => {
+                    self.out.drain(..k);
+                }
+            }
+        }
+        while s.can_recv() {
+            let mut buf = [0u8; 2048];
+            match s.recv_slice(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => self.inb.extend(&buf[..k]),
+            }
+        }
+        n.poll();
+    }
+}
+
+impl ak_agent::Link for TcpLink {
+    fn read_byte(&mut self) -> Option<u8> {
+        if self.inb.is_empty() {
+            self.pump();
+        }
+        self.inb.pop_front()
+    }
+    fn write_str(&mut self, s: &str) {
+        // 连接没好时先攒着；攒太多（控制面长时间不在）就丢掉最旧的
+        self.out.extend(s.as_bytes());
+        while self.out.len() > 1024 * 1024 {
+            self.out.pop_front();
+        }
+        self.pump();
+    }
+}
+
+// ------------------------------------------------------------------ HTTP 客户端
+
+const HTTP_MAX: usize = 96 * 1024;
+const HTTP_TIMEOUT_MS: u64 = 15_000;
+
+/// 发一个 HTTP/1.1 请求，返回 (状态码, 响应体)。只支持 `http://IPv4[:端口]/路径`。
+pub fn http(method: &str, url: &str, body: &str) -> Result<(u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("only http:// URLs are supported")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let ep = if hostport.contains(':') {
+        parse_endpoint(hostport)
+    } else {
+        parse_endpoint(&format!("{hostport}:80"))
+    }
+    .ok_or_else(|| format!("host must be an IPv4 address: {hostport}"))?;
+    let n = get().ok_or("this node has no network")?;
+    if n.ip.is_none() {
+        return Err("network is not configured (no DHCP lease)".into());
+    }
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-kernel\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n{body}",
+        body.len(),
+        if body.is_empty() {
+            ""
+        } else {
+            "Content-Type: application/json\r\n"
+        }
+    );
+    let h = n.connect(ep, 16 * 1024, 16 * 1024)?;
+    let deadline = clock::millis() + HTTP_TIMEOUT_MS;
+    let mut sent = 0usize;
+    let mut resp: Vec<u8> = Vec::new();
+    let mut err = None;
+    loop {
+        n.poll();
+        let s = n.tcp(h);
+        if sent < req.len() && s.can_send() {
+            match s.send_slice(&req.as_bytes()[sent..]) {
+                Ok(k) => sent += k,
+                Err(e) => {
+                    err = Some(format!("send: {e:?}"));
+                    break;
+                }
+            }
+        }
+        while s.can_recv() {
+            let mut buf = [0u8; 2048];
+            match s.recv_slice(&mut buf) {
+                Ok(k) => resp.extend_from_slice(&buf[..k]),
+                Err(_) => break,
+            }
+            if resp.len() > HTTP_MAX + 4096 {
+                err = Some(format!("response is larger than {HTTP_MAX} bytes"));
+                break;
+            }
+        }
+        if err.is_some() {
+            break;
+        }
+        // 对端发完并关闭了
+        if !s.may_recv() && sent == req.len() {
+            break;
+        }
+        if !s.is_open() {
+            if resp.is_empty() {
+                err = Some(format!("connection to {ep} failed"));
+            }
+            break;
+        }
+        if clock::millis() > deadline {
+            err = Some(format!("timed out talking to {ep}"));
+            break;
+        }
+    }
+    n.close(h);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let head = String::from_utf8_lossy(&resp[..split]).into_owned();
+    let raw = &resp[split + 4..];
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("malformed HTTP status line")?;
+    let chunked = head.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    let body = if chunked { dechunk(raw) } else { raw.to_vec() };
+    Ok((code, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn dechunk(mut s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = s.windows(2).position(|w| w == b"\r\n") {
+        let size = core::str::from_utf8(&s[..i]).unwrap_or("").trim();
+        let size = size.split(';').next().unwrap_or("");
+        let Ok(n) = usize::from_str_radix(size, 16) else {
+            break;
+        };
+        let rest = &s[i + 2..];
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.extend_from_slice(&rest[..n]);
+        s = rest[n..].strip_prefix(b"\r\n").unwrap_or(&rest[n..]);
+    }
+    out
+}

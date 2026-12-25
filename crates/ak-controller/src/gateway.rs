@@ -211,6 +211,7 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         nested: m.get_u64("nested") == Some(1),
         virt: m.get("virt").unwrap_or("none").into(),
         l2: m.get("l2").unwrap_or("skip").into(),
+        ip: m.get("ip").filter(|i| !i.is_empty()).map(String::from),
         caps,
         version: m.get("ver").unwrap_or("?").into(),
         free_mb: m.get_u64("mem_mb").unwrap_or(0),

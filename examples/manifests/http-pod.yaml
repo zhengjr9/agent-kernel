@@ -1,0 +1,11 @@
+# Agent 经节点的 virtio-net 网卡发 HTTP 请求（需要 caps: [http]）。
+# 只有带网卡的内核节点（scripts/run-node.sh 加 AK_NET=1）提供 http 工具，调度器会把 Pod 放到那里。
+# QEMU user 网络里 10.0.2.2 是宿主机，冒烟测试在宿主机 28099 端口起了一个静态文件服务器。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fetch
+spec:
+  caps: [http]
+  program: |
+    "GET" "http://10.0.2.2:28099/hello.txt" "" http emit

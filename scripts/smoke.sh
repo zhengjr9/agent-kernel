@@ -58,8 +58,10 @@ start_akd() {
 }
 : > target/smoke-akd.log
 start_akd
+# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口
 for n in kernel-1 kernel-2; do
-  AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
+  NET=0; [[ $n == kernel-1 ]] && NET=1
+  AK_NET=$NET AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
   PIDS+=($!)
 done
 wait_for "2 kernel nodes Ready" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
@@ -197,7 +199,7 @@ wait_for "state snapshot written to disk" 20 grep -q '"suspend":true' "$DATA/sta
 sleep 1.2
 kill $AKD; wait $AKD 2>/dev/null || true
 start_akd
-wait_for "kernel nodes reconnect after restart" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
+wait_for "kernel nodes (serial and TCP) reconnect after restart" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
 has '"MODEL":"real"' $A get configmap agent-settings && pass "configmap survived restart" || fail "configmap persisted"
 has "echo: ping" $A logs caller && pass "pod output survived restart" || fail "pod persisted"
 has 'bob-view' $A get clusterrolebindings -o json && pass "RBAC bindings survived restart" || fail "rbac persisted"
@@ -208,6 +210,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SATOK" 
 $A delete pod caller >/dev/null
 $A apply -f examples/manifests/service.yaml >/dev/null
 wait_for "new work runs after restart" 40 has '"phase":"Succeeded"' $A get pod caller
+
+echo "== networking: virtio-net, DHCP, TCP link, http tool"
+grep -q "dhcp: 10.0.2.15/24" target/smoke-nodes/kernel-1.log && grep -q "control plane on tcp 10.0.2.2:" target/smoke-nodes/kernel-1.log \
+  && pass "kernel-1 got 10.0.2.15 by DHCP and talks to the control plane over TCP" || fail "net boot: $(tail -20 target/smoke-nodes/kernel-1.log)"
+has '"type":"InternalIP","address":"10.0.2.15"' $A get node kernel-1 -o json && pass "Node status lists its InternalIP" || fail "node ip"
+WWW=$ROOT/target/smoke-www
+mkdir -p "$WWW" && echo "hello over virtio-net" > "$WWW/hello.txt"
+(cd "$WWW" && exec python3 -m http.server 28099 --bind 127.0.0.1 >/dev/null 2>&1) &
+PIDS+=($!)
+sleep 0.5
+$A apply -f examples/manifests/http-pod.yaml
+wait_for "agent fetches a web page with the http tool" 60 has "hello over virtio-net" $A logs fetch
+has '"podIP":"10.0.2.15"' $A get pod fetch -o json && has '"nodeName":"kernel-1"' $A get pod fetch -o json \
+  && pass "http pod was scheduled on the node with a network card and got its IP" || fail "fetch pod: $($A get pod fetch -o json)"
+printf '"GET" "http://10.0.2.2:28099/missing" "" http emit' | $A run - --caps http --wait > target/smoke-http404.out 2>&1 || true
+grep -q "HTTP 404" target/smoke-http404.out && pass "HTTP errors fail the task with the status code" || fail "http 404: $(cat target/smoke-http404.out)"
 
 echo "== scheduling constraints"
 [[ $($A get nodes -l virt=svm,l2=pass | grep -c ' Ready') -ge 2 ]] \

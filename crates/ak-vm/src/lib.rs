@@ -65,6 +65,8 @@ pub enum Tool {
     Call,
     /// `api` ( method path body -- response ) 以 Pod 的 ServiceAccount 身份调用集群 API，需要 caps=api
     Api,
+    /// `http` ( method url body -- response ) 经节点的网卡发 HTTP 请求，需要 caps=http
+    Http,
 }
 
 impl Tool {
@@ -79,6 +81,7 @@ impl Tool {
             Tool::Env => "env@",
             Tool::Call => "call",
             Tool::Api => "api",
+            Tool::Http => "http",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -90,6 +93,7 @@ impl Tool {
             Tool::Notify => Some("notify"),
             Tool::Call => Some("call"),
             Tool::Api => Some("api"),
+            Tool::Http => Some("http"),
         }
     }
     fn arity(self) -> usize {
@@ -97,7 +101,7 @@ impl Tool {
             Tool::Node | Tool::Clock => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call => 2,
-            Tool::Api => 3,
+            Tool::Api | Tool::Http => 3,
         }
     }
     pub fn from_word(w: &str) -> Option<Tool> {
@@ -111,6 +115,7 @@ impl Tool {
             "env@" => Tool::Env,
             "call" => Tool::Call,
             "api" => Tool::Api,
+            "http" => Tool::Http,
             _ => return None,
         })
     }

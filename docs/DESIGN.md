@@ -36,7 +36,7 @@
 
 | crate | 环境 | 作用 |
 |-------|------|------|
-| `kernel/`（ak-kernel） | `no_std`，`x86_64-unknown-none` | 启动、串口、异常、堆、RTC、VMX，把平台能力交给 ak-agent |
+| `kernel/`（ak-kernel） | `no_std`，`x86_64-unknown-none` | 启动、串口、异常、堆、时钟、virtio-net + TCP/IP（smoltcp）、VMX/SVM，把平台能力交给 ak-agent |
 | `crates/ak-agent` | `no_std` + alloc | 节点 agent 状态机 + Hook 总线；通过 `Link`/`Platform` trait 与平台解耦 |
 | `crates/ak-vm` | `no_std` + alloc | AgentScript 编译器和沙箱解释器 |
 | `crates/ak-proto` | `no_std` + alloc | 节点 ↔ 控制面的行协议 |
@@ -57,16 +57,33 @@
 
 | 模块 | 说明 |
 |------|------|
-| `serial` | 16550 串口驱动。COM1 是控制台，COM2 是到控制面的数据链路 |
+| `serial` | 16550 串口驱动。COM1 是控制台，COM2 是到控制面的数据链路（没有网卡或没给 `cp=` 时） |
 | `idt` | 32 个异常向量的汇编桩 + Rust 处理函数，打印寄存器现场后停机 |
 | `heap` | 32 MiB 静态区域上的有序空闲链表分配器，释放时合并相邻块 |
 | `rtc` | 读 CMOS 时钟得到单调秒数（无需中断） |
+| `clock` | 用 PIT 通道 2 校准 TSC，得到毫秒时钟（TCP 定时器用） |
+| `pci` | PCI 配置空间（0xCF8/0xCFC）枚举、BAR、打开总线主控 |
+| `virtio_net` | virtio-net 网卡驱动：legacy I/O 接口、split virtqueue（收发各一条，最多 256 项）、轮询收发，缓冲区是恒等映射的静态内存，直接给设备 DMA |
+| `net` | smoltcp（`no_std`，IPv4 + DHCP + TCP）：开机用 DHCP 拿地址；`cp=IP:端口` 时控制面链路走 TCP（断了自动重连）；Agent 的 `http` 工具在这里发 HTTP/1.1 请求 |
 | `pvh` | 解析 `hvm_start_info`：命令行（`node=名字`）和内存表 |
 | `vmx` | Intel：检测 VMX、配置 `IA32_FEATURE_CONTROL`、按 fixed MSR 调整 CR0/CR4、`VMXON`；建 VMCS 和四级 EPT，用 `VMLAUNCH`/`VMRESUME` 跑 L2 guest |
 | `l2` | 两条路径共用的 L2 guest：内存、代码、guest 页表和自检判定 |
 | `svm` | AMD：检测 AMD-V、开 `EFER.SVME`、设主机保存区、建 VMCB 和嵌套页表，用 `VMRUN` 跑 L2 guest 并处理 `#VMEXIT` |
 
-内核目前是**单核、轮询式**的：不开外部中断，主循环不停调用 `agent.poll()`。这让 v0.1 简单可靠；中断、多核、调度在路线图里。
+内核目前是**单核、轮询式**的：不开外部中断，主循环不停调用 `agent.poll()`，网络栈在链路读写和空闲时推进。这让 v0.1 简单可靠；中断、多核、调度在路线图里。
+
+### 网络
+
+`scripts/run-node.sh` 加 `AK_NET=1` 时，QEMU 给内核一块 `virtio-net-pci`（`disable-modern=on`，走 legacy 接口）接在 user 网络上，内核命令行带 `cp=10.0.2.2:端口`（控制面在宿主机回环地址上时换成 10.0.2.2，是主机名时先解析成 IP）。启动时：
+
+1. 扫 PCI 找到网卡（vendor 0x1af4、device 0x1000），初始化收发队列，读出 MAC；
+2. smoltcp 用 DHCP 拿地址（QEMU user 网络给 10.0.2.15/24，网关 10.0.2.2），最多等 30 秒；
+3. 节点 agent 用 TCP 连控制面网关，HELLO 里带 `ip=`；连接断了每秒重连一次，控制面在新连接上发 `RESYNC`，节点重新注册（和串口链路一样）；
+4. 有 IP 的节点才在 HELLO 的 `caps` 里宣称 `http`，所以 `caps: [http]` 的 Pod 只会调度到有网卡的节点上。
+
+Agent 的 `http` 工具：`"GET" "http://10.0.2.2:8000/x" "" http`（方法、URL、请求体），返回响应体；非 2xx 时任务以 `HTTP 404: …` 失败。只支持 IPv4 地址（没有 DNS）、明文 HTTP/1.1（没有 TLS），响应最多 96 KiB，15 秒超时。在 L2 沙箱里跑的任务调 `http` 也会经 hypercall 回到 L1 由这里发出。
+
+控制面一侧：Node 的 `status.addresses` 有 `InternalIP`，Pod 绑定后 `status.podIP` / `hostIP` 是节点地址（Pod 和节点共用网络栈，相当于 `hostNetwork: true`）。
 
 ### 嵌套虚拟化
 
@@ -158,7 +175,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - **打分**：空闲内存多者优先，历史分配少者优先（摊开负载）。
 - **重排**：节点断线、重新注册或心跳超时，它上面的任务回到 Pending；最多尝试 3 次。
 
-`ask` 工具：任务在内核里调用 `ask`，问题经 COM2 送到 `akd`，由 `AK_LLM_CMD` 指定的命令回答（stdin 是问题，stdout 是答案，环境变量里有 `AK_NODE`、`AK_TASK`）。这样模型接入、密钥都留在控制面，内核里不需要网络栈和 TLS。
+`ask` 工具：任务在内核里调用 `ask`，问题经控制面链路（COM2 或 TCP）送到 `akd`，由 `AK_LLM_CMD` 指定的命令回答（stdin 是问题，stdout 是答案，环境变量里有 `AK_NODE`、`AK_TASK`）。这样模型接入、密钥都留在控制面，内核里不需要网络栈和 TLS。
 
 ### Kubernetes 核心子集（Rust 重写）
 
@@ -227,7 +244,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`describe`（对象 YAML + 相关事件）、`logs`、`delete`、`patch -p`、`scale deployment|statefulset`、`rollout status|undo`、`create configmap|secret --from-literal`、`create serviceaccount`、`create token`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、JWT 格式的 ServiceAccount 令牌和 audience、令牌自动挂载进 Pod、`kubectl --as` 身份伪装、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、ReplicaSet 和 ControllerRevision 对象（Deployment 直接管 Pod）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `volumeClaimTemplates`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、除 `metadata.name`/`metadata.namespace` 以外的字段选择器、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI 文档（所以 `kubectl apply` 需要 `--validate=false`，也没有 `kubectl explain`）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
+**还没有覆盖的部分**：Pod 自己的网络命名空间和 Pod 之间的网络（Pod 用节点的地址，相当于 hostNetwork；QEMU user 网络里节点之间互相看不到，没有 CNI）、Service 的 ClusterIP / kube-proxy、集群 DNS、Endpoints、Ingress、NetworkPolicy、进入节点的连接（节点只主动往外连；Service 仍然只做 Agent 间请求/响应）、卷和持久存储、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、JWT 格式的 ServiceAccount 令牌和 audience、令牌自动挂载进 Pod、`kubectl --as` 身份伪装、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、ReplicaSet 和 ControllerRevision 对象（Deployment 直接管 Pod）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `volumeClaimTemplates`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、除 `metadata.name`/`metadata.namespace` 以外的字段选择器、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI 文档（所以 `kubectl apply` 需要 `--validate=false`，也没有 `kubectl explain`）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
 
 ## 7. 线协议
 
@@ -238,7 +255,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 控制面 → 节点: WELCOME RUN ANSWER HOOK UNHOOK PING
 ```
 
-选择串口 + 文本协议的理由：v0.1 内核里没有网卡驱动和 TCP/IP 栈，串口在所有 hypervisor 上都有，QEMU 能把它直接接到 TCP；文本协议方便抓包调试。换成 virtio-vsock / virtio-net 时只需要实现新的 `Link`。
+链路有两种实现：COM2 串口（所有 hypervisor 都有，QEMU 把它接到 TCP）和 virtio-net 上的 TCP 连接（`net::TcpLink`）。协议本身一样，换链路只需要实现 `Link`。文本协议方便抓包调试。
 
 ## 8. 验证情况
 
@@ -246,7 +263,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
-- `scripts/smoke.sh`（冒烟测试，74 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；
+- `scripts/smoke.sh`（冒烟测试，79 项，kernel-1 用 virtio-net + TCP 连控制面、kernel-2 用串口，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；kernel-1 用 DHCP 拿到 10.0.2.15 并经 TCP 注册，Node 状态里有 InternalIP，`caps: [http]` 的 Pod 调度到 kernel-1、用 `http` 工具从宿主机的 Web 服务器取回页面、podIP 是 10.0.2.15，404 让任务带着状态码失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；
 - `scripts/kubectl-test.sh`：akd 开 HTTPS + 两个模拟节点，用官方 kubectl（CI 里是 1.37）跑 version、api-resources、get nodes/pods/statefulsets/cronjobs、apply（创建和 unchanged）、logs、label、label 选择器、`-o json`、Deployment 的 apply 和 scale、auth can-i、create serviceaccount、get sa、create token（新令牌无权限 → create rolebinding --serviceaccount 后能列 Pod、仍不能删）、create configmap、create secret generic、describe pod（节点、退出码、事件）、get events、describe node、describe deployment、get -w（表头、新 Pod 逐行出现、不重放 list 已有的对象）、delete，全部通过；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
@@ -254,7 +271,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 ## 9. 路线图
 
 1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
-2. virtio-vsock / virtio-net 链路，替代串口。
+2. virtio-vsock 链路；网卡中断代替轮询；DNS 和 TLS（让 `http` 工具能访问域名和 HTTPS）。
 3. L2 沙箱：按需复制（写时复制）代替整份复制；多个 L2 并发（多 vCPU / 多核）；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 控制面高可用（多副本 + 共识）、OpenAPI 文档（去掉 `--validate=false`）。

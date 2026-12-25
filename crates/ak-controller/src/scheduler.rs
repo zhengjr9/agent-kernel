@@ -95,12 +95,14 @@ pub fn tick(s: &mut State) -> usize {
         }
         node.running = Some(id);
         node.assigned += 1;
+        let s_ip = node.ip.clone();
         let t = s.tasks.get_mut(&id).unwrap();
         t.phase = Phase::Running;
         t.node = Some(name.clone());
         t.attempts += 1;
         t.reason.clear();
         t.started = Some(crate::state::unix_now());
+        t.host_ip = s_ip.clone();
         let msg = format!(
             "Successfully assigned {}/{} to {name}",
             t.meta.namespace, t.meta.name
@@ -149,6 +151,7 @@ mod tests {
                     "skip".into()
                 },
                 nested: false,
+                ip: None,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
                 free_mb: free,

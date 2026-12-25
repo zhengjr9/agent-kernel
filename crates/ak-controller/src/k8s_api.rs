@@ -2640,6 +2640,7 @@ mod tests {
                 vmx: "off".into(),
                 virt: "none".into(),
                 l2: "skip".into(),
+                ip: None,
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),
