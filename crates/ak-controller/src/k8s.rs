@@ -7,6 +7,7 @@
 //! - `v1/ConfigMap`、`v1/Secret` —— 通过 `env` / `envFrom` 注入 Pod，任务里用 `env@` 读取
 //! - `batch/v1/Job`   —— `completions` / `parallelism` / `backoffLimit`
 //! - `apps/v1/Deployment` —— 保持 `replicas` 个活跃的 Agent 循环，模板变化时滚动更新
+//! - `apps/v1/DaemonSet`、`apps/v1/StatefulSet`、`batch/v1/CronJob` —— 见 [`crate::workloads`]
 //! - `v1/Service`     —— 按标签选中 Deployment 作为后端；任务用 `call` 调用，控制面用后端模板起一个
 //!   一次性 Pod 处理请求（请求在 `REQUEST` 环境变量里），Pod 的输出就是响应
 //!
@@ -947,6 +948,8 @@ fn spawn_pod(
 
 /// 一轮调和（reconcile）：让 Job / Deployment 的实际状态向期望状态收敛。
 pub fn reconcile(s: &mut State) {
+    // CronJob 先建 Job，再由 Job 控制器在同一轮里起 Pod
+    crate::workloads::reconcile(s);
     reconcile_jobs(s);
     reconcile_deployments(s);
     reconcile_services(s);

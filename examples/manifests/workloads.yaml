@@ -1,0 +1,44 @@
+# DaemonSet：每个内核节点上都跑一个巡检 Agent
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-probe
+spec:
+  template:
+    metadata:
+      labels: {app: node-probe}
+    spec:
+      program: '"probe on " node cat emit'
+---
+# StatefulSet：两个有固定名字的 Agent，各自在固定的节点上累加自己的运行次数（kv 记忆跟着序号走）
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: counter
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels: {app: counter}
+    spec:
+      caps: [kv]
+      program: |
+        "POD_NAME" env@ dup kv@
+        dup "" = if drop 0 else num then 1 +
+        over over kv!
+        swap emit " run " emit .
+---
+# CronJob：每 3 秒跑一次（@every 是扩展写法；标准 5 段 cron 也支持，比如 "*/5 * * * *"）
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tick
+spec:
+  schedule: "@every 3s"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          program: '"tick at " clock cat emit'

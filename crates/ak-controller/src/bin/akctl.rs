@@ -10,11 +10,11 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   Kubernetes 风格（-n 命名空间，默认 default）：
   apply -f <清单.yaml|.json>          创建或更新（支持多文档 YAML、List、数组；spec 里可用 programFile）
   get <资源> [名字] [-l 选择器] [-o json|yaml] [-w]
-                                      资源：pods nodes namespaces jobs deployments configmaps secrets
+                                      资源：pods nodes namespaces jobs cronjobs deployments daemonsets statefulsets configmaps secrets
   logs <pod>                          Pod 的输出
   delete <资源> <名字>
   patch <资源> <名字> -p '<JSON merge patch>'
-  scale deployment <名字> --replicas N
+  scale deployment|statefulset <名字> --replicas N
   rollout status|undo deployment <名字>
   create configmap|secret <名字> --from-literal k=v [--from-literal ...]
   auth can-i <verb> <资源[/子资源]>     检查当前令牌有没有权限
@@ -125,6 +125,13 @@ fn res(word: &str) -> Option<Res> {
         "deployment" | "deployments" | "deploy" | "Deployment" => {
             r("Deployment", "deployments", "apps", true)
         }
+        "daemonset" | "daemonsets" | "ds" | "DaemonSet" => {
+            r("DaemonSet", "daemonsets", "apps", true)
+        }
+        "statefulset" | "statefulsets" | "sts" | "StatefulSet" => {
+            r("StatefulSet", "statefulsets", "apps", true)
+        }
+        "cronjob" | "cronjobs" | "cj" | "CronJob" => r("CronJob", "cronjobs", "batch", true),
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
         "service" | "services" | "svc" | "Service" => r("Service", "services", "", true),
@@ -555,18 +562,24 @@ fn main() {
                 Err(e) => die(&e),
             }
         }
-        ["scale", "deployment" | "deploy", name, "--replicas", n] => {
+        ["scale", kind @ ("deployment" | "deploy" | "statefulset" | "sts"), name, "--replicas", n] =>
+        {
             let n: u64 = n
                 .parse()
                 .unwrap_or_else(|_| die("--replicas needs a number"));
-            let path = format!("/apis/apps/v1/namespaces/{nsv}/deployments/{name}/scale");
+            let (plural, label) = if kind.starts_with('d') {
+                ("deployments", "deployment")
+            } else {
+                ("statefulsets", "statefulset")
+            };
+            let path = format!("/apis/apps/v1/namespaces/{nsv}/{plural}/{name}/scale");
             match http(
                 &server,
                 "PATCH",
                 &path,
                 &format!(r#"{{"spec":{{"replicas":{n}}}}}"#),
             ) {
-                Ok((200, _)) => println!("deployment/{name} scaled to {n}"),
+                Ok((200, _)) => println!("{label}/{name} scaled to {n}"),
                 Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
                 Err(e) => die(&e),
             }

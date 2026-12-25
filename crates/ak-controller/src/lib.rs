@@ -19,6 +19,7 @@ pub mod llm;
 pub mod persist;
 pub mod scheduler;
 pub mod state;
+pub mod workloads;
 pub mod yaml;
 
 use std::sync::{Arc, Mutex};

@@ -4,7 +4,7 @@
 //! `require_vmx` 时节点必须已开启硬件虚拟化（VT-x 或 AMD-V）、指定了节点名时只能选它、
 //! `nodeSelector` 的其余键值必须和节点标签（`virt`、`l2`、`nested` 等）完全一致。
 //! 打分：空闲内存越多越好，历史分配越少越好（把任务摊开）。
-use crate::state::{Node, Phase, State, Task};
+use crate::state::{Node, Phase, State, Task, TaskSpec};
 use crate::Shared;
 use ak_proto::Line;
 use std::thread;
@@ -13,15 +13,19 @@ use std::time::Duration;
 pub fn feasible(n: &Node, t: &Task) -> bool {
     n.ready()
         && n.running.is_none()
-        && t.spec.caps.iter().all(|c| n.caps.contains(c))
-        && (!t.spec.require_vmx || n.vmx == "on")
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
+        && fits(n, &t.spec)
+}
+
+/// 节点本身满足 Pod 规格的约束（不看节点忙不忙、也不看 nodeName）。DaemonSet 用它挑节点。
+pub fn fits(n: &Node, spec: &TaskSpec) -> bool {
+    spec.caps.iter().all(|c| n.caps.contains(c))
+        && (!spec.require_vmx || n.vmx == "on")
         // runtimeClassName: l2 只能落到 L2 自检通过的节点
-        && (t.spec.runtime.as_deref() != Some("l2") || n.l2 == "pass")
-        && (t.spec.selector.is_empty() || {
+        && (spec.runtime.as_deref() != Some("l2") || n.l2 == "pass")
+        && (spec.selector.is_empty() || {
             let labels = crate::k8s::node_labels(n);
-            t.spec
-                .selector
+            spec.selector
                 .iter()
                 .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
         })

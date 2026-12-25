@@ -150,6 +150,25 @@ has '"backends":\["echo-agent"\]' $A get service echo && pass "service lists its
 printf '"nope" "x" call emit' | $A run - --caps call --wait > target/smoke-call.out || true
 grep -q 'service \\"nope\\" not found\|service "nope" not found' target/smoke-call.out && pass "call to missing service fails cleanly" || fail "missing service: $(cat target/smoke-call.out)"
 
+echo "== DaemonSet, StatefulSet, CronJob"
+$A apply -f examples/manifests/workloads.yaml
+wait_for "DaemonSet runs a pod on every kernel node" 60 bash -c \
+  "$A get pods -l daemonset-name=node-probe | awk '\$3==\"Succeeded\"{print \$4}' | sort -u | grep -c kernel- | grep -q 2"
+has '"desiredNumberScheduled":2' $A get daemonset node-probe -o json && pass "daemonset status counts 2 nodes" || fail "ds status"
+wait_for "StatefulSet pod counter-1 re-runs with its own memory (run 2)" 90 has "counter-1 run [2-9]" $A logs counter-1
+wait_for "counter-0 has a stable name and memory too" 60 has "counter-0 run [1-9]" $A logs counter-0
+has '"podNodes":\{"counter-0":"kernel-[12]","counter-1":"kernel-[12]"\}' $A get statefulset counter -o json \
+  && pass "each StatefulSet ordinal is pinned to a node" || fail "sts sticky: $($A get statefulset counter -o json)"
+wait_for "CronJob created and completed at least 2 jobs" 60 bash -c \
+  "[[ \$($A get jobs | grep -c '^tick-.*Complete') -ge 2 ]]"
+[[ $($A get jobs | grep -c '^tick-') -le 3 ]] && pass "CronJob trims job history (successfulJobsHistoryLimit 2)" || fail "cron history: $($A get jobs)"
+$A get cronjobs
+$A patch cronjob tick -p '{"spec":{"suspend":true}}' >/dev/null
+$A delete daemonset node-probe >/dev/null
+$A delete statefulset counter >/dev/null
+wait_for "deleting the DaemonSet and StatefulSet removes their pods" 20 bash -c \
+  "! $A get pods | grep -qE 'node-probe-|counter-'"
+
 echo "== persistence: restart the control plane"
 sleep 1.5  # 等快照写盘
 kill $AKD; wait $AKD 2>/dev/null || true
@@ -158,6 +177,7 @@ wait_for "kernel nodes reconnect after restart" 60 bash -c "[[ \$($A get nodes |
 has '"MODEL":"real"' $A get configmap agent-settings && pass "configmap survived restart" || fail "configmap persisted"
 has "echo: ping" $A logs caller && pass "pod output survived restart" || fail "pod persisted"
 has 'bob-view' $A get clusterrolebindings -o json && pass "RBAC bindings survived restart" || fail "rbac persisted"
+has '"suspend":true' $A get cronjob tick -o json && pass "suspended CronJob survived restart" || fail "cronjob persisted"
 [[ $(AK_TOKEN=$VIEW $A auth can-i delete pods) == no ]] && pass "RBAC still enforced after restart" || fail "rbac after restart"
 $A delete pod caller >/dev/null
 $A apply -f examples/manifests/service.yaml >/dev/null

@@ -5,7 +5,7 @@
 - **内核即节点**：x86_64 小内核，PVH 直启（QEMU / KVM），开机即注册到集群；kubelet 的能力内置在内核里。
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
 - **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / Deployment），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、节点引导令牌、状态持久化，带 Job、Deployment 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。已覆盖和未覆盖的部分见设计文档 6 节。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。已覆盖和未覆盖的部分见设计文档 6 节。
 - **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 用 VMCB + 嵌套页表、Intel 用 VMCS + EPT，跑起一个内存被隔离的 L2 guest 并处理退出（CI 在真实 KVM 上验证）。Pod 写 `runtimeClassName: l2` 时，节点内核把自己 fork 一份放进 L2 里执行这个 Agent，工具调用经 hypercall 回到 L1 的 Hook。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -47,6 +47,8 @@ Kubernetes 风格用法：
 ```bash
 akctl apply -f examples/manifests/agent-config.yaml # ConfigMap + Secret 注入到 Pod（env@）
 akctl apply -f examples/manifests/rolling.yaml      # Deployment，改模板后滚动更新
+akctl apply -f examples/manifests/workloads.yaml    # DaemonSet + StatefulSet + CronJob
+akctl apply -f examples/manifests/l2-pod.yaml       # 在节点内核的 L2 沙箱里运行的 Agent
 akctl patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
 akctl rollout status deployment greeter
 akctl get pods -l app=greeter -w                    # watch
@@ -97,7 +99,7 @@ crates/ak-proto         节点 ↔ 控制面行协议（no_std）
 crates/ak-controller    akd / akctl（k8s 风格 API、控制器、调度器、网关）
 crates/ak-node-sim      宿主进程里的模拟节点（同一份 agent 代码）
 examples/               任务和 Hook 示例
-examples/manifests/     Pod / Job / Deployment 清单
+examples/manifests/     Pod / Job / Deployment / DaemonSet / StatefulSet / CronJob / Service / RBAC 清单
 scripts/                run-node.sh、smoke.sh、e2e.sh
 .github/workflows/      CI：测试 + 冒烟 + 镜像打包
 Dockerfile              controller / node 两个镜像目标

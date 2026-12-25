@@ -3,7 +3,8 @@
 //! 路径与 k8s 一致：
 //! - 核心组 `/api/v1/...`：nodes、namespaces、pods（含 `/log`）、configmaps、secrets
 //! - `/apis/batch/v1/...`：jobs
-//! - `/apis/apps/v1/...`：deployments（含 `/scale`、`/rollback`）
+//! - `/apis/apps/v1/...`：deployments（含 `/scale`、`/rollback`）、daemonsets、statefulsets（含 `/scale`）
+//! - `/apis/batch/v1/...`：jobs、cronjobs
 //!
 //! 命名空间资源支持 `/namespaces/{ns}/{资源}[/{名字}[/{子资源}]]`，也支持跨命名空间的 `/{资源}` 列表。
 //! 列表和 watch 支持 `labelSelector`（`=`、`==`、`!=`、`in`、`notin`、`键`、`!键`）。
@@ -29,6 +30,9 @@ pub enum Kind {
     Namespace,
     Job,
     Deployment,
+    DaemonSet,
+    StatefulSet,
+    CronJob,
     ConfigMap,
     Secret,
     Service,
@@ -53,6 +57,9 @@ impl Kind {
             ("rbac.authorization.k8s.io", "clusterrolebindings") => Kind::ClusterRoleBinding,
             ("batch", "jobs") => Kind::Job,
             ("apps", "deployments") => Kind::Deployment,
+            ("apps", "daemonsets") => Kind::DaemonSet,
+            ("apps", "statefulsets") => Kind::StatefulSet,
+            ("batch", "cronjobs") => Kind::CronJob,
             _ => return None,
         })
     }
@@ -63,6 +70,9 @@ impl Kind {
             Kind::Namespace => "Namespace",
             Kind::Job => "Job",
             Kind::Deployment => "Deployment",
+            Kind::DaemonSet => "DaemonSet",
+            Kind::StatefulSet => "StatefulSet",
+            Kind::CronJob => "CronJob",
             Kind::ConfigMap => "ConfigMap",
             Kind::Secret => "Secret",
             Kind::Service => "Service",
@@ -79,6 +89,9 @@ impl Kind {
             Kind::Namespace => "namespaces",
             Kind::Job => "jobs",
             Kind::Deployment => "deployments",
+            Kind::DaemonSet => "daemonsets",
+            Kind::StatefulSet => "statefulsets",
+            Kind::CronJob => "cronjobs",
             Kind::ConfigMap => "configmaps",
             Kind::Secret => "secrets",
             Kind::Service => "services",
@@ -90,8 +103,8 @@ impl Kind {
     }
     pub fn group(self) -> &'static str {
         match self {
-            Kind::Job => "batch",
-            Kind::Deployment => "apps",
+            Kind::Job | Kind::CronJob => "batch",
+            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet => "apps",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
@@ -103,8 +116,8 @@ impl Kind {
     }
     fn api(self) -> &'static str {
         match self {
-            Kind::Job => "batch/v1",
-            Kind::Deployment => "apps/v1",
+            Kind::Job | Kind::CronJob => "batch/v1",
+            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet => "apps/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
@@ -279,6 +292,9 @@ fn namespaces(s: &State) -> Vec<String> {
         .map(|t| t.meta.namespace.clone())
         .chain(s.jobs.keys().map(|k| k.0.clone()))
         .chain(s.deployments.keys().map(|k| k.0.clone()))
+        .chain(s.daemonsets.keys().map(|k| k.0.clone()))
+        .chain(s.statefulsets.keys().map(|k| k.0.clone()))
+        .chain(s.cronjobs.keys().map(|k| k.0.clone()))
         .chain(s.configmaps.keys().map(|k| k.0.clone()))
         .chain(s.secrets.keys().map(|k| k.0.clone()));
     for ns in all {
@@ -364,6 +380,45 @@ pub fn views(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                     &c.meta.name,
                     c.meta.labels.clone(),
                     configmap_json(c),
+                )
+            })
+            .collect(),
+        Kind::DaemonSet => s
+            .daemonsets
+            .values()
+            .filter(|d| in_ns(&d.meta.namespace))
+            .map(|d| {
+                view(
+                    &d.meta.namespace,
+                    &d.meta.name,
+                    d.meta.labels.clone(),
+                    d.to_json(s),
+                )
+            })
+            .collect(),
+        Kind::StatefulSet => s
+            .statefulsets
+            .values()
+            .filter(|d| in_ns(&d.meta.namespace))
+            .map(|d| {
+                view(
+                    &d.meta.namespace,
+                    &d.meta.name,
+                    d.meta.labels.clone(),
+                    d.to_json(s),
+                )
+            })
+            .collect(),
+        Kind::CronJob => s
+            .cronjobs
+            .values()
+            .filter(|d| in_ns(&d.meta.namespace))
+            .map(|d| {
+                view(
+                    &d.meta.namespace,
+                    &d.meta.name,
+                    d.meta.labels.clone(),
+                    d.to_json(s),
                 )
             })
             .collect(),
@@ -638,6 +693,103 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::DaemonSet => {
+            let _ = writeln!(
+                o,
+                "{:<24} {:>7} {:>7} {:>5} {:>10} {:>8} {:>11} {:>5}",
+                "NAME",
+                "DESIRED",
+                "CURRENT",
+                "READY",
+                "UP-TO-DATE",
+                "RUNS-OK",
+                "RUNS-FAILED",
+                "AGE"
+            );
+            for d in s
+                .daemonsets
+                .values()
+                .filter(|x| keys.contains(&(x.meta.namespace.as_str(), x.meta.name.as_str())))
+            {
+                let j = Json::parse(&d.to_json(s)).unwrap_or(Json::Null);
+                let st = |k: &str| j.at(&["status", k]).and_then(Json::u64).unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "{:<24} {:>7} {:>7} {:>5} {:>10} {:>8} {:>11} {:>5}",
+                    d.meta.name,
+                    d.desired,
+                    d.current,
+                    d.ready,
+                    d.updated,
+                    st("completedRuns"),
+                    st("failedRuns"),
+                    age(d.created)
+                );
+            }
+        }
+        Kind::StatefulSet => {
+            let _ = writeln!(
+                o,
+                "{:<24} {:<8} {:>8} {:>11} {:<30} {:>5}",
+                "NAME", "READY", "RUNS-OK", "RUNS-FAILED", "PODS", "AGE"
+            );
+            for d in s
+                .statefulsets
+                .values()
+                .filter(|x| keys.contains(&(x.meta.namespace.as_str(), x.meta.name.as_str())))
+            {
+                let j = Json::parse(&d.to_json(s)).unwrap_or(Json::Null);
+                let st = |k: &str| j.at(&["status", k]).and_then(Json::u64).unwrap_or(0);
+                let pods: Vec<String> = d
+                    .sticky
+                    .iter()
+                    .map(|(i, n)| format!("{}-{i}@{n}", d.meta.name))
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "{:<24} {:<8} {:>8} {:>11} {:<30} {:>5}",
+                    d.meta.name,
+                    format!("{}/{}", d.ready, d.replicas),
+                    st("completedRuns"),
+                    st("failedRuns"),
+                    if pods.is_empty() {
+                        "-".into()
+                    } else {
+                        pods.join(",")
+                    },
+                    age(d.created)
+                );
+            }
+        }
+        Kind::CronJob => {
+            let _ = writeln!(
+                o,
+                "{:<24} {:<16} {:<8} {:>6} {:>13} {:>5}",
+                "NAME", "SCHEDULE", "SUSPEND", "ACTIVE", "LAST-SCHEDULE", "AGE"
+            );
+            for c in s
+                .cronjobs
+                .values()
+                .filter(|x| keys.contains(&(x.meta.namespace.as_str(), x.meta.name.as_str())))
+            {
+                let j = Json::parse(&c.to_json(s)).unwrap_or(Json::Null);
+                let active = j
+                    .at(&["status", "active"])
+                    .and_then(Json::arr)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "{:<24} {:<16} {:<8} {:>6} {:>13} {:>5}",
+                    c.meta.name,
+                    c.schedule_src,
+                    c.suspend,
+                    active,
+                    c.last_schedule.map(age).unwrap_or_else(|| "-".into()),
+                    age(c.created)
+                );
+            }
+        }
         Kind::Service => {
             let _ = writeln!(
                 o,
@@ -708,6 +860,9 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::ConfigMap => s.configmaps.contains_key(&k),
         Kind::Secret => s.secrets.contains_key(&k),
         Kind::Service => s.services.contains_key(&k),
+        Kind::DaemonSet => s.daemonsets.contains_key(&k),
+        Kind::StatefulSet => s.statefulsets.contains_key(&k),
+        Kind::CronJob => s.cronjobs.contains_key(&k),
         Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.contains_key(&k),
         _ => false,
@@ -816,6 +971,18 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     created: now,
                 },
             );
+        }
+        Kind::DaemonSet => {
+            let d = crate::workloads::DaemonSet::parse(meta, j, now).map_err(e400)?;
+            s.daemonsets.insert(key, d);
+        }
+        Kind::StatefulSet => {
+            let d = crate::workloads::StatefulSet::parse(meta, j, now).map_err(e400)?;
+            s.statefulsets.insert(key, d);
+        }
+        Kind::CronJob => {
+            let d = crate::workloads::CronJob::parse(meta, j, now).map_err(e400)?;
+            s.cronjobs.insert(key, d);
         }
         Kind::Service => {
             let selector = labels_of(j.at(&["spec", "selector"]));
@@ -981,6 +1148,30 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             }
             c.meta.labels = labels;
         }
+        Kind::DaemonSet => {
+            let d = s
+                .daemonsets
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "daemonset not found"))?;
+            d.update(j).map_err(e400)?;
+            d.meta.labels = labels;
+        }
+        Kind::StatefulSet => {
+            let d = s
+                .statefulsets
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "statefulset not found"))?;
+            d.update(j).map_err(e400)?;
+            d.meta.labels = labels;
+        }
+        Kind::CronJob => {
+            let d = s
+                .cronjobs
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "cronjob not found"))?;
+            d.update(j).map_err(e400)?;
+            d.meta.labels = labels;
+        }
         Kind::Service => {
             let selector = labels_of(j.at(&["spec", "selector"]));
             let sv = s
@@ -1050,6 +1241,27 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
         Kind::Service => s.services.remove(&key).is_some(),
+        Kind::DaemonSet => {
+            let ok = s.daemonsets.remove(&key).is_some();
+            if ok {
+                cascade_delete(s, ns, "DaemonSet", name);
+            }
+            ok
+        }
+        Kind::StatefulSet => {
+            let ok = s.statefulsets.remove(&key).is_some();
+            if ok {
+                cascade_delete(s, ns, "StatefulSet", name);
+            }
+            ok
+        }
+        Kind::CronJob => {
+            let ok = s.cronjobs.remove(&key).is_some();
+            if ok {
+                crate::workloads::delete_cronjob_jobs(s, ns, name);
+            }
+            ok
+        }
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Node | Kind::Namespace => false,
@@ -1222,7 +1434,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 Err(f) => fail_resp(f),
             }
         }
-        ("GET" | "PUT" | "PATCH", Some(name), Some("scale")) if t.kind == Kind::Deployment => {
+        ("GET" | "PUT" | "PATCH", Some(name), Some("scale"))
+            if matches!(t.kind, Kind::Deployment | Kind::StatefulSet) =>
+        {
             let key = (ns.clone(), name.to_string());
             if req.method != "GET" {
                 let body = match parse_body(&req.body) {
@@ -1232,19 +1446,32 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 let Some(r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
                     return bad("spec.replicas is required");
                 };
-                match s.deployments.get_mut(&key) {
-                    Some(d) => d.replicas = r.min(1000),
-                    None => return not_found(t.kind, name),
+                let found = if t.kind == Kind::Deployment {
+                    s.deployments
+                        .get_mut(&key)
+                        .map(|d| d.replicas = r.min(1000))
+                } else {
+                    s.statefulsets
+                        .get_mut(&key)
+                        .map(|d| d.replicas = r.min(1000))
+                };
+                if found.is_none() {
+                    return not_found(t.kind, name);
                 }
                 s.event(
                     "control-plane",
                     "api",
-                    "deployment.scale",
+                    &format!("{}.scale", t.kind.name().to_lowercase()),
                     &format!("{ns}/{name} scaled to {r}"),
                 );
             }
-            match s.deployments.get(&key) {
-                Some(d) => Resp::json(
+            let cur = if t.kind == Kind::Deployment {
+                s.deployments.get(&key).map(|d| (d.replicas, d.active))
+            } else {
+                s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
+            };
+            match cur {
+                Some((replicas, active)) => Resp::json(
                     200,
                     Obj::new()
                         .s("apiVersion", "autoscaling/v1")
@@ -1253,8 +1480,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                             "metadata",
                             &Obj::new().s("name", name).s("namespace", &ns).finish(),
                         )
-                        .raw("spec", &Obj::new().n("replicas", d.replicas).finish())
-                        .raw("status", &Obj::new().n("replicas", d.active).finish())
+                        .raw("spec", &Obj::new().n("replicas", replicas).finish())
+                        .raw("status", &Obj::new().n("replicas", active).finish())
                         .finish(),
                 ),
                 None => not_found(t.kind, name),
@@ -1958,5 +2185,148 @@ mod tests {
             &st,
         );
         assert_eq!(r.code, 422);
+    }
+
+    #[test]
+    fn daemonset_keeps_one_pod_per_matching_node() {
+        let st = crate::new_state();
+        let (ra, rb) = (add_node(&st, "a"), add_node(&st, "b"));
+        let ds = r#"{"kind":"DaemonSet","metadata":{"name":"probe"},"spec":{"template":{"metadata":{"labels":{"app":"probe"}},"spec":{"program":"node emit"}}}}"#;
+        let r = route(
+            &req("POST", "/apis/apps/v1/namespaces/default/daemonsets", ds),
+            &st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+        let runs = step(&st, &[("a", &ra), ("b", &rb)]);
+        // 两个节点都跑过，且每个 Pod 都钉在自己的节点上
+        assert!(runs.len() >= 2);
+        let mut s = st.lock().unwrap();
+        reconcile(&mut s);
+        let pods: Vec<_> = owned(&s, "default", "DaemonSet", "probe").collect();
+        for n in ["a", "b"] {
+            assert!(
+                pods.iter().any(|t| t.node.as_deref() == Some(n)),
+                "no pod ran on {n}"
+            );
+            assert_eq!(
+                pods.iter()
+                    .filter(|t| !t.phase.finished() && t.spec.node.as_deref() == Some(n))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(s.daemonsets[&("default".into(), "probe".into())].desired, 2);
+        drop(s);
+        // 节点掉线后不再给它建 Pod
+        st.lock().unwrap().nodes.get_mut("b").unwrap().connected = false;
+        step(&st, &[("a", &ra)]);
+        let s = st.lock().unwrap();
+        assert_eq!(s.daemonsets[&("default".into(), "probe".into())].desired, 1);
+        assert!(owned(&s, "default", "DaemonSet", "probe")
+            .all(|t| t.phase.finished() || t.spec.node.as_deref() == Some("a")));
+    }
+
+    #[test]
+    fn statefulset_has_stable_names_order_and_sticky_nodes() {
+        let st = crate::new_state();
+        let (ra, rb) = (add_node(&st, "a"), add_node(&st, "b"));
+        let sts = r#"{"kind":"StatefulSet","metadata":{"name":"mem"},"spec":{"replicas":3,"template":{"spec":{"program":"\"POD_NAME\" env@ emit"}}}}"#;
+        let r = route(
+            &req("POST", "/apis/apps/v1/namespaces/default/statefulsets", sts),
+            &st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+        {
+            // 第一轮只建 mem-0：前一个没跑起来，后面的不建
+            let mut s = st.lock().unwrap();
+            reconcile(&mut s);
+            assert!(s.find_pod("default", "mem-0").is_some());
+            assert!(s.find_pod("default", "mem-1").is_none());
+        }
+        let runs = step(&st, &[("a", &ra), ("b", &rb)]);
+        // env 在线上是十六进制编码的："POD_NAME=mem-2"
+        let want = ak_proto::hex_encode(b"POD_NAME=mem-2");
+        assert!(runs.iter().any(|l| l.contains(&want)), "{runs:?}");
+        let mut s = st.lock().unwrap();
+        reconcile(&mut s);
+        let d = &s.statefulsets[&("default".into(), "mem".into())];
+        assert_eq!(d.sticky.len(), 3);
+        // 再建出来的同名 Pod 钉在第一次跑的节点上
+        for i in 0..3u64 {
+            let id = s.find_pod("default", &format!("mem-{i}")).unwrap();
+            assert_eq!(s.tasks[&id].spec.node.as_ref(), d.sticky.get(&i));
+        }
+        drop(s);
+        // 缩容到 1：mem-1、mem-2 被删，不再重建
+        let r = route(
+            &req(
+                "PATCH",
+                "/apis/apps/v1/namespaces/default/statefulsets/mem/scale",
+                r#"{"spec":{"replicas":1}}"#,
+            ),
+            &st,
+        );
+        assert_eq!(r.code, 200, "{}", r.body);
+        step(&st, &[("a", &ra), ("b", &rb)]);
+        let s = st.lock().unwrap();
+        assert!(s.find_pod("default", "mem-0").is_some());
+        assert!(s.find_pod("default", "mem-1").is_none());
+        assert!(s.find_pod("default", "mem-2").is_none());
+    }
+
+    #[test]
+    fn cronjob_creates_jobs_and_trims_history() {
+        let st = crate::new_state();
+        let ra = add_node(&st, "a");
+        let cj = r#"{"kind":"CronJob","metadata":{"name":"tick"},"spec":{"schedule":"@every 1s","successfulJobsHistoryLimit":2,"jobTemplate":{"spec":{"template":{"spec":{"program":"1 ."}}}}}}"#;
+        let r = route(
+            &req("POST", "/apis/batch/v1/namespaces/default/cronjobs", cj),
+            &st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+        let bad = r#"{"kind":"CronJob","metadata":{"name":"bad"},"spec":{"schedule":"99 * * * *","jobTemplate":{"spec":{"template":{"spec":{"program":"1 ."}}}}}}"#;
+        assert_eq!(
+            route(
+                &req("POST", "/apis/batch/v1/namespaces/default/cronjobs", bad),
+                &st
+            )
+            .code,
+            400
+        );
+        let key = ("default".to_string(), "tick".to_string());
+        for _ in 0..4 {
+            // 假装上次运行是很久以前，让它马上到期
+            st.lock()
+                .unwrap()
+                .cronjobs
+                .get_mut(&key)
+                .unwrap()
+                .last_schedule = Some(1);
+            step(&st, &[("a", &ra)]);
+        }
+        let s = st.lock().unwrap();
+        let jobs: Vec<_> = s
+            .jobs
+            .values()
+            .filter(|j| j.meta.owner.as_ref().map(|o| o.1.as_str()) == Some("tick"))
+            .collect();
+        assert!(jobs.len() <= 3, "history not trimmed: {}", jobs.len());
+        assert!(jobs.iter().any(|j| j.condition == Some("Complete")));
+        assert_eq!(s.cronjobs[&key].seq, 4);
+        drop(s);
+        // 删除 CronJob 连同它的 Job 一起删
+        assert_eq!(
+            route(
+                &req(
+                    "DELETE",
+                    "/apis/batch/v1/namespaces/default/cronjobs/tick",
+                    ""
+                ),
+                &st
+            )
+            .code,
+            200
+        );
+        assert!(st.lock().unwrap().jobs.is_empty());
     }
 }

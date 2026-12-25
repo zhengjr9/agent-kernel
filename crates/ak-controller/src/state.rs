@@ -274,6 +274,9 @@ pub struct State {
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
     pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
     pub services: BTreeMap<(String, String), crate::k8s::Service>,
+    pub daemonsets: BTreeMap<(String, String), crate::workloads::DaemonSet>,
+    pub statefulsets: BTreeMap<(String, String), crate::workloads::StatefulSet>,
+    pub cronjobs: BTreeMap<(String, String), crate::workloads::CronJob>,
     /// Role / ClusterRole（ClusterRole 的命名空间为空）
     pub roles: BTreeMap<(String, String), crate::auth::Role>,
     /// RoleBinding / ClusterRoleBinding（ClusterRoleBinding 的命名空间为空）

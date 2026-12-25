@@ -189,6 +189,48 @@ pub fn snapshot(s: &State) -> String {
             .s("src", &h.src)
             .finish()
     }));
+    let dss = json::arr(s.daemonsets.values().map(|d| {
+        Obj::new()
+            .raw("meta", &meta_obj(&d.meta))
+            .raw("template", &k8s::template_json(&d.template))
+            .n("created", d.created)
+            .n("seq", d.seq)
+            .n("gc_succeeded", d.gc_succeeded)
+            .n("gc_failed", d.gc_failed)
+            .finish()
+    }));
+    let stss = json::arr(s.statefulsets.values().map(|d| {
+        let map = |m: &std::collections::BTreeMap<u64, String>| {
+            m.iter()
+                .fold(Obj::new(), |o, (k, v)| o.s(&k.to_string(), v))
+                .finish()
+        };
+        let runs = d
+            .runs
+            .iter()
+            .fold(Obj::new(), |o, (k, v)| o.n(&k.to_string(), *v))
+            .finish();
+        Obj::new()
+            .raw("meta", &meta_obj(&d.meta))
+            .raw("template", &k8s::template_json(&d.template))
+            .n("replicas", d.replicas)
+            .n("created", d.created)
+            .raw("sticky", &map(&d.sticky))
+            .raw("runs", &runs)
+            .n("gc_succeeded", d.gc_succeeded)
+            .n("gc_failed", d.gc_failed)
+            .finish()
+    }));
+    let cjs = json::arr(s.cronjobs.values().map(|c| {
+        Obj::new()
+            .raw("meta", &meta_obj(&c.meta))
+            .raw("spec", &c.spec_json())
+            .n("created", c.created)
+            .n("seq", c.seq)
+            .raw("last_schedule", &opt_num(c.last_schedule))
+            .n("skipped", c.skipped)
+            .finish()
+    }));
     Obj::new()
         .n("version", VERSION)
         .n("next_task", s.next_task)
@@ -196,6 +238,9 @@ pub fn snapshot(s: &State) -> String {
         .raw("pods", &pods)
         .raw("jobs", &jobs)
         .raw("deployments", &deps)
+        .raw("daemonsets", &dss)
+        .raw("statefulsets", &stss)
+        .raw("cronjobs", &cjs)
         .raw("configmaps", &cms)
         .raw("secrets", &secrets)
         .raw("services", &svcs)
@@ -331,6 +376,67 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 created: u(x, "created"),
             },
         );
+    }
+    for x in items(&j, "daemonsets") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let manifest = Json::Obj(vec![(
+            "spec".into(),
+            Json::Obj(vec![(
+                "template".into(),
+                x.get("template").cloned().ok_or("missing template")?,
+            )]),
+        )]);
+        let mut d = crate::workloads::DaemonSet::parse(meta, &manifest, u(x, "created"))?;
+        d.seq = u(x, "seq");
+        d.gc_succeeded = u(x, "gc_succeeded");
+        d.gc_failed = u(x, "gc_failed");
+        s.daemonsets.insert(key, d);
+    }
+    for x in items(&j, "statefulsets") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let manifest = Json::Obj(vec![(
+            "spec".into(),
+            Json::Obj(vec![
+                (
+                    "template".into(),
+                    x.get("template").cloned().ok_or("missing template")?,
+                ),
+                ("replicas".into(), Json::Num(u(x, "replicas") as f64)),
+            ]),
+        )]);
+        let mut d = crate::workloads::StatefulSet::parse(meta, &manifest, u(x, "created"))?;
+        if let Some(Json::Obj(m)) = x.get("sticky") {
+            for (k, v) in m {
+                if let (Ok(i), Some(n)) = (k.parse::<u64>(), v.str()) {
+                    d.sticky.insert(i, n.into());
+                }
+            }
+        }
+        if let Some(Json::Obj(m)) = x.get("runs") {
+            for (k, v) in m {
+                if let (Ok(i), Some(n)) = (k.parse::<u64>(), v.u64()) {
+                    d.runs.insert(i, n);
+                }
+            }
+        }
+        d.gc_succeeded = u(x, "gc_succeeded");
+        d.gc_failed = u(x, "gc_failed");
+        s.statefulsets.insert(key, d);
+    }
+    for x in items(&j, "cronjobs") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let manifest = Json::Obj(vec![(
+            "spec".into(),
+            x.get("spec").cloned().ok_or("missing spec")?,
+        )]);
+        let mut c = crate::workloads::CronJob::parse(meta, &manifest, u(x, "created"))?;
+        c.seq = u(x, "seq");
+        c.last_schedule = opt_u(x, "last_schedule");
+        c.skipped = u(x, "skipped");
+        s.cronjobs.insert(key, c);
     }
     for x in items(&j, "services") {
         let meta = meta_from(x.get("meta"))?;
@@ -508,6 +614,21 @@ mod tests {
         );
         post(
             &st,
+            "/apis/apps/v1/namespaces/default/statefulsets",
+            r#"{"metadata":{"name":"ss"},"spec":{"replicas":2,"template":{"spec":{"program":"3 ."}}}}"#,
+        );
+        post(
+            &st,
+            "/apis/apps/v1/namespaces/default/daemonsets",
+            r#"{"metadata":{"name":"ds"},"spec":{"template":{"spec":{"program":"4 ."}}}}"#,
+        );
+        post(
+            &st,
+            "/apis/batch/v1/namespaces/default/cronjobs",
+            r#"{"metadata":{"name":"cj"},"spec":{"schedule":"*/5 * * * *","concurrencyPolicy":"Forbid","jobTemplate":{"spec":{"template":{"spec":{"program":"5 ."}}}}}}"#,
+        );
+        post(
+            &st,
             "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
             r#"{"metadata":{"name":"b"},"roleRef":{"kind":"ClusterRole","name":"view"},"subjects":[{"kind":"User","name":"bob"}]}"#,
         );
@@ -529,6 +650,15 @@ mod tests {
             .roles
             .contains_key(&(String::new(), "cluster-admin".into())));
         assert_eq!(s2.hooks.len(), 1);
-        assert_eq!(s2.tasks.len(), 3); // 2 个 Deployment Pod + 1 个 Job Pod
+        assert_eq!(
+            s2.statefulsets[&("default".into(), "ss".into())].replicas,
+            2
+        );
+        assert!(s2.daemonsets.contains_key(&("default".into(), "ds".into())));
+        let cj = &s2.cronjobs[&("default".into(), "cj".into())];
+        assert_eq!(cj.schedule_src, "*/5 * * * *");
+        assert_eq!(cj.concurrency, crate::workloads::Concurrency::Forbid);
+        // 2 个 Deployment Pod + 1 个 Job Pod + StatefulSet 的 ss-0（没有节点，ss-1 要等 ss-0 跑起来）
+        assert_eq!(s2.tasks.len(), 4);
     }
 }

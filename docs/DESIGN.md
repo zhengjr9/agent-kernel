@@ -173,6 +173,9 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 | `v1/Secret` | `/api/v1/namespaces/{ns}/secrets[/{name}]` | 同上；`data` 为 base64，支持 `stringData` |
 | `batch/v1/Job` | `/apis/batch/v1/namespaces/{ns}/jobs[/{name}]` | create、list、get、watch、PATCH/PUT（`parallelism`、`backoffLimit`、标签；模板不可变）、delete（级联） |
 | `apps/v1/Deployment` | `/apis/apps/v1/namespaces/{ns}/deployments[/{name}[/scale\|/rollback]]` | create、list、get、watch、PATCH/PUT（模板变化触发滚动更新）、scale、rollback、delete（级联） |
+| `apps/v1/DaemonSet` | `/apis/apps/v1/namespaces/{ns}/daemonsets[/{name}]` | create、list、get、watch、PATCH/PUT（模板）、delete（级联） |
+| `apps/v1/StatefulSet` | `/apis/apps/v1/namespaces/{ns}/statefulsets[/{name}[/scale]]` | create、list、get、watch、PATCH/PUT、scale、delete（级联） |
+| `batch/v1/CronJob` | `/apis/batch/v1/namespaces/{ns}/cronjobs[/{name}]` | create、list、get、watch、PATCH/PUT（含 `suspend`）、delete（连同它建的 Job） |
 | `v1/Service` | `/api/v1/namespaces/{ns}/services[/{name}]` | create、list、get、watch、PATCH/PUT、delete；`spec.selector` 选中 Deployment 作为后端 |
 | `rbac.authorization.k8s.io/v1` | `roles`、`rolebindings`（命名空间）、`clusterroles`、`clusterrolebindings`（集群） | create、list、get、watch、PATCH/PUT、delete |
 | `authorization.k8s.io/v1` | `selfsubjectaccessreviews` | create（`akctl auth can-i`） |
@@ -190,18 +193,21 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 **认证与 RBAC**（`auth.rs`）：`akd --token-file` 开启认证，令牌文件每行 `令牌,用户名,组1|组2`，请求带 `Authorization: Bearer`。授权用 k8s 的 RBAC 模型（Role/ClusterRole × RoleBinding/ClusterRoleBinding，规则是 verbs × apiGroups × resources × resourceNames，子资源写 `pods/log`），`system:masters` 组是管理员。开启认证时会创建内置 ClusterRole：`cluster-admin`、`view`、`edit`，以及给外部 AI Agent 用的 `ai-agent`（管理 Hook、提交任务、订阅事件，只读工作负载）。原生接口 `/tasks`、`/hooks`、`/events` 归在 `ak.agent` API 组下，同样受 RBAC 约束。节点加入用引导令牌：`akd --node-token`，内核命令行 `token=...`（控制台日志里打码）。不配令牌文件时 API 不做认证，只适合本机开发。
 
-**持久化**（`persist.rs`）：`akd --data-dir DIR` 时，状态每秒检查一次，有变化就原子地写入 `DIR/state.json`（权限 0600），启动时读回。保存 Pod、Job、Deployment（含 revision 和上一个模板）、ConfigMap、Secret、Service、RBAC 对象、Hook 和计数器；不保存节点（内核节点会自动重连注册：控制面在新连接上发 `RESYNC`，节点重新 `HELLO`）、事件流和进行中的调用。重启时处于 Running 的 Pod 回到 Pending 重新调度。
+**持久化**（`persist.rs`）：`akd --data-dir DIR` 时，状态每秒检查一次，有变化就原子地写入 `DIR/state.json`（权限 0600），启动时读回。保存 Pod、Job、Deployment（含 revision 和上一个模板）、DaemonSet、StatefulSet（含每个序号固定的节点）、CronJob（含上次运行时间）、ConfigMap、Secret、Service、RBAC 对象、Hook 和计数器；不保存节点（内核节点会自动重连注册：控制面在新连接上发 `RESYNC`，节点重新 `HELLO`）、事件流和进行中的调用。重启时处于 Running 的 Pod 回到 Pending 重新调度。
 
 控制器循环（`k8s::reconcile`，与调度器同一个 100ms 周期）：
 
 - **Job 控制器**：按 `parallelism` 创建 Pod，直到 `completions` 个成功；失败数超过 `backoffLimit` 即 Failed。
 - **Deployment 控制器**：保持 `replicas` 个活跃 Pod。Agent Pod 是“跑完一轮就退出”的，所以控制器在 Pod 结束后立刻补一个新的，副本就成了持续运行的 Agent 循环。每个 Pod 带 `pod-template-hash` 和 `deployment.kubernetes.io/revision` 标签。**滚动更新**：模板变化时 revision 加一，旧模板里还没开始的 Pod 立即替换，正在跑的跑完即退出，新 Pod 全部用新模板；`status.rolloutComplete` 表示所有活跃副本都是新模板。`/rollback` 切回上一个模板。每个 Deployment 只保留最近 5 个已结束 Pod，更早的回收并计入 `completedRuns`/`failedRuns`。
+- **DaemonSet 控制器**（`workloads.rs`）：每个 Ready、且满足模板约束（caps、nodeSelector、runtimeClassName……）的节点上始终有一个活跃 Pod，钉在该节点上；节点掉线或不再符合时，它上面还没开始的 Pod 删掉；模板变化时没开始的旧 Pod 替换成新模板。
+- **StatefulSet 控制器**：`replicas` 个有固定名字的 Pod（`<名>-0`、`<名>-1`……），按序号依次创建（OrderedReady：前一个跑起来或跑完过一次才建下一个），缩容从最大序号开始。每个序号第一次落到某个节点后就钉在那里，所以它的 `kv` 记忆一直跟着它，相当于每个副本自己的持久卷；固定节点掉线时暂时解除。Pod 里能用 `env@` 读 `POD_NAME`、`POD_ORDINAL`，标签带 `statefulset.kubernetes.io/pod-name`。
+- **CronJob 控制器**：按 `schedule` 建 Job。支持标准 5 段 cron（UTC；`*`、`*/n`、`a-b`、`a-b/n`、列表；日和星期都限定时满足其一即可）、`@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`，以及扩展写法 `@every 30s`/`5m`/`1h`。`concurrencyPolicy` 支持 Allow / Forbid（上一个没跑完就跳过并记 `skippedRuns`）/ Replace，`suspend`，`successfulJobsHistoryLimit`（默认 3）、`failedJobsHistoryLimit`（默认 1）。控制面停机期间错过的运行只补最近一次。
 - **调度器**：等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`runtimeClassName: l2`（只选装了 L2 沙箱的节点）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
 - **kubelet**：就是内核里的节点 agent。
 
-`akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`logs`、`delete`、`patch -p`、`scale`、`rollout status|undo`、`create configmap|secret --from-literal`。示例清单在 `examples/manifests/`。
+`akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`logs`、`delete`、`patch -p`、`scale deployment|statefulset`、`rollout status|undo`、`create configmap|secret --from-literal`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、ServiceAccount 和 OIDC/证书认证（只有静态令牌）、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、DaemonSet / StatefulSet / CronJob / ReplicaSet 对象、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、kubectl 直接对接（缺 OpenAPI 发现文档等）。
+**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、ServiceAccount 和 OIDC/证书认证（只有静态令牌）、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、ReplicaSet 和 ControllerRevision 对象（Deployment 直接管 Pod）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `volumeClaimTemplates`、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、kubectl 直接对接（缺 OpenAPI 发现文档等）。
 
 ## 7. 线协议
 
@@ -220,7 +226,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
-- `scripts/smoke.sh`（冒烟测试，51 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；
+- `scripts/smoke.sh`（冒烟测试，60 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
