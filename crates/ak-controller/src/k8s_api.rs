@@ -902,7 +902,11 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     "{:<24} {:>7} {:>5}",
                     v.name,
                     0,
-                    if created == 0 { "-".into() } else { age(created) }
+                    if created == 0 {
+                        "-".into()
+                    } else {
+                        age(created)
+                    }
                 );
             }
         }

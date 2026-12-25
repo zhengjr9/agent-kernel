@@ -119,7 +119,7 @@ fn schema(kind: &str) -> Option<Schema> {
     })
 }
 
-fn text(v: V) -> Result<String, String> {
+fn text(v: V<'_>) -> Result<String, String> {
     match v {
         V::Bytes(b) => {
             String::from_utf8(b.to_vec()).map_err(|_| "protobuf string is not UTF-8".into())
@@ -128,14 +128,14 @@ fn text(v: V) -> Result<String, String> {
     }
 }
 
-fn bytes(v: V) -> Result<&[u8], String> {
+fn bytes(v: V<'_>) -> Result<&[u8], String> {
     match v {
         V::Bytes(b) => Ok(b),
         V::Int(_) => Err("expected bytes in protobuf".into()),
     }
 }
 
-fn map_entry(v: V) -> Result<(String, &[u8]), String> {
+fn map_entry(v: V<'_>) -> Result<(String, &[u8]), String> {
     let mut k = String::new();
     let mut val: &[u8] = &[];
     for (n, x) in fields(bytes(v)?)? {
