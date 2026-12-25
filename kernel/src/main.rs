@@ -11,6 +11,7 @@ mod boot;
 mod heap;
 mod idt;
 mod io;
+mod l2;
 mod pvh;
 mod rtc;
 #[macro_use]
@@ -79,9 +80,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         v.state, v.revision, v.under_hypervisor
     );
 
-    // AMD 机器上没有 VMX，走 SVM（AMD-V）：开 SVME，再用 VMRUN 跑一个嵌套页表隔离的 L2 guest 自检
+    // Intel 用 VMCS + EPT、AMD 用 VMCB + NPT，各跑一个被第二层页表隔离的 L2 guest 自检（见 l2.rs）
     let (virt, l2, hw) = if v.state == "on" {
-        ("vmx", "skip", "on")
+        let r = vmx::run_selftest(&v);
+        report_l2("vmx", &r);
+        ("vmx", if r.ok { "pass" } else { "fail" }, "on")
     } else {
         let s = svm::probe_and_enable();
         println!(
@@ -93,15 +96,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             ("svm", "skip", "on")
         } else if s.state == "on" {
             let r = svm::run_selftest(&s);
-            println!(
-                "[svm]  L2 guest exits: {} {} {}; sum(1..100)={} npf_gpa={:#x} -> {}",
-                svm::exit_name(r.exits[0]),
-                svm::exit_name(r.exits[1]),
-                svm::exit_name(r.exits[2]),
-                r.sum,
-                r.npf_gpa,
-                if r.ok { "pass" } else { "fail" }
-            );
+            report_l2("svm", &r);
             ("svm", if r.ok { "pass" } else { "fail" }, "on")
         } else {
             ("none", "skip", v.state)
@@ -164,6 +159,19 @@ fn selftest() -> ! {
     println!("[selftest] {}", if ok { "PASS" } else { "FAIL" });
     io::qemu_exit(if ok { 0x10 } else { 0x11 });
     io::halt_forever()
+}
+
+fn report_l2(tag: &str, r: &l2::Report) {
+    println!(
+        "[{tag}]  L2 guest exits: {} {} {}; sum(1..100)={} fault_gpa={:#x} detail={:#x} -> {}",
+        r.exits[0],
+        r.exits[1],
+        r.exits[2],
+        r.sum,
+        r.fault_gpa,
+        r.detail,
+        if r.ok { "pass" } else { "fail" }
+    );
 }
 
 #[panic_handler]

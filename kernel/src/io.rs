@@ -36,6 +36,11 @@ pub unsafe fn read_cr2() -> u64 {
     asm!("mov {}, cr2", out(reg) v, options(nomem, nostack));
     v
 }
+pub unsafe fn read_cr3() -> u64 {
+    let v: u64;
+    asm!("mov {}, cr3", out(reg) v, options(nomem, nostack));
+    v
+}
 pub unsafe fn read_cr4() -> u64 {
     let v: u64;
     asm!("mov {}, cr4", out(reg) v, options(nomem, nostack));

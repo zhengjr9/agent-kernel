@@ -1,15 +1,9 @@
 //! AMD-V（SVM）嵌套虚拟化：本内核作为 L1 hypervisor，用 VMRUN 运行一个 L2 guest。
+//! guest 程序和自检步骤见 `l2.rs`；这里负责 VMCB、嵌套页表（NPT）和退出处理。
 //!
-//! L2 guest 跑在 32 位保护模式（开 4 MiB 大页分页），它看到的“物理内存”由嵌套页表（NPT）决定：
-//! 只把 guest 物理地址 0..64 KiB 映射到内核里的一块专用缓冲区，其余地址都不存在。
-//! 自检分三步，每一步都靠 #VMEXIT 回到内核：
-//!
-//! 1. guest 计算 1+2+…+100，执行 `vmmcall` → 退出码 VMMCALL，guest 的 EAX 应为 5050；
-//! 2. guest 读 guest 物理地址 0x400000（没映射）→ 退出码 NPF，说明 guest 碰不到宿主内存；
-//! 3. guest 执行 `hlt` → 退出码 HLT。
-//!
-//! 这条路径在 GitHub Actions 的 AMD EPYC 机器上用 KVM（nested=1）验证；QEMU TCG 也能模拟 SVM。
+//! 这条路径在 GitHub Actions 的 AMD EPYC 机器上用 KVM（nested=1）验证；QEMU TCG 的 `-cpu max` 也模拟 SVM。
 use crate::io::*;
+use crate::l2::{self, Page, GUEST_PAGES};
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 
@@ -25,11 +19,6 @@ pub const EXIT_VMMCALL: u64 = 0x81;
 pub const EXIT_NPF: u64 = 0x400;
 pub const EXIT_INVALID: u64 = u64::MAX;
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
-
-const GUEST_PAGES: usize = 16; // guest 物理内存 64 KiB
-
 static mut HSAVE: Page = Page([0; 4096]);
 static mut VMCB: Page = Page([0; 4096]);
 static mut IOPM: [Page; 3] = [Page([0; 4096]), Page([0; 4096]), Page([0; 4096])];
@@ -41,7 +30,6 @@ static mut NPT: [Page; 4] = [
     Page([0; 4096]),
     Page([0; 4096]),
 ];
-static mut GUEST_MEM: [Page; GUEST_PAGES] = [const { Page([0; 4096]) }; GUEST_PAGES];
 
 pub struct SvmStatus {
     /// on / unsupported / disabled
@@ -125,7 +113,6 @@ const C_MSRPM_PA: usize = 0x048;
 const C_ASID: usize = 0x058;
 const C_TLB_CONTROL: usize = 0x05C;
 const C_EXITCODE: usize = 0x070;
-const C_EXITINFO1: usize = 0x078;
 const C_EXITINFO2: usize = 0x080;
 const C_NP_ENABLE: usize = 0x090;
 const C_NCR3: usize = 0x0B0;
@@ -160,29 +147,9 @@ const I_SHUTDOWN: u32 = 1 << 31;
 const I_VMRUN: u32 = 1 << 0;
 const I_VMMCALL: u32 = 1 << 1;
 
-/// L2 guest 的 32 位代码，放在 guest 物理地址 0x1000。
-///
-/// ```text
-/// 0x00  31 C0             xor  eax, eax
-/// 0x02  B9 64 00 00 00    mov  ecx, 100
-/// 0x07  01 C8             add  eax, ecx
-/// 0x09  E2 FC             loop 0x07
-/// 0x0B  0F 01 D9          vmmcall            ; 第 1 次退出：EAX = 5050
-/// 0x0E  A1 00 00 40 00    mov  eax, [0x400000] ; 第 2 次退出：NPF，这个地址没映射
-/// 0x13  F4                hlt                ; 第 3 次退出
-/// ```
-const GUEST_CODE: [u8; 20] = [
-    0x31, 0xC0, 0xB9, 0x64, 0x00, 0x00, 0x00, 0x01, 0xC8, 0xE2, 0xFC, 0x0F, 0x01, 0xD9, 0xA1, 0x00,
-    0x00, 0x40, 0x00, 0xF4,
-];
-const GUEST_ENTRY: u64 = 0x1000;
-const GUEST_PD: u64 = 0x2000;
-const UNMAPPED_GPA: u64 = 0x40_0000;
-
 /// 建嵌套页表：guest 物理 [0, 64 KiB) → GUEST_MEM。NPT 访问按用户态处理，所以表项要带 U 位。
-unsafe fn build_npt() -> u64 {
+unsafe fn build_npt(mem: u64) -> u64 {
     let npt = &mut *core::ptr::addr_of_mut!(NPT);
-    let mem = core::ptr::addr_of_mut!(GUEST_MEM) as u64;
     let entry = |p: u64| p | 0x7; // P | RW | US
     let pa = |p: &Page| p.0.as_ptr() as u64;
     let (pdpt, pd, pt) = (pa(&npt[1]), pa(&npt[2]), pa(&npt[3]));
@@ -199,22 +166,10 @@ unsafe fn build_npt() -> u64 {
     pa(&npt[0])
 }
 
-unsafe fn setup_guest(nested_paging: bool) {
+unsafe fn setup_guest() {
     let v = vmcb();
     core::ptr::write_bytes(v, 0, 4096);
-    let mem = core::ptr::addr_of_mut!(GUEST_MEM) as *mut u8;
-    core::ptr::write_bytes(mem, 0, GUEST_PAGES * 4096);
-    core::ptr::copy_nonoverlapping(
-        GUEST_CODE.as_ptr(),
-        mem.add(GUEST_ENTRY as usize),
-        GUEST_CODE.len(),
-    );
-    // guest 自己的页表（32 位、4 MiB 大页）：恒等映射 guest 虚拟 [0, 8 MiB)。
-    // 0x400000 在 guest 页表里是有映射的，所以访问它不会在 guest 内部 #PF，
-    // 而是在第二层（嵌套页表）找不到 → NPF 退出到本内核。
-    let pd = mem.add(GUEST_PD as usize) as *mut u32;
-    pd.write(0x0000_0083); // P | RW | PS
-    pd.add(1).write(0x0040_0083);
+    let mem = l2::prepare(false);
 
     w32(C_INTERCEPT_MISC1, I_HLT | I_SHUTDOWN);
     w32(C_INTERCEPT_MISC2, I_VMRUN | I_VMMCALL);
@@ -222,10 +177,8 @@ unsafe fn setup_guest(nested_paging: bool) {
     w64(C_MSRPM_PA, core::ptr::addr_of!(MSRPM) as u64);
     w32(C_ASID, 1);
     (v.add(C_TLB_CONTROL)).write_volatile(1);
-    if nested_paging {
-        w64(C_NP_ENABLE, 1);
-        w64(C_NCR3, build_npt());
-    }
+    w64(C_NP_ENABLE, 1);
+    w64(C_NCR3, build_npt(mem));
 
     // 32 位保护模式，平坦段
     let code32 = 0x0C9B; // P DPL0 S code/read accessed, D=1 G=1
@@ -240,13 +193,13 @@ unsafe fn setup_guest(nested_paging: bool) {
     seg(S_TR, 0, 0x008B, 0x67, 0);
     w64(S_EFER, EFER_SVME);
     w64(S_CR0, 0x8000_0031); // PG | PE | ET | NE
-    w64(S_CR3, GUEST_PD);
+    w64(S_CR3, l2::GUEST_PD);
     w64(S_CR4, 0x10); // PSE
     w64(S_DR6, 0xFFFF_0FF0);
     w64(S_DR7, 0x400);
     w64(S_RFLAGS, 0x2);
-    w64(S_RIP, GUEST_ENTRY);
-    w64(S_RSP, 0x8000);
+    w64(S_RIP, l2::GUEST_ENTRY);
+    w64(S_RSP, l2::GUEST_STACK);
     w64(S_RAX, 0);
     w64(S_GPAT, 0x0007_0406_0007_0406);
 }
@@ -281,44 +234,36 @@ unsafe fn skip(len: u64, next_rip: bool) {
     w64(S_RIP, rip);
 }
 
-pub struct TestReport {
-    pub exits: [u64; 3],
-    pub sum: u64,
-    pub npf_gpa: u64,
-    pub ok: bool,
-}
-
 /// 运行 L2 自检（需要先 `probe_and_enable` 成功且支持嵌套页表）。
-pub fn run_selftest(st: &SvmStatus) -> TestReport {
-    let mut r = TestReport {
-        exits: [0; 3],
-        sum: 0,
-        npf_gpa: 0,
-        ok: false,
-    };
+pub fn run_selftest(st: &SvmStatus) -> l2::Report {
+    let mut r = l2::Report::new();
     if st.state != "on" || !st.nested_paging {
         return r;
     }
     unsafe {
-        setup_guest(true);
-        r.exits[0] = vmrun();
+        setup_guest();
+        let e = vmrun();
+        r.exits[0] = exit_name(e);
         r.sum = r64(S_RAX) & 0xFFFF_FFFF;
-        if r.exits[0] != EXIT_VMMCALL {
+        if e != EXIT_VMMCALL {
+            r.detail = e;
             return r;
         }
-        skip(3, st.next_rip);
-        r.exits[1] = vmrun();
-        r.npf_gpa = r64(C_EXITINFO2);
-        let _fault_code = r64(C_EXITINFO1);
-        if r.exits[1] != EXIT_NPF {
+        skip(l2::HYPERCALL_LEN, st.next_rip);
+        let e = vmrun();
+        r.exits[1] = exit_name(e);
+        r.fault_gpa = r64(C_EXITINFO2);
+        if e != EXIT_NPF {
+            r.detail = e;
             return r;
         }
         // NPF 不提供 next_rip，按指令长度跳过
-        w64(S_RIP, r64(S_RIP) + 5);
-        r.exits[2] = vmrun();
+        w64(S_RIP, r64(S_RIP) + l2::LOAD_LEN);
+        let e = vmrun();
+        r.exits[2] = exit_name(e);
+        r.detail = e;
     }
-    r.ok =
-        r.exits == [EXIT_VMMCALL, EXIT_NPF, EXIT_HLT] && r.sum == 5050 && r.npf_gpa == UNMAPPED_GPA;
+    r.judge("VMMCALL", "NPF", "HLT");
     r
 }
 
