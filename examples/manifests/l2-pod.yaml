@@ -1,0 +1,12 @@
+# 在 L2 guest 里运行的 Agent：节点内核把自己 fork 一份放进硬件虚拟化的 L2 里执行这个程序，
+# 工具调用（这里是 kv 和 node）经 hypercall 回到 L1，照常经过 tool.call Hook。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sandboxed
+spec:
+  runtimeClassName: l2
+  caps: [kv]
+  program: |
+    "visits" 41 kv!
+    "in L2 on " emit node emit ", answer " emit "visits" kv@ num 1 + .

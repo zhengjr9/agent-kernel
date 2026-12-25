@@ -115,6 +115,8 @@ pub struct TaskSpec {
     pub node: Option<String>,
     /// `nodeSelector` 里除 `vmx`、`kubernetes.io/hostname` 以外的键值，按节点标签精确匹配
     pub selector: Vec<(String, String)>,
+    /// `runtimeClassName`：`l2` 表示任务要放进节点内核的 L2 guest 里执行
+    pub runtime: Option<String>,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
 }

@@ -46,6 +46,22 @@ pub trait Platform {
     fn idle(&mut self) {}
 }
 
+/// 把一个 Agent 任务放进隔离环境（内核里是 L2 guest）执行。
+///
+/// 实现方在隔离环境里编译并运行 `src`，每次工具调用都要回到这里调用 `host`，
+/// 这样 tool.call Hook、kv、ask、call 仍然由 L1 的 agent 处理。
+pub trait Isolator {
+    /// 隔离方式的名字（比如 `l2`），对应 Pod 的 `runtimeClassName`
+    fn kind(&self) -> &'static str;
+    fn run(
+        &mut self,
+        src: &str,
+        caps: &[&str],
+        lim: &Limits,
+        host: &mut dyn ak_vm::Host,
+    ) -> Result<ak_vm::Exec, String>;
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
     pub name: String,
@@ -137,6 +153,8 @@ pub struct Agent {
     last_hb: u64,
     pub tasks_done: u64,
     boot_fired: bool,
+    /// 节点支持的隔离运行时（内核在 L2 自检通过后装上）
+    pub isolator: Option<alloc::boxed::Box<dyn Isolator>>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -179,6 +197,7 @@ impl Agent {
             last_hb: 0,
             tasks_done: 0,
             boot_fired: false,
+            isolator: None,
         }
     }
 
@@ -273,7 +292,8 @@ impl Agent {
                     .unwrap_or_default();
                 let caps: Vec<String> = caps.into_iter().map(String::from).collect();
                 let env = parse_env(&m.get_text("env").unwrap_or_default());
-                self.run_task_env(id, fuel, &caps, &env, &src, link, plat);
+                let iso = m.get("iso").filter(|s| !s.is_empty()).map(String::from);
+                self.run_task_iso(id, fuel, &caps, &env, iso.as_deref(), &src, link, plat);
             }
             "HOOK" => {
                 let (Some(id), Some(point), Some(src)) =
@@ -375,10 +395,44 @@ impl Agent {
         link: &mut dyn Link,
         plat: &mut dyn Platform,
     ) {
+        self.run_task_iso(id, fuel, caps, env, None, src, link, plat)
+    }
+
+    /// 运行任务；`iso` 非空时放进对应的隔离运行时（如 `l2`），节点不支持就直接失败。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_task_iso(
+        &mut self,
+        id: u64,
+        fuel: u64,
+        caps: &[String],
+        env: &BTreeMap<String, String>,
+        iso: Option<&str>,
+        src: &str,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) {
         plat.console(&format!(
-            "[agent] task {id}: start (fuel={fuel}, caps={})\n",
-            caps.join(",")
+            "[agent] task {id}: start (fuel={fuel}, caps={}{})\n",
+            caps.join(","),
+            iso.map(|i| format!(", runtime={i}")).unwrap_or_default()
         ));
+        // 先把隔离器拿出来，免得和下面 TaskHost 对 self 的借用冲突
+        let mut isolator = match iso {
+            None => None,
+            Some(kind) => match self.isolator.take() {
+                Some(i) if i.kind() == kind => Some(i),
+                other => {
+                    self.isolator = other;
+                    self.finish_task(
+                        id,
+                        failed(format!("runtime {kind} is not available on this node")),
+                        link,
+                        plat,
+                    );
+                    return;
+                }
+            },
+        };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
         let exec = if let Some(hid) = self.fire(
             HookPoint::TaskStart,
@@ -391,6 +445,10 @@ impl Agent {
             match ak_vm::compile(src, &caps_ref) {
                 Err(e) => failed(format!("compile: {e}")),
                 Ok(p) => {
+                    let lim = Limits {
+                        fuel,
+                        ..Limits::default()
+                    };
                     let nhooks = self.hooks.len() as u64;
                     let mut host = TaskHost {
                         task: id,
@@ -405,14 +463,29 @@ impl Agent {
                         link,
                         plat,
                     };
-                    let lim = Limits {
-                        fuel,
-                        ..Limits::default()
-                    };
-                    ak_vm::run(&p, Vec::new(), &lim, &mut host)
+                    match isolator.as_mut() {
+                        // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
+                        Some(i) => i
+                            .run(src, &caps_ref, &lim, &mut host)
+                            .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
+                        None => ak_vm::run(&p, Vec::new(), &lim, &mut host),
+                    }
                 }
             }
         };
+        if isolator.is_some() {
+            self.isolator = isolator;
+        }
+        self.finish_task(id, exec, link, plat);
+    }
+
+    fn finish_task(
+        &mut self,
+        id: u64,
+        exec: ak_vm::Exec,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) {
         self.tasks_done += 1;
         let (status, out) = match &exec.result {
             Ok(()) => ("ok", exec.out.clone()),
@@ -763,6 +836,55 @@ mod tests {
         c.0 = 10;
         a.poll(&mut p, &mut c);
         assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    /// 假隔离器：在“另一个环境”里重新编译执行，工具调用照样回到 L1 的 host。
+    struct FakeL2(u32);
+    impl Isolator for FakeL2 {
+        fn kind(&self) -> &'static str {
+            "l2"
+        }
+        fn run(
+            &mut self,
+            src: &str,
+            caps: &[&str],
+            lim: &Limits,
+            host: &mut dyn ak_vm::Host,
+        ) -> Result<ak_vm::Exec, String> {
+            self.0 += 1;
+            let mut e = ak_vm::eval(src, caps, Vec::new(), lim, host);
+            e.out = format!("[l2] {}", e.out);
+            Ok(e)
+        }
+    }
+
+    #[test]
+    fn isolated_runtime_routes_tools_through_l1() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        a.poll(&mut p, &mut c);
+        p.take();
+        let run = |id: u64| {
+            Line::new("RUN")
+                .num("task", id)
+                .kv("caps", "kv")
+                .kv("iso", "l2")
+                .text("prog", "\"k\" 7 kv! \"k\" kv@ .")
+                .finish()
+        };
+        // 没装隔离器：直接失败，不会退回到 L1 里跑
+        p.feed(&run(1));
+        a.poll(&mut p, &mut c);
+        let (st, out) = result_of(&p.take(), 1);
+        assert_eq!(st, "err");
+        assert!(out.contains("runtime l2 is not available"), "{out}");
+        // 装上之后在“L2”里跑，kv 写进的是 L1 agent 的记忆
+        a.isolator = Some(alloc::boxed::Box::new(FakeL2(0)));
+        p.feed(&run(2));
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 2), ("ok".into(), "[l2] 7 ".into()));
+        assert_eq!(a.kv.get("k").map(String::as_str), Some("7"));
+        assert!(a.isolator.is_some());
     }
 
     #[test]

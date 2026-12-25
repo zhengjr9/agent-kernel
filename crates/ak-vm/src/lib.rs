@@ -95,7 +95,7 @@ impl Tool {
             Tool::KvSet | Tool::Call => 2,
         }
     }
-    fn from_word(w: &str) -> Option<Tool> {
+    pub fn from_word(w: &str) -> Option<Tool> {
         Some(match w {
             "node" => Tool::Node,
             "clock" => Tool::Clock,

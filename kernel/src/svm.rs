@@ -277,3 +277,170 @@ pub fn exit_name(code: u64) -> &'static str {
         _ => "other",
     }
 }
+
+// ------------------------------------------------------------------ L2 沙箱（sandbox.rs 的 AMD 后端）
+
+const C_EXITINFO1: usize = 0x078;
+const I_IOIO: u32 = 1 << 27;
+const I_MSR: u32 = 1 << 28;
+const EXIT_IOIO: u64 = 0x7B;
+const EXIT_MSR: u64 = 0x7C;
+
+// PML4 + PDPT + PD + 32 个 PT（4 KiB 页，64 MiB）
+const SB_PT_PAGES: usize = 32;
+static mut SB_NPT: [Page; 3 + SB_PT_PAGES] = [const { Page([0; 4096]) }; 3 + SB_PT_PAGES];
+static mut SB_IOPM: [Page; 3] = [Page([0xFF; 4096]), Page([0xFF; 4096]), Page([0xFF; 4096])];
+static mut SB_MSRPM: [Page; 2] = [Page([0xFF; 4096]), Page([0xFF; 4096])];
+
+/// 嵌套页表：guest 物理 [0, size) → 宿主物理 [base, base+size)，4 KiB 页。
+unsafe fn build_sandbox_npt(base: u64, size: u64) -> u64 {
+    let t = &mut *core::ptr::addr_of_mut!(SB_NPT);
+    for p in t.iter_mut() {
+        p.0.fill(0);
+    }
+    let pa = |p: &Page| p.0.as_ptr() as u64;
+    (t[0].0.as_mut_ptr() as *mut u64).write(pa(&t[1]) | 0x7);
+    (t[1].0.as_mut_ptr() as *mut u64).write(pa(&t[2]) | 0x7);
+    let tables = ((size >> 21) as usize).min(SB_PT_PAGES);
+    for i in 0..tables {
+        let pt = pa(&t[3 + i]);
+        (t[2].0.as_mut_ptr() as *mut u64).add(i).write(pt | 0x7);
+        let pte = t[3 + i].0.as_mut_ptr() as *mut u64;
+        for j in 0..512u64 {
+            pte.add(j as usize)
+                .write((base + ((i as u64) << 21) + (j << 12)) | 0x7);
+        }
+    }
+    pa(&t[0])
+}
+
+/// 准备一个 64 位长模式的 guest：页表、GDT、IDT 都是 guest 自己那份内核副本里的。
+pub unsafe fn sandbox_setup(e: &crate::sandbox::Entry, base: u64, size: u64) -> Result<(), u64> {
+    let v = vmcb();
+    core::ptr::write_bytes(v, 0, 4096);
+    w32(C_INTERCEPT_MISC1, I_HLT | I_SHUTDOWN | I_IOIO | I_MSR);
+    w32(C_INTERCEPT_MISC2, I_VMRUN | I_VMMCALL);
+    w64(C_IOPM_PA, core::ptr::addr_of!(SB_IOPM) as u64);
+    w64(C_MSRPM_PA, core::ptr::addr_of!(SB_MSRPM) as u64);
+    w32(C_ASID, 1);
+    v.add(C_TLB_CONTROL).write_volatile(1);
+    w64(C_NP_ENABLE, 1);
+    w64(C_NCR3, build_sandbox_npt(base, size));
+
+    let code64 = 0x0A9B; // P DPL0 code，L=1 G=1
+    let data = 0x0C93;
+    seg(S_CS, 0x08, code64, 0xFFFF_FFFF, 0);
+    for off in [S_DS, S_ES, S_SS, S_FS, S_GS] {
+        seg(off, 0x10, data, 0xFFFF_FFFF, 0);
+    }
+    seg(S_GDTR, 0, 0, e.gdt.1 as u32, e.gdt.0);
+    seg(S_IDTR, 0, 0, e.idt.1 as u32, e.idt.0);
+    seg(S_LDTR, 0, 0x0082, 0, 0);
+    seg(S_TR, 0, 0x008B, 0x67, 0);
+    w64(S_EFER, e.efer | EFER_SVME);
+    w64(S_CR0, e.cr0);
+    w64(S_CR3, e.cr3);
+    w64(S_CR4, e.cr4);
+    w64(S_DR6, 0xFFFF_0FF0);
+    w64(S_DR7, 0x400);
+    w64(S_RFLAGS, 0x2);
+    w64(S_RIP, e.rip);
+    w64(S_RSP, e.rsp);
+    w64(S_RAX, 0);
+    w64(S_GPAT, 0x0007_0406_0007_0406);
+    Ok(())
+}
+
+/// VMRUN，进入前放回 guest 的通用寄存器，退出后存下来（RAX 由 VMCB 保存）。
+unsafe fn vmrun_regs() -> u64 {
+    w32(C_CLEAN, 0);
+    let regs = core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS) as u64;
+    let pa = vmcb() as u64;
+    asm!(
+        "push rbp",
+        "push rbx",
+        "push rdi",
+        "mov rax, rsi",
+        "mov rbx, [rdi + 8]",
+        "mov rcx, [rdi + 16]",
+        "mov rdx, [rdi + 24]",
+        "mov rsi, [rdi + 32]",
+        "mov rbp, [rdi + 48]",
+        "mov r8, [rdi + 64]",
+        "mov r9, [rdi + 72]",
+        "mov r10, [rdi + 80]",
+        "mov r11, [rdi + 88]",
+        "mov r12, [rdi + 96]",
+        "mov r13, [rdi + 104]",
+        "mov r14, [rdi + 112]",
+        "mov r15, [rdi + 120]",
+        "mov rdi, [rdi + 40]",
+        "clgi",
+        "vmrun rax",
+        "stgi",
+        "push rdi",
+        "mov rdi, [rsp + 8]",
+        "mov [rdi + 8], rbx",
+        "mov [rdi + 16], rcx",
+        "mov [rdi + 24], rdx",
+        "mov [rdi + 32], rsi",
+        "mov [rdi + 48], rbp",
+        "mov [rdi + 64], r8",
+        "mov [rdi + 72], r9",
+        "mov [rdi + 80], r10",
+        "mov [rdi + 88], r11",
+        "mov [rdi + 96], r12",
+        "mov [rdi + 104], r13",
+        "mov [rdi + 112], r14",
+        "mov [rdi + 120], r15",
+        "pop rax",
+        "mov [rdi + 40], rax",
+        "pop rdi",
+        "pop rbx",
+        "pop rbp",
+        inout("rdi") regs => _,
+        inout("rsi") pa => _,
+        out("rax") _, out("rcx") _, out("rdx") _,
+        out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+    );
+    r64(C_EXITCODE)
+}
+
+pub fn sandbox_run() -> crate::sandbox::Exit {
+    use crate::sandbox::Exit;
+    unsafe {
+        loop {
+            let code = vmrun_regs();
+            // guest 的串口（COM1）由这里模拟：输出转到 L1 控制台，guest 崩溃时能看到它的 panic 信息
+            if code == EXIT_IOIO {
+                let info = r64(C_EXITINFO1);
+                let port = info >> 16 & 0xFFFF;
+                let input = info & 1 != 0;
+                if (0x3F8..0x400).contains(&port) {
+                    if input {
+                        let v = if port == 0x3FD { 0x60 } else { 0 };
+                        w64(S_RAX, (r64(S_RAX) & !0xFF) | v);
+                    } else if port == 0x3F8 {
+                        crate::sandbox::guest_console(r64(S_RAX) as u8);
+                    }
+                    w64(S_RIP, r64(C_EXITINFO2));
+                    continue;
+                }
+            }
+            return match code {
+                EXIT_VMMCALL => Exit::Hypercall,
+                EXIT_HLT => Exit::Hlt,
+                EXIT_IOIO => Exit::Io(r64(C_EXITINFO1) >> 16 & 0xFFFF),
+                EXIT_MSR => Exit::Msr,
+                EXIT_NPF => Exit::Fault(r64(C_EXITINFO2)),
+                EXIT_SHUTDOWN => Exit::Shutdown,
+                c => Exit::Other(c),
+            };
+        }
+    }
+}
+
+pub fn sandbox_skip_hypercall() {
+    unsafe { w64(S_RIP, r64(S_RIP) + 3) }
+}

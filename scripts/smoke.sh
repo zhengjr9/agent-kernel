@@ -171,6 +171,14 @@ wait_for "requireVmx pod runs on a node with hardware virtualization" 40 has '"p
 $A apply -f examples/manifests/nested-pods.yaml
 wait_for "nodeSelector virt=svm,l2=pass schedules onto an L2-verified node" 40 has '"phase":"Succeeded"' $A get pod needs-l2
 has "L2-verified node: kernel-" $A logs needs-l2 && pass "pod ran on a kernel node" || fail "needs-l2 output"
+$A apply -f examples/manifests/l2-pod.yaml
+wait_for "runtimeClassName: l2 pod runs inside the L2 sandbox" 60 has '"phase":"Succeeded"' $A get pod sandboxed
+has "in L2 on kernel-[12], answer 42" $A logs sandboxed && pass "L2 task's tool calls (kv, node) are served by the L1 agent" || fail "sandboxed output: $($A logs sandboxed)"
+L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | grep -oE 'kernel-[12]')
+grep -q "runtime=l2" "target/smoke-nodes/$L2NODE.log" && pass "node log shows the task started with runtime=l2" || fail "runtime=l2 log"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -X POST "http://$API/api/v1/namespaces/default/pods" -d '{"metadata":{"name":"bad-rt"},"spec":{"program":"1 .","runtimeClassName":"gvisor"}}')
+[[ "$code" == 400 || "$code" == 422 ]] && pass "unknown runtimeClassName is rejected ($code)" || fail "bad runtime returned $code"
 sleep 1
 has '"phase":"Pending"' $A get pod needs-intel && pass "nodeSelector virt=vmx stays Pending (no Intel nodes)" || fail "needs-intel pending"
 

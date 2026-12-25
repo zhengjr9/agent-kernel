@@ -28,6 +28,8 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   echo "PASS: L2 guest ran under the kernel ($MODE): $(grep -o 'virt=[a-z]* l2=[a-z]*' "$LOG")"
   grep -qE "exits: (VMMCALL NPF|VMCALL EPT_VIOLATION) HLT" "$LOG" \
     && echo "PASS: L2 exits hypercall -> second-level page fault (memory isolated) -> HLT"
+  grep -q "\[l2task\].*-> pass" "$LOG" \
+    && echo "PASS: an AgentScript task ran inside the L2 sandbox, tool calls went back to L1"
   exit 0
 fi
 echo "FAIL: nested virtualization test (qemu exit $rc)"

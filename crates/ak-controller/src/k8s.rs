@@ -261,6 +261,18 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             selector.push((k.clone(), v));
         }
     }
+    let runtime = spec
+        .get("runtimeClassName")
+        .and_then(Json::str)
+        .filter(|r| !r.is_empty())
+        .map(String::from);
+    if let Some(r) = &runtime {
+        if r != "l2" {
+            return Err(format!(
+                "runtimeClassName {r:?} not supported (only \"l2\")"
+            ));
+        }
+    }
     Ok(TaskSpec {
         src: program.into(),
         fuel,
@@ -268,6 +280,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         require_vmx,
         node,
         selector,
+        runtime,
         env: parse_env(spec)?,
     })
 }
@@ -334,6 +347,7 @@ pub fn spec_json(s: &TaskSpec) -> String {
         .raw("caps", &json::str_arr(&s.caps))
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref())
+        .opt_s("runtimeClassName", s.runtime.as_deref())
         .raw("nodeSelector", &{
             let mut o = Obj::new();
             if s.require_vmx {

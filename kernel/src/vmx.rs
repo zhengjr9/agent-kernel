@@ -101,6 +101,8 @@ const EPT_POINTER: u64 = 0x201A;
 const GUEST_PHYS_ADDR: u64 = 0x2400;
 const VMCS_LINK_PTR: u64 = 0x2800;
 const GUEST_DEBUGCTL: u64 = 0x2802;
+const GUEST_EFER: u64 = 0x2806;
+const HOST_EFER: u64 = 0x2C02;
 const PIN_CTLS: u64 = 0x4000;
 const PROC_CTLS: u64 = 0x4002;
 const EXCEPTION_BITMAP: u64 = 0x4004;
@@ -243,7 +245,17 @@ unsafe fn descriptor_table_base(idt: bool) -> u64 {
 }
 
 /// 配置 VMCS；返回 false 表示 CPU 不支持需要的控制位（比如没有 EPT）。
-unsafe fn setup_vmcs(revision: u32) -> Result<(), u64> {
+/// VMCS 里 guest 的样子：启动自检用的 32 位小 guest，或者跑 Agent 任务的 64 位内核副本。
+enum Mode<'a> {
+    Selftest,
+    Sandbox {
+        e: &'a crate::sandbox::Entry,
+        base: u64,
+        size: u64,
+    },
+}
+
+unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     let true_ctls = rdmsr(IA32_VMX_BASIC) & (1 << 55) != 0;
     let (pin_msr, proc_msr, exit_msr, entry_msr) = if true_ctls {
         (
@@ -269,6 +281,12 @@ unsafe fn setup_vmcs(revision: u32) -> Result<(), u64> {
         return Err(2); // 不支持 4 级 EPT
     }
     let wb = ept_cap & (1 << 14) != 0;
+    let sandbox = matches!(mode, Mode::Sandbox { .. });
+    // 64 位 guest 要求能设 “IA-32e mode guest” 和 “load IA32_EFER”
+    if sandbox && (!allowed1(entry_msr, 9) || !allowed1(entry_msr, 15)) {
+        return Err(6);
+    }
+    let load_host_efer = allowed1(exit_msr, 21);
 
     let vmcs = &mut *core::ptr::addr_of_mut!(VMCS);
     vmcs.0.fill(0);
@@ -285,19 +303,30 @@ unsafe fn setup_vmcs(revision: u32) -> Result<(), u64> {
         return Err(4);
     }
 
-    let mem = l2::prepare(true);
+    let ept = match &mode {
+        Mode::Selftest => build_ept(l2::prepare(true), wb),
+        Mode::Sandbox { base, size, .. } => build_sandbox_ept(*base, *size, wb),
+    };
     let mut ok = true;
     let mut w = |f: u64, v: u64| ok &= vmwrite(f, v);
 
     // 控制域
     w(PIN_CTLS, adjust(0, pin_msr) as u64);
-    w(PROC_CTLS, adjust((1 << 7) | (1 << 31), proc_msr) as u64);
+    // HLT 退出（7）、所有端口 I/O 都退出（24）、二级控制（31）；不开 MSR 位图 → 所有 MSR 访问都退出
+    w(
+        PROC_CTLS,
+        adjust((1 << 7) | (1 << 24) | (1 << 31), proc_msr) as u64,
+    );
     w(PROC_CTLS2, adjust(1 << 1, IA32_VMX_PROCBASED_CTLS2) as u64);
-    w(EXIT_CTLS, adjust(1 << 9, exit_msr) as u64); // 退出后宿主是 64 位
-    w(ENTRY_CTLS, adjust(0, entry_msr) as u64); // guest 不是 IA-32e
+    // 退出后宿主是 64 位（9）；能的话退出时恢复宿主 EFER（21）
+    let exit_ctls = (1 << 9) | if load_host_efer { 1 << 21 } else { 0 };
+    w(EXIT_CTLS, adjust(exit_ctls, exit_msr) as u64);
+    // 沙箱 guest：IA-32e 模式（9）+ 进入时加载 guest EFER（15）
+    let entry_ctls = if sandbox { (1 << 9) | (1 << 15) } else { 0 };
+    w(ENTRY_CTLS, adjust(entry_ctls, entry_msr) as u64);
     w(EXCEPTION_BITMAP, 0);
     w(ENTRY_INTR_INFO, 0);
-    w(EPT_POINTER, build_ept(mem, wb));
+    w(EPT_POINTER, ept);
     w(CR0_MASK, 0);
     w(CR4_MASK, 0);
 
@@ -322,6 +351,56 @@ unsafe fn setup_vmcs(revision: u32) -> Result<(), u64> {
     w(HOST_SYSENTER_CS, 0);
     w(HOST_SYSENTER_ESP, 0);
     w(HOST_SYSENTER_EIP, 0);
+    if load_host_efer {
+        w(HOST_EFER, rdmsr(0xC000_0080));
+    }
+    if let Mode::Sandbox { e, .. } = mode {
+        let cr0 = (e.cr0 | rdmsr(IA32_VMX_CR0_FIXED0)) & rdmsr(IA32_VMX_CR0_FIXED1);
+        let cr4 = (e.cr4 | rdmsr(IA32_VMX_CR4_FIXED0)) & rdmsr(IA32_VMX_CR4_FIXED1);
+        w(GUEST_CR0, cr0);
+        w(CR0_SHADOW, cr0);
+        w(GUEST_CR3, e.cr3);
+        w(GUEST_CR4, cr4);
+        w(CR4_SHADOW, cr4);
+        w(GUEST_EFER, e.efer);
+        // ES CS SS DS FS GS LDTR TR；CS 是 64 位代码段（L=1）
+        let sels = [0x10u64, 0x08, 0x10, 0x10, 0x10, 0x10, 0, 0x18];
+        let ars = [
+            0xC093u64, 0xA09B, 0xC093, 0xC093, 0xC093, 0xC093, 0x1_0000, 0x008B,
+        ];
+        for i in 0..8u64 {
+            w(GUEST_ES_SEL + 2 * i, sels[i as usize]);
+            w(GUEST_ES_AR + 2 * i, ars[i as usize]);
+            w(
+                GUEST_ES_LIMIT + 2 * i,
+                if i == 6 {
+                    0
+                } else if i == 7 {
+                    0x67
+                } else {
+                    0xFFFF_FFFF
+                },
+            );
+            w(GUEST_ES_BASE + 2 * i, 0);
+        }
+        w(GUEST_ES_LIMIT + 16, e.gdt.1 as u64);
+        w(GUEST_ES_BASE + 16, e.gdt.0);
+        w(GUEST_ES_LIMIT + 18, e.idt.1 as u64);
+        w(GUEST_ES_BASE + 18, e.idt.0);
+        w(GUEST_DR7, 0x400);
+        w(GUEST_DEBUGCTL, 0);
+        w(GUEST_RSP, e.rsp);
+        w(GUEST_RIP, e.rip);
+        w(GUEST_RFLAGS, 0x2);
+        w(GUEST_PENDING_DBG, 0);
+        w(GUEST_INTERRUPTIBILITY, 0);
+        w(GUEST_ACTIVITY, 0);
+        w(GUEST_SYSENTER_CS, 0);
+        w(GUEST_SYSENTER_ESP, 0);
+        w(GUEST_SYSENTER_EIP, 0);
+        w(VMCS_LINK_PTR, u64::MAX);
+        return if ok { Ok(()) } else { Err(5) };
+    }
 
     // guest 状态：32 位保护模式、4 MiB 大页分页、平坦段
     let cr0 = (0x8000_0031u64 | rdmsr(IA32_VMX_CR0_FIXED0)) & rdmsr(IA32_VMX_CR0_FIXED1);
@@ -434,7 +513,7 @@ pub fn run_selftest(st: &VmxStatus) -> l2::Report {
         return r;
     }
     unsafe {
-        if let Err(e) = setup_vmcs(st.revision) {
+        if let Err(e) = setup_vmcs(st.revision, Mode::Selftest) {
             r.exits[0] = "SETUP_FAILED";
             r.detail = e;
             return r;
@@ -470,4 +549,161 @@ pub fn run_selftest(st: &VmxStatus) -> l2::Report {
     }
     r.judge("VMCALL", "EPT_VIOLATION", "HLT");
     r
+}
+
+// ------------------------------------------------------------------ L2 沙箱（sandbox.rs 的 Intel 后端）
+
+const REASON_IO: u64 = 30;
+const REASON_RDMSR: u64 = 31;
+const REASON_WRMSR: u64 = 32;
+const EXIT_QUALIFICATION: u64 = 0x6400;
+
+static mut SB_EPT: [Page; 3] = [Page([0; 4096]), Page([0; 4096]), Page([0; 4096])];
+
+/// EPT：guest 物理 [0, size) → 宿主物理 [base, base+size)，2 MiB 大页。
+unsafe fn build_sandbox_ept(base: u64, size: u64, wb: bool) -> u64 {
+    let t = &mut *core::ptr::addr_of_mut!(SB_EPT);
+    for p in t.iter_mut() {
+        p.0.fill(0);
+    }
+    let pa = |p: &Page| p.0.as_ptr() as u64;
+    let (pdpt, pd) = (pa(&t[1]), pa(&t[2]));
+    (t[0].0.as_mut_ptr() as *mut u64).write(pdpt | 0x7);
+    (t[1].0.as_mut_ptr() as *mut u64).write(pd | 0x7);
+    let memtype = if wb { 6u64 } else { 0 };
+    let pde = t[2].0.as_mut_ptr() as *mut u64;
+    for i in 0..(size >> 21) as usize {
+        pde.add(i)
+            .write((base + ((i as u64) << 21)) | 0x7 | (memtype << 3) | (1 << 7));
+    }
+    pa(&t[0]) | (3 << 3) | memtype
+}
+
+pub unsafe fn sandbox_setup(
+    revision: u32,
+    e: &crate::sandbox::Entry,
+    base: u64,
+    size: u64,
+) -> Result<(), u64> {
+    setup_vmcs(revision, Mode::Sandbox { e, base, size })
+}
+
+/// VMLAUNCH / VMRESUME，进入前放回 guest 的全部通用寄存器（含 RAX），退出后存下来。
+/// 返回 false 表示进入失败（没进 guest）。
+unsafe fn enter_regs(launched: bool) -> bool {
+    let regs = core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS) as u64;
+    asm!(
+        "push rbp",
+        "push rbx",
+        "push rdi",
+        "mov rax, 0x6C14", // HOST_RSP
+        "vmwrite rax, rsp",
+        "lea rdx, [rip + 2f]",
+        "mov rax, 0x6C16", // HOST_RIP
+        "vmwrite rax, rdx",
+        "test esi, esi", // mov 不改标志位，下面一路带到 jnz
+        "mov rax, [rdi]",
+        "mov rbx, [rdi + 8]",
+        "mov rcx, [rdi + 16]",
+        "mov rdx, [rdi + 24]",
+        "mov rsi, [rdi + 32]",
+        "mov rbp, [rdi + 48]",
+        "mov r8, [rdi + 64]",
+        "mov r9, [rdi + 72]",
+        "mov r10, [rdi + 80]",
+        "mov r11, [rdi + 88]",
+        "mov r12, [rdi + 96]",
+        "mov r13, [rdi + 104]",
+        "mov r14, [rdi + 112]",
+        "mov r15, [rdi + 120]",
+        "mov rdi, [rdi + 40]",
+        "jnz 3f",
+        "vmlaunch",
+        "jmp 4f",
+        "3:",
+        "vmresume",
+        "4:",
+        // 进入失败：寄存器里是 guest 的值，记下失败后恢复
+        "mov rdi, [rsp]",
+        "mov qword ptr [rdi + 56], 1",
+        "jmp 5f",
+        "2:",
+        "push rdi",
+        "mov rdi, [rsp + 8]",
+        "mov [rdi], rax",
+        "mov [rdi + 8], rbx",
+        "mov [rdi + 16], rcx",
+        "mov [rdi + 24], rdx",
+        "mov [rdi + 32], rsi",
+        "mov [rdi + 48], rbp",
+        "mov [rdi + 64], r8",
+        "mov [rdi + 72], r9",
+        "mov [rdi + 80], r10",
+        "mov [rdi + 88], r11",
+        "mov [rdi + 96], r12",
+        "mov [rdi + 104], r13",
+        "mov [rdi + 112], r14",
+        "mov [rdi + 120], r15",
+        "pop rax",
+        "mov [rdi + 40], rax",
+        "mov qword ptr [rdi + 56], 0",
+        "5:",
+        "pop rdi",
+        "pop rbx",
+        "pop rbp",
+        inout("rdi") regs => _,
+        inout("rsi") launched as u64 => _,
+        out("rax") _, out("rcx") _, out("rdx") _,
+        out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+    );
+    (*core::ptr::addr_of!(crate::sandbox::GUEST_REGS)).0[7] == 0
+}
+
+pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
+    use crate::sandbox::Exit;
+    let mut launched = !first;
+    unsafe {
+        loop {
+            if !enter_regs(launched) {
+                return Exit::Other(0x1_0000 | vmread(VM_INSTR_ERROR));
+            }
+            launched = true;
+            let reason = vmread(EXIT_REASON) & 0xFFFF;
+            // guest 的串口（COM1）在这里模拟，输出转到 L1 控制台
+            if reason == REASON_IO {
+                let q = vmread(EXIT_QUALIFICATION);
+                let port = q >> 16 & 0xFFFF;
+                let input = q & 8 != 0;
+                if (0x3F8..0x400).contains(&port) && q & 0x30 == 0 {
+                    let regs = &mut (*core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS)).0;
+                    if input {
+                        let v = if port == 0x3FD { 0x60 } else { 0 };
+                        regs[0] = (regs[0] & !0xFF) | v;
+                    } else if port == 0x3F8 {
+                        crate::sandbox::guest_console(regs[0] as u8);
+                    }
+                    let rip = vmread(GUEST_RIP);
+                    vmwrite(GUEST_RIP, rip + vmread(EXIT_INSTR_LEN));
+                    continue;
+                }
+                return Exit::Io(port);
+            }
+            return match reason {
+                REASON_VMCALL => Exit::Hypercall,
+                REASON_HLT => Exit::Hlt,
+                REASON_RDMSR | REASON_WRMSR => Exit::Msr,
+                REASON_EPT_VIOLATION => Exit::Fault(vmread(GUEST_PHYS_ADDR)),
+                REASON_TRIPLE_FAULT => Exit::Shutdown,
+                r => Exit::Other(r),
+            };
+        }
+    }
+}
+
+pub fn sandbox_skip_hypercall() {
+    unsafe {
+        let rip = vmread(GUEST_RIP);
+        vmwrite(GUEST_RIP, rip + vmread(EXIT_INSTR_LEN));
+    }
 }

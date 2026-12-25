@@ -14,6 +14,7 @@ mod io;
 mod l2;
 mod pvh;
 mod rtc;
+mod sandbox;
 #[macro_use]
 mod serial;
 mod svm;
@@ -102,8 +103,31 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             ("none", "skip", v.state)
         }
     };
+    // L2 自检通过后装上沙箱运行时：Pod 写 runtimeClassName: l2 的任务会在 L2 guest 里跑
+    let mut runtime = None;
+    let mut l2 = l2;
+    if l2 == "pass" {
+        let backend = if virt == "vmx" {
+            sandbox::Backend::Vmx
+        } else {
+            sandbox::Backend::Svm
+        };
+        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes) {
+            Ok(r) => {
+                println!("[l2]   sandbox runtime ready (runtimeClassName: l2)");
+                runtime = Some(r);
+            }
+            Err(e) => {
+                println!("[l2]   sandbox runtime unavailable: {e}");
+                l2 = "skip";
+            }
+        }
+    }
     let vmtest = boot.arg("vmtest") == Some("1");
     if vmtest {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_task_selftest(rt);
+        }
         println!(
             "[vmtest] {} (virt={virt} l2={l2})",
             if l2 == "pass" { "PASS" } else { "FAIL" }
@@ -132,6 +156,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         selftest();
     }
     let mut agent = Agent::new(info);
+    if let Some(rt) = runtime {
+        agent.isolator = Some(alloc::boxed::Box::new(rt));
+    }
     let mut link = serial::Com2Link;
     let mut plat = KernelPlatform {
         uptime: rtc::Uptime::new(),
@@ -159,6 +186,50 @@ fn selftest() -> ! {
     println!("[selftest] {}", if ok { "PASS" } else { "FAIL" });
     io::qemu_exit(if ok { 0x10 } else { 0x11 });
     io::halt_forever()
+}
+
+/// 在 L2 沙箱里跑一个真正的 AgentScript 任务，工具调用经 hypercall 回到这里。
+fn l2_task_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    struct TestHost(u32);
+    impl ak_vm::Host for TestHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            self.0 += 1;
+            match tool {
+                ak_vm::Tool::Node => Ok(Some(ak_vm::Value::Str("l1-host".into()))),
+                _ => Err(alloc::format!("{} not available", tool.name())),
+            }
+        }
+    }
+    let src = ": fact dup 1 > if dup 1 - recurse * then ; \"in L2: \" emit 20 fact . node emit";
+    let mut h = TestHost(0);
+    let lim = ak_vm::Limits::default();
+    match rt.run(src, &[], &lim, &mut h) {
+        Ok(e) => {
+            let ok = e.result.is_ok() && e.out == "in L2: 2432902008176640000 l1-host" && h.0 == 1;
+            println!(
+                "[l2task] {:?} -> {:?} fuel={} tool_calls={} -> {}",
+                e.out,
+                e.result,
+                e.fuel_used,
+                h.0,
+                if ok { "pass" } else { "fail" }
+            );
+            if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+        }
+        Err(e) => {
+            println!("[l2task] error: {e}");
+            "fail"
+        }
+    }
 }
 
 fn report_l2(tag: &str, r: &l2::Report) {

@@ -326,6 +326,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     .unwrap_or(false),
                 node: req.query.get("node").filter(|n| !n.is_empty()).cloned(),
                 selector: Vec::new(),
+                runtime: req.query.get("runtime").filter(|r| *r == "l2").cloned(),
                 env: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);

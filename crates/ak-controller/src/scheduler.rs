@@ -16,6 +16,8 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
         && t.spec.caps.iter().all(|c| n.caps.contains(c))
         && (!t.spec.require_vmx || n.vmx == "on")
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
+        // runtimeClassName: l2 只能落到 L2 自检通过的节点
+        && (t.spec.runtime.as_deref() != Some("l2") || n.l2 == "pass")
         && (t.spec.selector.is_empty() || {
             let labels = crate::k8s::node_labels(n);
             t.spec
@@ -76,6 +78,9 @@ pub fn tick(s: &mut State) -> usize {
             .num("task", id)
             .num("fuel", t.spec.fuel)
             .kv("caps", &caps);
+        if let Some(r) = &t.spec.runtime {
+            line = line.kv("iso", r);
+        }
         if !env.is_empty() {
             line = line.text("env", &crate::k8s::env_wire(&env));
         }
@@ -205,6 +210,22 @@ mod tests {
         tick(&mut s);
         assert_eq!(s.tasks[&t].node.as_deref(), Some("b"));
         assert_eq!(s.tasks[&none].phase, Phase::Pending);
+    }
+
+    #[test]
+    fn l2_runtime_needs_l2_node_and_is_sent_to_it() {
+        let mut s = State::default();
+        let (a, _ra) = node("a", "unsupported", 50);
+        let (b, rb) = node("b", "on", 10);
+        s.nodes.insert("a".into(), a);
+        s.nodes.insert("b".into(), b);
+        let t = s.submit(TaskSpec {
+            runtime: Some("l2".into()),
+            ..spec("1 .")
+        });
+        tick(&mut s);
+        assert_eq!(s.tasks[&t].node.as_deref(), Some("b"));
+        assert!(rb.try_recv().unwrap().contains(" iso=l2 "));
     }
 
     #[test]
