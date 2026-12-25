@@ -553,8 +553,7 @@ has "node/sim-a labeled" kubectl label node sim-a kubectl-zone=east && has "^sim
 apod aff-east '  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubectl-zone, operator: In, values: [east]}]}]}}}' >/dev/null
 apod aff-west '  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubectl-zone, operator: In, values: [west]}]}]}}}' >/dev/null
 wait_for "required nodeAffinity puts the pod on the matching node" 20 has "^Succeeded sim-a$" kubectl get pod aff-east -o jsonpath='{.status.phase} {.spec.nodeName}'
-has "2 node\(s\) didn't match Pod's node affinity/selector" kubectl get pod aff-west -o jsonpath='{.status.reason}' \
-  && pass "a pod whose nodeAffinity matches no node stays Pending with the reason" || fail "aff west: $(kubectl get pod aff-west -o jsonpath='{.status.reason}')"
+wait_for "a pod whose nodeAffinity matches no node stays Pending with the reason" 10 has "2 node\(s\) didn't match Pod's node affinity/selector" kubectl get pod aff-west -o jsonpath='{.status.reason}' 
 has "node/sim-b tainted" kubectl taint node sim-b kubectl-dedicated=gpu:NoSchedule \
   && has '"key":"kubectl-dedicated"' kubectl get node sim-b -o jsonpath='{.spec.taints}' && pass "kubectl taint node" || fail "taint"
 onb='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-b]}]}]}}}'
@@ -562,8 +561,7 @@ apod taint-no "$onb" >/dev/null
 apod taint-yes "$onb
   tolerations: [{key: kubectl-dedicated, operator: Equal, value: gpu, effect: NoSchedule}]" >/dev/null
 wait_for "a pod that tolerates the taint runs on the tainted node" 20 has "^Succeeded sim-b$" kubectl get pod taint-yes -o jsonpath='{.status.phase} {.spec.nodeName}'
-has "untolerated taint \{kubectl-dedicated: gpu\}" kubectl get pod taint-no -o jsonpath='{.status.reason}' \
-  && pass "a pod without the toleration is kept off the tainted node" || fail "taint-no: $(kubectl get pod taint-no -o jsonpath='{.status.reason}')"
+wait_for "a pod without the toleration is kept off the tainted node" 10 has "untolerated taint \{kubectl-dedicated: gpu\}" kubectl get pod taint-no -o jsonpath='{.status.reason}' 
 has "node/sim-a cordoned" kubectl cordon sim-a && has "sim-a +Ready,SchedulingDisabled" kubectl get nodes \
   && apod cordon-east '  nodeSelector: {kubectl-zone: east}' >/dev/null && sleep 1.5 \
   && has "were unschedulable" kubectl get pod cordon-east -o jsonpath='{.status.reason}' \
