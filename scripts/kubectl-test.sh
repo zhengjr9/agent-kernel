@@ -83,6 +83,10 @@ echo "== discovery"
 has "Server Version: v1.30.0-agent-kernel" kubectl version && pass "kubectl version reads /version" || fail "version: $(kubectl version 2>&1)"
 has "statefulsets +sts +apps/v1 +true +StatefulSet" kubectl api-resources && pass "api-resources lists the apps group" || fail "api-resources: $(kubectl api-resources 2>&1)"
 has "cronjobs +cj +batch/v1" kubectl api-resources && pass "api-resources lists cronjobs" || fail "cronjobs missing"
+dlog=$(kubectl --cache-dir="$(mktemp -d)" api-resources -v=6 2>&1)
+grep -q 'url="https://[^"]*/apis?timeout' <<<"$dlog" && ! grep -q 'url="https://[^"]*/apis/apps/v1?timeout' <<<"$dlog" \
+  && has "^application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList" curl -sk --noproxy '*' -o /dev/null -w '%{content_type}' -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json' https://$API/apis \
+  && pass "kubectl uses the aggregated discovery document (no per-group requests)" || fail "aggregated discovery: $(grep -o 'url="[^"]*"' <<<"$dlog" | head)"
 
 echo "== get / apply / logs"
 wait_for "kubectl get nodes shows both nodes Ready" 20 bash -c "[[ \$(kubectl get nodes | grep -c ' Ready') -eq 2 ]]"

@@ -3393,6 +3393,126 @@ fn resource_list(group_version: &str) -> Option<String> {
     )
 }
 
+/// 聚合发现文档（apidiscovery.k8s.io/v2 的 APIGroupDiscoveryList）：kubectl 1.30 起先要这个，
+/// 一次请求拿到所有组、版本和资源（`/api` 是核心组，`/apis` 是其余的组和 CRD）。
+const AGGREGATED: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
+
+fn wants_aggregated(req: &Req) -> bool {
+    req.accept.contains("g=apidiscovery.k8s.io;v=v2;")
+        || req
+            .accept
+            .ends_with("g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList")
+}
+
+fn aggregated(s: &State, core: bool) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    if core {
+        groups.push((String::new(), vec!["v1".into()]));
+    } else if let Ok(gl) = Json::parse(&group_list(s)) {
+        for g in gl.get("groups").and_then(Json::arr).unwrap_or(&[]) {
+            let name = g.get("name").and_then(Json::str).unwrap_or("").to_string();
+            let vs = g
+                .get("versions")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|v| v.get("version").and_then(Json::str).map(String::from))
+                .collect();
+            groups.push((name, vs));
+        }
+    }
+    let items = groups.iter().map(|(g, vs)| {
+        let versions = vs.iter().map(|v| {
+            let gv = if g.is_empty() {
+                v.clone()
+            } else {
+                format!("{g}/{v}")
+            };
+            let list = crate::crd::resource_list(s, &gv).or_else(|| resource_list(&gv));
+            let res: Vec<Json> = list
+                .and_then(|l| Json::parse(&l).ok())
+                .and_then(|l| l.get("resources").and_then(Json::arr).map(|a| a.to_vec()))
+                .unwrap_or_default();
+            let kind_of = |r: &Json| {
+                Obj::new()
+                    .s("group", r.get("group").and_then(Json::str).unwrap_or(g))
+                    .s("version", r.get("version").and_then(Json::str).unwrap_or(v))
+                    .s("kind", r.get("kind").and_then(Json::str).unwrap_or(""))
+                    .finish()
+            };
+            let raw = |r: &Json, k: &str| r.get(k).map(|x| x.to_string()).unwrap_or("[]".into());
+            let top = res.iter().filter(|r| {
+                !r.get("name")
+                    .and_then(Json::str)
+                    .unwrap_or("")
+                    .contains('/')
+            });
+            let resources = json::arr(top.map(|r| {
+                let name = r.get("name").and_then(Json::str).unwrap_or("");
+                let subs = json::arr(
+                    res.iter()
+                        .filter_map(|x| {
+                            let n = x.get("name").and_then(Json::str)?;
+                            let sub = n.strip_prefix(name)?.strip_prefix('/')?;
+                            Some(
+                                Obj::new()
+                                    .s("subresource", sub)
+                                    .raw("responseKind", &kind_of(x))
+                                    .raw("verbs", &raw(x, "verbs"))
+                                    .finish(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let mut o = Obj::new()
+                    .s("resource", name)
+                    .raw("responseKind", &kind_of(r))
+                    .s(
+                        "scope",
+                        if r.get("namespaced").and_then(Json::bool).unwrap_or(false) {
+                            "Namespaced"
+                        } else {
+                            "Cluster"
+                        },
+                    )
+                    .s(
+                        "singularResource",
+                        r.get("singularName").and_then(Json::str).unwrap_or(""),
+                    )
+                    .raw("verbs", &raw(r, "verbs"));
+                if r.get("shortNames")
+                    .and_then(Json::arr)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    o = o.raw("shortNames", &raw(r, "shortNames"));
+                }
+                if r.get("categories").is_some() {
+                    o = o.raw("categories", &raw(r, "categories"));
+                }
+                if subs != "[]" {
+                    o = o.raw("subresources", &subs);
+                }
+                o.finish()
+            }));
+            Obj::new()
+                .s("version", v)
+                .raw("resources", &resources)
+                .s("freshness", "Current")
+                .finish()
+        });
+        Obj::new()
+            .raw("metadata", &Obj::new().s("name", g).finish())
+            .raw("versions", &json::arr(versions))
+            .finish()
+    });
+    Obj::new()
+        .s("kind", "APIGroupDiscoveryList")
+        .s("apiVersion", "apidiscovery.k8s.io/v2")
+        .raw("metadata", "{}")
+        .raw("items", &json::arr(items))
+        .finish()
+}
+
 fn group_list(s: &State) -> String {
     let groups = [
         "apps",
@@ -3741,6 +3861,14 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .filter(|s| !s.is_empty())
         .collect();
     match (req.method.as_str(), segs.as_slice()) {
+        ("GET", ["api"] | ["apis"]) if wants_aggregated(req) => {
+            let body = aggregated(&st.lock().unwrap(), segs == ["api"]);
+            return Resp {
+                code: 200,
+                ctype: AGGREGATED,
+                body,
+            };
+        }
         ("GET", ["api"]) => {
             return Resp::json(
                 200,
