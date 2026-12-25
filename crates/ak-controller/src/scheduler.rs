@@ -68,7 +68,7 @@ pub fn tick(s: &mut State) -> usize {
         .map(|t| t.id)
         .collect();
     let mut bound = 0;
-    for id in pending {
+    for &id in &pending {
         let t = &s.tasks[&id];
         // 卷：PVC 要已绑定；ReadWriteOnce 的卷正在某个节点上用着时只能去那个节点
         let pin = match crate::storage::schedule_check(s, t) {
@@ -140,6 +140,31 @@ pub fn tick(s: &mut State) -> usize {
                 t.reason = format!(
                     "Unschedulable: 0/{total} nodes are available: node(s) didn't have free ports for the requested pod ports"
                 );
+                continue;
+            }
+            // 没有一个就绪节点满足 nodeSelector / caps / runtimeClass 这些约束
+            if !ready.is_empty() && !ready.iter().any(|n| fits(n, &t.spec)) {
+                let total = s.nodes.len();
+                let why = if !t.spec.selector.is_empty()
+                    && ready.iter().all(|n| {
+                        let labels = crate::k8s::node_labels(n);
+                        !t.spec
+                            .selector
+                            .iter()
+                            .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
+                    }) {
+                    format!(
+                        "{} node(s) didn't match Pod's node affinity/selector",
+                        ready.len()
+                    )
+                } else {
+                    format!(
+                        "{} node(s) don't have what the pod needs (caps, vmx or runtimeClass)",
+                        ready.len()
+                    )
+                };
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!("Unschedulable: 0/{total} nodes are available: {why}");
                 continue;
             }
             // 没有节点放得下请求的资源（不看忙不忙）时，和 kube-scheduler 一样说明缺什么
@@ -282,7 +307,40 @@ pub fn tick(s: &mut State) -> usize {
         s.event_for(obj, &name, "scheduler", "task.bind", &msg);
         bound += 1;
     }
+    scheduling_events(s, &pending);
     bound
+}
+
+/// 和 kube-scheduler 一样，放不下的 Pod 有 FailedScheduling 事件（取不到 ConfigMap / Secret 的是 Failed）。
+/// 每个 Pod 每 10 秒最多发一次，内容一样的事件由 `State::event_for` 合成一条并计数。
+fn scheduling_events(s: &mut State, pending: &[u64]) {
+    let now = std::time::Instant::now();
+    let mut out = Vec::new();
+    for id in pending {
+        let Some(t) = s.tasks.get_mut(id) else {
+            continue;
+        };
+        if t.phase != Phase::Pending {
+            continue;
+        }
+        let (point, msg) = if let Some(m) = t.reason.strip_prefix("Unschedulable: ") {
+            ("pod.unschedulable", m.to_string())
+        } else if let Some(m) = t.reason.strip_prefix("CreateContainerConfigError: ") {
+            ("pod.config_error", format!("Error: {m}"))
+        } else {
+            continue;
+        };
+        if t.sched_event_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(10))
+        {
+            continue;
+        }
+        t.sched_event_at = Some(now);
+        out.push((crate::state::ObjRef::pod(&*t), point, msg));
+    }
+    for (obj, point, msg) in out {
+        s.event_for(Some(obj), "control-plane", "default-scheduler", point, &msg);
+    }
 }
 
 pub fn run(st: Shared) {

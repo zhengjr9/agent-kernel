@@ -431,6 +431,24 @@ fn kind_schema(k: Kind) -> String {
             props.push(("source", free("Who reported it.")));
             props.push(("count", int("How many times.")));
         }
+        Kind::EventV1 => {
+            for f in [
+                "eventTime",
+                "reportingController",
+                "reportingInstance",
+                "action",
+                "reason",
+                "note",
+                "type",
+            ] {
+                props.push((f, s("Event field.")));
+            }
+            props.push(("regarding", free("The object the event is about.")));
+            props.push((
+                "series",
+                free("{count, lastObservedTime} for repeated events."),
+            ));
+        }
         Kind::Lease => {
             props.push((
                 "spec",

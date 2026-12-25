@@ -210,6 +210,8 @@ pub struct Task {
     pub policy_sent: Option<String>,
     /// 控制面重启或切换主副本后接手的 Running Pod：等节点重新注册时确认它还在跑，到这个时间还没确认就重排
     pub adopt_by: Option<std::time::Instant>,
+    /// 上次为这个 Pod 发 FailedScheduling 事件的时间（每 10 秒最多一次，内容一样的由事件聚合计数）
+    pub sched_event_at: Option<std::time::Instant>,
 }
 
 impl Task {
@@ -295,7 +297,16 @@ pub struct Event {
     pub text: String,
     /// 事件关于哪个对象（kubectl describe / get events 用）
     pub obj: Option<ObjRef>,
+    /// 聚合：10 分钟内同一对象、同一来源、同样内容的事件合成一条，`count` 加一，
+    /// `ts` 是最近一次，`first_ts` 是第一次；`id` 是第一次的序号（对象名用它，聚合后不变），
+    /// `seq` 是最近一次的序号（resourceVersion 用它，watch 看到 MODIFIED）
+    pub id: u64,
+    pub count: u32,
+    pub first_ts: u64,
 }
+
+/// 多久以内的重复事件合成一条（k8s 的 EventCorrelator 也是 10 分钟）。
+const EVENT_AGGREGATE_SECS: u64 = 600;
 
 /// 事件涉及的对象：kind、命名空间、名字、uid（和对象 metadata.uid 一致）。
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +353,7 @@ impl Event {
             .s("source", &self.source)
             .s("point", &self.point)
             .s("text", &self.text)
+            .n("count", self.count)
             .finish()
     }
 }
@@ -548,6 +560,7 @@ impl State {
                 denied: 0,
                 policy_sent: None,
                 adopt_by: None,
+                sched_event_at: None,
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);
@@ -611,14 +624,42 @@ impl State {
         text: &str,
     ) {
         self.next_event += 1;
+        let now = unix_now();
+        // 从新往旧找，超出时间窗就停
+        let dup = self
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, e)| now.saturating_sub(e.ts) <= EVENT_AGGREGATE_SECS)
+            .find(|(_, e)| {
+                e.obj == obj
+                    && e.node == node
+                    && e.source == source
+                    && e.point == point
+                    && e.text == text
+                    && now.saturating_sub(e.ts) <= EVENT_AGGREGATE_SECS
+            })
+            .map(|(i, _)| i);
+        if let Some(i) = dup {
+            let mut e = self.events.remove(i).expect("index from enumerate");
+            e.count += 1;
+            e.ts = now;
+            e.seq = self.next_event;
+            self.events.push_back(e);
+            return;
+        }
         self.events.push_back(Event {
             seq: self.next_event,
-            ts: unix_now(),
+            ts: now,
             node: node.into(),
             source: source.into(),
             point: point.into(),
             text: text.into(),
             obj,
+            id: self.next_event,
+            count: 1,
+            first_ts: now,
         });
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -853,5 +894,47 @@ impl State {
             }
             self.requeue(id, &format!("node {name} {why}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_events_are_aggregated() {
+        let mut s = State::default();
+        let pod = ObjRef {
+            kind: "Pod".into(),
+            ns: "default".into(),
+            name: "p".into(),
+            uid: "u1".into(),
+        };
+        s.event_for(
+            Some(pod.clone()),
+            "n",
+            "sched",
+            "pod.unschedulable",
+            "no nodes",
+        );
+        s.event_for(Some(pod.clone()), "n", "sched", "other", "x");
+        s.event_for(
+            Some(pod.clone()),
+            "n",
+            "sched",
+            "pod.unschedulable",
+            "no nodes",
+        );
+        assert_eq!(s.events.len(), 2);
+        let last = s.events.back().unwrap();
+        assert_eq!((last.count, last.id, last.seq), (2, 1, 3));
+        assert_eq!(last.point, "pod.unschedulable");
+        // 别的对象或者内容不同的事件不合并
+        let other = ObjRef {
+            uid: "u2".into(),
+            ..pod
+        };
+        s.event_for(Some(other), "n", "sched", "pod.unschedulable", "no nodes");
+        assert_eq!(s.events.len(), 3);
     }
 }

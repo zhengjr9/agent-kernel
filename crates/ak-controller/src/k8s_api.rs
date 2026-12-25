@@ -51,10 +51,13 @@ pub enum Kind {
     ResourceQuota,
     LimitRange,
     EndpointSlice,
+    /// events.k8s.io/v1 Event：和 v1 Event 是同一批事件，换成新格式（regarding、note、series）
+    EventV1,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 28] = [
+        Kind::EventV1,
         Kind::EndpointSlice,
         Kind::ResourceQuota,
         Kind::LimitRange,
@@ -136,6 +139,7 @@ impl Kind {
             ("", "resourcequotas") => Kind::ResourceQuota,
             ("", "limitranges") => Kind::LimitRange,
             ("discovery.k8s.io", "endpointslices") => Kind::EndpointSlice,
+            ("events.k8s.io", "events") => Kind::EventV1,
             _ => return None,
         })
     }
@@ -153,7 +157,7 @@ impl Kind {
             Kind::Secret => "Secret",
             Kind::Service => "Service",
             Kind::ServiceAccount => "ServiceAccount",
-            Kind::Event => "Event",
+            Kind::Event | Kind::EventV1 => "Event",
             Kind::PersistentVolumeClaim => "PersistentVolumeClaim",
             Kind::PersistentVolume => "PersistentVolume",
             Kind::StorageClass => "StorageClass",
@@ -184,7 +188,7 @@ impl Kind {
             Kind::Secret => "secrets",
             Kind::Service => "services",
             Kind::ServiceAccount => "serviceaccounts",
-            Kind::Event => "events",
+            Kind::Event | Kind::EventV1 => "events",
             Kind::PersistentVolumeClaim => "persistentvolumeclaims",
             Kind::PersistentVolume => "persistentvolumes",
             Kind::StorageClass => "storageclasses",
@@ -208,6 +212,7 @@ impl Kind {
             Kind::Lease => "coordination.k8s.io",
             Kind::NetworkPolicy => "networking.k8s.io",
             Kind::EndpointSlice => "discovery.k8s.io",
+            Kind::EventV1 => "events.k8s.io",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
@@ -218,7 +223,7 @@ impl Kind {
     pub(crate) fn writable(self) -> bool {
         !matches!(
             self,
-            Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice
+            Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice
         )
     }
     pub(crate) fn api(self) -> &'static str {
@@ -228,6 +233,7 @@ impl Kind {
             Kind::Lease => "coordination.k8s.io/v1",
             Kind::NetworkPolicy => "networking.k8s.io/v1",
             Kind::EndpointSlice => "discovery.k8s.io/v1",
+            Kind::EventV1 => "events.k8s.io/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
@@ -812,6 +818,14 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 in_ns(&ns).then(|| view(&ns, &j.0, vec![], j.2))
             })
             .collect(),
+        Kind::EventV1 => s
+            .events
+            .iter()
+            .filter_map(|e| {
+                let (name, ns, j) = event_json(e)?;
+                in_ns(&ns).then(|| view(&ns, &name, vec![], event_v1_json(&j)))
+            })
+            .collect(),
         Kind::ServiceAccount => {
             let mut v: Vec<View> = s
                 .serviceaccounts
@@ -990,12 +1004,14 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
     } else {
         o.ns.clone()
     };
-    let name = format!("{}.{:016x}", o.name, e.seq);
+    let name = format!("{}.{:016x}", o.name, e.id);
     let (reason, warning) = match e.point.as_str() {
         "task.bind" => ("Scheduled", false),
         "pod.create" => ("Created", false),
         "pod.delete" => ("Killing", false),
         "task.requeue" => ("Requeued", true),
+        "pod.unschedulable" => ("FailedScheduling", true),
+        "pod.config_error" => ("Failed", true),
         "task.exit" if e.text.starts_with("agent failed") => ("Failed", true),
         "task.exit" => ("Completed", false),
         "api" => ("APICall", false),
@@ -1012,6 +1028,7 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
+    let first = crate::k8s::rfc3339(e.first_ts);
     let mut io = Obj::new()
         .s("kind", &o.kind)
         .s("name", &o.name)
@@ -1027,9 +1044,9 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
             &Obj::new()
                 .s("name", &name)
                 .s("namespace", &ns)
-                .s("uid", &format!("ev-{}", e.seq))
+                .s("uid", &format!("ev-{}", e.id))
                 .s("resourceVersion", &e.seq.to_string())
-                .s("creationTimestamp", &ts)
+                .s("creationTimestamp", &first)
                 .finish(),
         )
         .raw("involvedObject", &io.finish())
@@ -1043,13 +1060,55 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
                 .s("host", &e.node)
                 .finish(),
         )
-        .s("firstTimestamp", &ts)
+        .s("firstTimestamp", &first)
         .s("lastTimestamp", &ts)
-        .n("count", 1)
+        .n("count", e.count)
         .s("reportingComponent", &e.source)
         .s("reportingInstance", &e.node)
         .finish();
     Some((name, ns, j))
+}
+
+/// v1 Event 换成 events.k8s.io/v1 的字段：involvedObject → regarding，message → note，
+/// source → reportingController / reportingInstance，count > 1 时有 series。
+fn event_v1_json(core: &str) -> String {
+    let j = Json::parse(core).unwrap_or(Json::Null);
+    let g = |k: &str| j.get(k).and_then(Json::str).unwrap_or("").to_string();
+    let count = j.get("count").and_then(Json::u64).unwrap_or(1);
+    let last = g("lastTimestamp");
+    let micro = |t: &str| t.replace('Z', ".000000Z");
+    let mut o = Obj::new()
+        .s("apiVersion", "events.k8s.io/v1")
+        .s("kind", "Event")
+        .raw(
+            "metadata",
+            &j.get("metadata")
+                .map(Json::to_string)
+                .unwrap_or("{}".into()),
+        )
+        .s("eventTime", &micro(&g("firstTimestamp")))
+        .s("reportingController", &g("reportingComponent"))
+        .s("reportingInstance", &g("reportingInstance"))
+        .s("action", &g("reason"))
+        .s("reason", &g("reason"))
+        .raw(
+            "regarding",
+            &j.get("involvedObject")
+                .map(Json::to_string)
+                .unwrap_or("{}".into()),
+        )
+        .s("note", &g("message"))
+        .s("type", &g("type"));
+    if count > 1 {
+        o = o.raw(
+            "series",
+            &Obj::new()
+                .n("count", count)
+                .s("lastObservedTime", &micro(&last))
+                .finish(),
+        );
+    }
+    o.finish()
 }
 
 fn list_rv(items: &[View]) -> String {
@@ -1195,6 +1254,9 @@ pub(crate) fn age(ts: u64) -> String {
         format!("{}h", d / 3600)
     }
 }
+
+/// 表格里一格内的空格（表格按空白分列，这个字符在分列后换回空格）。
+const CELL_SPACE: char = '\u{1f}';
 
 fn table(s: &State, kind: Kind, items: &[View]) -> String {
     let keys: Vec<(&str, &str)> = items
@@ -1534,33 +1596,41 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
-        Kind::Event => {
+        Kind::Event | Kind::EventV1 => {
             let _ = writeln!(
                 o,
-                "{:<9} {:<8} {:<20} {:<32} MESSAGE",
+                "{:<20} {:<8} {:<20} {:<32} MESSAGE",
                 "LAST-SEEN", "TYPE", "REASON", "OBJECT"
             );
+            let (obj, msg) = if kind == Kind::Event {
+                ("involvedObject", "message")
+            } else {
+                ("regarding", "note")
+            };
             for v in items {
                 let j = Json::parse(&v.json).unwrap_or(Json::Null);
                 let g = |p: &[&str]| j.at(p).and_then(Json::str).unwrap_or("").to_string();
-                let ts = s
+                let ev = s
                     .events
                     .iter()
-                    .find(|e| v.name.ends_with(&format!(".{:016x}", e.seq)))
-                    .map(|e| e.ts)
-                    .unwrap_or(0);
+                    .find(|e| v.name.ends_with(&format!(".{:016x}", e.id)));
+                // 和 kubectl 一样：重复过的事件显示 "2m (x3 over 10m)"
+                let seen = match ev {
+                    Some(e) if e.count > 1 => {
+                        format!("{} (x{} over {})", age(e.ts), e.count, age(e.first_ts))
+                            .replace(' ', &CELL_SPACE.to_string())
+                    }
+                    Some(e) => age(e.ts),
+                    None => age(0),
+                };
                 let _ = writeln!(
                     o,
-                    "{:<9} {:<8} {:<20} {:<32} {}",
-                    age(ts),
+                    "{:<20} {:<8} {:<20} {:<32} {}",
+                    seen,
                     g(&["type"]),
                     g(&["reason"]),
-                    format!(
-                        "{}/{}",
-                        g(&["involvedObject", "kind"]).to_lowercase(),
-                        g(&["involvedObject", "name"])
-                    ),
-                    g(&["message"]).replace('\n', " ")
+                    format!("{}/{}", g(&[obj, "kind"]).to_lowercase(), g(&[obj, "name"])),
+                    g(&[msg]).replace('\n', " ")
                 );
             }
         }
@@ -1776,7 +1846,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Service => s.services.contains_key(&k),
         Kind::DaemonSet => s.daemonsets.contains_key(&k),
         Kind::ServiceAccount => s.serviceaccounts.contains_key(&k),
-        Kind::Event => false,
+        Kind::Event | Kind::EventV1 => false,
         Kind::StatefulSet => s.statefulsets.contains_key(&k),
         Kind::CronJob => s.cronjobs.contains_key(&k),
         Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
@@ -2129,7 +2199,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             );
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => {
+        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2482,7 +2552,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .labels = labels;
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => {
+        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2556,7 +2626,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Namespace => delete_namespace(s, name).is_ok(),
-        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => false,
+        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => false,
     };
     if ok {
         s.annotations
@@ -2678,6 +2748,7 @@ fn group_list() -> String {
         "coordination.k8s.io",
         "networking.k8s.io",
         "discovery.k8s.io",
+        "events.k8s.io",
         "authentication.k8s.io",
         "authorization.k8s.io",
     ]
@@ -2797,7 +2868,10 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
             }),
     );
     let rows = json::arr(lines.map(|l| {
-        let mut cells: Vec<String> = l.split_whitespace().map(String::from).collect();
+        let mut cells: Vec<String> = l
+            .split_whitespace()
+            .map(|c| c.replace(CELL_SPACE, " "))
+            .collect();
         if cells.len() > cols {
             let rest = cells.split_off(cols - 1).join(" ");
             cells.push(rest);
@@ -3116,7 +3190,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
                 .collect();
             if text {
-                return Resp::text(table(&s, t.kind, &items));
+                return Resp::text(table(&s, t.kind, &items).replace(CELL_SPACE, " "));
             }
             let rv = list_rv(&items);
             remember_list(t.kind, &rv, &items);

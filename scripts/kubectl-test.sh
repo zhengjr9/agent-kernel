@@ -243,6 +243,18 @@ kubectl set env deployment/kubectl-smp X=9 >/dev/null && kubectl set env deploym
 has '^B=22$' kubectl set env deployment/kubectl-smp --list && has '^X=9$' kubectl set env deployment/kubectl-smp --list && ! kubectl set env deployment/kubectl-smp --list | grep -q '^Z=' \
   && pass "kubectl set env adds and removes variables" || fail "set env: $(kubectl set env deployment/kubectl-smp --list)"
 kubectl delete deployment kubectl-smp >/dev/null
+echo "== event aggregation"
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-stuck}
+spec: {program: '1 emit', nodeSelector: {disk: ssd}}
+POD
+wait_for "an unschedulable pod gets a repeated FailedScheduling event" 25 has "x[2-9] over .*FailedScheduling +pod/kubectl-stuck +0/2 nodes are available: 2 node\(s\) didn't match" kubectl get events --field-selector involvedObject.name=kubectl-stuck
+has "FailedScheduling" kubectl describe pod kubectl-stuck && pass "kubectl describe shows the scheduling failure" || fail "describe stuck"
+has "^kubectl-stuck FailedScheduling [2-9]$" kubectl get events.events.k8s.io -o jsonpath='{range .items[?(@.series)]}{.regarding.name} {.reason} {.series.count}{"\n"}{end}' \
+  && pass "events.k8s.io/v1 lists the event with its series count" || fail "events v1: $(kubectl get events.events.k8s.io -o json 2>&1 | tail -5)"
+kubectl delete pod kubectl-stuck >/dev/null
 echo "== cancelling running pods"
 python3 - <<'PY' >/dev/null 2>&1 &
 import http.server, time

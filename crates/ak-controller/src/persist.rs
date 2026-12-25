@@ -451,6 +451,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 policy_sent: None,
                 adopt_by: (ph == Phase::Running)
                     .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE),
+                sched_event_at: None,
             },
         );
         s.next_task = s.next_task.max(id);
