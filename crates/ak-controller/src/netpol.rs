@@ -26,7 +26,7 @@ pub struct Selector {
 }
 
 impl Selector {
-    fn parse(j: &Json) -> Result<Selector, String> {
+    pub fn parse(j: &Json) -> Result<Selector, String> {
         let labels = crate::k8s::labels_of(j.get("matchLabels"));
         let mut exprs = Vec::new();
         for e in j.get("matchExpressions").and_then(Json::arr).unwrap_or(&[]) {
@@ -59,7 +59,7 @@ impl Selector {
                 _ => get(k).is_none(),
             })
     }
-    fn json(&self) -> String {
+    pub fn json(&self) -> String {
         let mut o = Obj::new().raw("matchLabels", &crate::k8s::labels_json(&self.labels));
         if !self.exprs.is_empty() {
             o = o.raw(

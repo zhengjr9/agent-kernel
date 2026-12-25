@@ -154,8 +154,34 @@ const INGRESS_SPEC: Schema = &[
     (4, "ingressClassName", F::Str),
 ];
 
+const LABEL_SELECTOR: Schema = &[
+    (1, "matchLabels", F::MapStr),
+    (
+        2,
+        "matchExpressions",
+        F::RepMsg(&[
+            (1, "key", F::Str),
+            (2, "operator", F::Str),
+            (3, "values", F::RepStr),
+        ]),
+    ),
+];
+
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
+        "PodDisruptionBudget" => &[
+            (1, "metadata", F::Msg(META)),
+            (
+                2,
+                "spec",
+                F::Msg(&[
+                    (1, "minAvailable", F::Msg(INT_OR_STR)),
+                    (2, "selector", F::Msg(LABEL_SELECTOR)),
+                    (3, "maxUnavailable", F::Msg(INT_OR_STR)),
+                    (4, "unhealthyPodEvictionPolicy", F::Str),
+                ]),
+            ),
+        ],
         "ServiceAccount" | "Namespace" => &[(1, "metadata", F::Msg(META))],
         "ResourceQuota" => &[
             (1, "metadata", F::Msg(META)),

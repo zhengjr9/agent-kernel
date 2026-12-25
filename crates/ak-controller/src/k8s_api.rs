@@ -60,10 +60,13 @@ pub enum Kind {
     ControllerRevision,
     /// scheduling.k8s.io/v1 PriorityClass（见 `priority.rs`）
     PriorityClass,
+    /// policy/v1 PodDisruptionBudget（见 `pdb.rs`）
+    PodDisruptionBudget,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 33] = [
+        Kind::PodDisruptionBudget,
         Kind::PriorityClass,
         Kind::ControllerRevision,
         Kind::Ingress,
@@ -110,6 +113,7 @@ impl Kind {
             Kind::PersistentVolume => &["pv"],
             Kind::StorageClass => &["sc"],
             Kind::PriorityClass => &["pc"],
+            Kind::PodDisruptionBudget => &["pdb"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -137,6 +141,7 @@ impl Kind {
             ("", "persistentvolumes") => Kind::PersistentVolume,
             ("storage.k8s.io", "storageclasses") => Kind::StorageClass,
             ("scheduling.k8s.io", "priorityclasses") => Kind::PriorityClass,
+            ("policy", "poddisruptionbudgets") => Kind::PodDisruptionBudget,
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -179,6 +184,7 @@ impl Kind {
             Kind::PersistentVolume => "PersistentVolume",
             Kind::StorageClass => "StorageClass",
             Kind::PriorityClass => "PriorityClass",
+            Kind::PodDisruptionBudget => "PodDisruptionBudget",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -214,6 +220,7 @@ impl Kind {
             Kind::PersistentVolume => "persistentvolumes",
             Kind::StorageClass => "storageclasses",
             Kind::PriorityClass => "priorityclasses",
+            Kind::PodDisruptionBudget => "poddisruptionbudgets",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -247,6 +254,7 @@ impl Kind {
             }
             Kind::StorageClass => "storage.k8s.io",
             Kind::PriorityClass => "scheduling.k8s.io",
+            Kind::PodDisruptionBudget => "policy",
             _ => "",
         }
     }
@@ -278,6 +286,7 @@ impl Kind {
             }
             Kind::StorageClass => "storage.k8s.io/v1",
             Kind::PriorityClass => "scheduling.k8s.io/v1",
+            Kind::PodDisruptionBudget => "policy/v1",
             _ => "v1",
         }
     }
@@ -844,6 +853,19 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
             .storage_classes
             .values()
             .map(|c| view("", &c.name, c.labels.clone(), crate::storage::class_json(c)))
+            .collect(),
+        Kind::PodDisruptionBudget => s
+            .pdbs
+            .values()
+            .filter(|p| in_ns(&p.meta.namespace))
+            .map(|p| {
+                view(
+                    &p.meta.namespace,
+                    &p.meta.name,
+                    p.meta.labels.clone(),
+                    crate::pdb::to_json(s, p),
+                )
+            })
             .collect(),
         Kind::PriorityClass => crate::priority::all(s)
             .iter()
@@ -1728,6 +1750,39 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::PodDisruptionBudget => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<20} {:<14} {:<16} {:<20} {:>5}",
+                "NAMESPACE",
+                "NAME",
+                format!("MIN{CELL_SPACE}AVAILABLE"),
+                format!("MAX{CELL_SPACE}UNAVAILABLE"),
+                format!("ALLOWED{CELL_SPACE}DISRUPTIONS"),
+                "AGE"
+            );
+            for p in s
+                .pdbs
+                .values()
+                .filter(|p| keys.contains(&(p.meta.namespace.as_str(), p.meta.name.as_str())))
+            {
+                let (min, max) = if p.budget.0 {
+                    (p.budget.1.clone(), "N/A".to_string())
+                } else {
+                    ("N/A".to_string(), p.budget.1.clone())
+                };
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<20} {:<14} {:<16} {:<20} {:>5}",
+                    p.meta.namespace,
+                    p.meta.name,
+                    min,
+                    max,
+                    crate::pdb::status(s, p).3,
+                    age(p.created)
+                );
+            }
+        }
         Kind::PriorityClass => {
             let _ = writeln!(
                 o,
@@ -2149,6 +2204,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolume => s.pvs.contains_key(name),
         Kind::StorageClass => s.storage_classes.contains_key(name),
         Kind::PriorityClass => crate::priority::get(s, name).is_some(),
+        Kind::PodDisruptionBudget => s.pdbs.contains_key(&k),
         Kind::Pod => s.find_pod(ns, name).is_some(),
         Kind::Job => s.jobs.contains_key(&k),
         Kind::Deployment => s.deployments.contains_key(&k),
@@ -2329,6 +2385,10 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             let c = crate::priority::parse(meta, j, now, s, None)
                 .map_err(|e| fail(422, "Invalid", e))?;
             s.priority_classes.insert(c.meta.name.clone(), c);
+        }
+        Kind::PodDisruptionBudget => {
+            let p = crate::pdb::parse(meta, j, now, None).map_err(|e| fail(422, "Invalid", e))?;
+            s.pdbs.insert(key, p);
         }
         Kind::Pod => {
             let spec = parse_pod_spec(
@@ -2635,6 +2695,18 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .get_mut(name)
                 .ok_or_else(|| fail(404, "NotFound", "storageclass not found"))?;
             c.labels = labels;
+        }
+        Kind::PodDisruptionBudget => {
+            let old = s
+                .pdbs
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| fail(404, "NotFound", "poddisruptionbudget not found"))?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let p = crate::pdb::parse(meta, j, unix_now(), Some(&old))
+                .map_err(|e| fail(422, "Invalid", e))?;
+            s.pdbs.insert(key, p);
         }
         Kind::PriorityClass => {
             let old = s.priority_classes.get(name).cloned().ok_or_else(|| {
@@ -3042,6 +3114,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::PersistentVolume => s.pvs.remove(name).is_some(),
         Kind::StorageClass => s.storage_classes.remove(name).is_some(),
         Kind::PriorityClass => s.priority_classes.remove(name).is_some(),
+        Kind::PodDisruptionBudget => s.pdbs.remove(&key).is_some(),
         Kind::Pod => s
             .find_pod(ns, name)
             .map(|id| s.delete_pod(id))
@@ -3188,6 +3261,11 @@ fn resource_list(group_version: &str) -> Option<String> {
             Kind::Pod => &[
                 ("log", "Pod", r#"["get"]"#),
                 ("exec", "PodExecOptions", r#"["create","get"]"#),
+                (
+                    "portforward",
+                    "PodPortForwardOptions",
+                    r#"["create","get"]"#,
+                ),
             ],
             Kind::Deployment | Kind::StatefulSet | Kind::ReplicaSet => {
                 &[("scale", "Scale", r#"["get","patch","update"]"#)]
@@ -3203,6 +3281,13 @@ fn resource_list(group_version: &str) -> Option<String> {
                 verbs,
                 &[],
             ));
+        }
+        if k == Kind::Pod {
+            // kubectl drain 按这一项判断服务器支不支持 Eviction（要带 group / version）
+            items.push(
+                r#"{"name":"pods/eviction","singularName":"","namespaced":true,"group":"policy","version":"v1","kind":"Eviction","verbs":["create"]}"#
+                    .to_string(),
+            );
         }
     }
     if group_version == "authentication.k8s.io/v1" {
@@ -3246,6 +3331,7 @@ fn group_list(s: &State) -> String {
         "discovery.k8s.io",
         "events.k8s.io",
         "scheduling.k8s.io",
+        "policy",
         "authentication.k8s.io",
         "authorization.k8s.io",
     ]
@@ -3354,13 +3440,17 @@ fn wants_table(req: &Req) -> bool {
 fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
     let text = table(s, kind, items);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header: Vec<&str> = lines
+    let header: Vec<String> = lines
         .next()
-        .map(|h| h.split_whitespace().collect())
+        .map(|h| {
+            h.split_whitespace()
+                .map(|c| c.replace(CELL_SPACE, " "))
+                .collect()
+        })
         .unwrap_or_default();
     let cols = header.len().max(1);
-    let name_col = header.iter().position(|h| *h == "NAME").unwrap_or(0);
-    let ns_col = header.iter().position(|h| *h == "NAMESPACE");
+    let name_col = header.iter().position(|h| h == "NAME").unwrap_or(0);
+    let ns_col = header.iter().position(|h| h == "NAMESPACE");
     // NAMESPACE 列不放进表格：kubectl 自己会在 `-A` 时加上（不然会出现两列）
     let defs = json::arr(
         header
@@ -3613,6 +3703,36 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         && req.path.trim_end_matches('/') == "/apis/authentication.k8s.io/v1/tokenreviews"
     {
         return token_review(req, st);
+    }
+    // Eviction（kubectl drain）：请求体是 Eviction（JSON 或 protobuf），只看路径里的 Pod
+    if req.method == "POST" {
+        if let Some(t) = parse_path(&req.path).filter(|t| {
+            t.kind == Kind::Pod && t.sub.as_deref() == Some("eviction") && t.name.is_some()
+        }) {
+            let (ns, name) = (
+                t.ns.clone().unwrap_or_default(),
+                t.name.clone().unwrap_or_default(),
+            );
+            let mut s = st.lock().unwrap();
+            return match crate::pdb::evict(&mut s, &ns, &name) {
+                Err(e) => status_err(404, "NotFound", &e),
+                Ok(crate::pdb::Outcome::Evicted) => Resp::json(
+                    201,
+                    r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Success","code":201}"#.into(),
+                ),
+                Ok(crate::pdb::Outcome::Blocked(pdb)) => Resp::json(
+                    429,
+                    format!(
+                        r#"{{"kind":"Status","apiVersion":"v1","metadata":{{}},"status":"Failure","message":"Cannot evict pod as it would violate the pod's disruption budget.","reason":"TooManyRequests","details":{{"causes":[{{"reason":"DisruptionBudget","message":"The disruption budget {pdb} needs more healthy pods to allow this eviction."}}]}},"code":429}}"#
+                    ),
+                ),
+                Ok(crate::pdb::Outcome::TooMany) => status_err(
+                    500,
+                    "InternalError",
+                    "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support.",
+                ),
+            };
+        }
     }
     if req.ctype.contains("protobuf") && !req.raw.is_empty() && req.method == "DELETE" {
         // DELETE 的请求体是 DeleteOptions（kubectl drain 用 protobuf 发）：akd 不看它（没有优雅终止期）

@@ -29,6 +29,7 @@ pub mod netpol;
 pub mod netsvc;
 pub mod openapi;
 pub mod pb;
+pub mod pdb;
 pub mod persist;
 pub mod placement;
 pub mod portforward;

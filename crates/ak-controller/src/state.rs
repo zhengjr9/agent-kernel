@@ -428,6 +428,8 @@ pub struct State {
     pub priority_classes: BTreeMap<String, crate::priority::PriorityClass>,
     /// 节点经 API 改的部分（标签、污点、cordon），节点重连时带上
     pub node_users: BTreeMap<String, crate::placement::NodeUser>,
+    /// PodDisruptionBudget：(命名空间, 名字)
+    pub pdbs: BTreeMap<(String, String), crate::pdb::Pdb>,
     pub pvs: BTreeMap<String, crate::storage::Pv>,
     pub pvcs: BTreeMap<(String, String), crate::storage::Pvc>,
     pub next_pvc_uid: u64,

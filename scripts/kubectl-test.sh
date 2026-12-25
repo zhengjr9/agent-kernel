@@ -588,6 +588,30 @@ has "node/sim-a drained" kubectl drain sim-a --ignore-daemonsets --force --timeo
   && pass "kubectl drain cordons the node and deletes its pods" || fail "drain: $(kubectl drain sim-a --ignore-daemonsets --force 2>&1 | tail -3)"
 kubectl uncordon sim-a >/dev/null
 
+echo "== PodDisruptionBudget and eviction"
+printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: pdb-web}\nspec:\n  replicas: 2\n  selector: {matchLabels: {app: pdb-web}}\n  template:\n    metadata: {labels: {app: pdb-web}}\n    spec:\n      containers: [{name: agent, ports: [{containerPort: 8670}]}]\n      program: x\n' | kubectl apply -f - >/dev/null
+kubectl create poddisruptionbudget pdb-web --selector=app=pdb-web --min-available=2 >/dev/null 2>&1
+wait_for "a PDB counts the deployment's two healthy pods" 30 has "^2 2 0$" kubectl get pdb pdb-web -o jsonpath='{.status.currentHealthy} {.status.expectedPods} {.status.disruptionsAllowed}'
+has "pdb-web +2 +N/A +0" kubectl get pdb && pass "kubectl get pdb shows MIN AVAILABLE and ALLOWED DISRUPTIONS" || fail "pdb table: $(kubectl get pdb 2>&1)"
+has "cannot be both set" kubectl apply -f - <<<'{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"bad-pdb"},"spec":{"minAvailable":1,"maxUnavailable":1,"selector":{}}}' \
+  && pass "a PDB with both minAvailable and maxUnavailable is rejected" || fail "pdb validation"
+victim=$(kubectl get pods -l app=pdb-web -o jsonpath='{.items[0].metadata.name}')
+code=$(curl -sk --noproxy '*' -o /tmp/evict.out -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "https://$API/api/v1/namespaces/default/pods/$victim/eviction" -d "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":\"$victim\"}}")
+[[ $code == 429 ]] && grep -q "disruption budget" /tmp/evict.out && kubectl get pod "$victim" >/dev/null 2>&1 \
+  && pass "eviction that would break the budget gets 429 and the pod stays" || fail "blocked eviction: $code $(cat /tmp/evict.out)"
+node=$(kubectl get pod "$victim" -o jsonpath='{.spec.nodeName}')
+has "error when evicting|Cannot evict pod" timeout 8 kubectl drain "$node" --pod-selector=app=pdb-web --timeout=4s \
+  && kubectl get pod "$victim" >/dev/null 2>&1 && pass "kubectl drain stops at the PDB and keeps the pod" || fail "drain vs pdb: $(timeout 8 kubectl drain "$node" --pod-selector=app=pdb-web --timeout=4s 2>&1 | tail -3)"
+kubectl uncordon "$node" >/dev/null
+kubectl patch pdb pdb-web --type=merge -p '{"spec":{"minAvailable":"50%"}}' >/dev/null
+wait_for "with minAvailable 50% one disruption is allowed" 20 has "^1$" kubectl get pdb pdb-web -o jsonpath='{.status.disruptionsAllowed}'
+has "evicted" kubectl drain "$node" --pod-selector=app=pdb-web --timeout=30s \
+  && ! kubectl get pod "$victim" >/dev/null 2>&1 && has "Evicted" kubectl get events --field-selector reason=Evicted \
+  && pass "kubectl drain evicts through the eviction API when the budget allows" || fail "drain evict: $(kubectl get pods -l app=pdb-web 2>&1)"
+kubectl uncordon "$node" >/dev/null
+kubectl delete pdb pdb-web >/dev/null && kubectl delete deployment pdb-web >/dev/null
+
 echo "== PriorityClass and preemption"
 kubectl apply -f - >/dev/null <<'PC'
 apiVersion: scheduling.k8s.io/v1
