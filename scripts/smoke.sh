@@ -202,7 +202,11 @@ $A apply -f examples/manifests/volumes-reader.yaml
 wait_for "another pod reads the same file (read-only mount)" 40 has "read: hello from kernel-[12]" $A logs reader
 wait_for "StatefulSet replica gets its own PVC data-journal-0" 20 has "^data-journal-0 +Bound" $A get pvc
 wait_for "journal-0 counts its runs in its own volume" 60 has "journal-0 run [3-9]" $A logs journal-0
-JRUN=$($A logs journal-0 | grep -oE 'run [0-9]+' | grep -oE '[0-9]+')
+# journal-0 每跑完一轮就被重建，两轮之间 logs 可能是空的
+jrun() { { $A logs journal-0 2>/dev/null || true; } | grep -oE 'run [0-9]+' | grep -oE '[0-9]+' | tail -1 || true; }
+JRUN=""
+for _ in $(seq 1 100); do JRUN=$(jrun); [[ -n "$JRUN" ]] && break; sleep 0.2; done
+[[ -n "$JRUN" ]] || fail "could not read journal-0's run count"
 has '"used":"[1-9]' $A get pv -o json && pass "PV status reports the bytes in use" || fail "pv used"
 
 echo "== persistence: restart the control plane"
