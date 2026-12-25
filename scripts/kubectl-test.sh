@@ -178,6 +178,36 @@ has "No resources found" kubectl get pods,configmaps -n dev-ns && ! has "^dev-ns
   && pass "deleting a namespace deletes everything in it" || fail "ns leftovers: $(kubectl get pods,configmaps -n dev-ns 2>&1)"
 has "may not be deleted" kubectl delete namespace default && pass "the default namespace cannot be deleted" || fail "delete default"
 kubectl delete netpol from-prod >/dev/null; kubectl delete namespace prod-ns >/dev/null
+echo "== rolling updates of serving pods"
+cat > target/kubectl-roll.yaml <<'DEP'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kubectl-roll}
+spec:
+  replicas: 2
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+  template:
+    metadata: {labels: {app: kubectl-roll}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8310}]}]
+      env: [{name: V, value: one}]
+      program: '"V" env@ emit'
+DEP
+kubectl apply -f target/kubectl-roll.yaml >/dev/null
+has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && pass "kubectl rollout status waits for the serving pods" || fail "rollout status 1"
+has '"maxSurge":1,"maxUnavailable":0' kubectl get deployment kubectl-roll -o jsonpath='{.spec.strategy.rollingUpdate}' && pass "the RollingUpdate strategy round-trips" || fail "strategy: $(kubectl get deployment kubectl-roll -o jsonpath='{.spec.strategy}')"
+sed -i 's/value: one/value: two/' target/kubectl-roll.yaml
+kubectl apply -f target/kubectl-roll.yaml >/dev/null
+has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && pass "changing the template rolls the serving pods" || fail "rollout status 2"
+P=$(kubectl get pods -l app=kubectl-roll -o name | head -1)
+[[ $(kubectl get pods -l app=kubectl-roll -o name | wc -l) -eq 2 ]] && has "^two" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
+  && pass "after the rollout both pods run the new template and the old ones are gone" || fail "rolled pods: $(kubectl get pods -l app=kubectl-roll 2>&1)"
+kubectl patch deployment kubectl-roll -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' >/dev/null
+sed -i 's/value: two/value: three/;/rollingUpdate/d;s/strategy: .*/strategy: {type: Recreate}/' target/kubectl-roll.yaml
+kubectl apply -f target/kubectl-roll.yaml >/dev/null
+has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && has '^Recreate$' kubectl get deployment kubectl-roll -o jsonpath='{.spec.strategy.type}' \
+  && pass "the Recreate strategy replaces all serving pods" || fail "recreate: $(kubectl get deployment kubectl-roll -o yaml 2>&1 | grep -A3 strategy)"
+kubectl delete deployment kubectl-roll >/dev/null
 echo "== ResourceQuota and LimitRange"
 kubectl create namespace quota-ns >/dev/null
 has "resourcequota/small created" kubectl create quota small -n quota-ns --hard=pods=2,requests.cpu=1,configmaps=1 \

@@ -128,6 +128,10 @@ pub fn snapshot(s: &State) -> String {
             .n("revision", d.revision)
             .n("gc_succeeded", d.gc_succeeded)
             .n("gc_failed", d.gc_failed)
+            .raw(
+                "spec_strategy",
+                &format!(r#"{{"strategy":{}}}"#, d.strategy.json()),
+            )
             .finish()
     };
     let deps = json::arr(s.deployments.values().map(set_json));
@@ -489,6 +493,10 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                     updated: 0,
                     gc_succeeded: u(x, "gc_succeeded"),
                     gc_failed: u(x, "gc_failed"),
+                    strategy: crate::k8s::Strategy::parse(x.get("spec_strategy"))
+                        .unwrap_or_default(),
+                    available: 0,
+                    observed: 0,
                 },
             );
         }

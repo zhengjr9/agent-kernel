@@ -1997,6 +1997,9 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     updated: 0,
                     gc_succeeded: 0,
                     gc_failed: 0,
+                    strategy: crate::k8s::Strategy::parse(j.get("spec")).map_err(e400)?,
+                    available: 0,
+                    observed: 0,
                 },
             );
         }
@@ -2315,6 +2318,9 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .ok_or_else(|| fail(404, "NotFound", "deployment not found"))?;
             if let Some(r) = j.at(&["spec", "replicas"]).and_then(Json::u64) {
                 d.replicas = r.min(1000);
+            }
+            if j.at(&["spec", "strategy"]).is_some() {
+                d.strategy = crate::k8s::Strategy::parse(j.get("spec")).map_err(e400)?;
             }
             let mut rolled = None;
             if j.at(&["spec", "template"]).is_some() {
@@ -3641,6 +3647,15 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut idle = Instant::now();
     let mut now_items = Some(first);
+    // 流式 list（kubectl 1.32 起的 WatchList）：先把现有对象都当 ADDED 发完，再发一个带
+    // `k8s.io/initial-events-end` 注解的 BOOKMARK，表示初始状态发完了
+    let mut initial_end = req
+        .query
+        .get("sendInitialEvents")
+        .is_some_and(|v| v == "true");
+    if initial_end {
+        prev.clear();
+    }
     while Instant::now() < deadline {
         let items = match now_items.take() {
             Some(i) => i,
@@ -3675,6 +3690,28 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
             }
         }
         prev = now;
+        if initial_end {
+            initial_end = false;
+            let mut cur: Vec<View> = prev.values().cloned().collect();
+            cur.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
+            let rv = list_rv(&cur);
+            send_event(
+                stream,
+                "BOOKMARK",
+                &Obj::new()
+                    .s("kind", kind.name())
+                    .s("apiVersion", kind.api())
+                    .raw(
+                        "metadata",
+                        &Obj::new()
+                            .s("resourceVersion", &rv)
+                            .raw("annotations", r#"{"k8s.io/initial-events-end":"true"}"#)
+                            .finish(),
+                    )
+                    .finish(),
+            )?;
+            idle = Instant::now();
+        }
         // 长时间没事件时发一个空块探测连接是否还在
         // （客户端要了 allowWatchBookmarks 才发，形状和 k8s 一样：只带 kind 和 resourceVersion）
         if !sent && bookmarks && idle.elapsed() > Duration::from_secs(15) {

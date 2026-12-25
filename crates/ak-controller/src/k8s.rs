@@ -78,6 +78,112 @@ pub struct Deployment {
     /// 已回收的 Pod 统计
     pub gc_succeeded: u64,
     pub gc_failed: u64,
+    /// `spec.strategy`（只对 Deployment 有意义）
+    pub strategy: Strategy,
+    /// 可用的副本（Running 的服务型 Pod，或者 Running / 刚跑成功的循环型 Pod）
+    pub available: u64,
+    /// 控制器处理过的 revision（status.observedGeneration）；metadata.generation 是 revision
+    pub observed: u64,
+}
+
+/// Deployment 的更新策略：`RollingUpdate`（`maxSurge` / `maxUnavailable`，整数或百分比，默认都是 25%）
+/// 或 `Recreate`（先删掉所有旧 Pod 再建新的）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strategy {
+    pub recreate: bool,
+    pub max_surge: String,
+    pub max_unavailable: String,
+}
+
+impl Default for Strategy {
+    fn default() -> Strategy {
+        Strategy {
+            recreate: false,
+            max_surge: "25%".into(),
+            max_unavailable: "25%".into(),
+        }
+    }
+}
+
+fn int_or_pct(v: &str, total: u64, round_up: bool) -> Result<u64, String> {
+    if let Some(p) = v.strip_suffix('%') {
+        let p: u64 = p.parse().map_err(|_| format!("invalid percentage {v:?}"))?;
+        let x = total * p;
+        Ok(if round_up { x.div_ceil(100) } else { x / 100 })
+    } else {
+        v.parse()
+            .map_err(|_| format!("invalid value {v:?} (integer or percentage)"))
+    }
+}
+
+impl Strategy {
+    pub fn parse(spec: Option<&Json>) -> Result<Strategy, String> {
+        let Some(st) = spec.and_then(|s| s.get("strategy")) else {
+            return Ok(Strategy::default());
+        };
+        let ty = st
+            .get("type")
+            .and_then(Json::str)
+            .unwrap_or("RollingUpdate");
+        let s = |k: &str| -> Option<String> {
+            st.at(&["rollingUpdate", k]).and_then(|v| match v {
+                Json::Str(s) => Some(s.clone()),
+                Json::Num(_) => Some(v.to_string()),
+                _ => None,
+            })
+        };
+        let out =
+            match ty {
+                "Recreate" => Strategy {
+                    recreate: true,
+                    ..Strategy::default()
+                },
+                "RollingUpdate" => Strategy {
+                    recreate: false,
+                    max_surge: s("maxSurge").unwrap_or("25%".into()),
+                    max_unavailable: s("maxUnavailable").unwrap_or("25%".into()),
+                },
+                other => return Err(format!(
+                    "spec.strategy.type: unsupported value {other:?} (RollingUpdate or Recreate)"
+                )),
+            };
+        let (a, b) = out.limits(4)?;
+        if !out.recreate && a == 0 && b == 0 && out.limits(100)? == (0, 0) {
+            return Err(
+                "spec.strategy.rollingUpdate: maxSurge and maxUnavailable may not both be 0".into(),
+            );
+        }
+        Ok(out)
+    }
+
+    /// (可以多出的 Pod, 可以不可用的 Pod)：maxSurge 向上取整、maxUnavailable 向下取整，
+    /// 两个都是 0 时 maxUnavailable 当 1（和 Kubernetes 一样）。
+    pub fn limits(&self, replicas: u64) -> Result<(u64, u64), String> {
+        let surge = int_or_pct(&self.max_surge, replicas, true)?;
+        let mut unavail = int_or_pct(&self.max_unavailable, replicas, false)?;
+        if surge == 0 && unavail == 0 {
+            unavail = 1;
+        }
+        Ok((surge, unavail))
+    }
+
+    pub fn json(&self) -> String {
+        if self.recreate {
+            return r#"{"type":"Recreate"}"#.into();
+        }
+        let v = |x: &str| {
+            if x.ends_with('%') {
+                json::esc(x)
+            } else {
+                x.to_string()
+            }
+        };
+        format!(
+            r#"{{"type":"RollingUpdate","rollingUpdate":{{"maxSurge":{},"maxUnavailable":{}}}}}"#,
+            v(&self.max_surge),
+            v(&self.max_unavailable)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1080,7 +1186,10 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
         .s("kind", "Deployment")
         .raw(
             "metadata",
-            &meta_json(&d.meta, &format!("deploy-{}", d.meta.name), d.created),
+            &{
+                let m = meta_json(&d.meta, &format!("deploy-{}", d.meta.name), d.created);
+                format!("{{\"generation\":{},{}", d.revision, &m[1..])
+            },
         )
         .raw(
             "spec",
@@ -1092,7 +1201,7 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                         .raw("matchLabels", &labels_json(&d.template.labels))
                         .finish(),
                 )
-                .raw("strategy", r#"{"type":"RollingUpdate"}"#)
+                .raw("strategy", &d.strategy.json())
                 .raw("template", &template_json(&d.template))
                 .finish(),
         )
@@ -1104,8 +1213,18 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                 .n("replicas", d.active)
                 .n("readyReplicas", d.running)
                 .n("updatedReplicas", d.updated)
-                .n("availableReplicas", d.active)
-                .n("unavailableReplicas", d.replicas.saturating_sub(d.active))
+                .n("availableReplicas", d.available)
+                .n("unavailableReplicas", d.replicas.saturating_sub(d.available))
+                .n("observedGeneration", d.observed)
+                .raw("conditions", &{
+                    let done = rollout_complete(d);
+                    format!(
+                        r#"[{{"type":"Available","status":"{}","reason":"{}"}},{{"type":"Progressing","status":"True","reason":"{}"}}]"#,
+                        if d.available + 1 > d.replicas.saturating_sub(d.strategy.limits(d.replicas).map(|x| x.1).unwrap_or(0)) { "True" } else { "False" },
+                        if d.available >= d.replicas { "MinimumReplicasAvailable" } else { "MinimumReplicasUnavailable" },
+                        if done { "NewReplicaSetAvailable" } else { "ReplicaSetUpdated" }
+                    )
+                })
                 .n("completedRuns", ok)
                 .n("failedRuns", failed)
                 .b("rolloutComplete", rollout_complete(d))
@@ -1116,7 +1235,10 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
 
 /// 所有活跃副本都来自当前模板。
 pub fn rollout_complete(d: &Deployment) -> bool {
-    d.updated >= d.replicas && d.active == d.updated
+    d.observed == d.revision
+        && d.updated >= d.replicas
+        && d.active == d.updated
+        && d.available >= d.replicas
 }
 
 pub fn configmap_json(c: &ConfigMap) -> String {
@@ -1546,13 +1668,14 @@ fn reconcile_sets(s: &mut State, kind: &str) {
     let dep_keys: Vec<_> = sets(s, kind).keys().cloned().collect();
     for key in dep_keys {
         let (ns, name) = &key;
-        let (hash, replicas, tmpl, revision) = {
+        let (hash, replicas, tmpl, revision, strategy) = {
             let d = &sets(s, kind)[&key];
             (
                 d.template.hash(),
                 d.replicas as usize,
                 d.template.clone(),
                 d.revision,
+                d.strategy.clone(),
             )
         };
         let mut current: Vec<(u64, Phase)> = Vec::new(); // 当前模板、未结束
@@ -1567,11 +1690,56 @@ fn reconcile_sets(s: &mut State, kind: &str) {
                 old.push((t.id, t.phase));
             }
         }
-        // 滚动更新：旧模板中还没开始跑的 Pod 直接替换；正在跑的让它跑完（Agent 循环天然是短命的）
+        // 滚动更新：旧模板中还没开始跑的 Pod 直接替换；正在跑的循环型 Pod 让它跑完（Agent 循环天然是短命的）。
+        // 服务型 Pod 一直 Running，按 maxSurge / maxUnavailable 一批批换掉（Recreate：先全部删掉）。
         for (id, p) in old.clone() {
             if p == Phase::Pending {
                 s.delete_pod(id);
                 old.retain(|(x, _)| *x != id);
+            }
+        }
+        let serving =
+            |s: &State, id: u64| s.tasks.get(&id).is_some_and(|t| !t.spec.ports.is_empty());
+        let (surge, max_unavail) = strategy.limits(replicas as u64).unwrap_or((1, 0));
+        if rolling && strategy.recreate {
+            for (id, _) in old.clone() {
+                if serving(s, id) {
+                    s.delete_pod(id);
+                    old.retain(|(x, _)| *x != id);
+                }
+            }
+        } else if rolling && !old.is_empty() {
+            // 可用的 = Running 且没出错；保证至少 replicas - maxUnavailable 个可用
+            let avail = |s: &State, v: &[(u64, Phase)]| {
+                v.iter()
+                    .filter(|(id, p)| {
+                        *p == Phase::Running && s.tasks.get(id).is_some_and(|t| t.reason.is_empty())
+                    })
+                    .count()
+            };
+            let mut min_avail = replicas.saturating_sub(max_unavail as usize);
+            // 服务型 Pod 共用节点的 Pod IP（端口相当于 hostPort）：新 Pod 只因为端口被旧 Pod 占着排不上时，
+            // 即使 maxUnavailable 是 0 也先换掉一个旧的，不然永远卡住
+            let port_blocked = current.iter().any(|(id, p)| {
+                *p == Phase::Pending
+                    && s.tasks
+                        .get(id)
+                        .is_some_and(|t| t.reason.contains("free ports"))
+            });
+            if port_blocked {
+                min_avail = min_avail.min(replicas.saturating_sub(1));
+            }
+            let total_avail = avail(s, &current) + avail(s, &old);
+            let mut can_remove = total_avail.saturating_sub(min_avail);
+            for (id, p) in old.clone() {
+                if can_remove == 0 {
+                    break;
+                }
+                if serving(s, id) && p == Phase::Running {
+                    s.delete_pod(id);
+                    old.retain(|(x, _)| *x != id);
+                    can_remove -= 1;
+                }
             }
         }
         // 缩容：先删还没开始跑的新 Pod
@@ -1605,8 +1773,36 @@ fn reconcile_sets(s: &mut State, kind: &str) {
                 }
             }
         }
-        let spawn = replicas.saturating_sub(current.len());
+        let mut spawn = replicas.saturating_sub(current.len());
+        if rolling && old.iter().any(|(id, _)| serving(s, *id)) {
+            // 新旧加起来不超过 replicas + maxSurge（Recreate：旧的没删完不建新的）
+            let cap = if strategy.recreate {
+                replicas
+            } else {
+                replicas + surge as usize
+            };
+            spawn = spawn.min(cap.saturating_sub(current.len() + old.len()));
+        }
+        let any_serving = !tmpl.spec.ports.is_empty()
+            || current
+                .iter()
+                .chain(old.iter())
+                .any(|(id, _)| serving(s, *id));
+        let available = if any_serving {
+            current
+                .iter()
+                .chain(old.iter())
+                .filter(|(id, p)| {
+                    *p == Phase::Running && s.tasks.get(id).is_some_and(|t| t.reason.is_empty())
+                })
+                .count()
+        } else {
+            // 循环型 Pod：一轮跑完就结束、马上补一个，活跃的副本都算可用
+            current.len() + spawn + old.len()
+        };
         let d = sets_mut(s, kind).get_mut(&key).unwrap();
+        d.available = available as u64;
+        d.observed = revision;
         d.updated = (current.len() + spawn) as u64;
         d.active = (current.len() + spawn + old.len()) as u64;
         d.running = current
