@@ -101,7 +101,10 @@ pub enum VolSource {
         name: String,
         optional: bool,
     },
-    EmptyDir,
+    /// `sizeLimit`（字节）：这个卷里的文件加起来不能超过
+    EmptyDir {
+        size_limit: Option<u64>,
+    },
     /// 节点本地磁盘上的路径（Pod 只能调度到有磁盘的节点，数据跟着节点）
     HostPath {
         path: String,
@@ -369,8 +372,15 @@ pub fn parse_pod_volumes(spec: &Json) -> Result<(Vec<Volume>, Vec<Mount>), Strin
                     .into(),
                 optional: c.get("optional").and_then(Json::bool).unwrap_or(false),
             }
-        } else if v.get("emptyDir").is_some() {
-            VolSource::EmptyDir
+        } else if let Some(e) = v.get("emptyDir") {
+            VolSource::EmptyDir {
+                size_limit: match e.get("sizeLimit") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Str(q)) => Some(parse_quantity(q)?),
+                    Some(n @ Json::Num(_)) => Some(parse_quantity(&n.to_string())?),
+                    Some(_) => return Err("emptyDir.sizeLimit must be a quantity".into()),
+                },
+            }
         } else if let Some(h) = v.get("hostPath") {
             let path = clean_path(
                 h.get("path")
@@ -472,7 +482,13 @@ pub fn volumes_json(vols: &[Volume]) -> String {
                     .b("optional", *optional)
                     .finish(),
             ),
-            VolSource::EmptyDir => ("emptyDir", "{}".to_string()),
+            VolSource::EmptyDir { size_limit } => (
+                "emptyDir",
+                match size_limit {
+                    Some(l) => Obj::new().s("sizeLimit", &format_quantity(*l)).finish(),
+                    None => "{}".to_string(),
+                },
+            ),
             VolSource::HostPath { path } => (
                 "hostPath",
                 Obj::new()
@@ -1075,7 +1091,7 @@ pub fn schedule_check(s: &State, t: &Task) -> Result<Option<String>, String> {
                     return Err(format!("secret \"{name}\" not found"));
                 }
             }
-            VolSource::EmptyDir | VolSource::HostPath { .. } => {}
+            VolSource::EmptyDir { .. } | VolSource::HostPath { .. } => {}
         }
     }
     Ok(pin)
@@ -1247,7 +1263,8 @@ pub fn file_op(
                 "{path}: persistentvolumeclaim \"{claim}\" is on a node's local disk (the node handles it, not the control plane)"
             ))
         }
-        VolSource::EmptyDir | VolSource::Pvc { .. } => {
+        VolSource::EmptyDir { .. } | VolSource::Pvc { .. } => {
+            let pod_eph_limit = t.spec.resources.eph_lim;
             let files: &mut BTreeMap<String, Vec<u8>> = match &vol.source {
                 VolSource::Pvc { claim, .. } => {
                     let pv = s
@@ -1268,16 +1285,58 @@ pub fn file_op(
                     }
                     &mut pv.files
                 }
-                _ => {
+                VolSource::EmptyDir { size_limit } => {
                     // exec 的伴随 Pod 和目标 Pod 共用 emptyDir
-                    let owner = s.tasks.get(&task).and_then(|t| match &t.meta.owner {
-                        Some((k, n)) if k == "Pod" => s.find_pod(&t.meta.namespace, n),
-                        _ => None,
-                    });
-                    s.empty_dirs
-                        .entry((owner.unwrap_or(task), vol.name.clone()))
-                        .or_default()
+                    let owner = s
+                        .tasks
+                        .get(&task)
+                        .and_then(|t| match &t.meta.owner {
+                            Some((k, n)) if k == "Pod" => s.find_pod(&t.meta.namespace, n),
+                            _ => None,
+                        })
+                        .unwrap_or(task);
+                    if writing && op == "write" {
+                        let size = |m: &BTreeMap<String, Vec<u8>>| -> u64 {
+                            m.iter()
+                                .filter(|(f, _)| **f != rel)
+                                .map(|(_, d)| d.len() as u64)
+                                .sum()
+                        };
+                        let add = data.len() as u64;
+                        let this = s
+                            .empty_dirs
+                            .get(&(owner, vol.name.clone()))
+                            .map(size)
+                            .unwrap_or(0)
+                            + add;
+                        if size_limit.is_some_and(|l| this > l) {
+                            return Err(format!(
+                                "{path}: no space left on device (emptyDir sizeLimit {})",
+                                format_quantity(size_limit.unwrap())
+                            ));
+                        }
+                        let limit = s
+                            .tasks
+                            .get(&owner)
+                            .map(|o| o.spec.resources.eph_lim)
+                            .unwrap_or(pod_eph_limit);
+                        let all: u64 = s
+                            .empty_dirs
+                            .iter()
+                            .filter(|((id, v), _)| *id == owner && *v != vol.name)
+                            .map(|(_, m)| m.values().map(|d| d.len() as u64).sum::<u64>())
+                            .sum::<u64>()
+                            + this;
+                        if limit > 0 && all > limit {
+                            return Err(format!(
+                                "{path}: no space left on device (ephemeral-storage limit {})",
+                                format_quantity(limit)
+                            ));
+                        }
+                    }
+                    s.empty_dirs.entry((owner, vol.name.clone())).or_default()
                 }
+                _ => unreachable!(),
             };
             match op {
                 "write" => {

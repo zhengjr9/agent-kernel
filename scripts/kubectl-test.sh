@@ -1008,6 +1008,30 @@ kubectl cp kubectl-box:/etc/cfg target/kubectl-cp/cfg >/dev/null 2>&1; [[ $(cat 
   && pass "kubectl cp a ConfigMap volume directory out of a pod" || fail "cp out: $(ls -R target/kubectl-cp 2>&1)"
 has "read-only file system" kubectl cp target/kubectl-cp/note.txt kubectl-box:/etc/cfg/x && pass "kubectl cp into a ConfigMap volume is refused" || fail "cp ro"
 kubectl delete pod kubectl-box >/dev/null
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-eph}
+spec:
+  containers:
+  - name: agent
+    ports: [{containerPort: 8092}]
+    volumeMounts: [{name: small, mountPath: /small}, {name: big, mountPath: /big}]
+    resources: {requests: {ephemeral-storage: 20}, limits: {ephemeral-storage: 40}}
+  volumes: [{name: small, emptyDir: {sizeLimit: 10}}, {name: big, emptyDir: {}}]
+  program: x
+POD
+wait_for "a pod with ephemeral-storage limits and an emptyDir sizeLimit runs" 20 has "^Running$" kubectl get pod kubectl-eph -o jsonpath='{.status.phase}'
+has '"ephemeral-storage":"40"' kubectl get pod kubectl-eph -o jsonpath='{.spec.containers[0].resources.limits}' \
+  && has '"sizeLimit":"10"' kubectl get pod kubectl-eph -o jsonpath='{.spec.volumes[0].emptyDir}' \
+  && pass "ephemeral-storage and sizeLimit read back" || fail "eph readback: $(kubectl get pod kubectl-eph -o jsonpath='{.spec}')"
+has "^ok$" kubectl exec kubectl-eph -- '"/small/a" "12345678" file! "ok" emit' \
+  && has "emptyDir sizeLimit 10" kubectl exec kubectl-eph -- '"/small/b" "12345" file! "ok" emit' \
+  && pass "writes past an emptyDir sizeLimit fail" || fail "sizeLimit: $(kubectl exec kubectl-eph -- '"/small/b" "12345" file! "ok" emit' 2>&1)"
+has "^ok$" kubectl exec kubectl-eph -- '"/big/a" "1234567890123456789012345" file! "ok" emit' \
+  && has "ephemeral-storage limit 40" kubectl exec kubectl-eph -- '"/big/b" "12345678901" file! "ok" emit' \
+  && pass "the pod's emptyDirs together stay within limits.ephemeral-storage" || fail "eph limit: $(kubectl exec kubectl-eph -- '"/big/b" "12345678901" file! "ok" emit' 2>&1)"
+kubectl delete pod kubectl-eph >/dev/null
 has "^kubectl-web " kubectl get pods && ! has "exec-" kubectl get pods && pass "exec leaves no extra pods behind" || fail "exec leftovers: $(kubectl get pods 2>&1)"
 kubectl delete pod kubectl-web >/dev/null
 has "Unauthorized|logged in" kubectl --token="$TOKF" get pods && pass "the pod-bound token stops working when the pod is deleted" || fail "bound token"

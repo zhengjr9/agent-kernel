@@ -91,6 +91,8 @@ fn is_ext_key(k: &str) -> bool {
 }
 
 fn add_ext(u: &mut Usage, r: &Resources) {
+    u.add("requests.ephemeral-storage", r.eph_req);
+    u.add("limits.ephemeral-storage", r.eph_lim);
     for (k, v) in &r.extended {
         u.add(&format!("requests.{k}"), *v);
     }
@@ -127,6 +129,8 @@ const KNOWN: &[&str] = &[
     "requests.memory",
     "limits.cpu",
     "limits.memory",
+    "requests.ephemeral-storage",
+    "limits.ephemeral-storage",
     "requests.storage",
     "persistentvolumeclaims",
     "services",
@@ -141,6 +145,7 @@ fn canonical(k: &str) -> String {
     match k {
         "cpu" => "requests.cpu".into(),
         "memory" => "requests.memory".into(),
+        "ephemeral-storage" => "requests.ephemeral-storage".into(),
         _ => k.to_string(),
     }
 }
@@ -647,6 +652,8 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
         ("requests.memory", r.mem_req),
         ("limits.cpu", r.cpu_lim),
         ("limits.memory", r.mem_lim),
+        ("requests.ephemeral-storage", r.eph_req),
+        ("limits.ephemeral-storage", r.eph_lim),
     ];
     add.extend(ext.iter().map(|(k, v)| (k.as_str(), *v)));
     check(s, ns, &add, Some(spec))
