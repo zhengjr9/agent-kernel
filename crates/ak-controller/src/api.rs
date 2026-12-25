@@ -41,6 +41,8 @@ pub struct Req {
     pub accept: String,
     /// Content-Type 请求头（PATCH 的种类：merge / strategic-merge / json-patch）
     pub ctype: String,
+    /// 原始请求体（protobuf 这类二进制内容用它）
+    pub raw: Vec<u8>,
 }
 
 pub struct Resp {
@@ -213,6 +215,7 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
         user: None,
         accept,
         ctype,
+        raw: body,
     }))
 }
 

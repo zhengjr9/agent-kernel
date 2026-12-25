@@ -607,6 +607,88 @@ fn invalid(msg: &str) -> Resp {
 }
 
 /// 请求体：JSON 或 YAML。
+// ------------------------------------------------------------------ protobuf（只为 kubectl auth can-i）
+
+/// 读一个 protobuf 消息的字段：(字段号, 值)；只保留长度前缀的字段（字符串和子消息），其余跳过。
+fn pb_fields(mut b: &[u8]) -> Result<Vec<(u64, &[u8])>, String> {
+    fn varint(b: &mut &[u8]) -> Result<u64, String> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let (&c, rest) = b.split_first().ok_or("truncated protobuf")?;
+            *b = rest;
+            v |= ((c & 0x7f) as u64) << (7 * i);
+            if c & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("bad varint".into())
+    }
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let key = varint(&mut b)?;
+        match key & 7 {
+            0 => {
+                varint(&mut b)?;
+            }
+            1 => b = b.get(8..).ok_or("truncated protobuf")?,
+            5 => b = b.get(4..).ok_or("truncated protobuf")?,
+            2 => {
+                let n = varint(&mut b)? as usize;
+                let v = b.get(..n).ok_or("truncated protobuf")?;
+                out.push((key >> 3, v));
+                b = &b[n..];
+            }
+            w => return Err(format!("unsupported protobuf wire type {w}")),
+        }
+    }
+    Ok(out)
+}
+
+/// k8s 的 protobuf 信封（`k8s\0` + runtime.Unknown）里取出 SelfSubjectAccessReview，转成 JSON 形状。
+fn ssar_from_protobuf(body: &[u8]) -> Result<Json, String> {
+    let rest = body
+        .strip_prefix(b"k8s\0")
+        .ok_or("protobuf body without the k8s envelope")?;
+    let raw = pb_fields(rest)?
+        .into_iter()
+        .find(|(n, _)| *n == 2)
+        .map(|(_, v)| v)
+        .ok_or("empty protobuf envelope")?;
+    let spec = pb_fields(raw)?
+        .into_iter()
+        .find(|(n, _)| *n == 2)
+        .map(|(_, v)| v)
+        .unwrap_or(&[]);
+    let attrs = pb_fields(spec)?
+        .into_iter()
+        .find(|(n, _)| *n == 1)
+        .map(|(_, v)| v)
+        .unwrap_or(&[]);
+    let names = [
+        "",
+        "namespace",
+        "verb",
+        "group",
+        "version",
+        "resource",
+        "subresource",
+        "name",
+    ];
+    let mut ra = Vec::new();
+    for (n, v) in pb_fields(attrs)? {
+        if let Some(k) = names.get(n as usize).filter(|k| !k.is_empty()) {
+            ra.push((
+                k.to_string(),
+                Json::Str(String::from_utf8_lossy(v).into_owned()),
+            ));
+        }
+    }
+    Ok(Json::Obj(vec![(
+        "spec".into(),
+        Json::Obj(vec![("resourceAttributes".into(), Json::Obj(ra))]),
+    )]))
+}
+
 pub fn parse_body(body: &str) -> Result<Json, String> {
     let t = body.trim_start();
     if t.starts_with('{') || t.starts_with('[') {
@@ -1716,6 +1798,13 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     {
         return self_review(req, st);
     }
+    if req.ctype.contains("protobuf") && !req.raw.is_empty() {
+        return status_err(
+            415,
+            "UnsupportedMediaType",
+            "protobuf request bodies are not supported; send JSON (kubectl: --content-type isn't needed for apply/patch)",
+        );
+    }
     let Some(t) = parse_path(&req.path) else {
         return status_err(
             404,
@@ -1986,7 +2075,12 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
 
 /// `POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews`：我能不能做某件事（akctl auth can-i）。
 fn self_review(req: &Req, st: &Shared) -> Resp {
-    let j = match parse_body(&req.body) {
+    let parsed = if req.ctype.contains("protobuf") {
+        ssar_from_protobuf(&req.raw)
+    } else {
+        parse_body(&req.body)
+    };
+    let j = match parsed {
         Ok(j) => j,
         Err(e) => return bad(&e),
     };
@@ -2880,5 +2974,44 @@ mod tests {
             200
         );
         assert!(st.lock().unwrap().annotations.is_empty());
+    }
+
+    #[test]
+    fn ssar_protobuf_envelope() {
+        // 手工编码：Unknown{raw: SSAR{spec: {resourceAttributes: {verb: "create", resource: "pods", namespace: "default"}}}}
+        fn ld(field: u8, v: &[u8]) -> Vec<u8> {
+            let mut o = vec![(field << 3) | 2, v.len() as u8];
+            o.extend_from_slice(v);
+            o
+        }
+        let mut attrs = ld(1, b"default");
+        attrs.extend(ld(2, b"create"));
+        attrs.extend(ld(5, b"pods"));
+        let ssar = ld(2, &ld(1, &attrs));
+        let mut body = b"k8s\0".to_vec();
+        body.extend(ld(1, &ld(2, b"SelfSubjectAccessReview")));
+        body.extend(ld(2, &ssar));
+        let j = ssar_from_protobuf(&body).unwrap();
+        assert_eq!(
+            j.at(&["spec", "resourceAttributes", "verb"])
+                .and_then(Json::str),
+            Some("create")
+        );
+        assert_eq!(
+            j.at(&["spec", "resourceAttributes", "resource"])
+                .and_then(Json::str),
+            Some("pods")
+        );
+        let st = crate::new_state();
+        let mut r = req(
+            "POST",
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            "",
+        );
+        r.ctype = "application/vnd.kubernetes.protobuf".into();
+        r.raw = body;
+        let resp = route(&r, &st);
+        assert_eq!(resp.code, 201, "{}", resp.body);
+        assert!(resp.body.contains(r#""allowed":true"#));
     }
 }
