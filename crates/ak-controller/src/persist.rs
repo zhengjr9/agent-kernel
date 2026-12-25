@@ -352,6 +352,7 @@ pub fn snapshot(s: &State) -> String {
         .n("next_pvc_uid", s.next_pvc_uid)
         .n("next_sa_uid", s.next_sa_uid)
         .s("sa_key", &ak_proto::hex_encode(&s.sa_key))
+        .s("sa_jwt_key", &ak_proto::hex_encode(&s.sa_jwt_key))
         .raw("configmaps", &cms)
         .raw("secrets", &secrets)
         .raw("services", &svcs)
@@ -696,6 +697,11 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         );
     }
     s.next_sa_uid = u(&j, "next_sa_uid");
+    s.sa_jwt_key = j
+        .get("sa_jwt_key")
+        .and_then(Json::str)
+        .and_then(ak_proto::hex_decode)
+        .unwrap_or_default();
     s.sa_key = j
         .get("sa_key")
         .and_then(Json::str)

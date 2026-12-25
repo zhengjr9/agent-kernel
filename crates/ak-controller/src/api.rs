@@ -47,6 +47,24 @@ pub struct Req {
     pub target: String,
     /// X-AK-HA-Token：副本之间互相调用 /ha/* 用
     pub ha_token: Option<String>,
+    /// 其他请求头（名字小写）：Impersonate-*、Upgrade、Sec-WebSocket-* 等
+    pub headers: Vec<(String, String)>,
+}
+
+impl Req {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn headers_all(&self, name: &str) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
 }
 
 pub struct Resp {
@@ -134,7 +152,7 @@ pub fn serve_tls(listener: TcpListener, cfg: std::sync::Arc<rustls::ServerConfig
     }
 }
 
-fn url_decode(s: &str) -> String {
+pub(crate) fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -172,6 +190,7 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
     let mut accept = String::new();
     let mut ctype = String::new();
     let mut ha_token = None;
+    let mut headers = Vec::new();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -188,6 +207,8 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
                 ctype = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("x-ak-ha-token") {
                 ha_token = Some(v.trim().to_string());
+            } else if headers.len() < 64 {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
             }
         }
     }
@@ -231,6 +252,7 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
         raw: body,
         target,
         ha_token,
+        headers,
     }))
 }
 
@@ -273,6 +295,12 @@ fn proxy<S: Read + Write>(stream: &mut S, req: &Req, leader: &str) -> std::io::R
     }
     if !req.ctype.is_empty() {
         head.push_str(&format!("Content-Type: {}\r\n", req.ctype));
+    }
+    // 身份伪装（kubectl --as / --as-group）也转给主副本，由它检查
+    for (k, v) in &req.headers {
+        if k.starts_with("impersonate-") {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
     }
     head.push_str(&format!(
         "Content-Length: {}\r\nX-AK-Forwarded: 1\r\n\r\n",
@@ -330,6 +358,17 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             };
         }
     }
+    // ServiceAccount 令牌的发现文档和公钥：别的系统离线验证令牌用，不需要认证
+    if req.method == "GET" && req.path == "/.well-known/openid-configuration" {
+        return write_resp(
+            stream,
+            &Resp::json(200, crate::serviceaccount::openid_configuration()),
+        );
+    }
+    if req.method == "GET" && req.path == "/openid/v1/jwks" {
+        let body = crate::serviceaccount::jwks(&mut st.lock().unwrap());
+        return write_resp(stream, &Resp::json(200, body));
+    }
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
         let s = st.lock().unwrap();
@@ -358,6 +397,14 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
                 &crate::k8s_api::status_err(401, "Unauthorized", "missing or invalid bearer token"),
             );
         };
+        // 身份伪装：Impersonate-User / Impersonate-Group（kubectl --as / --as-group），要有 impersonate 权限
+        let user = match crate::auth::impersonate(&s, &user, &req) {
+            Ok(u) => u,
+            Err(msg) => {
+                drop(s);
+                return write_resp(stream, &crate::k8s_api::status_err(403, "Forbidden", &msg));
+            }
+        };
         if let Some(a) = attr_for(&req) {
             if !crate::auth::authorize(&s, &user, &a) {
                 let msg = crate::auth::deny_message(&user, &a);
@@ -373,6 +420,11 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         .get("watch")
         .map(|w| w == "true" || w == "1")
         .unwrap_or(false);
+    if let Some((ns, name)) = crate::exec::parse(&req.path) {
+        if matches!(req.method.as_str(), "GET" | "POST") {
+            return crate::exec::serve(stream, &req, &st, &ns, &name);
+        }
+    }
     if is_k8s && watch && req.method == "GET" {
         return crate::k8s_api::watch(stream, &req, &st);
     }
@@ -579,6 +631,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 selector: Vec::new(),
                 runtime: req.query.get("runtime").filter(|r| *r == "l2").cloned(),
                 service_account: None,
+                no_automount: false,
                 env: Vec::new(),
                 volumes: Vec::new(),
                 mounts: Vec::new(),

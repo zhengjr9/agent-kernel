@@ -2221,7 +2221,10 @@ fn resource_list(group_version: &str) -> Option<String> {
             k.short_names(),
         ));
         let subs: &[(&str, &str, &str)] = match k {
-            Kind::Pod => &[("log", "Pod", r#"["get"]"#)],
+            Kind::Pod => &[
+                ("log", "Pod", r#"["get"]"#),
+                ("exec", "PodExecOptions", r#"["create","get"]"#),
+            ],
             Kind::Deployment | Kind::StatefulSet | Kind::ReplicaSet => {
                 &[("scale", "Scale", r#"["get","patch","update"]"#)]
             }
@@ -2236,6 +2239,14 @@ fn resource_list(group_version: &str) -> Option<String> {
                 verbs,
                 &[],
             ));
+        }
+    }
+    if group_version == "authentication.k8s.io/v1" {
+        for (r, k) in [
+            ("tokenreviews", "TokenReview"),
+            ("selfsubjectreviews", "SelfSubjectReview"),
+        ] {
+            items.push(resource_entry(r, k, false, r#"["create"]"#, &[]));
         }
     }
     if group_version == "authorization.k8s.io/v1" {
@@ -2268,6 +2279,7 @@ fn group_list() -> String {
         "storage.k8s.io",
         "coordination.k8s.io",
         "networking.k8s.io",
+        "authentication.k8s.io",
         "authorization.k8s.io",
     ]
     .map(|g| {
@@ -2563,6 +2575,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     {
         return self_review(req, st);
     }
+    if req.method == "POST"
+        && req.path.trim_end_matches('/') == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
+    {
+        return whoami(req);
+    }
+    if req.method == "POST"
+        && req.path.trim_end_matches('/') == "/apis/authentication.k8s.io/v1/tokenreviews"
+    {
+        return token_review(req, st);
+    }
     if req.ctype.contains("protobuf") && !req.raw.is_empty() {
         // kubectl 的 typed 命令：认识的类型转成 JSON 再走同一条路
         return match crate::pb::to_json(&req.raw) {
@@ -2775,14 +2797,39 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
         }
         ("POST", Some(name), Some("token")) if t.kind == Kind::ServiceAccount => {
-            let secs = parse_body(&req.body)
-                .ok()
+            let body = parse_body(&req.body).ok();
+            let secs = body
+                .as_ref()
                 .and_then(|j| j.at(&["spec", "expirationSeconds"]).and_then(Json::u64))
                 .unwrap_or(crate::serviceaccount::DEFAULT_TOKEN_SECS);
-            match crate::serviceaccount::issue(&mut s, &ns, name, secs) {
+            let audiences: Vec<String> = body
+                .as_ref()
+                .and_then(|j| j.at(&["spec", "audiences"]).and_then(Json::arr))
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|a| a.str().map(String::from))
+                .collect();
+            // boundObjectRef：令牌绑在一个 Pod 上，Pod 删掉令牌就失效
+            let pod = match body
+                .as_ref()
+                .and_then(|j| j.at(&["spec", "boundObjectRef"]))
+            {
+                Some(r) if r.get("kind").and_then(Json::str) == Some("Pod") => {
+                    let pn = r.get("name").and_then(Json::str).unwrap_or("");
+                    match s.find_pod(&ns, pn) {
+                        Some(id) => Some((pn.to_string(), format!("pod-{id}"))),
+                        None => {
+                            return status_err(404, "NotFound", &format!("pods \"{pn}\" not found"))
+                        }
+                    }
+                }
+                Some(_) => return bad("boundObjectRef: only Pod is supported"),
+                None => None,
+            };
+            match crate::serviceaccount::issue_jwt(&mut s, &ns, name, secs, &audiences, pod) {
                 Ok((tok, exp)) => Resp::json(
                     201,
-                    crate::serviceaccount::token_request_json(&ns, name, &tok, exp),
+                    crate::serviceaccount::token_request_json(&ns, name, &tok, exp, &audiences),
                 ),
                 Err(e) => status_err(404, "NotFound", &e),
             }
@@ -2891,6 +2938,97 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     }
 }
 
+fn user_info(u: &crate::auth::User) -> String {
+    Obj::new()
+        .s("username", &u.name)
+        .raw("groups", &json::str_arr(&u.groups))
+        .finish()
+}
+
+/// `POST /apis/authentication.k8s.io/v1/selfsubjectreviews`：我是谁（kubectl auth whoami，含 --as 伪装后的身份）。
+fn whoami(req: &Req) -> Resp {
+    let user = req.user.clone().unwrap_or_else(crate::auth::User::admin);
+    Resp::json(
+        201,
+        Obj::new()
+            .s("apiVersion", "authentication.k8s.io/v1")
+            .s("kind", "SelfSubjectReview")
+            .raw("metadata", r#"{"creationTimestamp":null}"#)
+            .raw(
+                "status",
+                &Obj::new().raw("userInfo", &user_info(&user)).finish(),
+            )
+            .finish(),
+    )
+}
+
+/// `POST /apis/authentication.k8s.io/v1/tokenreviews`：验证一个令牌（webhook 认证、别的服务用）。
+/// `spec.audiences` 为空时按 API 服务器的受众验证。
+fn token_review(req: &Req, st: &Shared) -> Resp {
+    let j = match parse_body(&req.body) {
+        Ok(j) => j,
+        Err(e) => return bad(&e),
+    };
+    let token = j
+        .at(&["spec", "token"])
+        .and_then(Json::str)
+        .unwrap_or("")
+        .trim();
+    let want: Vec<String> = j
+        .at(&["spec", "audiences"])
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|a| a.str().map(String::from))
+        .collect();
+    let s = st.lock().unwrap();
+    let auds: Vec<&str> = if want.is_empty() {
+        vec![crate::serviceaccount::API_AUDIENCE]
+    } else {
+        want.iter().map(String::as_str).collect()
+    };
+    let result = crate::serviceaccount::verify_jwt(&s, token, &auds)
+        .map(|(u, aud)| {
+            (
+                u,
+                aud.into_iter()
+                    .filter(|a| auds.contains(&a.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .or_else(|| {
+            // 静态令牌和旧的 aksa_ 令牌只对 API 服务器有效
+            want.is_empty()
+                .then(|| {
+                    s.auth
+                        .authenticate(Some(&format!("Bearer {token}")))
+                        .or_else(|| crate::serviceaccount::verify(&s, token))
+                })
+                .flatten()
+                .map(|u| (u, vec![crate::serviceaccount::API_AUDIENCE.to_string()]))
+        });
+    let status = match result {
+        Some((u, aud)) => Obj::new()
+            .b("authenticated", true)
+            .raw("user", &user_info(&u))
+            .raw("audiences", &json::str_arr(&aud))
+            .finish(),
+        None => Obj::new()
+            .b("authenticated", false)
+            .s("error", "invalid bearer token")
+            .finish(),
+    };
+    Resp::json(
+        201,
+        Obj::new()
+            .s("apiVersion", "authentication.k8s.io/v1")
+            .s("kind", "TokenReview")
+            .raw("metadata", r#"{"creationTimestamp":null}"#)
+            .raw("status", &status)
+            .finish(),
+    )
+}
+
 /// `POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews`：我能不能做某件事（akctl auth can-i）。
 fn self_review(req: &Req, st: &Shared) -> Resp {
     let parsed = if req.ctype.contains("protobuf") {
@@ -2945,8 +3083,20 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         || p == "/version"
         || p == "/api/v1"
         || (p.starts_with("/apis/") && p.matches('/').count() == 3);
-    if discovery || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+    if discovery
+        || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+        || p == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
+    {
         return None;
+    }
+    if p == "/apis/authentication.k8s.io/v1/tokenreviews" {
+        return Some(crate::auth::Attr {
+            verb: "create".into(),
+            group: "authentication.k8s.io".into(),
+            resource: "tokenreviews".into(),
+            ns: None,
+            name: None,
+        });
     }
     if let Some((ns, name, _, _)) = parse_proxy(&req.path) {
         let verb = match req.method.as_str() {
@@ -2989,6 +3139,12 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         ("PATCH", _) => "patch",
         ("DELETE", _) => "delete",
         _ => "unknown",
+    };
+    // exec 不管是 GET（WebSocket）还是 POST 都按 create 授权，和 Kubernetes 一样
+    let verb = if t.sub.as_deref() == Some("exec") {
+        "create"
+    } else {
+        verb
     };
     let resource = match &t.sub {
         Some(sub) => format!("{}/{sub}", t.kind.plural()),

@@ -197,6 +197,85 @@ pub fn authorize(s: &State, u: &User, a: &Attr) -> bool {
     false
 }
 
+/// kubectl `--as` / `--as-group`：请求带 `Impersonate-User`（和 `Impersonate-Group`）时，检查当前用户
+/// 有没有对 users / groups / serviceaccounts 的 `impersonate` 权限，有就换成被伪装的身份。
+pub fn impersonate(s: &State, u: &User, req: &crate::api::Req) -> Result<User, String> {
+    let target = req.header("impersonate-user");
+    let groups = req.headers_all("impersonate-group");
+    let Some(target) = target else {
+        if !groups.is_empty() {
+            return Err("requested impersonation of groups without a user".into());
+        }
+        return Ok(u.clone());
+    };
+    let deny = |res: &str, name: &str, ns: Option<&str>| {
+        let scope = match ns {
+            Some(n) => format!("in the namespace \"{n}\""),
+            None => "at the cluster scope".into(),
+        };
+        format!(
+            "{res} \"{name}\" is forbidden: User \"{}\" cannot impersonate resource \"{res}\" in API group \"\" {scope}",
+            u.name
+        )
+    };
+    let sa = target
+        .strip_prefix("system:serviceaccount:")
+        .and_then(|r| r.split_once(':'));
+    let check = match sa {
+        Some((ns, name)) => (
+            Attr {
+                verb: "impersonate".into(),
+                group: String::new(),
+                resource: "serviceaccounts".into(),
+                ns: Some(ns.into()),
+                name: Some(name.into()),
+            },
+            deny("serviceaccounts", name, Some(ns)),
+        ),
+        None => (
+            Attr {
+                verb: "impersonate".into(),
+                group: String::new(),
+                resource: "users".into(),
+                ns: None,
+                name: Some(target.into()),
+            },
+            deny("users", target, None),
+        ),
+    };
+    if !authorize(s, u, &check.0) {
+        return Err(check.1);
+    }
+    for g in &groups {
+        let a = Attr {
+            verb: "impersonate".into(),
+            group: String::new(),
+            resource: "groups".into(),
+            ns: None,
+            name: Some(g.clone()),
+        };
+        if !authorize(s, u, &a) {
+            return Err(deny("groups", g, None));
+        }
+    }
+    let mut who = match sa {
+        Some((ns, name)) => crate::serviceaccount::user_of(ns, name),
+        None => User {
+            name: target.into(),
+            groups: vec![],
+        },
+    };
+    for g in groups {
+        if !who.groups.contains(&g) {
+            who.groups.push(g);
+        }
+    }
+    if !who.groups.iter().any(|g| g == "system:authenticated") {
+        who.groups.push("system:authenticated".into());
+    }
+    Ok(who)
+}
+
 pub fn deny_message(u: &User, a: &Attr) -> String {
     let res = if a.group.is_empty() {
         a.resource.clone()
@@ -274,6 +353,7 @@ pub fn bootstrap(s: &mut State) {
                     &[
                         "pods",
                         "pods/log",
+                        "pods/exec",
                         "configmaps",
                         "secrets",
                         "services",

@@ -459,6 +459,10 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         selector,
         runtime,
         service_account,
+        no_automount: spec
+            .get("automountServiceAccountToken")
+            .and_then(Json::bool)
+            == Some(false),
         env: parse_env(spec)?,
     })
 }
@@ -537,6 +541,10 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
             s.service_account
                 .as_deref()
                 .unwrap_or(crate::serviceaccount::DEFAULT),
+        )
+        .raw(
+            "automountServiceAccountToken",
+            if s.no_automount { "false" } else { "true" },
         )
         .raw("nodeSelector", &{
             let mut o = Obj::new();

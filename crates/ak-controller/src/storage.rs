@@ -1156,6 +1156,19 @@ pub fn file_op(
 ) -> Result<String, String> {
     let t = s.tasks.get(&task).ok_or("task not found")?;
     let path = clean_path(path)?;
+    // 自动挂载的 ServiceAccount 令牌（显式挂载到同一路径时以显式的为准）
+    let shadowed = t.spec.mounts.iter().any(|m| {
+        path == m.path
+            || path.starts_with(&format!("{}/", m.path))
+            || m.path.starts_with(&format!("{SA_DIR}/"))
+            || m.path == SA_DIR
+    });
+    if !t.spec.no_automount
+        && !shadowed
+        && (path == SA_DIR || path.starts_with(&format!("{SA_DIR}/")))
+    {
+        return sa_file(s, task, op, &path);
+    }
     // 最长前缀匹配的挂载点
     let m = t
         .spec
@@ -1279,6 +1292,55 @@ pub fn file_op(
             }
         }
     }
+}
+
+/// Pod 里 ServiceAccount 令牌的目录（和 Kubernetes 一样）。
+pub const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// 自动挂载的令牌目录：`token`（绑定这个 Pod 的 JWT，1 小时）、`namespace`，有集群 CA 时还有 `ca.crt`。只读。
+fn sa_file(s: &mut State, task: u64, op: &str, path: &str) -> Result<String, String> {
+    if op == "write" || op == "delete" {
+        return Err(format!("{path}: read-only file system"));
+    }
+    let t = s.tasks.get(&task).ok_or("task not found")?;
+    let ns = t.meta.namespace.clone();
+    let sa = t
+        .spec
+        .service_account
+        .clone()
+        .unwrap_or_else(|| crate::serviceaccount::DEFAULT.to_string());
+    // exec 的伴随 Pod 用目标 Pod 的身份（伴随 Pod 跑完就删，绑在它身上的令牌会马上失效）
+    let pod = match &t.meta.owner {
+        Some((k, n)) if k == "Pod" => match s.find_pod(&ns, n) {
+            Some(id) => (n.clone(), format!("pod-{id}")),
+            None => (t.meta.name.clone(), format!("pod-{task}")),
+        },
+        _ => (t.meta.name.clone(), format!("pod-{task}")),
+    };
+    let rel = path[SA_DIR.len()..].trim_start_matches('/').to_string();
+    let ca = s.cluster_ca.clone();
+    let mut names = vec!["namespace".to_string(), "token".to_string()];
+    if ca.is_some() {
+        names.insert(0, "ca.crt".into());
+    }
+    let content = match rel.as_str() {
+        "token" => Some(crate::serviceaccount::issue_jwt(s, &ns, &sa, 3600, &[], Some(pod))?.0),
+        "namespace" => Some(ns),
+        "ca.crt" => ca,
+        _ => None,
+    };
+    files_read(
+        op,
+        &rel,
+        path,
+        |f| {
+            (f == rel)
+                .then(|| content.clone())
+                .flatten()
+                .map(String::into_bytes)
+        },
+        || names.clone(),
+    )
 }
 
 fn files_read(

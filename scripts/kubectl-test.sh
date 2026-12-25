@@ -196,6 +196,41 @@ has "rolebinding.rbac.authorization.k8s.io/ci-view created" kubectl create roleb
   && pass "kubectl create rolebinding --serviceaccount" || fail "rolebinding: $(kubectl create rolebinding ci-view --clusterrole=view --serviceaccount=default:ci-bot 2>&1)"
 has "kubectl-hello" kubectl --token="$SATOK" get pods && pass "the token can list pods once bound to view" || fail "sa list: $(kubectl --token="$SATOK" get pods 2>&1)"
 has "^no" kubectl --token="$SATOK" auth can-i delete pods && pass "and still cannot delete them" || fail "sa can-i delete"
+[[ $(tr -cd . <<<"$SATOK" | wc -c) -eq 2 && $SATOK == eyJ* ]] && pass "kubectl create token returns a JWT" || fail "token shape: ${SATOK:0:30}"
+jwt_claims() { cut -d. -f2 <<<"$1" | tr '_-' '/+' | awk '{l=length($0)%4; if(l) $0=$0 substr("===",1,4-l); print}' | base64 -d 2>/dev/null; }
+grep -q '"sub":"system:serviceaccount:default:ci-bot"' <<<"$(jwt_claims "$SATOK")" && pass "the JWT names the ServiceAccount as its subject" || fail "claims: $(jwt_claims "$SATOK")"
+VAULT=$(kubectl create token ci-bot --audience=vault 2>&1)
+has "Unauthorized|logged in" kubectl --token="$VAULT" get pods && pass "a token for another audience cannot call the API" || fail "aud: $(kubectl --token="$VAULT" get pods 2>&1)"
+printf 'apiVersion: authentication.k8s.io/v1\nkind: TokenReview\nspec:\n  token: "%s"\n  audiences: [vault]\n' "$VAULT" > target/kubectl-tr.yaml
+has "^true system:serviceaccount:default:ci-bot" kubectl create --validate=false -f target/kubectl-tr.yaml -o jsonpath='{.status.authenticated} {.status.user.username}' \
+  && pass "TokenReview accepts it for its own audience" || fail "tokenreview: $(kubectl create --validate=false -f target/kubectl-tr.yaml -o yaml 2>&1)"
+has "keys.*ES256" curl -s --cacert target/kubectl-tls/ca.crt https://$API/openid/v1/jwks && pass "the signing key is published at /openid/v1/jwks" || fail "jwks"
+has "Username +system:serviceaccount:default:ci-bot" kubectl --token="$SATOK" auth whoami && pass "kubectl auth whoami with the ServiceAccount token" || fail "whoami: $(kubectl --token="$SATOK" auth whoami 2>&1)"
+has "Username +dana" kubectl auth whoami --as dana --as-group qa && has "qa" kubectl auth whoami --as dana --as-group qa \
+  && pass "kubectl --as / --as-group (admin may impersonate)" || fail "as: $(kubectl auth whoami --as dana --as-group qa 2>&1)"
+has "Forbidden|forbidden" kubectl get pods --as dana && pass "the impersonated user only has its own permissions" || fail "as dana get"
+has "^yes" kubectl auth can-i list pods --as system:serviceaccount:default:ci-bot && pass "kubectl auth can-i --as a ServiceAccount" || fail "can-i --as sa"
+has "cannot impersonate" kubectl --token="$SATOK" get pods --as admin && pass "a ServiceAccount without the impersonate verb cannot impersonate" || fail "impersonate guard: $(kubectl --token="$SATOK" get pods --as admin 2>&1)"
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-web}
+spec:
+  serviceAccountName: ci-bot
+  containers: [{name: agent, ports: [{containerPort: 8090}]}]
+  env: [{name: GREETING, value: hello}]
+  program: '"up" emit'
+POD
+wait_for "the serving pod for exec is Running" 20 has "kubectl-web +Running" kubectl get pod kubectl-web
+has "^hello from sim-" kubectl exec kubectl-web -- '"GREETING" env@ emit " from " emit node emit' && pass "kubectl exec runs a command with the pod's env on its node" || fail "exec: $(kubectl exec kubectl-web -- '"GREETING" env@ emit' 2>&1)"
+has "^piped" bash -c "echo piped | kubectl exec -i kubectl-web -- '\"STDIN\" env@ emit'" && pass "kubectl exec -i passes stdin" || fail "exec -i"
+rc=0; kubectl exec kubectl-web -- 'nosuchword' >/dev/null 2>&1 || rc=$?; [[ $rc -eq 1 ]] && pass "a failing exec command exits non-zero" || fail "exec exit code"
+TOKF=$(kubectl exec kubectl-web -- '"/var/run/secrets/kubernetes.io/serviceaccount/token" file@ emit' 2>&1)
+has "kubectl-web" kubectl --token="$TOKF" get pods && pass "the pod reads its own ServiceAccount token from the automounted path" || fail "automount: ${TOKF:0:80}"
+has "Forbidden|forbidden" kubectl exec kubectl-web --as dana -- '1 .' && pass "kubectl exec needs pods/exec permission" || fail "exec rbac"
+has "^kubectl-web " kubectl get pods && ! has "exec-" kubectl get pods && pass "exec leaves no extra pods behind" || fail "exec leftovers: $(kubectl get pods 2>&1)"
+kubectl delete pod kubectl-web >/dev/null
+has "Unauthorized|logged in" kubectl --token="$TOKF" get pods && pass "the pod-bound token stops working when the pod is deleted" || fail "bound token"
 has "configmap/kc created" kubectl create configmap kc --from-literal=greeting=hi && has '"greeting": "hi"' kubectl get configmap kc -o json \
   && pass "kubectl create configmap (protobuf body)" || fail "create cm: $(kubectl create configmap kc2 --from-literal=a=b 2>&1)"
 has "secret/ks created" kubectl create secret generic ks --from-literal=pw=s3cret && has '"pw": "czNjcmV0"' kubectl get secret ks -o json \

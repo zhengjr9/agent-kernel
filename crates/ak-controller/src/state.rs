@@ -133,6 +133,8 @@ pub struct TaskSpec {
     pub runtime: Option<String>,
     /// `serviceAccountName`（None 即 `default`）
     pub service_account: Option<String>,
+    /// `automountServiceAccountToken: false`：不在 /var/run/secrets/kubernetes.io/serviceaccount 提供令牌
+    pub no_automount: bool,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
     /// `volumes`
@@ -386,6 +388,10 @@ pub struct State {
     pub empty_dirs: BTreeMap<(u64, String), BTreeMap<String, Vec<u8>>>,
     /// ServiceAccount 令牌的签名密钥（随状态持久化）
     pub sa_key: Vec<u8>,
+    /// ServiceAccount JWT 令牌的 ES256 签名密钥（PKCS#8）
+    pub sa_jwt_key: Vec<u8>,
+    /// `--cluster-ca`：给 Pod 的 /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    pub cluster_ca: Option<String>,
     pub next_sa_uid: u64,
     /// Role / ClusterRole（ClusterRole 的命名空间为空）
     pub roles: BTreeMap<(String, String), crate::auth::Role>,

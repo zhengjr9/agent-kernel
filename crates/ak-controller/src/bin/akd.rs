@@ -10,6 +10,7 @@ const HELP: &str = "akd [选项]
   --https ADDR        HTTPS API 监听地址（比如 0.0.0.0:6443；kubectl 只在 HTTPS 上发送令牌）
   --tls-cert FILE     HTTPS 证书链（PEM）
   --tls-key FILE      HTTPS 私钥（PEM，PKCS#8 / RSA / EC）
+  --cluster-ca FILE   签发 HTTPS 证书的 CA（PEM）：Pod 在 /var/run/secrets/kubernetes.io/serviceaccount/ca.crt 读到它
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
@@ -32,6 +33,7 @@ fn main() {
     let mut https: Option<String> = None;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut cluster_ca: Option<String> = None;
     let mut node_token = std::env::var("AK_NODE_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
@@ -56,6 +58,11 @@ fn main() {
             "--https" => https = Some(val("--https")),
             "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
             "--tls-key" => tls_key = Some(val("--tls-key").into()),
+            "--cluster-ca" => {
+                let f = val("--cluster-ca");
+                cluster_ca =
+                    Some(std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}"))));
+            }
             "--id" => {
                 ha_id = Some(
                     val("--id")
@@ -95,6 +102,7 @@ fn main() {
         }
     }
     let st = new_state();
+    st.lock().unwrap().cluster_ca = cluster_ca;
     {
         let mut s = st.lock().unwrap();
         if let Some(f) = &token_file {

@@ -85,8 +85,15 @@ const RULE: Schema = &[
     (4, "resourceNames", F::RepStr),
     (5, "nonResourceURLs", F::RepStr),
 ];
+const BOUND_REF: Schema = &[
+    (1, "kind", F::Str),
+    (2, "apiVersion", F::Str),
+    (3, "name", F::Str),
+    (4, "uid", F::Str),
+];
 const TOKEN_SPEC: Schema = &[
     (1, "audiences", F::RepStr),
+    (3, "boundObjectRef", F::Msg(BOUND_REF)),
     (4, "expirationSeconds", F::Int),
 ];
 

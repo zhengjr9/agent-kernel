@@ -463,8 +463,95 @@ fn op(k: Kind, action: &str, params: bool) -> String {
     o.finish()
 }
 
+/// authentication.k8s.io/v1：TokenReview 和 SelfSubjectReview（只能 create）。
+fn authentication_doc() -> String {
+    let review = |kind: &str, spec: &str| {
+        Obj::new()
+            .s("type", "object")
+            .s("description", &format!("{kind}: authentication.k8s.io/v1"))
+            .raw(
+                "properties",
+                &Obj::new()
+                    .raw("apiVersion", &s("authentication.k8s.io/v1"))
+                    .raw("kind", &s(kind))
+                    .raw("metadata", r##"{"allOf":[{"$ref":"#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"}]}"##)
+                    .raw("spec", spec)
+                    .raw("status", &free("Set by the server."))
+                    .finish(),
+            )
+            .raw(
+                "x-kubernetes-group-version-kind",
+                &format!(r#"[{{"group":"authentication.k8s.io","version":"v1","kind":"{kind}"}}]"#),
+            )
+            .finish()
+    };
+    let token_spec = obj(
+        "What to review.",
+        &[
+            ("token", s("The bearer token.")),
+            (
+                "audiences",
+                atomic_list(
+                    "Audiences the token must be valid for (empty: the API server).",
+                    s("An audience."),
+                ),
+            ),
+        ],
+    );
+    let post = |kind: &str| {
+        format!(
+            r##"{{"post":{{"operationId":"create{kind}","x-kubernetes-action":"post","x-kubernetes-group-version-kind":{{"group":"authentication.k8s.io","version":"v1","kind":"{kind}"}},"parameters":[{{"name":"fieldValidation","in":"query","schema":{{"type":"string","uniqueItems":true}}}},{{"name":"dryRun","in":"query","schema":{{"type":"string","uniqueItems":true}}}}],"responses":{{"201":{{"description":"Created","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/io.k8s.api.authentication.v1.{kind}"}}}}}}}}}}}}}}"##
+        )
+    };
+    Obj::new()
+        .s("openapi", "3.0.0")
+        .raw(
+            "info",
+            r#"{"title":"agent-kernel","version":"v1.30.0-agent-kernel"}"#,
+        )
+        .raw(
+            "paths",
+            &Obj::new()
+                .raw(
+                    "/apis/authentication.k8s.io/v1/tokenreviews",
+                    &post("TokenReview"),
+                )
+                .raw(
+                    "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                    &post("SelfSubjectReview"),
+                )
+                .finish(),
+        )
+        .raw(
+            "components",
+            &Obj::new()
+                .raw(
+                    "schemas",
+                    &Obj::new()
+                        .raw(
+                            "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta",
+                            &object_meta(),
+                        )
+                        .raw(
+                            "io.k8s.api.authentication.v1.TokenReview",
+                            &review("TokenReview", &token_spec),
+                        )
+                        .raw(
+                            "io.k8s.api.authentication.v1.SelfSubjectReview",
+                            &review("SelfSubjectReview", &free("Empty.")),
+                        )
+                        .finish(),
+                )
+                .finish(),
+        )
+        .finish()
+}
+
 /// `/openapi/v3/{api/v1|apis/g/v1}` 的文档；没有这个组版本时返回 None。
 pub fn group_doc(gv: &str) -> Option<String> {
+    if gv == "authentication.k8s.io/v1" {
+        return Some(authentication_doc());
+    }
     let kinds: Vec<Kind> = Kind::ALL
         .iter()
         .copied()
@@ -526,6 +613,7 @@ pub fn group_doc(gv: &str) -> Option<String> {
 /// 所有组版本（`/openapi/v3`）。
 pub fn index() -> String {
     let mut gvs: Vec<&'static str> = Kind::ALL.iter().map(|k| k.api()).collect();
+    gvs.push("authentication.k8s.io/v1");
     gvs.sort();
     gvs.dedup();
     let mut p = Obj::new();
