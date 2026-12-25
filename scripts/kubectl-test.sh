@@ -471,6 +471,19 @@ POD
 wait_for "kubectl get -w prints a newly created pod" 20 grep -q "kubectl-watched" target/kubectl-watch.out
 kill $WATCH 2>/dev/null || true
 head -1 target/kubectl-watch.out | grep -q "^NAME\|^NAMESPACE" && pass "watch output starts with the table header" || fail "watch: $(head -3 target/kubectl-watch.out)"
+kubectl create configmap kubectl-rv-a --from-literal=x=1 >/dev/null
+RV=$(kubectl get --raw /api/v1/namespaces/default/configmaps | python3 -c "import sys,json; print(json.load(sys.stdin)['metadata']['resourceVersion'])")
+kubectl create configmap kubectl-rv-b --from-literal=x=1 >/dev/null
+kubectl patch configmap kubectl-rv-a -p '{"data":{"x":"2"}}' >/dev/null
+kubectl delete configmap kubectl-rv-b >/dev/null
+REPLAY=$(timeout 5 kubectl get --raw "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=$RV&timeoutSeconds=2" | python3 -c "import sys,json; print(' '.join(json.loads(l)['type']+':'+json.loads(l)['object']['metadata']['name'] for l in sys.stdin))")
+[[ "$REPLAY" == "ADDED:kubectl-rv-b MODIFIED:kubectl-rv-a DELETED:kubectl-rv-b" ]] \
+  && pass "watch from a list resourceVersion replays the changes since then in order" || fail "replay: $REPLAY"
+NEW=$(kubectl get configmap kubectl-rv-a -o jsonpath='{.metadata.resourceVersion}')
+(( NEW > RV )) && pass "resourceVersion only goes up" || fail "rv: $NEW <= $RV"
+has '"reason":"Expired","code":410' bash -c "timeout 5 kubectl get --raw '/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=5&timeoutSeconds=1'" \
+  && pass "a watch from a too old resourceVersion gets 410 Expired" || fail "410"
+kubectl delete configmap kubectl-rv-a >/dev/null
 [[ $(grep -c "kubectl-hello" target/kubectl-watch.out) -eq 1 ]] && pass "watch does not replay objects the list already showed" || fail "watch replay: $(cat target/kubectl-watch.out)"
 
 echo "== volumes"

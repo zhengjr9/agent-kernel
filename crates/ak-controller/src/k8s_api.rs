@@ -13,11 +13,11 @@
 //! resourceVersion 是对象内容的哈希：内容不变版本不变；PUT 带上旧版本号时做乐观并发检查（冲突返回 409）。
 //! 与 k8s 的区别：版本号不是单调递增的，watch 不能从任意历史版本回放（版本号对不上时会先发一遍 ADDED）。
 use crate::api::{Req, Resp};
-use crate::json::{self, fnv, merge_patch, Json, Obj};
+use crate::json::{self, merge_patch, Json, Obj};
 use crate::k8s::*;
 use crate::state::{unix_now, State, Task};
 use crate::{yaml, Shared};
-use std::collections::HashMap;
+
 use std::fmt::Write as _;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -551,7 +551,7 @@ impl Selector {
 
 // ------------------------------------------------------------------ 对象视图
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct View {
     pub ns: String,
     pub name: String,
@@ -634,9 +634,25 @@ pub fn ns_labels(s: &State, ns: &str) -> Vec<(String, String)> {
     l
 }
 
-/// 某类资源的全部对象（可按命名空间过滤），带上 metadata.annotations。
+/// 变更日志里这类资源的名字。
+pub fn kind_key(kind: Kind) -> String {
+    format!("{}/{}", kind.api(), kind.plural())
+}
+
+/// 某类资源的全部对象（可按命名空间过滤），带上 metadata.annotations 和单调递增的 resourceVersion
+/// （每次都按完整快照记录变更，见 `rv.rs`）。
 pub fn views(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
-    let mut v = views_raw(s, kind, ns);
+    let all = crate::rv::observe(
+        &kind_key(kind),
+        annotated(s, kind, views_raw(s, kind, None)),
+    );
+    match ns {
+        Some(n) => all.into_iter().filter(|v| v.ns == n).collect(),
+        None => all,
+    }
+}
+
+fn annotated(s: &State, kind: Kind, mut v: Vec<View>) -> Vec<View> {
     if s.annotations.is_empty() {
         return v;
     }
@@ -1056,33 +1072,6 @@ fn find_view(s: &State, kind: Kind, ns: Option<&str>, name: &str) -> Option<View
     views(s, kind, ns).into_iter().find(|v| v.name == name)
 }
 
-/// 最近几次 list 的结果，按列表的 resourceVersion 记下来：客户端（kubectl get -w、informer）
-/// 拿着这个版本号来 watch 时，从这一刻的状态开始做差分，list 和 watch 之间的变化不会丢。
-type ListCache = std::collections::VecDeque<(Kind, String, Vec<View>)>;
-static LISTS: std::sync::Mutex<ListCache> = std::sync::Mutex::new(ListCache::new());
-const LISTS_KEPT: usize = 32;
-
-fn remember_list(kind: Kind, rv: &str, items: &[View]) {
-    let mut l = LISTS.lock().unwrap();
-    if l.iter().any(|(k, r, _)| *k == kind && r == rv) {
-        return;
-    }
-    l.push_back((kind, rv.to_string(), items.to_vec()));
-    while l.len() > LISTS_KEPT {
-        l.pop_front();
-    }
-}
-
-fn recall_list(kind: Kind, rv: &str) -> Option<Vec<View>> {
-    LISTS
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(k, r, _)| *k == kind && r == rv)
-        .map(|(_, _, v)| v.clone())
-}
-
 /// 事件流里的一条转成 v1 Event：(名字, 命名空间, JSON)。和对象无关的事件不出现在这里（原生 /events 仍有）。
 fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
     let o = match &e.obj {
@@ -1203,15 +1192,6 @@ fn event_v1_json(core: &str) -> String {
         );
     }
     o.finish()
-}
-
-fn list_rv(items: &[View]) -> String {
-    let all: String = items
-        .iter()
-        .map(|v| v.rv.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    (fnv(&all) % 1_000_000_000_000).to_string()
 }
 
 // ------------------------------------------------------------------ 响应
@@ -3441,8 +3421,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             if text {
                 return Resp::text(table(&s, t.kind, &items).replace(CELL_SPACE, " "));
             }
-            let rv = list_rv(&items);
-            remember_list(t.kind, &rv, &items);
+            let rv = crate::rv::current().to_string();
             if wants_table(req) {
                 return Resp::json(200, table_json(&s, t.kind, &items, &rv));
             }
@@ -3989,20 +3968,14 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         None => return crate::crd::watch(stream, req, st),
     };
     let kind = t.kind;
-    let from_rv = req
-        .query
-        .get("resourceVersion")
-        .cloned()
-        .unwrap_or_default();
-    let recall = (!from_rv.is_empty() && from_rv != "0")
-        .then(|| recall_list(kind, &from_rv))
-        .flatten();
     let table = wants_table(req);
     watch_loop(
         stream,
         req,
         kind.name(),
         kind.api(),
+        &kind_key(kind),
+        t.ns.clone(),
         || {
             let s = st.lock().unwrap();
             views(&s, kind, t.ns.as_deref())
@@ -4015,21 +3988,24 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
                 v.json.clone()
             }
         },
-        recall,
     )
 }
 
-/// watch 的主循环：定期取快照（`snapshot`，还没按选择器过滤），和上一次比较，发 ADDED / MODIFIED / DELETED。
-/// `render` 把对象变成事件里的 object（kubectl get -w 要的是单行 Table）；`recall` 是客户端带来的
-/// resourceVersion 对应的那次 list（认识的话从那次的状态开始差分）。
+/// watch 的主循环。`snapshot` 取这类资源现在的对象（同时把变化记进变更日志，见 `rv.rs`），
+/// 事件从变更日志里读：带了 `resourceVersion` 就从那个版本之后开始回放，太老的回 410 Expired；
+/// 不带（或者是 0）先把现有对象当 ADDED 发一遍。`render` 把对象变成事件里的 object
+/// （kubectl get -w 要的是单行 Table）。标签和字段选择器按 k8s 的语义：对象变得不匹配时发 DELETED，
+/// 变得匹配时发 ADDED。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn watch_loop<W: Write>(
     stream: &mut W,
     req: &Req,
     kind_name: &str,
     api: &str,
+    key: &str,
+    ns: Option<String>,
     snapshot: impl Fn() -> Vec<View>,
     render: impl Fn(&View) -> String,
-    recall: Option<Vec<View>>,
 ) -> std::io::Result<()> {
     let sel = match Selector::parse(
         req.query
@@ -4060,115 +4036,137 @@ pub(crate) fn watch_loop<W: Write>(
         .get("resourceVersion")
         .cloned()
         .unwrap_or_default();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
-    stream.flush()?;
-    let snapshot = || -> Vec<View> {
-        snapshot()
-            .into_iter()
-            .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
-            .collect()
-    };
     let bookmarks = req
         .query
         .get("allowWatchBookmarks")
         .map(|v| v == "true")
         .unwrap_or(false);
-    let emit = |stream: &mut W, ty: &str, v: &View| -> std::io::Result<()> {
-        send_event(stream, ty, &render(v))
-    };
-    let key = |v: &View| (v.ns.clone(), v.name.clone());
-    let first = snapshot();
-    let mut prev: HashMap<(String, String), View> = HashMap::new();
-    if let Some(seen) = recall {
-        // 客户端拿着某次 list 的版本号来：从那次 list 的状态开始差分
-        prev = seen.into_iter().map(|v| (key(&v), v)).collect();
-    } else if !from_rv.is_empty() && from_rv != "0" {
-        // 不认识的版本号（比如控制面重启过）：当作客户端已经有当前状态
-        prev = first.iter().map(|v| (key(v), v.clone())).collect();
-    }
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    let mut idle = Instant::now();
-    let mut now_items = Some(first);
-    // 流式 list（kubectl 1.32 起的 WatchList）：先把现有对象都当 ADDED 发完，再发一个带
-    // `k8s.io/initial-events-end` 注解的 BOOKMARK，表示初始状态发完了
-    let mut initial_end = req
+    let initial = req
         .query
         .get("sendInitialEvents")
         .is_some_and(|v| v == "true");
-    if initial_end {
-        prev.clear();
+    let matches = |v: &View| sel.matches(&v.labels) && fsel.matches(v);
+    let in_ns = |v: &View| ns.as_deref().is_none_or(|n| v.ns == n);
+    let ident = |v: &View| (v.ns.clone(), v.name.clone());
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    stream.flush()?;
+    let bookmark = |stream: &mut W, rv: u64, end: bool| -> std::io::Result<()> {
+        let mut meta = Obj::new().s("resourceVersion", &rv.to_string());
+        if end {
+            meta = meta.raw("annotations", r#"{"k8s.io/initial-events-end":"true"}"#);
+        }
+        send_event(
+            stream,
+            "BOOKMARK",
+            &Obj::new()
+                .s("kind", kind_name)
+                .s("apiVersion", api)
+                .raw("metadata", &meta.finish())
+                .finish(),
+        )
+    };
+    let expired = |stream: &mut W, rv: &str, oldest: u64| -> std::io::Result<()> {
+        send_event(
+            stream,
+            "ERROR",
+            &Obj::new()
+                .s("kind", "Status")
+                .s("apiVersion", "v1")
+                .raw("metadata", "{}")
+                .s("status", "Failure")
+                .s(
+                    "message",
+                    &format!("too old resource version: {rv} ({oldest})"),
+                )
+                .s("reason", "Expired")
+                .n("code", 410)
+                .finish(),
+        )?;
+        stream.write_all(b"0\r\n\r\n")?;
+        stream.flush()
+    };
+    // 客户端已经知道的（匹配选择器的）对象
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let current = snapshot();
+    let mut cursor: u64;
+    let resume = (!initial && !from_rv.is_empty() && from_rv != "0")
+        .then(|| from_rv.parse::<u64>().ok())
+        .flatten();
+    match resume {
+        None if !initial && !from_rv.is_empty() && from_rv != "0" => {
+            // 不是数字的版本号（比如别的服务器给的）：当作太老
+            return expired(stream, &from_rv, crate::rv::current());
+        }
+        None => {
+            cursor = crate::rv::current();
+            for v in current.iter().filter(|v| matches(v)) {
+                send_event(stream, "ADDED", &render(v))?;
+                seen.insert(ident(v));
+            }
+            if initial {
+                bookmark(stream, cursor, true)?;
+            }
+        }
+        Some(n) => {
+            cursor = n;
+            // 在 n 之后没变过的、现在匹配的对象，客户端那次 list 已经拿到了
+            for v in current.iter().filter(|v| matches(v)) {
+                if v.rv.parse::<u64>().is_ok_and(|r| r <= n) {
+                    seen.insert(ident(v));
+                }
+            }
+            // 在 n 之后变过的：第一条变更不是 ADDED，说明 n 的时候它已经在了；按那条变更里的对象估计当时是否匹配
+            if let Ok(ch) = crate::rv::since(key, n) {
+                let mut first: std::collections::HashSet<(String, String)> = Default::default();
+                for c in &ch {
+                    if first.insert(ident(&c.view)) && c.ty != "ADDED" && matches(&c.view) {
+                        seen.insert(ident(&c.view));
+                    }
+                }
+            }
+        }
     }
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut idle = Instant::now();
+    let mut first_round = true;
     while Instant::now() < deadline {
-        let items = match now_items.take() {
-            Some(i) => i,
-            None => {
-                std::thread::sleep(Duration::from_millis(250));
-                snapshot()
-            }
+        if !first_round {
+            std::thread::sleep(Duration::from_millis(250));
+            snapshot();
+        }
+        first_round = false;
+        let changes = match crate::rv::since(key, cursor) {
+            Ok(c) => c,
+            Err(oldest) => return expired(stream, &cursor.to_string(), oldest),
         };
-        let now: HashMap<(String, String), View> =
-            items.into_iter().map(|v| (key(&v), v)).collect();
         let mut sent = false;
-        let mut keys: Vec<_> = now.keys().cloned().collect();
-        keys.sort();
-        for k in keys {
-            let v = &now[&k];
-            match prev.get(&k) {
-                None => {
-                    emit(stream, "ADDED", v)?;
-                    sent = true;
-                }
-                Some(old) if old.rv != v.rv => {
-                    emit(stream, "MODIFIED", v)?;
-                    sent = true;
-                }
-                _ => {}
+        for c in changes {
+            cursor = cursor.max(c.rv);
+            if !in_ns(&c.view) {
+                continue;
             }
-        }
-        for (k, v) in &prev {
-            if !now.contains_key(k) {
-                emit(stream, "DELETED", v)?;
-                sent = true;
+            let k = ident(&c.view);
+            let was = seen.contains(&k);
+            let ty = match (c.ty, matches(&c.view), was) {
+                ("DELETED", _, true) => Some("DELETED"),
+                ("DELETED", _, false) => None,
+                (_, true, true) => Some("MODIFIED"),
+                (_, true, false) => Some("ADDED"),
+                (_, false, true) => Some("DELETED"),
+                (_, false, false) => None,
+            };
+            let Some(ty) = ty else { continue };
+            if ty == "DELETED" {
+                seen.remove(&k);
+            } else {
+                seen.insert(k);
             }
+            send_event(stream, ty, &render(&c.view))?;
+            sent = true;
         }
-        prev = now;
-        if initial_end {
-            initial_end = false;
-            let mut cur: Vec<View> = prev.values().cloned().collect();
-            cur.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
-            let rv = list_rv(&cur);
-            send_event(
-                stream,
-                "BOOKMARK",
-                &Obj::new()
-                    .s("kind", kind_name)
-                    .s("apiVersion", api)
-                    .raw(
-                        "metadata",
-                        &Obj::new()
-                            .s("resourceVersion", &rv)
-                            .raw("annotations", r#"{"k8s.io/initial-events-end":"true"}"#)
-                            .finish(),
-                    )
-                    .finish(),
-            )?;
-            idle = Instant::now();
-        }
-        // 长时间没事件时发一个空块探测连接是否还在
-        // （客户端要了 allowWatchBookmarks 才发，形状和 k8s 一样：只带 kind 和 resourceVersion）
+        // 长时间没事件时发一个 BOOKMARK（客户端要了 allowWatchBookmarks 才发）
         if !sent && bookmarks && idle.elapsed() > Duration::from_secs(15) {
-            let mut cur: Vec<View> = prev.values().cloned().collect();
-            cur.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
-            let rv = list_rv(&cur);
-            send_event(
-                stream,
-                "BOOKMARK",
-                &Obj::new()
-                    .s("kind", kind_name)
-                    .s("apiVersion", api)
-                    .raw("metadata", &Obj::new().s("resourceVersion", &rv).finish())
-                    .finish(),
-            )?;
+            bookmark(stream, crate::rv::current().max(cursor), false)?;
             idle = Instant::now();
         }
         if sent {
@@ -4188,6 +4186,7 @@ fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::scheduler;
     use crate::state::Node;
     use std::sync::mpsc;

@@ -727,20 +727,36 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
     }
 }
 
+/// 变更日志里一个 CRD 的一个版本（每个版本单独一份，版本号各自单调）。
+fn cr_key(crd: &str, version: &str) -> String {
+    format!("cr:{crd}/{version}")
+}
+
+const CRD_KEY: &str = "apiextensions.k8s.io/v1/customresourcedefinitions";
+
 pub fn views(s: &State, crd: &Crd, version: &str, ns: Option<&str>) -> Vec<View> {
-    s.custom
+    let all: Vec<View> = s
+        .custom
         .get(&crd.name)
-        .map(|m| {
-            m.iter()
-                .filter(|((n, _), _)| ns.is_none_or(|want| want == n))
-                .map(|(_, o)| obj_view(crd, version, o))
-                .collect()
-        })
-        .unwrap_or_default()
+        .map(|m| m.values().map(|o| obj_view(crd, version, o)).collect())
+        .unwrap_or_default();
+    let all = crate::rv::observe(&cr_key(&crd.name, version), all);
+    match ns {
+        Some(n) => all.into_iter().filter(|v| v.ns == n).collect(),
+        None => all,
+    }
+}
+
+/// 一个对象现在的样子（resourceVersion 和 list、watch 一致）。
+fn one(s: &State, crd: &Crd, version: &str, ns: &str, name: &str) -> Option<View> {
+    views(s, crd, version, Some(ns))
+        .into_iter()
+        .find(|v| v.name == name)
 }
 
 fn crd_views(s: &State) -> Vec<View> {
-    s.crds
+    let all = s
+        .crds
         .values()
         .map(|c| {
             let (json, rv) = crate::k8s::finish_rv(c.to_json());
@@ -752,7 +768,12 @@ fn crd_views(s: &State) -> Vec<View> {
                 rv,
             }
         })
-        .collect()
+        .collect();
+    crate::rv::observe(CRD_KEY, all)
+}
+
+fn crd_one(s: &State, name: &str) -> Option<View> {
+    crd_views(s).into_iter().find(|v| v.name == name)
 }
 
 fn cell(j: &Json, col: &Column) -> Json {
@@ -845,13 +866,8 @@ fn table(crd: Option<&Crd>, version: &str, items: &[View], rv: &str, ns_col: boo
         .finish()
 }
 
-fn list_rv(items: &[View]) -> String {
-    let all: String = items
-        .iter()
-        .map(|v| v.rv.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    (json::fnv(&all) % 1_000_000_000_000).to_string()
+fn list_rv(_items: &[View]) -> String {
+    crate::rv::current().to_string()
 }
 
 fn list_json(api: &str, list_kind: &str, items: Vec<View>) -> String {
@@ -1120,9 +1136,8 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             Resp::json(200, list_json(&api, &crd.list_kind, items))
         }
         ("GET", Some(name), sub) if sub.is_none() || sub == Some("status") => {
-            match s.custom.get(&crd.name).and_then(|m| m.get(&key)) {
-                Some(o) => {
-                    let v = obj_view(crd, version, o);
+            match one(&s, crd, version, &key.0, name) {
+                Some(v) => {
                     if req.accept.contains("as=Table") {
                         let rv = v.rv.clone();
                         Resp::json(200, table(Some(crd), version, &[v], &rv, false))
@@ -1209,9 +1224,14 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 uid: s.next_custom_uid,
                 generation: 1,
             };
-            let v = obj_view(crd, version, &o);
-            s.custom.entry(crd.name.clone()).or_default().insert(key, o);
-            Resp::json(201, v.json)
+            s.custom
+                .entry(crd.name.clone())
+                .or_default()
+                .insert(key.clone(), o);
+            let v = one(&s, crd, version, &key.0, &key.1)
+                .map(|v| v.json)
+                .unwrap_or_default();
+            Resp::json(201, v)
         }
         ("PUT" | "PATCH", Some(name), sub) if sub.is_none() || sub == Some("status") => {
             if sub == Some("status") && !status_sub {
@@ -1228,7 +1248,9 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let cur_view = obj_view(crd, version, &cur);
+            let Some(cur_view) = one(&s, crd, version, &key.0, name) else {
+                return not_found(name);
+            };
             if let Some(rv) = body
                 .at(&["metadata", "resourceVersion"])
                 .and_then(Json::str)
@@ -1298,13 +1320,23 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 uid: cur.uid,
                 generation,
             };
-            let v = obj_view(crd, version, &o);
-            s.custom.entry(crd.name.clone()).or_default().insert(key, o);
-            Resp::json(200, v.json)
+            s.custom
+                .entry(crd.name.clone())
+                .or_default()
+                .insert(key.clone(), o);
+            let v = one(&s, crd, version, &key.0, &key.1)
+                .map(|v| v.json)
+                .unwrap_or_default();
+            Resp::json(200, v)
         }
         ("DELETE", Some(name), None) => {
             match s.custom.get_mut(&crd.name).and_then(|m| m.remove(&key)) {
-                Some(o) => Resp::json(200, obj_view(crd, version, &o).json),
+                Some(o) => {
+                    let out = obj_view(crd, version, &o).json;
+                    // 记下删除（watch 看到 DELETED）
+                    views(&s, crd, version, None);
+                    Resp::json(200, out)
+                }
                 None => not_found(name),
             }
         }
@@ -1379,20 +1411,13 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
                 ),
             )
         }
-        ("GET", Some(name), _) => match s.crds.get(name) {
-            Some(c) => {
+        ("GET", Some(name), _) => match crd_one(&s, name) {
+            Some(v) => {
                 if req.accept.contains("as=Table") {
-                    let (json, rv) = view_of(c);
-                    let v = View {
-                        ns: String::new(),
-                        name: c.name.clone(),
-                        labels: c.labels.clone(),
-                        json,
-                        rv: rv.clone(),
-                    };
+                    let rv = v.rv.clone();
                     return Resp::json(200, table(None, "v1", &[v], &rv, false));
                 }
-                Resp::json(200, view_of(c).0)
+                Resp::json(200, v.json)
             }
             None => not_found(name),
         },
@@ -1437,9 +1462,9 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
                     &format!("CustomResourceDefinition.apiextensions.k8s.io {:?} is invalid: spec.names: kind or short names conflict with {}", c.name, o.name),
                 );
             }
-            let out = view_of(&c).0;
-            s.crds.insert(c.name.clone(), c);
-            Resp::json(201, out)
+            let name = c.name.clone();
+            s.crds.insert(name.clone(), c);
+            Resp::json(201, crd_one(&s, &name).map(|v| v.json).unwrap_or_default())
         }
         ("PUT" | "PATCH", Some(name), None | Some("status")) => {
             let Some(cur) = s.crds.get(name).cloned() else {
@@ -1450,7 +1475,8 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
                 Err(r) => return r,
             };
             let new = if req.method == "PATCH" {
-                let mut base = Json::parse(&view_of(&cur).0).unwrap_or(Json::Null);
+                let cur_json = crd_one(&s, name).map(|v| v.json).unwrap_or_default();
+                let mut base = Json::parse(&cur_json).unwrap_or(Json::Null);
                 if req.ctype.contains("json-patch") {
                     if let Err(e) = crate::k8s_api::json_patch(&mut base, &body) {
                         return status_err(422, "Invalid", &e);
@@ -1492,15 +1518,17 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
                     &format!("CustomResourceDefinition.apiextensions.k8s.io {name:?} is invalid: spec: group, names.plural and scope are immutable"),
                 );
             }
-            let out = view_of(&c).0;
-            s.crds.insert(c.name.clone(), c);
-            Resp::json(200, out)
+            let name = c.name.clone();
+            s.crds.insert(name.clone(), c);
+            Resp::json(200, crd_one(&s, &name).map(|v| v.json).unwrap_or_default())
         }
         ("DELETE", Some(name), None) => match s.crds.remove(name) {
             Some(c) => {
                 // 和 k8s 一样：删掉 CRD 会删掉它的所有对象
                 s.custom.remove(&c.name);
-                Resp::json(200, view_of(&c).0)
+                let out = view_of(&c).0;
+                crd_views(&s);
+                Resp::json(200, out)
             }
             None => not_found(name),
         },
@@ -1534,6 +1562,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
             req,
             "CustomResourceDefinition",
             "apiextensions.k8s.io/v1",
+            CRD_KEY,
+            None,
             || crd_views(&st.lock().unwrap()),
             |v: &View| {
                 if table_wanted {
@@ -1542,7 +1572,6 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
                     v.json.clone()
                 }
             },
-            None,
         );
     }
     let Some(crd) = find(&st.lock().unwrap(), &t.group, &t.plural).cloned() else {
@@ -1554,11 +1583,14 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
     let version = t.version.clone();
     let api = format!("{}/{version}", crd.group);
     let ns = t.ns.clone();
+    let key = cr_key(&crd.name, &version);
     crate::k8s_api::watch_loop(
         stream,
         req,
         &crd.kind,
         &api,
+        &key,
+        ns.clone(),
         || {
             let s = st.lock().unwrap();
             // CRD 被删掉了：对象都没了（watch 看到 DELETED）
@@ -1574,7 +1606,6 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
                 v.json.clone()
             }
         },
-        None,
     )
 }
 

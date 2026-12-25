@@ -32,6 +32,7 @@ pub mod quota;
 pub mod replicaset;
 pub mod resources;
 pub mod revision;
+pub mod rv;
 pub mod scheduler;
 pub mod serviceaccount;
 pub mod smp;
