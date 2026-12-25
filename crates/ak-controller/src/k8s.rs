@@ -84,6 +84,9 @@ pub struct Deployment {
     pub available: u64,
     /// 控制器处理过的 revision（status.observedGeneration）；metadata.generation 是 revision
     pub observed: u64,
+    /// `spec.paused`（kubectl rollout pause）：暂停期间改的模板先存在 `pending`，恢复时再滚动
+    pub paused: bool,
+    pub pending: Option<PodTemplate>,
 }
 
 /// Deployment 的更新策略：`RollingUpdate`（`maxSurge` / `maxUnavailable`，整数或百分比，默认都是 25%）
@@ -132,21 +135,22 @@ impl Strategy {
                 _ => None,
             })
         };
-        let out =
-            match ty {
-                "Recreate" => Strategy {
-                    recreate: true,
-                    ..Strategy::default()
-                },
-                "RollingUpdate" => Strategy {
-                    recreate: false,
-                    max_surge: s("maxSurge").unwrap_or("25%".into()),
-                    max_unavailable: s("maxUnavailable").unwrap_or("25%".into()),
-                },
-                other => return Err(format!(
+        let out = match ty {
+            "Recreate" => Strategy {
+                recreate: true,
+                ..Strategy::default()
+            },
+            "RollingUpdate" => Strategy {
+                recreate: false,
+                max_surge: s("maxSurge").unwrap_or("25%".into()),
+                max_unavailable: s("maxUnavailable").unwrap_or("25%".into()),
+            },
+            other => {
+                return Err(format!(
                     "spec.strategy.type: unsupported value {other:?} (RollingUpdate or Recreate)"
-                )),
-            };
+                ))
+            }
+        };
         let (a, b) = out.limits(4)?;
         if !out.recreate && a == 0 && b == 0 && out.limits(100)? == (0, 0) {
             return Err(
@@ -565,10 +569,9 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         selector,
         runtime,
         service_account,
-        no_automount: spec
+        automount: spec
             .get("automountServiceAccountToken")
-            .and_then(Json::bool)
-            == Some(false),
+            .and_then(Json::bool),
         env: parse_env(spec)?,
     })
 }
@@ -650,7 +653,11 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         )
         .raw(
             "automountServiceAccountToken",
-            if s.no_automount { "false" } else { "true" },
+            match s.automount {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "null",
+            },
         )
         .raw("nodeSelector", &{
             let mut o = Obj::new();
@@ -1202,7 +1209,8 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                         .finish(),
                 )
                 .raw("strategy", &d.strategy.json())
-                .raw("template", &template_json(&d.template))
+                .b("paused", d.paused)
+                .raw("template", &template_json(d.pending.as_ref().unwrap_or(&d.template)))
                 .finish(),
         )
         .raw(
@@ -1222,7 +1230,7 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                         r#"[{{"type":"Available","status":"{}","reason":"{}"}},{{"type":"Progressing","status":"True","reason":"{}"}}]"#,
                         if d.available + 1 > d.replicas.saturating_sub(d.strategy.limits(d.replicas).map(|x| x.1).unwrap_or(0)) { "True" } else { "False" },
                         if d.available >= d.replicas { "MinimumReplicasAvailable" } else { "MinimumReplicasUnavailable" },
-                        if done { "NewReplicaSetAvailable" } else { "ReplicaSetUpdated" }
+                        if d.paused { "DeploymentPaused" } else if done { "NewReplicaSetAvailable" } else { "ReplicaSetUpdated" }
                     )
                 })
                 .n("completedRuns", ok)

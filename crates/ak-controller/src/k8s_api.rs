@@ -2000,6 +2000,8 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     strategy: crate::k8s::Strategy::parse(j.get("spec")).map_err(e400)?,
                     available: 0,
                     observed: 0,
+                    paused: false,
+                    pending: None,
                 },
             );
         }
@@ -2044,6 +2046,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     meta,
                     created: now,
                     uid,
+                    automount: j.get("automountServiceAccountToken").and_then(Json::bool),
                 },
             );
         }
@@ -2322,13 +2325,32 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             if j.at(&["spec", "strategy"]).is_some() {
                 d.strategy = crate::k8s::Strategy::parse(j.get("spec")).map_err(e400)?;
             }
+            // PUT 和 PATCH 合并后的对象都是完整的：没有 paused（kubectl rollout resume 把它设成 null）就是 false
+            if j.get("spec").is_some() {
+                d.paused = j
+                    .at(&["spec", "paused"])
+                    .and_then(Json::bool)
+                    .unwrap_or(false);
+            }
             let mut rolled = None;
+            let mut want = None;
             if j.at(&["spec", "template"]).is_some() {
-                let t = template_of(j).map_err(e400)?;
-                if t != d.template {
-                    d.previous = Some(std::mem::replace(&mut d.template, t));
-                    d.revision += 1;
-                    rolled = Some(d.revision);
+                want = Some(template_of(j).map_err(e400)?);
+            }
+            if d.paused {
+                // 暂停中：记下新模板，先不滚动
+                if let Some(t) = want {
+                    d.pending = (t != d.template).then_some(t);
+                }
+            } else {
+                let t = want.or_else(|| d.pending.take());
+                d.pending = None;
+                if let Some(t) = t {
+                    if t != d.template {
+                        d.previous = Some(std::mem::replace(&mut d.template, t));
+                        d.revision += 1;
+                        rolled = Some(d.revision);
+                    }
                 }
             }
             d.meta.labels = labels;
@@ -2368,6 +2390,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .get_mut(&key)
                 .ok_or_else(|| fail(404, "NotFound", "serviceaccount not found"))?;
             a.meta.labels = labels;
+            a.automount = j.get("automountServiceAccountToken").and_then(Json::bool);
         }
         Kind::DaemonSet => {
             let d = s

@@ -226,6 +226,9 @@ impl Platform for Host {
         self.4.pending.insert(id, rx);
         Ok(id)
     }
+    fn http_abort(&mut self, id: u32) {
+        self.4.pending.remove(&id);
+    }
     fn http_poll(&mut self, id: u32) -> Option<Result<(u16, String), String>> {
         let rx = self.4.pending.get(&id)?;
         match rx.recv_timeout(Duration::from_millis(2)) {

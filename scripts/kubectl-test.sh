@@ -207,7 +207,57 @@ sed -i 's/value: two/value: three/;/rollingUpdate/d;s/strategy: .*/strategy: {ty
 kubectl apply -f target/kubectl-roll.yaml >/dev/null
 has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && has '^Recreate$' kubectl get deployment kubectl-roll -o jsonpath='{.spec.strategy.type}' \
   && pass "the Recreate strategy replaces all serving pods" || fail "recreate: $(kubectl get deployment kubectl-roll -o yaml 2>&1 | grep -A3 strategy)"
+kubectl rollout pause deployment/kubectl-roll >/dev/null
+sed -i 's/value: three/value: four/' target/kubectl-roll.yaml
+kubectl apply -f target/kubectl-roll.yaml >/dev/null
+sleep 2
+P=$(kubectl get pods -l app=kubectl-roll -o name | head -1)
+has "^three" kubectl exec "${P#pod/}" -- '"V" env@ emit' && has "^true four$" kubectl get deployment kubectl-roll -o jsonpath='{.spec.paused} {.spec.template.spec.env[0].value}' \
+  && pass "kubectl rollout pause holds a template change" || fail "pause: $(kubectl get deployment kubectl-roll -o jsonpath='{.spec}')"
+kubectl rollout resume deployment/kubectl-roll >/dev/null
+has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && P=$(kubectl get pods -l app=kubectl-roll -o name | head -1) && has "^four" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
+  && pass "kubectl rollout resume rolls it out" || fail "resume"
 kubectl delete deployment kubectl-roll >/dev/null
+echo "== cancelling running pods"
+python3 - <<'PY' >/dev/null 2>&1 &
+import http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(20); b=b"late"
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 38097), H).serve_forever()
+PY
+PIDS+=($!)
+sleep 0.5
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-slow}
+spec:
+  nodeName: sim-a
+  caps: [http]
+  program: '"GET" "http://127.0.0.1:38097/" "" http emit'
+POD
+wait_for "the slow pod is running on sim-a" 10 has "^sim-a .* kubectl-slow|^sim-a .*[0-9]+ *$" kubectl get nodes
+kubectl delete pod kubectl-slow --wait=false >/dev/null
+wait_for "deleting a running pod cancels it on the node right away" 5 has "^sim-a .* - *$" kubectl get nodes
+grep -q "cancelled by the control plane\|task [0-9]* on sim-a: err" target/kubectl-akd.log && pass "the node reports the task as cancelled" || fail "cancel log: $(tail -5 target/kubectl-akd.log)"
+kubectl apply -f - >/dev/null <<'SA'
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: no-token}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-notoken}
+spec:
+  serviceAccountName: no-token
+  program: '"/var/run/secrets/kubernetes.io/serviceaccount/token" file@ emit'
+SA
+wait_for "a ServiceAccount with automountServiceAccountToken: false gives its pods no token" 20 has "no volume is mounted" kubectl logs kubectl-notoken
+kubectl delete pod kubectl-notoken >/dev/null; kubectl delete sa no-token >/dev/null
 echo "== ResourceQuota and LimitRange"
 kubectl create namespace quota-ns >/dev/null
 has "resourcequota/small created" kubectl create quota small -n quota-ns --hard=pods=2,requests.cpu=1,configmaps=1 \

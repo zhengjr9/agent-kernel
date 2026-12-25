@@ -132,6 +132,14 @@ pub fn snapshot(s: &State) -> String {
                 "spec_strategy",
                 &format!(r#"{{"strategy":{}}}"#, d.strategy.json()),
             )
+            .b("paused", d.paused)
+            .raw(
+                "pending",
+                &d.pending
+                    .as_ref()
+                    .map(k8s::template_json)
+                    .unwrap_or("null".into()),
+            )
             .finish()
     };
     let deps = json::arr(s.deployments.values().map(set_json));
@@ -279,6 +287,14 @@ pub fn snapshot(s: &State) -> String {
             .raw("meta", &meta_obj(&a.meta))
             .n("created", a.created)
             .n("uid", a.uid)
+            .raw(
+                "automount",
+                match a.automount {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "null",
+                },
+            )
             .finish()
     }));
     let classes = json::arr(s.storage_classes.values().map(|c| {
@@ -497,6 +513,11 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                         .unwrap_or_default(),
                     available: 0,
                     observed: 0,
+                    paused: x.get("paused").and_then(Json::bool).unwrap_or(false),
+                    pending: match x.get("pending") {
+                        Some(Json::Null) | None => None,
+                        p => Some(template_from(p)?),
+                    },
                 },
             );
         }
@@ -758,6 +779,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 meta,
                 created: u(x, "created"),
                 uid: u(x, "uid"),
+                automount: x.get("automount").and_then(Json::bool),
             },
         );
     }

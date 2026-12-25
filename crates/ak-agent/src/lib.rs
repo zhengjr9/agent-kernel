@@ -80,6 +80,8 @@ pub trait Platform {
     fn http_poll(&mut self, _id: u32) -> Option<Result<(u16, String), String>> {
         Some(Err("non-blocking http is not supported here".into()))
     }
+    /// 不要这个请求的结果了（任务被取消）。
+    fn http_abort(&mut self, _id: u32) {}
     /// 节点本地磁盘（内核里是 virtio-blk 上的 akfs，模拟节点是宿主上的一个目录）。
     /// 路径是磁盘上的完整路径；没有磁盘时返回错误。
     fn disk_read(&mut self, _path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -910,6 +912,7 @@ impl Agent {
                         io: &mut self.io,
                         link,
                         plat,
+                        cancelled: false,
                     };
                     match isolator.as_mut() {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
@@ -1114,7 +1117,12 @@ struct TaskHost<'a> {
     io: &'a mut Io,
     link: &'a mut dyn Link,
     plat: &'a mut dyn Platform,
+    /// 控制面发了 CANCEL（Pod 被删掉、或者已经在别的节点上重跑）
+    cancelled: bool,
 }
+
+/// 被取消的任务的错误信息
+pub const CANCELLED: &str = "cancelled by the control plane";
 
 impl Host for TaskHost<'_> {
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
@@ -1205,6 +1213,24 @@ impl Host for TaskHost<'_> {
     }
     fn tick(&mut self) {
         self.heartbeat();
+        // 算得久的任务也要看控制面发来的消息：CANCEL 停下这个任务，RESYNC 重新注册，
+        // 本节点服务型 Pod 的请求就地处理（嵌套运行的不看，消息留给外层）
+        if self.depth == 0 {
+            while let Some(line) = self.io.read_line(self.link) {
+                if let Some(m) = Msg::parse(&line) {
+                    if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
+                        self.cancelled = true;
+                        continue;
+                    }
+                }
+                self.serve_while_waiting(Some(line));
+            }
+            self.serve_while_waiting(None);
+        }
+    }
+
+    fn cancelled(&self) -> Option<String> {
+        self.cancelled.then(|| CANCELLED.to_string())
     }
 }
 
@@ -1418,6 +1444,15 @@ impl TaskHost<'_> {
             }
             self.heartbeat();
             let line = self.io.read_line(self.link);
+            if self.depth == 0 {
+                if let Some(m) = line.as_deref().and_then(Msg::parse) {
+                    if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
+                        self.cancelled = true;
+                        self.plat.http_abort(h);
+                        return Err(CANCELLED.into());
+                    }
+                }
+            }
             self.serve_while_waiting(line);
         }
     }
@@ -1477,6 +1512,7 @@ impl TaskHost<'_> {
                     io: self.io,
                     link: self.link,
                     plat: self.plat,
+                    cancelled: false,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -1651,6 +1687,11 @@ impl TaskHost<'_> {
                         }
                         return m.get_text("text").ok_or_else(|| "bad answer".into());
                     }
+                    if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) && self.depth == 0
+                    {
+                        self.cancelled = true;
+                        return Err(CANCELLED.into());
+                    }
                     // 控制面重启或换了副本：新的控制面不知道这个请求。重新注册（报告这个任务还在跑），
                     // 再把请求发一遍
                     if m.verb == "RESYNC" {
@@ -1755,6 +1796,42 @@ mod tests {
         c.0 = 10;
         a.poll(&mut p, &mut c);
         assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    #[test]
+    fn cancel_stops_a_long_running_task() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.poll(&mut p, &mut c);
+        p.take();
+        p.feed("WELCOME node=n1\n");
+        // 一个要跑很久的循环；CANCEL 已经在链路里排着，第一次 tick 就会看到
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 9)
+                .num("fuel", 5_000_000)
+                .text("prog", "0 2000000 0 do 1 + loop .")
+                .finish(),
+        );
+        p.feed("CANCEL task=9\n");
+        a.poll(&mut p, &mut c);
+        let out = p.take();
+        let (status, text) = result_of(&out, 9);
+        assert_eq!(status, "err", "{out}");
+        assert!(text.contains("cancelled"), "{text}");
+        assert!(
+            out.contains("fuel=4096"),
+            "stopped at the first tick: {out}"
+        );
+        // 别的任务的 CANCEL 不影响
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 10)
+                .text("prog", "1 2 + .")
+                .finish(),
+        );
+        p.feed("CANCEL task=9\n");
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 10), ("ok".into(), "3 ".into()));
     }
 
     /// 假隔离器：在“另一个环境”里重新编译执行，工具调用照样回到 L1 的 host。

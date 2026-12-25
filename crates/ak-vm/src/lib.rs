@@ -145,6 +145,10 @@ pub trait Host {
     fn call(&mut self, tool: Tool, args: Vec<Value>) -> Result<Option<Value>, String>;
     /// 长任务执行期间每 [`TICK_EVERY`] 条指令调用一次，宿主可以借机发心跳。
     fn tick(&mut self) {}
+    /// 宿主要求中止这次运行（比如控制面取消了任务）：返回原因，虚拟机在下一个 tick 停下。
+    fn cancelled(&self) -> Option<String> {
+        None
+    }
 }
 
 pub const TICK_EVERY: u64 = 4096;
@@ -609,6 +613,9 @@ fn exec(p: &Program, m: &mut M, fuel_used: &mut u64, host: &mut dyn Host) -> Res
         }
         if *fuel_used % TICK_EVERY == 0 {
             host.tick();
+            if let Some(why) = host.cancelled() {
+                return Err(why);
+            }
         }
         pc += 1;
         match op {

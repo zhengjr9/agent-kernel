@@ -139,8 +139,8 @@ pub struct TaskSpec {
     pub runtime: Option<String>,
     /// `serviceAccountName`（None 即 `default`）
     pub service_account: Option<String>,
-    /// `automountServiceAccountToken: false`：不在 /var/run/secrets/kubernetes.io/serviceaccount 提供令牌
-    pub no_automount: bool,
+    /// `automountServiceAccountToken`（Pod 上写的；None 时看 ServiceAccount 的，都没写就挂）
+    pub automount: Option<bool>,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
     /// `volumes`
@@ -481,10 +481,15 @@ impl State {
         };
         // emptyDir 跟着 Pod 走
         self.empty_dirs.retain(|(task, _), _| *task != id);
-        // 服务型 Pod：让节点停止监听
-        if !t.spec.ports.is_empty() && t.phase == Phase::Running {
+        // 服务型 Pod：让节点停止监听；正在跑的任务：让节点停下来（下一个 tick 就停，结果不再要）
+        if t.phase == Phase::Running {
             if let Some(n) = t.node.as_ref().and_then(|n| self.nodes.get(n)) {
-                n.send(ak_proto::Line::new("UNSERVE").num("task", id).finish());
+                let verb = if t.spec.ports.is_empty() {
+                    "CANCEL"
+                } else {
+                    "UNSERVE"
+                };
+                n.send(ak_proto::Line::new(verb).num("task", id).finish());
             }
         }
         let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);

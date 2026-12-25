@@ -1,5 +1,5 @@
 //! 节点网关：每个内核实例的 COM2 被 QEMU 接成一条 TCP 连接，连到这里。
-use crate::state::{Node, State};
+use crate::state::{Node, Phase, State};
 use crate::{llm, Shared};
 use ak_proto::{split_list, Line, Msg};
 use std::io::{BufRead, BufReader, Write};
@@ -307,6 +307,18 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         for id in s.adopt_on_register(name, busy, &serving, &finished) {
             if let Some(n) = s.nodes.get(name) {
                 n.send(Line::new("UNSERVE").num("task", id).finish());
+            }
+        }
+        // 节点还在跑一个控制面已经不要的任务（删掉了，或者已经在别的节点上重跑）：让它停下
+        if let Some(b) = busy {
+            let wanted = s
+                .tasks
+                .get(&b)
+                .is_some_and(|t| t.phase == Phase::Running && t.node.as_deref() == Some(name));
+            if !wanted {
+                if let Some(n) = s.nodes.get(name) {
+                    n.send(Line::new("CANCEL").num("task", b).finish());
+                }
             }
         }
     }

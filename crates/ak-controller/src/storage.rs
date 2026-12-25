@@ -1163,10 +1163,18 @@ pub fn file_op(
             || m.path.starts_with(&format!("{SA_DIR}/"))
             || m.path == SA_DIR
     });
-    if !t.spec.no_automount
-        && !shadowed
-        && (path == SA_DIR || path.starts_with(&format!("{SA_DIR}/")))
-    {
+    let sa_name = t
+        .spec
+        .service_account
+        .clone()
+        .unwrap_or_else(|| crate::serviceaccount::DEFAULT.into());
+    let automount = t.spec.automount.unwrap_or_else(|| {
+        s.serviceaccounts
+            .get(&(t.meta.namespace.clone(), sa_name))
+            .and_then(|a| a.automount)
+            .unwrap_or(true)
+    });
+    if automount && !shadowed && (path == SA_DIR || path.starts_with(&format!("{SA_DIR}/"))) {
         return sa_file(s, task, op, &path);
     }
     // 最长前缀匹配的挂载点

@@ -216,6 +216,8 @@ pub struct ServiceAccount {
     pub created: u64,
     /// 每次创建都不同（删了重建的同名 ServiceAccount 不认旧令牌）
     pub uid: u64,
+    /// `automountServiceAccountToken`：false 时这个账号的 Pod 默认不挂令牌（Pod 自己写了的以 Pod 为准）
+    pub automount: Option<bool>,
 }
 
 pub fn sa_json(sa: &ServiceAccount) -> String {
@@ -225,6 +227,14 @@ pub fn sa_json(sa: &ServiceAccount) -> String {
         .raw(
             "metadata",
             &meta_json(&sa.meta, &format!("sa-{}", sa.uid), sa.created),
+        )
+        .raw(
+            "automountServiceAccountToken",
+            match sa.automount {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "null",
+            },
         )
         .finish()
 }
@@ -243,6 +253,7 @@ pub fn lookup(s: &State, ns: &str, name: &str) -> Option<ServiceAccount> {
         },
         created: 0,
         uid: 0,
+        automount: None,
     })
 }
 
@@ -390,6 +401,7 @@ mod tests {
                 meta: meta.clone(),
                 created: 100,
                 uid: 1,
+                automount: None,
             },
         );
         let (t2, _) = issue(&mut s, "default", "bot", 600).unwrap();
@@ -400,6 +412,7 @@ mod tests {
                 meta,
                 created: 100,
                 uid: 2,
+                automount: None,
             },
         );
         assert!(verify(&s, &t2).is_none());

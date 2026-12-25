@@ -510,6 +510,13 @@ pub fn http_begin(
 }
 
 impl HttpConn {
+    /// 不要结果了（任务被取消）：关掉连接。
+    pub fn abort(&mut self) {
+        if let Some(n) = stack(self.pod) {
+            n.close(self.h);
+        }
+    }
+
     /// 推进一次；完成（成功或失败）时返回结果并关掉连接。
     pub fn step(&mut self) -> Option<Result<(u16, String), String>> {
         let Some(n) = stack(self.pod) else {

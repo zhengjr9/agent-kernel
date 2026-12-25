@@ -619,6 +619,10 @@ impl Isolator for L2Runtime {
                     K_TICK => {
                         host.tick();
                         mail.len = 0;
+                        if let Some(why) = host.cancelled() {
+                            self.last_private_pages = USED;
+                            return Err(why);
+                        }
                     }
                     K_TOOL => {
                         let (Some(name), Some(argc)) = (r.str(), r.u32()) else {

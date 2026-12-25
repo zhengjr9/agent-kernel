@@ -631,7 +631,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 selector: Vec::new(),
                 runtime: req.query.get("runtime").filter(|r| *r == "l2").cloned(),
                 service_account: None,
-                no_automount: false,
+                automount: None,
                 env: Vec::new(),
                 volumes: Vec::new(),
                 mounts: Vec::new(),

@@ -96,6 +96,12 @@ impl Platform for KernelPlatform {
         self.conns.push((self.next_conn, c));
         Ok(self.next_conn)
     }
+    fn http_abort(&mut self, id: u32) {
+        if let Some(i) = self.conns.iter().position(|(k, _)| *k == id) {
+            let (_, mut c) = self.conns.remove(i);
+            c.abort();
+        }
+    }
     fn http_poll(&mut self, id: u32) -> Option<Result<(u16, String), String>> {
         let Some(i) = self.conns.iter().position(|(k, _)| *k == id) else {
             return Some(Err("unknown http request".into()));
