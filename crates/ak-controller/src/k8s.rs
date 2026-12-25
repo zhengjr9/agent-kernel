@@ -7,6 +7,8 @@
 //! - `v1/ConfigMap`、`v1/Secret` —— 通过 `env` / `envFrom` 注入 Pod，任务里用 `env@` 读取
 //! - `batch/v1/Job`   —— `completions` / `parallelism` / `backoffLimit`
 //! - `apps/v1/Deployment` —— 保持 `replicas` 个活跃的 Agent 循环，模板变化时滚动更新
+//! - `v1/Service`     —— 按标签选中 Deployment 作为后端；任务用 `call` 调用，控制面用后端模板起一个
+//!   一次性 Pod 处理请求（请求在 `REQUEST` 环境变量里），Pod 的输出就是响应
 //!
 //! Pod 规格：
 //! ```yaml
@@ -91,6 +93,16 @@ pub struct Secret {
     /// 已解码的明文（API 输出时 base64 编码）
     pub data: Vec<(String, String)>,
     pub created: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Service {
+    pub meta: Meta,
+    pub selector: Vec<(String, String)>,
+    pub created: u64,
+    pub seq: u64,
+    pub calls_ok: u64,
+    pub calls_failed: u64,
 }
 
 // ------------------------------------------------------------------ 清单解析
@@ -322,9 +334,14 @@ pub fn spec_json(s: &TaskSpec) -> String {
 }
 
 pub fn template_of(j: &Json) -> Result<PodTemplate, String> {
-    let t = j
-        .at(&["spec", "template"])
-        .ok_or("spec.template is required")?;
+    template_from(
+        j.at(&["spec", "template"])
+            .ok_or("spec.template is required")?,
+    )
+}
+
+/// 从 `{metadata: {labels}, spec: {...}}` 解析 Pod 模板。
+pub fn template_from(t: &Json) -> Result<PodTemplate, String> {
     let spec = parse_pod_spec(t.get("spec").ok_or("spec.template.spec is required")?)?;
     Ok(PodTemplate {
         labels: labels_of(t.at(&["metadata", "labels"])),
@@ -651,6 +668,114 @@ pub fn secret_json(c: &Secret) -> String {
         .finish()
 }
 
+fn selects(selector: &[(String, String)], labels: &[(String, String)]) -> bool {
+    !selector.is_empty() && selector.iter().all(|kv| labels.contains(kv))
+}
+
+/// Service 的后端：模板标签匹配选择器的 Deployment（按名字排序）。
+pub fn service_backends(s: &State, svc: &Service) -> Vec<String> {
+    s.deployments
+        .values()
+        .filter(|d| {
+            d.meta.namespace == svc.meta.namespace && selects(&svc.selector, &d.template.labels)
+        })
+        .map(|d| d.meta.name.clone())
+        .collect()
+}
+
+pub fn service_json(s: &State, svc: &Service) -> String {
+    let mut sel = Obj::new();
+    for (k, v) in &svc.selector {
+        sel = sel.s(k, v);
+    }
+    let backends = service_backends(s, svc);
+    let inflight = s.calls.keys().filter(|id| {
+        s.tasks
+            .get(id)
+            .map(|t| t.meta.owner.as_ref() == Some(&("Service".to_string(), svc.meta.name.clone())))
+            .unwrap_or(false)
+    });
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "Service")
+        .raw(
+            "metadata",
+            &meta_json(&svc.meta, &format!("svc-{}", svc.meta.name), svc.created),
+        )
+        .raw(
+            "spec",
+            &Obj::new()
+                .raw("selector", &sel.finish())
+                .s("type", "AgentService")
+                .finish(),
+        )
+        .raw(
+            "status",
+            &Obj::new()
+                .raw("backends", &json::str_arr(&backends))
+                .n("inflight", inflight.count())
+                .n("callsSucceeded", svc.calls_ok)
+                .n("callsFailed", svc.calls_failed)
+                .finish(),
+        )
+        .finish()
+}
+
+/// 处理任务发起的 `call`：用后端 Deployment 的模板起一个一次性 Pod，请求放在 REQUEST 环境变量里。
+pub fn start_call(
+    s: &mut State,
+    ns: &str,
+    svc_name: &str,
+    request: &str,
+    caller_node: &str,
+    caller_task: u64,
+) -> Result<u64, String> {
+    let key = (ns.to_string(), svc_name.to_string());
+    let svc = s
+        .services
+        .get(&key)
+        .ok_or_else(|| format!("service \"{svc_name}\" not found in namespace {ns}"))?
+        .clone();
+    let backend = service_backends(s, &svc)
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("service \"{svc_name}\" has no backends"))?;
+    let tmpl = s.deployments[&(ns.to_string(), backend.clone())]
+        .template
+        .clone();
+    let seq = {
+        let sv = s.services.get_mut(&key).unwrap();
+        sv.seq += 1;
+        sv.seq
+    };
+    let mut spec = tmpl.spec.clone();
+    spec.env.push(EnvVar::Value {
+        name: "REQUEST".into(),
+        value: request.into(),
+    });
+    spec.env.push(EnvVar::Value {
+        name: "CALLER".into(),
+        value: format!("{caller_node}/task-{caller_task}"),
+    });
+    let mut labels = tmpl.labels.clone();
+    labels.push(("service-name".into(), svc_name.into()));
+    let meta = Meta {
+        name: format!("{svc_name}-call-{seq}"),
+        namespace: ns.into(),
+        labels,
+        owner: Some(("Service".into(), svc_name.into())),
+    };
+    let id = s.create_pod(meta, spec)?;
+    s.calls.insert(id, (caller_node.into(), caller_task));
+    s.event(
+        caller_node,
+        &format!("task:{caller_task}"),
+        "service.call",
+        &format!("{ns}/{svc_name} -> {backend} (pod task {id})"),
+    );
+    Ok(id)
+}
+
 pub fn list_json(kind: &str, api: &str, items: Vec<String>) -> String {
     format!(
         r#"{{"apiVersion":{},"kind":{},"items":{}}}"#,
@@ -789,6 +914,29 @@ fn spawn_pod(
 pub fn reconcile(s: &mut State) {
     reconcile_jobs(s);
     reconcile_deployments(s);
+    reconcile_services(s);
+}
+
+/// 回收 Service 调用留下的已结束 Pod（每个 Service 保留最近几个），并累计调用统计。
+fn reconcile_services(s: &mut State) {
+    let keys: Vec<_> = s.services.keys().cloned().collect();
+    for key in keys {
+        let finished: Vec<(u64, Phase)> = owned(s, &key.0, "Service", &key.1)
+            .filter(|t| t.phase.finished())
+            .map(|t| (t.id, t.phase))
+            .collect();
+        if finished.len() > KEEP_FINISHED {
+            for (id, phase) in finished.iter().take(finished.len() - KEEP_FINISHED) {
+                s.tasks.remove(id);
+                let sv = s.services.get_mut(&key).unwrap();
+                if *phase == Phase::Succeeded {
+                    sv.calls_ok += 1;
+                } else {
+                    sv.calls_failed += 1;
+                }
+            }
+        }
+    }
 }
 
 fn reconcile_jobs(s: &mut State) {

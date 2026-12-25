@@ -17,6 +17,9 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   scale deployment <名字> --replicas N
   rollout status|undo deployment <名字>
   create configmap|secret <名字> --from-literal k=v [--from-literal ...]
+  auth can-i <verb> <资源[/子资源]>     检查当前令牌有没有权限
+  资源还包括：services roles clusterroles rolebindings clusterrolebindings
+  全局选项：--server 地址、--token 令牌（或环境变量 AK_SERVER、AK_TOKEN）
 
   原生命令：
 
@@ -31,11 +34,21 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   hook rm <ID>                        卸载 Hook
   events [--since N] [--follow]       查看事件流";
 
+static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn auth_header() -> String {
+    match TOKEN.get().and_then(|t| t.as_deref()) {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    }
+}
+
 fn http(server: &str, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     let mut s = TcpStream::connect(server).map_err(|e| format!("connect {server}: {e}"))?;
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: {server}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {server}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        auth_header(),
         body.len()
     )
     .map_err(|e| e.to_string())?;
@@ -114,6 +127,26 @@ fn res(word: &str) -> Option<Res> {
         }
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
+        "service" | "services" | "svc" | "Service" => r("Service", "services", "", true),
+        "role" | "roles" | "Role" => r("Role", "roles", "rbac.authorization.k8s.io", true),
+        "clusterrole" | "clusterroles" | "ClusterRole" => r(
+            "ClusterRole",
+            "clusterroles",
+            "rbac.authorization.k8s.io",
+            false,
+        ),
+        "rolebinding" | "rolebindings" | "RoleBinding" => r(
+            "RoleBinding",
+            "rolebindings",
+            "rbac.authorization.k8s.io",
+            true,
+        ),
+        "clusterrolebinding" | "clusterrolebindings" | "ClusterRoleBinding" => r(
+            "ClusterRoleBinding",
+            "clusterrolebindings",
+            "rbac.authorization.k8s.io",
+            false,
+        ),
         _ => return None,
     })
 }
@@ -311,7 +344,8 @@ fn watch(server: &str, path: &str) {
         TcpStream::connect(server).unwrap_or_else(|e| die(&format!("connect {server}: {e}")));
     let _ = write!(
         s,
-        "GET {path} HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {server}\r\n{}Connection: close\r\n\r\n",
+        auth_header()
     );
     let mut r = std::io::BufReader::new(s);
     use std::io::BufRead;
@@ -368,6 +402,9 @@ fn main() {
     if let Some(s) = take(&mut args, &["--server"]) {
         server = s;
     }
+    let token = take(&mut args, &["--token"])
+        .or_else(|| std::env::var("AK_TOKEN").ok().filter(|t| !t.is_empty()));
+    let _ = TOKEN.set(token);
     let ns = take(&mut args, &["-n", "--namespace"]);
     let selector = take(&mut args, &["-l", "--selector"]);
     let output = take(&mut args, &["-o", "--output"]);
@@ -434,6 +471,58 @@ fn main() {
                     print_obj(&get(&path), output.as_deref() == Some("yaml"));
                 }
                 _ => die("usage: get <resource> [name]"),
+            }
+        }
+        ["auth", "can-i", verb, what] => {
+            // what = 资源[/子资源]，可带 API 组：deployments.apps
+            let (res_part, group) = match what.split_once('.') {
+                Some((r, g)) => (r.to_string(), g.to_string()),
+                None => (
+                    what.to_string(),
+                    res(what.split('/').next().unwrap_or(what))
+                        .map(|r| r.group.to_string())
+                        .unwrap_or_default(),
+                ),
+            };
+            let (resource, sub) = res_part
+                .split_once('/')
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .unwrap_or((res_part.clone(), String::new()));
+            let resource = res(&resource)
+                .map(|r| r.plural.to_string())
+                .unwrap_or(resource);
+            let attrs = json::Obj::new()
+                .s("verb", verb)
+                .s("group", &group)
+                .s("resource", &resource)
+                .s("subresource", &sub)
+                .s("namespace", &nsv)
+                .finish();
+            let body = json::Obj::new()
+                .s("kind", "SelfSubjectAccessReview")
+                .raw(
+                    "spec",
+                    &json::Obj::new().raw("resourceAttributes", &attrs).finish(),
+                )
+                .finish();
+            match http(
+                &server,
+                "POST",
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                &body,
+            ) {
+                Ok((201, b)) => {
+                    let yes = Json::parse(&b)
+                        .ok()
+                        .and_then(|j| j.at(&["status", "allowed"]).cloned())
+                        == Some(Json::Bool(true));
+                    println!("{}", if yes { "yes" } else { "no" });
+                    if !yes {
+                        std::process::exit(1);
+                    }
+                }
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
             }
         }
         ["logs", pod] => print!(

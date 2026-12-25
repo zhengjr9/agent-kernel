@@ -53,12 +53,14 @@ fn main() {
     let mut name = String::from("sim-0");
     let mut server = String::from("127.0.0.1:7000");
     let mut vmx = String::from("unsupported");
+    let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--name" => name = args.next().expect("--name NAME"),
             "--server" => server = args.next().expect("--server ADDR"),
             "--vmx" => vmx = args.next().expect("--vmx on|off|unsupported"),
+            "--token" => token = Some(args.next().expect("--token TOKEN")),
             _ => {
                 eprintln!(
                     "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported]"
@@ -86,6 +88,7 @@ fn main() {
                     vmx: vmx.clone(),
                     nested: false,
                     arch: "x86_64",
+                    token: token.clone(),
                 };
                 let mut agent = Agent::new(info);
                 while !link.closed {

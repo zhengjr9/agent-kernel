@@ -39,17 +39,48 @@ set -e
 cat target/smoke-selftest.log
 [[ $rc -eq 33 ]] && pass "kernel boots and runs AgentScript" || fail "kernel selftest (qemu exit $rc)"
 
-echo "== cluster up"
-./target/release/akd --api $API --nodes $GW 2>target/smoke-akd.log &
-PIDS+=($!)
-sleep 0.5
+echo "== cluster up (auth + RBAC + bootstrap token + persistence on)"
+DATA=$ROOT/target/smoke-data
+rm -rf "$DATA" && mkdir -p "$DATA"
+ADMIN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+VIEW=view-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+BOT=bot-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+NODE_TOKEN=node-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n%s,bob,devs\n%s,agent-bot,agents\n' "$ADMIN" "$VIEW" "$BOT" > "$DATA/tokens.csv"
+export AK_TOKEN=$ADMIN
+start_akd() {
+  ./target/release/akd --api $API --nodes $GW --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" 2>>target/smoke-akd.log &
+  AKD=$!
+  PIDS+=($AKD)
+  sleep 0.5
+}
+: > target/smoke-akd.log
+start_akd
 for n in kernel-1 kernel-2; do
-  AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
+  AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
   PIDS+=($!)
 done
 wait_for "2 kernel nodes Ready" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
 $A get nodes
 wait_for "Node API reports Ready condition" 5 has '"type":"Ready","status":"True"' $A get node kernel-1
+
+echo "== authentication and RBAC"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://$API/api/v1/pods")
+[[ "$code" == 401 ]] && pass "request without token is rejected (401)" || fail "no-token request returned $code"
+./target/release/ak-node-sim --name intruder --token wrong-token --server $GW 2>/dev/null &
+INTRUDER=$!
+PIDS+=($INTRUDER)
+sleep 2
+! $A get nodes | grep -q intruder && $A events | grep -q "node.rejected" && pass "node with bad bootstrap token cannot join" || fail "bootstrap token"
+kill $INTRUDER
+$A apply -f examples/manifests/rbac.yaml
+AK_TOKEN=$VIEW $A get pods >/dev/null && pass "viewer can list pods" || fail "viewer list"
+[[ $(AK_TOKEN=$VIEW $A auth can-i delete pods) == no ]] && pass "viewer cannot delete pods" || fail "viewer can-i delete"
+out=$(AK_TOKEN=$VIEW $A get secrets 2>&1 || true)
+grep -q "Forbidden\|cannot list" <<<"$out" && pass "viewer cannot read secrets (403)" || fail "viewer secrets: $out"
+echo '1 drop' | AK_TOKEN=$BOT $A hook add task.start - --owner agent-bot >/dev/null && pass "ai-agent role can register hooks" || fail "bot hook"
+[[ $(AK_TOKEN=$BOT $A auth can-i create deployments) == no ]] && pass "ai-agent role cannot create deployments" || fail "bot deploy"
+[[ $($A auth can-i create configmaps -n team-a --token "$ADMIN") == yes ]] && pass "admin (system:masters) can do anything" || fail "admin can-i"
 
 echo "== Pod"
 $A apply -f examples/manifests/pod.json
@@ -88,7 +119,7 @@ grep -q "configmap/agent-settings unchanged" <<<"$out" && pass "re-apply reports
 echo "== optimistic concurrency"
 old_rv=$($A get configmap agent-settings | grep -oE '"resourceVersion":"[0-9]+"' | grep -oE '[0-9]+')
 $A patch configmap agent-settings -p '{"data":{"MODEL":"real"}}' >/dev/null
-code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$API/api/v1/namespaces/default/configmaps/agent-settings" \
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -X PUT "http://$API/api/v1/namespaces/default/configmaps/agent-settings" \
   -d "{\"metadata\":{\"name\":\"agent-settings\",\"resourceVersion\":\"$old_rv\"},\"data\":{\"MODEL\":\"stale\"}}")
 [[ "$code" == 409 ]] && pass "stale PUT rejected with 409" || fail "stale PUT returned $code"
 
@@ -96,7 +127,7 @@ echo "== rolling update, rollback, watch, label selectors"
 $A apply -f examples/manifests/rolling.yaml
 wait_for "greeter running agent loops" 40 bash -c \
   "$A get deployment greeter | grep -oE '\"completedRuns\":[0-9]+' | grep -qE ':([3-9]|[1-9][0-9]+)$'"
-watch_out=$(curl -sN "http://$API/api/v1/namespaces/default/pods?watch=true&timeoutSeconds=4&labelSelector=app%3Dgreeter" || true)
+watch_out=$(curl -sN -H "Authorization: Bearer $ADMIN" "http://$API/api/v1/namespaces/default/pods?watch=true&timeoutSeconds=4&labelSelector=app%3Dgreeter" || true)
 grep -q '"type":"ADDED"' <<<"$watch_out" && grep -qE '"type":"(MODIFIED|DELETED)"' <<<"$watch_out" \
   && pass "watch streams ADDED and MODIFIED/DELETED events" || fail "watch"
 $A patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
@@ -108,6 +139,27 @@ $A rollout undo deployment greeter
 wait_for "rollback brings back v1 (revision 3)" 40 bash -c \
   "p=\$($A get pods -l 'deployment.kubernetes.io/revision=3' | awk '\$3==\"Succeeded\"{print \$2; exit}'); [[ -n \$p ]] && $A logs \$p | grep -q '^v1 on kernel-'"
 $A delete deployment greeter
+
+echo "== Service: agents calling agents"
+$A apply -f examples/manifests/service.yaml
+wait_for "caller pod Succeeded" 40 has '"phase":"Succeeded"' $A get pod caller
+has "echo: ping \(handled on kernel-" $A logs caller && pass "call routed to backend agent and answered" || fail "service call: $($A logs caller)"
+has '"backends":\["echo-agent"\]' $A get service echo && pass "service lists its backend" || fail "service backends"
+printf '"nope" "x" call emit' | $A run - --caps call --wait > target/smoke-call.out || true
+grep -q 'service \\"nope\\" not found\|service "nope" not found' target/smoke-call.out && pass "call to missing service fails cleanly" || fail "missing service: $(cat target/smoke-call.out)"
+
+echo "== persistence: restart the control plane"
+sleep 1.5  # 等快照写盘
+kill $AKD; wait $AKD 2>/dev/null || true
+start_akd
+wait_for "kernel nodes reconnect after restart" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
+has '"MODEL":"real"' $A get configmap agent-settings && pass "configmap survived restart" || fail "configmap persisted"
+has "echo: ping" $A logs caller && pass "pod output survived restart" || fail "pod persisted"
+has 'bob-view' $A get clusterrolebindings -o json && pass "RBAC bindings survived restart" || fail "rbac persisted"
+[[ $(AK_TOKEN=$VIEW $A auth can-i delete pods) == no ]] && pass "RBAC still enforced after restart" || fail "rbac after restart"
+$A delete pod caller >/dev/null
+$A apply -f examples/manifests/service.yaml >/dev/null
+wait_for "new work runs after restart" 40 has '"phase":"Succeeded"' $A get pod caller
 
 echo "== scheduling constraints"
 $A apply -f examples/manifests/vmx-pod.json

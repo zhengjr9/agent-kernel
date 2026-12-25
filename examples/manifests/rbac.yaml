@@ -1,0 +1,37 @@
+# 只读用户 bob：集群范围的 view 角色
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: bob-view
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+subjects:
+- {kind: User, name: bob}
+---
+# 外部 AI Agent：可以管理 Hook、提交任务、订阅事件，不能改工作负载
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-bot
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ai-agent}
+subjects:
+- {kind: User, name: agent-bot}
+---
+# 命名空间内的自定义 Role：team-a 组只能管 team-a 里的 ConfigMap
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: config-editor
+  namespace: team-a
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [get, list, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: team-a-config
+  namespace: team-a
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: config-editor}
+subjects:
+- {kind: Group, name: team-a}

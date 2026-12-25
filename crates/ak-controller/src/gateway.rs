@@ -39,6 +39,8 @@ fn handle(stream: TcpStream, st: Shared) {
         }
     });
     let conn = st.lock().unwrap().conn_id();
+    // 新连接先让节点重新注册：控制面重启后，已经注册过的内核 agent 不会主动再发 HELLO
+    let _ = tx.send(Line::new("RESYNC").finish());
     let mut name: Option<String> = None;
     let reader = BufReader::new(stream);
     for line in reader.split(b'\n') {
@@ -50,6 +52,15 @@ fn handle(stream: TcpStream, st: Shared) {
             "HELLO" => {
                 let Some(n) = m.get("node") else { continue };
                 let n = n.to_string();
+                // 引导令牌：控制面配置了 --node-token 时，节点必须带上匹配的 token 才能加入
+                if let Some(want) = &s.auth.node_token {
+                    if m.get("token") != Some(want.as_str()) {
+                        eprintln!("[gateway] rejected node {n} from {peer}: bad bootstrap token");
+                        s.event(&n, "gateway", "node.rejected", "bad bootstrap token");
+                        let _ = tx.send(Line::new("REJECT").kv("reason", "bad-token").finish());
+                        break;
+                    }
+                }
                 register(&mut s, &n, &m, conn, tx.clone());
                 if name.as_deref() != Some(&n) {
                     eprintln!("[gateway] node {n} registered from {peer}");
@@ -57,7 +68,10 @@ fn handle(stream: TcpStream, st: Shared) {
                 name = Some(n);
             }
             _ => {
-                let Some(n) = name.clone() else { continue };
+                let Some(n) = name.clone() else {
+                    let _ = tx.send(Line::new("RESYNC").finish());
+                    continue;
+                };
                 if let Some(node) = s.nodes.get_mut(&n) {
                     node.last_seen = Instant::now();
                 }
@@ -144,6 +158,26 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 if ok { "ok" } else { "err" }
             );
             s.finish_task(node, id, ok, out, fuel);
+        }
+        "CALL" => {
+            let (Some(id), Some(svc)) = (m.get_u64("task"), m.get("svc")) else {
+                return;
+            };
+            let req = m.get_text("req").unwrap_or_default();
+            // 调用方任务所在的命名空间决定能看到哪些 Service
+            let ns = s
+                .tasks
+                .get(&id)
+                .map(|t| t.meta.namespace.clone())
+                .unwrap_or_else(|| "default".into());
+            if let Err(e) = crate::k8s::start_call(s, &ns, svc, &req, node, id) {
+                let _ = tx.send(
+                    Line::new("ANSWER")
+                        .num("task", id)
+                        .text("error", &e)
+                        .finish(),
+                );
+            }
         }
         "ASK" => {
             let (Some(id), Some(prompt)) = (m.get_u64("task"), m.get_text("prompt")) else {

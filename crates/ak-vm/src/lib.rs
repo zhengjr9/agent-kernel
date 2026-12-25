@@ -61,6 +61,8 @@ pub enum Tool {
     Notify,
     /// `env@` ( name -- value ) 读 Pod 的环境变量（来自 env / ConfigMap / Secret），无需授权
     Env,
+    /// `call` ( service request -- response ) 调用集群里的另一个 Agent 服务，需要 caps=call
+    Call,
 }
 
 impl Tool {
@@ -73,6 +75,7 @@ impl Tool {
             Tool::Ask => "ask",
             Tool::Notify => "notify",
             Tool::Env => "env@",
+            Tool::Call => "call",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -82,13 +85,14 @@ impl Tool {
             Tool::KvSet | Tool::KvGet => Some("kv"),
             Tool::Ask => Some("ask"),
             Tool::Notify => Some("notify"),
+            Tool::Call => Some("call"),
         }
     }
     fn arity(self) -> usize {
         match self {
             Tool::Node | Tool::Clock => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
-            Tool::KvSet => 2,
+            Tool::KvSet | Tool::Call => 2,
         }
     }
     fn from_word(w: &str) -> Option<Tool> {
@@ -100,6 +104,7 @@ impl Tool {
             "ask" => Tool::Ask,
             "notify" => Tool::Notify,
             "env@" => Tool::Env,
+            "call" => Tool::Call,
             _ => return None,
         })
     }

@@ -7,12 +7,16 @@
 //! - [`k8s`] / [`k8s_api`]：Kubernetes 核心子集：资源模型、控制器、REST API（CRUD、PATCH、watch、标签选择器）
 //! - [`yaml`]：YAML 清单解析
 //! - [`llm`]：`ask` 工具的后端
+//! - [`auth`]：令牌认证和 RBAC
+//! - [`persist`]：状态快照持久化
 pub mod api;
+pub mod auth;
 pub mod gateway;
 pub mod json;
 pub mod k8s;
 pub mod k8s_api;
 pub mod llm;
+pub mod persist;
 pub mod scheduler;
 pub mod state;
 pub mod yaml;

@@ -1,0 +1,534 @@
+//! 状态持久化：`akd --data-dir DIR` 时，控制面状态每秒检查一次，有变化就整体写进 `DIR/state.json`
+//! （先写临时文件再改名，崩溃不会留下半个文件；文件权限 0600，因为里面有 Secret）。
+//! 启动时读回。
+//!
+//! 保存的内容：Pod（规格、状态、输出）、Job、Deployment（含 revision 和上一个模板）、ConfigMap、
+//! Secret、Service、Role/ClusterRole、RoleBinding/ClusterRoleBinding、AI Agent Hook，以及 id 计数器。
+//! 不保存：节点（重启后内核节点会自动重连注册）、事件流、进行中的 Service 调用。
+//! 重启时处于 Running 的 Pod 回到 Pending，由调度器重新放置（等价于节点失联后的重排）。
+use crate::auth::{Binding, Role};
+use crate::json::{self, Json, Obj};
+use crate::k8s::{self, ConfigMap, Deployment, Job, PodTemplate, Secret, Service};
+use crate::state::{HookReg, Meta, Phase, State, Task};
+use crate::Shared;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const VERSION: u64 = 1;
+
+fn meta_obj(m: &Meta) -> String {
+    let owner = match &m.owner {
+        Some((k, n)) => json::str_arr(&[k.clone(), n.clone()]),
+        None => "null".into(),
+    };
+    Obj::new()
+        .s("name", &m.name)
+        .s("namespace", &m.namespace)
+        .raw("labels", &k8s::labels_json(&m.labels))
+        .raw("owner", &owner)
+        .finish()
+}
+
+fn meta_from(j: Option<&Json>) -> Result<Meta, String> {
+    let j = j.ok_or("missing meta")?;
+    let owner = j
+        .get("owner")
+        .and_then(Json::arr)
+        .and_then(|a| Some((a.first()?.str()?.to_string(), a.get(1)?.str()?.to_string())));
+    Ok(Meta {
+        name: j.get("name").and_then(Json::str).ok_or("meta.name")?.into(),
+        namespace: j.get("namespace").and_then(Json::str).unwrap_or("").into(),
+        labels: k8s::labels_of(j.get("labels")),
+        owner,
+    })
+}
+
+fn kv_obj(data: &[(String, String)]) -> String {
+    let mut o = Obj::new();
+    for (k, v) in data {
+        o = o.s(k, v);
+    }
+    o.finish()
+}
+
+fn kv_from(j: Option<&Json>) -> Vec<(String, String)> {
+    k8s::labels_of(j)
+}
+
+fn u(j: &Json, k: &str) -> u64 {
+    j.get(k).and_then(Json::u64).unwrap_or(0)
+}
+
+fn opt_u(j: &Json, k: &str) -> Option<u64> {
+    j.get(k).and_then(Json::u64)
+}
+
+fn opt_num(v: Option<u64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or("null".into())
+}
+
+fn template_from(j: Option<&Json>) -> Result<PodTemplate, String> {
+    k8s::template_from(j.ok_or("missing template")?)
+}
+
+/// 把状态序列化成 JSON 文本。
+pub fn snapshot(s: &State) -> String {
+    let pods = json::arr(s.tasks.values().map(|t| {
+        Obj::new()
+            .n("id", t.id)
+            .raw("meta", &meta_obj(&t.meta))
+            .raw("spec", &k8s::spec_json(&t.spec))
+            .s("phase", t.phase.name())
+            .opt_s("node", t.node.as_deref())
+            .n("attempts", t.attempts)
+            .s("output", &t.output)
+            .n("fuel_used", t.fuel_used)
+            .s("reason", &t.reason)
+            .n("created", t.created)
+            .raw("finished", &opt_num(t.finished))
+            .finish()
+    }));
+    let jobs = json::arr(s.jobs.values().map(|j| {
+        Obj::new()
+            .raw("meta", &meta_obj(&j.meta))
+            .raw("template", &k8s::template_json(&j.template))
+            .n("completions", j.completions)
+            .n("parallelism", j.parallelism)
+            .n("backoff_limit", j.backoff_limit)
+            .n("created", j.created)
+            .n("seq", j.seq)
+            .opt_s("condition", j.condition)
+            .raw("completion_time", &opt_num(j.completion_time))
+            .finish()
+    }));
+    let deps = json::arr(s.deployments.values().map(|d| {
+        Obj::new()
+            .raw("meta", &meta_obj(&d.meta))
+            .raw("template", &k8s::template_json(&d.template))
+            .raw(
+                "previous",
+                &d.previous
+                    .as_ref()
+                    .map(k8s::template_json)
+                    .unwrap_or("null".into()),
+            )
+            .n("replicas", d.replicas)
+            .n("created", d.created)
+            .n("seq", d.seq)
+            .n("revision", d.revision)
+            .n("gc_succeeded", d.gc_succeeded)
+            .n("gc_failed", d.gc_failed)
+            .finish()
+    }));
+    let cms = json::arr(s.configmaps.values().map(|c| {
+        Obj::new()
+            .raw("meta", &meta_obj(&c.meta))
+            .raw("data", &kv_obj(&c.data))
+            .n("created", c.created)
+            .finish()
+    }));
+    let secrets = json::arr(s.secrets.values().map(|c| {
+        // 明文用 base64 存，避免文件里出现可读的密钥（这不是加密，文件本身是 0600）
+        let enc: Vec<(String, String)> = c
+            .data
+            .iter()
+            .map(|(k, v)| (k.clone(), json::b64_encode(v.as_bytes())))
+            .collect();
+        Obj::new()
+            .raw("meta", &meta_obj(&c.meta))
+            .s("type", &c.kind)
+            .raw("data", &kv_obj(&enc))
+            .n("created", c.created)
+            .finish()
+    }));
+    let svcs = json::arr(s.services.values().map(|v| {
+        Obj::new()
+            .raw("meta", &meta_obj(&v.meta))
+            .raw("selector", &kv_obj(&v.selector))
+            .n("created", v.created)
+            .n("seq", v.seq)
+            .n("calls_ok", v.calls_ok)
+            .n("calls_failed", v.calls_failed)
+            .finish()
+    }));
+    let roles = json::arr(s.roles.values().map(|r| {
+        Obj::new()
+            .raw("meta", &meta_obj(&r.meta))
+            .raw("rules", &crate::auth::rules_json(&r.rules))
+            .n("created", r.created)
+            .finish()
+    }));
+    let bindings = json::arr(s.bindings.values().map(|b| {
+        Obj::new()
+            .raw("meta", &meta_obj(&b.meta))
+            .raw(
+                "roleRef",
+                &Obj::new()
+                    .s("kind", &b.role_kind)
+                    .s("name", &b.role_name)
+                    .finish(),
+            )
+            .raw(
+                "subjects",
+                &json::arr(
+                    b.subjects
+                        .iter()
+                        .map(|(k, n)| Obj::new().s("kind", k).s("name", n).finish()),
+                ),
+            )
+            .n("created", b.created)
+            .finish()
+    }));
+    let hooks = json::arr(s.hooks.values().map(|h| {
+        Obj::new()
+            .n("id", h.id)
+            .s("point", &h.point)
+            .s("owner", &h.owner)
+            .raw("caps", &json::str_arr(&h.caps))
+            .s("src", &h.src)
+            .finish()
+    }));
+    Obj::new()
+        .n("version", VERSION)
+        .n("next_task", s.next_task)
+        .n("next_hook", s.next_hook)
+        .raw("pods", &pods)
+        .raw("jobs", &jobs)
+        .raw("deployments", &deps)
+        .raw("configmaps", &cms)
+        .raw("secrets", &secrets)
+        .raw("services", &svcs)
+        .raw("roles", &roles)
+        .raw("bindings", &bindings)
+        .raw("hooks", &hooks)
+        .finish()
+}
+
+fn items<'a>(j: &'a Json, k: &str) -> &'a [Json] {
+    j.get(k).and_then(Json::arr).unwrap_or(&[])
+}
+
+fn phase(s: &str) -> Phase {
+    match s {
+        "Succeeded" => Phase::Succeeded,
+        "Failed" => Phase::Failed,
+        // Running 的 Pod 在重启后没有节点在跑它了，回到 Pending 重新调度
+        _ => Phase::Pending,
+    }
+}
+
+/// 从 JSON 文本恢复状态（覆盖现有对象，节点和事件保持不变）。
+pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
+    let j = Json::parse(text)?;
+    if j.get("version").and_then(Json::u64) != Some(VERSION) {
+        return Err("unsupported state file version".into());
+    }
+    s.next_task = u(&j, "next_task");
+    s.next_hook = u(&j, "next_hook");
+    for p in items(&j, "pods") {
+        let id = u(p, "id");
+        let ph = phase(p.get("phase").and_then(Json::str).unwrap_or(""));
+        s.tasks.insert(
+            id,
+            Task {
+                id,
+                meta: meta_from(p.get("meta"))?,
+                spec: k8s::parse_pod_spec(p.get("spec").ok_or("pod spec")?)?,
+                phase: ph,
+                node: if ph.finished() {
+                    p.get("node").and_then(Json::str).map(String::from)
+                } else {
+                    None
+                },
+                attempts: u(p, "attempts") as u32,
+                output: p.get("output").and_then(Json::str).unwrap_or("").into(),
+                fuel_used: u(p, "fuel_used"),
+                reason: p.get("reason").and_then(Json::str).unwrap_or("").into(),
+                created: u(p, "created"),
+                finished: opt_u(p, "finished"),
+            },
+        );
+        s.next_task = s.next_task.max(id);
+    }
+    for x in items(&j, "jobs") {
+        let meta = meta_from(x.get("meta"))?;
+        let cond = match x.get("condition").and_then(Json::str) {
+            Some("Complete") => Some("Complete"),
+            Some("Failed") => Some("Failed"),
+            _ => None,
+        };
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.jobs.insert(
+            key,
+            Job {
+                meta,
+                template: template_from(x.get("template"))?,
+                completions: u(x, "completions").max(1),
+                parallelism: u(x, "parallelism").max(1),
+                backoff_limit: u(x, "backoff_limit"),
+                created: u(x, "created"),
+                seq: u(x, "seq"),
+                succeeded: 0,
+                failed: 0,
+                active: 0,
+                condition: cond,
+                completion_time: opt_u(x, "completion_time"),
+            },
+        );
+    }
+    for x in items(&j, "deployments") {
+        let meta = meta_from(x.get("meta"))?;
+        let previous = match x.get("previous") {
+            Some(Json::Null) | None => None,
+            Some(p) => Some(k8s::template_from(p)?),
+        };
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.deployments.insert(
+            key,
+            Deployment {
+                meta,
+                template: template_from(x.get("template"))?,
+                replicas: u(x, "replicas"),
+                created: u(x, "created"),
+                seq: u(x, "seq"),
+                revision: u(x, "revision").max(1),
+                previous,
+                active: 0,
+                running: 0,
+                updated: 0,
+                gc_succeeded: u(x, "gc_succeeded"),
+                gc_failed: u(x, "gc_failed"),
+            },
+        );
+    }
+    for x in items(&j, "configmaps") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.configmaps.insert(
+            key,
+            ConfigMap {
+                meta,
+                data: kv_from(x.get("data")),
+                created: u(x, "created"),
+            },
+        );
+    }
+    for x in items(&j, "secrets") {
+        let meta = meta_from(x.get("meta"))?;
+        let mut data = Vec::new();
+        for (k, v) in kv_from(x.get("data")) {
+            let raw = json::b64_decode(&v).ok_or("secret data")?;
+            data.push((k, String::from_utf8(raw).map_err(|_| "secret utf-8")?));
+        }
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.secrets.insert(
+            key,
+            Secret {
+                meta,
+                kind: x.get("type").and_then(Json::str).unwrap_or("Opaque").into(),
+                data,
+                created: u(x, "created"),
+            },
+        );
+    }
+    for x in items(&j, "services") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.services.insert(
+            key,
+            Service {
+                meta,
+                selector: kv_from(x.get("selector")),
+                created: u(x, "created"),
+                seq: u(x, "seq"),
+                calls_ok: u(x, "calls_ok"),
+                calls_failed: u(x, "calls_failed"),
+            },
+        );
+    }
+    for x in items(&j, "roles") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.roles.insert(
+            key,
+            Role {
+                meta,
+                rules: crate::auth::parse_rules(x)?,
+                created: u(x, "created"),
+            },
+        );
+    }
+    for x in items(&j, "bindings") {
+        let meta = meta_from(x.get("meta"))?;
+        let rr = x.get("roleRef").ok_or("roleRef")?;
+        let subjects = items(x, "subjects")
+            .iter()
+            .filter_map(|sj| {
+                Some((
+                    sj.get("kind")?.str()?.to_string(),
+                    sj.get("name")?.str()?.to_string(),
+                ))
+            })
+            .collect();
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.bindings.insert(
+            key,
+            Binding {
+                meta,
+                role_kind: rr
+                    .get("kind")
+                    .and_then(Json::str)
+                    .unwrap_or("ClusterRole")
+                    .into(),
+                role_name: rr.get("name").and_then(Json::str).unwrap_or("").into(),
+                subjects,
+                created: u(x, "created"),
+            },
+        );
+    }
+    for h in items(&j, "hooks") {
+        let id = u(h, "id");
+        s.hooks.insert(
+            id,
+            HookReg {
+                id,
+                point: h.get("point").and_then(Json::str).unwrap_or("").into(),
+                owner: h.get("owner").and_then(Json::str).unwrap_or("").into(),
+                caps: h
+                    .get("caps")
+                    .and_then(Json::arr)
+                    .map(|a| a.iter().filter_map(|c| c.str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                src: h.get("src").and_then(Json::str).unwrap_or("").into(),
+                installed: BTreeMap::new(),
+            },
+        );
+        s.next_hook = s.next_hook.max(id);
+    }
+    Ok(())
+}
+
+pub fn state_file(dir: &Path) -> PathBuf {
+    dir.join("state.json")
+}
+
+/// 启动时调用：有状态文件就读回来。
+pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
+    let f = state_file(dir);
+    if !f.exists() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(&f).map_err(|e| format!("read {}: {e}", f.display()))?;
+    restore(&mut st.lock().unwrap(), &text)?;
+    Ok(true)
+}
+
+fn write_atomic(dir: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = dir.join("state.json.tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, state_file(dir))
+}
+
+/// 后台线程：每秒检查一次，有变化就写盘。
+pub fn run(st: Shared, dir: PathBuf) {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let snap = snapshot(&st.lock().unwrap());
+        if snap != last {
+            match write_atomic(&dir, &snap) {
+                Ok(()) => last = snap,
+                Err(e) => eprintln!("[persist] write {}: {e}", state_file(&dir).display()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Req;
+    use std::collections::HashMap;
+
+    fn post(st: &Shared, path: &str, body: &str) {
+        let r = crate::k8s_api::route(
+            &Req {
+                method: "POST".into(),
+                path: path.into(),
+                query: HashMap::new(),
+                body: body.into(),
+                auth: None,
+                user: None,
+            },
+            st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+    }
+
+    #[test]
+    fn roundtrip() {
+        let st = crate::new_state();
+        post(
+            &st,
+            "/api/v1/namespaces/default/configmaps",
+            r#"{"metadata":{"name":"c"},"data":{"a":"1"}}"#,
+        );
+        post(
+            &st,
+            "/api/v1/namespaces/default/secrets",
+            r#"{"metadata":{"name":"s"},"stringData":{"k":"v"}}"#,
+        );
+        post(
+            &st,
+            "/api/v1/namespaces/default/services",
+            r#"{"metadata":{"name":"svc"},"spec":{"selector":{"app":"x"}}}"#,
+        );
+        post(
+            &st,
+            "/apis/apps/v1/namespaces/default/deployments",
+            r#"{"metadata":{"name":"d"},"spec":{"replicas":2,"template":{"metadata":{"labels":{"app":"x"}},"spec":{"program":"1 .","env":[{"name":"A","value":"b"}]}}}}"#,
+        );
+        post(
+            &st,
+            "/apis/batch/v1/namespaces/default/jobs",
+            r#"{"metadata":{"name":"j"},"spec":{"completions":2,"template":{"spec":{"program":"2 ."}}}}"#,
+        );
+        post(
+            &st,
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+            r#"{"metadata":{"name":"b"},"roleRef":{"kind":"ClusterRole","name":"view"},"subjects":[{"kind":"User","name":"bob"}]}"#,
+        );
+        {
+            let mut s = st.lock().unwrap();
+            crate::auth::bootstrap(&mut s);
+            s.add_hook("task.exit", "audit", vec![], "drop drop drop".into());
+            k8s::reconcile(&mut s);
+        }
+        let snap = snapshot(&st.lock().unwrap());
+        let st2 = crate::new_state();
+        restore(&mut st2.lock().unwrap(), &snap).unwrap();
+        // 再序列化一次应当完全一致
+        assert_eq!(snapshot(&st2.lock().unwrap()), snap);
+        let s2 = st2.lock().unwrap();
+        assert_eq!(s2.secrets[&("default".into(), "s".into())].data[0].1, "v");
+        assert_eq!(s2.deployments[&("default".into(), "d".into())].replicas, 2);
+        assert!(s2
+            .roles
+            .contains_key(&(String::new(), "cluster-admin".into())));
+        assert_eq!(s2.hooks.len(), 1);
+        assert_eq!(s2.tasks.len(), 3); // 2 个 Deployment Pod + 1 个 Job Pod
+    }
+}

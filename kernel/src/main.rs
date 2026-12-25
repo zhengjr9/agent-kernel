@@ -53,7 +53,19 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     heap::HEAP.init();
     let boot = pvh::parse(start_info);
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
-    println!("[boot] cmdline: {:?}", boot.cmdline);
+    // 命令行里的 token 是加入集群的凭据，不打印到控制台
+    let shown: alloc::vec::Vec<&str> = boot
+        .cmdline
+        .split_whitespace()
+        .map(|a| {
+            if a.starts_with("token=") {
+                "token=***"
+            } else {
+                a
+            }
+        })
+        .collect();
+    println!("[boot] cmdline: {:?}", shown.join(" "));
     println!(
         "[boot] ram {} MiB, kernel heap {} MiB",
         boot.ram_bytes >> 20,
@@ -73,6 +85,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         vmx: String::from(v.state),
         nested: v.under_hypervisor,
         arch: "x86_64",
+        token: boot.arg("token").map(String::from),
     };
     println!(
         "[agent] node agent '{}' starting, control plane on COM2",

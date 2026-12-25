@@ -31,6 +31,11 @@ pub enum Kind {
     Deployment,
     ConfigMap,
     Secret,
+    Service,
+    Role,
+    ClusterRole,
+    RoleBinding,
+    ClusterRoleBinding,
 }
 
 impl Kind {
@@ -41,6 +46,11 @@ impl Kind {
             ("", "namespaces") => Kind::Namespace,
             ("", "configmaps") => Kind::ConfigMap,
             ("", "secrets") => Kind::Secret,
+            ("", "services") => Kind::Service,
+            ("rbac.authorization.k8s.io", "roles") => Kind::Role,
+            ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
+            ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
+            ("rbac.authorization.k8s.io", "clusterrolebindings") => Kind::ClusterRoleBinding,
             ("batch", "jobs") => Kind::Job,
             ("apps", "deployments") => Kind::Deployment,
             _ => return None,
@@ -55,6 +65,11 @@ impl Kind {
             Kind::Deployment => "Deployment",
             Kind::ConfigMap => "ConfigMap",
             Kind::Secret => "Secret",
+            Kind::Service => "Service",
+            Kind::Role => "Role",
+            Kind::ClusterRole => "ClusterRole",
+            Kind::RoleBinding => "RoleBinding",
+            Kind::ClusterRoleBinding => "ClusterRoleBinding",
         }
     }
     fn plural(self) -> &'static str {
@@ -66,17 +81,41 @@ impl Kind {
             Kind::Deployment => "deployments",
             Kind::ConfigMap => "configmaps",
             Kind::Secret => "secrets",
+            Kind::Service => "services",
+            Kind::Role => "roles",
+            Kind::ClusterRole => "clusterroles",
+            Kind::RoleBinding => "rolebindings",
+            Kind::ClusterRoleBinding => "clusterrolebindings",
         }
+    }
+    pub fn group(self) -> &'static str {
+        match self {
+            Kind::Job => "batch",
+            Kind::Deployment => "apps",
+            Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
+                "rbac.authorization.k8s.io"
+            }
+            _ => "",
+        }
+    }
+    fn writable(self) -> bool {
+        !matches!(self, Kind::Node | Kind::Namespace)
     }
     fn api(self) -> &'static str {
         match self {
             Kind::Job => "batch/v1",
             Kind::Deployment => "apps/v1",
+            Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
+                "rbac.authorization.k8s.io/v1"
+            }
             _ => "v1",
         }
     }
     fn namespaced(self) -> bool {
-        !matches!(self, Kind::Node | Kind::Namespace)
+        !matches!(
+            self,
+            Kind::Node | Kind::Namespace | Kind::ClusterRole | Kind::ClusterRoleBinding
+        )
     }
 }
 
@@ -328,6 +367,51 @@ pub fn views(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 )
             })
             .collect(),
+        Kind::Service => s
+            .services
+            .values()
+            .filter(|c| in_ns(&c.meta.namespace))
+            .map(|c| {
+                view(
+                    &c.meta.namespace,
+                    &c.meta.name,
+                    c.meta.labels.clone(),
+                    service_json(s, c),
+                )
+            })
+            .collect(),
+        Kind::Role | Kind::ClusterRole => s
+            .roles
+            .values()
+            .filter(|r| {
+                r.meta.namespace.is_empty() == (kind == Kind::ClusterRole)
+                    && in_ns(&r.meta.namespace)
+            })
+            .map(|r| {
+                view(
+                    &r.meta.namespace,
+                    &r.meta.name,
+                    r.meta.labels.clone(),
+                    crate::auth::role_json(r),
+                )
+            })
+            .collect(),
+        Kind::RoleBinding | Kind::ClusterRoleBinding => s
+            .bindings
+            .values()
+            .filter(|b| {
+                b.meta.namespace.is_empty() == (kind == Kind::ClusterRoleBinding)
+                    && in_ns(&b.meta.namespace)
+            })
+            .map(|b| {
+                view(
+                    &b.meta.namespace,
+                    &b.meta.name,
+                    b.meta.labels.clone(),
+                    crate::auth::binding_json(b),
+                )
+            })
+            .collect(),
         Kind::Secret => s
             .secrets
             .values()
@@ -552,6 +636,49 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::Service => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<20} {:<24} {:<24} {:>5}",
+                "NAMESPACE", "NAME", "SELECTOR", "BACKENDS", "AGE"
+            );
+            for sv in s
+                .services
+                .values()
+                .filter(|x| keys.contains(&(x.meta.namespace.as_str(), x.meta.name.as_str())))
+            {
+                let sel: Vec<String> = sv
+                    .selector
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let b = service_backends(s, sv);
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<20} {:<24} {:<24} {:>5}",
+                    sv.meta.namespace,
+                    sv.meta.name,
+                    sel.join(","),
+                    if b.is_empty() {
+                        "<none>".into()
+                    } else {
+                        b.join(",")
+                    },
+                    age(sv.created)
+                );
+            }
+        }
+        Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
+            let _ = writeln!(o, "{:<10} NAME", "NAMESPACE");
+            for v in items {
+                let _ = writeln!(
+                    o,
+                    "{:<10} {}",
+                    if v.ns.is_empty() { "-" } else { &v.ns },
+                    v.name
+                );
+            }
+        }
         Kind::Namespace => {
             let _ = writeln!(o, "NAME");
             for v in items {
@@ -578,6 +705,9 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Deployment => s.deployments.contains_key(&k),
         Kind::ConfigMap => s.configmaps.contains_key(&k),
         Kind::Secret => s.secrets.contains_key(&k),
+        Kind::Service => s.services.contains_key(&k),
+        Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
+        Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.contains_key(&k),
         _ => false,
     }
 }
@@ -681,6 +811,48 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     meta,
                     kind: t,
                     data,
+                    created: now,
+                },
+            );
+        }
+        Kind::Service => {
+            let selector = labels_of(j.at(&["spec", "selector"]));
+            if selector.is_empty() {
+                return Err(fail(400, "BadRequest", "spec.selector is required"));
+            }
+            s.services.insert(
+                key,
+                Service {
+                    meta,
+                    selector,
+                    created: now,
+                    seq: 0,
+                    calls_ok: 0,
+                    calls_failed: 0,
+                },
+            );
+        }
+        Kind::Role | Kind::ClusterRole => {
+            let rules = crate::auth::parse_rules(j).map_err(e400)?;
+            s.roles.insert(
+                key,
+                crate::auth::Role {
+                    meta,
+                    rules,
+                    created: now,
+                },
+            );
+        }
+        Kind::RoleBinding | Kind::ClusterRoleBinding => {
+            let (role_kind, role_name, subjects) =
+                crate::auth::parse_binding(j, kind == Kind::RoleBinding).map_err(e400)?;
+            s.bindings.insert(
+                key,
+                crate::auth::Binding {
+                    meta,
+                    role_kind,
+                    role_name,
+                    subjects,
                     created: now,
                 },
             );
@@ -807,6 +979,40 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             }
             c.meta.labels = labels;
         }
+        Kind::Service => {
+            let selector = labels_of(j.at(&["spec", "selector"]));
+            let sv = s
+                .services
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "service not found"))?;
+            if selector.is_empty() {
+                return Err(fail(400, "BadRequest", "spec.selector is required"));
+            }
+            sv.selector = selector;
+            sv.meta.labels = labels;
+        }
+        Kind::Role | Kind::ClusterRole => {
+            let rules = crate::auth::parse_rules(j).map_err(e400)?;
+            let r = s
+                .roles
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "role not found"))?;
+            r.rules = rules;
+            r.meta.labels = labels;
+        }
+        Kind::RoleBinding | Kind::ClusterRoleBinding => {
+            let (role_kind, role_name, subjects) =
+                crate::auth::parse_binding(j, kind == Kind::RoleBinding).map_err(e400)?;
+            let b = s
+                .bindings
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "binding not found"))?;
+            if role_kind != b.role_kind || role_name != b.role_name {
+                return Err(fail(422, "Invalid", "roleRef is immutable"));
+            }
+            b.subjects = subjects;
+            b.meta.labels = labels;
+        }
         Kind::Node | Kind::Namespace => {
             return Err(fail(
                 405,
@@ -841,6 +1047,9 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
+        Kind::Service => s.services.remove(&key).is_some(),
+        Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
+        Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Node | Kind::Namespace => false,
     };
     if ok && kind != Kind::Pod {
@@ -876,6 +1085,12 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             )
         }
         _ => {}
+    }
+    if req.method == "POST"
+        && req.path.trim_end_matches('/')
+            == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+    {
+        return self_review(req, st);
     }
     let Some(t) = parse_path(&req.path) else {
         return status_err(
@@ -959,9 +1174,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => not_found(t.kind, name),
         },
         ("PUT" | "PATCH", Some(name), None) => {
-            let Some(cur) = find_view(&s, t.kind, Some(&ns), name).filter(|_| t.kind.namespaced())
+            let Some(cur) = find_view(&s, t.kind, Some(&ns), name).filter(|_| t.kind.writable())
             else {
-                return if t.kind.namespaced() {
+                return if t.kind.writable() {
                     not_found(t.kind, name)
                 } else {
                     status_err(
@@ -1069,9 +1284,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         }
         ("DELETE", Some(name), None) => {
             let cur = find_view(&s, t.kind, Some(&ns), name);
-            if t.kind.namespaced() && delete(&mut s, t.kind, &ns, name) {
+            if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
-            } else if !t.kind.namespaced() {
+            } else if !t.kind.writable() {
                 status_err(
                     405,
                     "MethodNotAllowed",
@@ -1087,6 +1302,92 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             "method not allowed on this resource",
         ),
     }
+}
+
+/// `POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews`：我能不能做某件事（akctl auth can-i）。
+fn self_review(req: &Req, st: &Shared) -> Resp {
+    let j = match parse_body(&req.body) {
+        Ok(j) => j,
+        Err(e) => return bad(&e),
+    };
+    let ra = j.at(&["spec", "resourceAttributes"]);
+    let g = |k: &str| {
+        ra.and_then(|r| r.get(k))
+            .and_then(Json::str)
+            .map(String::from)
+    };
+    let mut resource = g("resource").unwrap_or_default();
+    if let Some(sub) = g("subresource").filter(|x| !x.is_empty()) {
+        resource = format!("{resource}/{sub}");
+    }
+    let a = crate::auth::Attr {
+        verb: g("verb").unwrap_or_default(),
+        group: g("group").unwrap_or_default(),
+        resource,
+        ns: g("namespace").filter(|n| !n.is_empty()),
+        name: g("name"),
+    };
+    let user = req.user.clone().unwrap_or_else(crate::auth::User::admin);
+    let allowed = crate::auth::authorize(&st.lock().unwrap(), &user, &a);
+    Resp::json(
+        201,
+        Obj::new()
+            .s("apiVersion", "authorization.k8s.io/v1")
+            .s("kind", "SelfSubjectAccessReview")
+            .raw(
+                "status",
+                &Obj::new()
+                    .b("allowed", allowed)
+                    .s("user", &user.name)
+                    .finish(),
+            )
+            .finish(),
+    )
+}
+
+/// 把 k8s 风格请求翻译成 RBAC 的 (verb, apiGroup, resource, namespace, name)；None 表示任何已认证用户都可以。
+pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
+    let p = req.path.trim_end_matches('/');
+    if p == "/api" || p == "/apis" || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+    {
+        return None;
+    }
+    let Some(t) = parse_path(&req.path) else {
+        // 未知路径：交给路由返回 404，但仍然要求是集群管理员才能探测
+        return Some(crate::auth::Attr {
+            verb: "get".into(),
+            group: "*".into(),
+            resource: "*".into(),
+            ns: None,
+            name: None,
+        });
+    };
+    let watch = req
+        .query
+        .get("watch")
+        .map(|w| w == "true" || w == "1")
+        .unwrap_or(false);
+    let verb = match (req.method.as_str(), t.name.is_some()) {
+        ("GET", false) if watch => "watch",
+        ("GET", false) => "list",
+        ("GET", true) => "get",
+        ("POST", _) => "create",
+        ("PUT", _) => "update",
+        ("PATCH", _) => "patch",
+        ("DELETE", _) => "delete",
+        _ => "unknown",
+    };
+    let resource = match &t.sub {
+        Some(sub) => format!("{}/{sub}", t.kind.plural()),
+        None => t.kind.plural().to_string(),
+    };
+    Some(crate::auth::Attr {
+        verb: verb.into(),
+        group: t.kind.group().into(),
+        resource,
+        ns: t.ns.clone(),
+        name: t.name.clone(),
+    })
 }
 
 // ------------------------------------------------------------------ watch
@@ -1200,6 +1501,8 @@ mod tests {
             path: path.into(),
             query: HashMap::new(),
             body: body.into(),
+            auth: None,
+            user: None,
         }
     }
 
@@ -1212,6 +1515,8 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
             body: String::new(),
+            auth: None,
+            user: None,
         }
     }
 
@@ -1558,6 +1863,65 @@ mod tests {
             owned(&st.lock().unwrap(), "default", "Deployment", "agents").count(),
             0
         );
+    }
+
+    #[test]
+    fn service_call_routes_to_backend_and_answers_caller() {
+        let st = crate::new_state();
+        let (ra, rb) = (add_node(&st, "a"), add_node(&st, "b"));
+        let dep = r#"{"kind":"Deployment","metadata":{"name":"echo"},"spec":{"replicas":0,"template":{"metadata":{"labels":{"app":"echo"}},"spec":{"program":"\"REQUEST\" env@ emit"}}}}"#;
+        assert_eq!(
+            route(
+                &req("POST", "/apis/apps/v1/namespaces/default/deployments", dep),
+                &st
+            )
+            .code,
+            201
+        );
+        let svc =
+            r#"{"kind":"Service","metadata":{"name":"echo"},"spec":{"selector":{"app":"echo"}}}"#;
+        assert_eq!(
+            route(
+                &req("POST", "/api/v1/namespaces/default/services", svc),
+                &st
+            )
+            .code,
+            201
+        );
+        let body = route(
+            &req("GET", "/api/v1/namespaces/default/services/echo", ""),
+            &st,
+        )
+        .body;
+        assert!(body.contains(r#""backends":["echo"]"#), "{body}");
+        // 调用方：节点 a 上的任务 77 发起 call
+        {
+            let mut s = st.lock().unwrap();
+            s.nodes.get_mut("a").unwrap().running = Some(77);
+            crate::k8s::start_call(&mut s, "default", "echo", "ping", "a", 77).unwrap();
+            assert!(crate::k8s::start_call(&mut s, "default", "nope", "x", "a", 77).is_err());
+            reconcile(&mut s);
+            scheduler::tick(&mut s);
+        }
+        // 被调用的 Pod 只能落到空闲的 b 上；它的 REQUEST 环境变量是 ping
+        let mut run = None;
+        while let Ok(l) = rb.try_recv() {
+            if l.starts_with("RUN") {
+                run = Some(l);
+            }
+        }
+        let m = ak_proto::Msg::parse(run.as_ref().expect("callee scheduled on b")).unwrap();
+        assert!(m.get_text("env").unwrap().contains("REQUEST=ping"));
+        st.lock()
+            .unwrap()
+            .finish_task("b", m.get_u64("task").unwrap(), true, "pong".into(), 3);
+        let answer = ra
+            .try_iter()
+            .find(|l| l.starts_with("ANSWER"))
+            .expect("caller answered");
+        let a = ak_proto::Msg::parse(&answer).unwrap();
+        assert_eq!(a.get_u64("task"), Some(77));
+        assert_eq!(a.get_text("text").as_deref(), Some("pong"));
     }
 
     #[test]

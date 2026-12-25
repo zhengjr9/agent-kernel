@@ -150,6 +150,9 @@ v0.1 做到：
 | `v1/Secret` | `/api/v1/namespaces/{ns}/secrets[/{name}]` | 同上；`data` 为 base64，支持 `stringData` |
 | `batch/v1/Job` | `/apis/batch/v1/namespaces/{ns}/jobs[/{name}]` | create、list、get、watch、PATCH/PUT（`parallelism`、`backoffLimit`、标签；模板不可变）、delete（级联） |
 | `apps/v1/Deployment` | `/apis/apps/v1/namespaces/{ns}/deployments[/{name}[/scale\|/rollback]]` | create、list、get、watch、PATCH/PUT（模板变化触发滚动更新）、scale、rollback、delete（级联） |
+| `v1/Service` | `/api/v1/namespaces/{ns}/services[/{name}]` | create、list、get、watch、PATCH/PUT、delete；`spec.selector` 选中 Deployment 作为后端 |
+| `rbac.authorization.k8s.io/v1` | `roles`、`rolebindings`（命名空间）、`clusterroles`、`clusterrolebindings`（集群） | create、list、get、watch、PATCH/PUT、delete |
+| `authorization.k8s.io/v1` | `selfsubjectaccessreviews` | create（`akctl auth can-i`） |
 
 通用语义：
 
@@ -160,6 +163,12 @@ v0.1 做到：
 - **merge PATCH**：RFC 7386；PUT 是整对象替换。
 - **环境变量注入**：Pod 的 `env`（`value`、`valueFrom.configMapKeyRef/secretKeyRef`）和 `envFrom`（`configMapRef/secretRef`、`prefix`、`optional`）在绑定节点时解析，随 RUN 下发到内核，任务用 `env@` 读取。引用缺失时 Pod 停在 Pending，原因写 `CreateContainerConfigError`。
 
+**Service（Agent 之间互相调用）**：任务用 `"服务名" "请求" call` 调用另一个 Agent（需要 `caps: [call]`）。请求经节点链路送到控制面，控制面按 Service 的选择器找到后端 Deployment，用它的模板起一个一次性 Pod，请求放在 `REQUEST` 环境变量、调用方放在 `CALLER`，这个 Pod 的输出就是响应，经 `ANSWER` 回到调用方。后端 Deployment 可以是 `replicas: 0`（纯按需，类似 serverless）。调用方会占着自己的节点等结果，所以被调用的 Pod 总是落在别的空闲节点上；集群只有一个节点时调用会等到超时（120 秒）。这是 Agent 之间的请求/响应，不是 k8s 那种 ClusterIP 网络（内核里还没有网络栈）。
+
+**认证与 RBAC**（`auth.rs`）：`akd --token-file` 开启认证，令牌文件每行 `令牌,用户名,组1|组2`，请求带 `Authorization: Bearer`。授权用 k8s 的 RBAC 模型（Role/ClusterRole × RoleBinding/ClusterRoleBinding，规则是 verbs × apiGroups × resources × resourceNames，子资源写 `pods/log`），`system:masters` 组是管理员。开启认证时会创建内置 ClusterRole：`cluster-admin`、`view`、`edit`，以及给外部 AI Agent 用的 `ai-agent`（管理 Hook、提交任务、订阅事件，只读工作负载）。原生接口 `/tasks`、`/hooks`、`/events` 归在 `ak.agent` API 组下，同样受 RBAC 约束。节点加入用引导令牌：`akd --node-token`，内核命令行 `token=...`（控制台日志里打码）。不配令牌文件时 API 不做认证，只适合本机开发。
+
+**持久化**（`persist.rs`）：`akd --data-dir DIR` 时，状态每秒检查一次，有变化就原子地写入 `DIR/state.json`（权限 0600），启动时读回。保存 Pod、Job、Deployment（含 revision 和上一个模板）、ConfigMap、Secret、Service、RBAC 对象、Hook 和计数器；不保存节点（内核节点会自动重连注册：控制面在新连接上发 `RESYNC`，节点重新 `HELLO`）、事件流和进行中的调用。重启时处于 Running 的 Pod 回到 Pending 重新调度。
+
 控制器循环（`k8s::reconcile`，与调度器同一个 100ms 周期）：
 
 - **Job 控制器**：按 `parallelism` 创建 Pod，直到 `completions` 个成功；失败数超过 `backoffLimit` 即 Failed。
@@ -169,7 +178,7 @@ v0.1 做到：
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`logs`、`delete`、`patch -p`、`scale`、`rollout status|undo`、`create configmap|secret --from-literal`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Service / Endpoints / Ingress 和网络、卷和持久存储、RBAC 与认证、准入 webhook（由内核 Hook 替代）、状态持久化和高可用（重启 akd 会丢状态）、DaemonSet / StatefulSet / CronJob / ReplicaSet 对象、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、kubectl 直接对接（缺 OpenAPI 发现文档等）。
+**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、ServiceAccount 和 OIDC/证书认证（只有静态令牌）、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、DaemonSet / StatefulSet / CronJob / ReplicaSet 对象、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、kubectl 直接对接（缺 OpenAPI 发现文档等）。
 
 ## 7. 线协议
 
@@ -187,7 +196,7 @@ v0.1 做到：
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）上：
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
-- `scripts/smoke.sh`（冒烟测试，26 项）：内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；`vmx` 约束下的 Pending；
+- `scripts/smoke.sh`（冒烟测试，43 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；`vmx` 约束下的 Pending；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：`VMXON` 成功分支（需要 KVM + nested）；在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
@@ -197,7 +206,7 @@ v0.1 做到：
 2. virtio-vsock / virtio-net 链路，替代串口。
 3. 嵌套虚拟化：VMCS + EPT，L2 microVM 运行不可信 Agent 负载；`require=vmx` 的任务跑在 L2 里。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
-5. 控制面持久化、认证和 RBAC、Service（Agent 之间互相调用）；之后是 OpenAPI 发现文档，让 kubectl 能直接对接。
+5. 控制面高可用（多副本 + 共识）、ServiceAccount、OpenAPI 发现文档，让 kubectl 能直接对接；DaemonSet / StatefulSet / CronJob。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
 
 ## 10. 构建与发布

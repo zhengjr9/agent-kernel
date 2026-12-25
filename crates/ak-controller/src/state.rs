@@ -263,8 +263,16 @@ pub struct State {
     pub deployments: BTreeMap<(String, String), crate::k8s::Deployment>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
     pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
-    next_task: u64,
-    next_hook: u64,
+    pub services: BTreeMap<(String, String), crate::k8s::Service>,
+    /// Role / ClusterRole（ClusterRole 的命名空间为空）
+    pub roles: BTreeMap<(String, String), crate::auth::Role>,
+    /// RoleBinding / ClusterRoleBinding（ClusterRoleBinding 的命名空间为空）
+    pub bindings: BTreeMap<(String, String), crate::auth::Binding>,
+    /// Service 调用：被调用的 Pod id → (调用方节点, 调用方任务 id)
+    pub calls: BTreeMap<u64, (String, u64)>,
+    pub auth: crate::auth::AuthConfig,
+    pub next_task: u64,
+    pub next_hook: u64,
     next_event: u64,
     next_conn: u64,
 }
@@ -393,6 +401,8 @@ impl State {
             t.phase = Phase::Failed;
             t.reason = format!("{why}; gave up after {} attempts", t.attempts);
             t.finished = Some(unix_now());
+            let reason = t.reason.clone();
+            self.resolve_call(id, false, &reason);
         } else {
             t.phase = Phase::Pending;
             t.reason = why.into();
@@ -423,6 +433,27 @@ impl State {
         } else {
             "task error".into()
         };
+        let out = t.output.clone();
+        self.resolve_call(id, ok, &out);
+    }
+
+    /// Pod 是某次 Service 调用的被调用方时，把结果作为 ANSWER 发回调用方任务。
+    pub fn resolve_call(&mut self, callee: u64, ok: bool, text: &str) {
+        let Some((node, task)) = self.calls.remove(&callee) else {
+            return;
+        };
+        let line = ak_proto::Line::new("ANSWER").num("task", task);
+        let line = if ok {
+            line.text("text", text)
+        } else {
+            line.text(
+                "error",
+                &format!("service call failed: {}", text.trim_end()),
+            )
+        };
+        if let Some(n) = self.nodes.get(&node) {
+            n.send(line.finish());
+        }
     }
 
     /// 节点断开或失联：释放它上面的任务。

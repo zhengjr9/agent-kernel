@@ -1,0 +1,31 @@
+# Agent 之间互相调用：echo-agent 是后端（replicas: 0，按需起 Pod 处理每个请求），
+# Service echo 按标签选中它；caller 用 call 工具调用，请求放在后端 Pod 的 REQUEST 环境变量里。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-agent
+spec:
+  replicas: 0
+  template:
+    metadata:
+      labels: {app: echo}
+    spec:
+      fuel: 20000
+      program: |
+        "echo: " "REQUEST" env@ cat " (handled on " cat node cat ")" cat emit
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+spec:
+  selector: {app: echo}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: caller
+spec:
+  caps: [call]
+  program: |
+    "echo" "ping" call emit

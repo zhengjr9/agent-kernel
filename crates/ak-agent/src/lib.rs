@@ -56,6 +56,8 @@ pub struct NodeInfo {
     /// 是否运行在另一层 hypervisor 之上（CPUID hypervisor 位）
     pub nested: bool,
     pub arch: &'static str,
+    /// 加入集群用的引导令牌（控制面开启 --node-token 时必须匹配）
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +97,7 @@ impl HookPoint {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify"];
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call"];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -181,7 +183,7 @@ impl Agent {
     }
 
     fn hello(&self) -> String {
-        Line::new("HELLO")
+        let l = Line::new("HELLO")
             .kv("node", &self.info.name)
             .num("cpus", self.info.cpus as u64)
             .num("mem_mb", self.info.mem_mb)
@@ -189,8 +191,11 @@ impl Agent {
             .num("nested", self.info.nested as u64)
             .kv("arch", self.info.arch)
             .kv("caps", &TASK_CAPS.join(","))
-            .kv("ver", ak_proto::VERSION)
-            .finish()
+            .kv("ver", ak_proto::VERSION);
+        match &self.info.token {
+            Some(t) => l.kv("token", t).finish(),
+            None => l.finish(),
+        }
     }
 
     /// 主循环里反复调用：处理收到的消息、注册、心跳。
@@ -244,6 +249,11 @@ impl Agent {
                     let name = self.info.name.clone();
                     self.fire(HookPoint::Boot, vec![Value::Str(name)], link, plat);
                 }
+            }
+            // 控制面重启或换了连接：重新注册（Hook 会随 WELCOME 重新下发）
+            "RESYNC" => {
+                self.registered = false;
+                self.last_hello = None;
             }
             "PING" => link.write_str(&Line::new("PONG").kv("node", &self.info.name).finish()),
             "RUN" => {
@@ -590,6 +600,15 @@ impl Host for TaskHost<'_> {
             ))),
             Tool::Clock => Ok(Some(Value::Int(self.plat.uptime_secs() as i64))),
             Tool::Ask => self.ask(&arg0).map(|a| Some(Value::Str(a))),
+            Tool::Call => {
+                let req = args.get(1).map(|a| a.to_string()).unwrap_or_default();
+                let line = Line::new("CALL")
+                    .num("task", self.task)
+                    .kv("svc", &arg0)
+                    .text("req", &req)
+                    .finish();
+                self.wait_answer(line).map(|a| Some(Value::Str(a)))
+            }
             _ => Err("unsupported".into()),
         }
     }
@@ -625,17 +644,24 @@ impl TaskHost<'_> {
 
     /// 把问题发给控制面，阻塞等待对应的 ANSWER；期间收到的其他消息先积压。
     fn ask(&mut self, prompt: &str) -> Result<String, String> {
-        self.link.write_str(
-            &Line::new("ASK")
-                .num("task", self.task)
-                .text("prompt", prompt)
-                .finish(),
-        );
+        let req = Line::new("ASK")
+            .num("task", self.task)
+            .text("prompt", prompt)
+            .finish();
+        self.wait_answer(req)
+    }
+
+    /// 发出请求（ASK / CALL），阻塞等待同一任务的 ANSWER；ANSWER 带 error 字段表示失败。
+    fn wait_answer(&mut self, request: String) -> Result<String, String> {
+        self.link.write_str(&request);
         let deadline = self.plat.uptime_secs() + ASK_TIMEOUT_SECS;
         loop {
             if let Some(line) = self.io.read_line(self.link) {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
+                        if let Some(e) = m.get_text("error") {
+                            return Err(e);
+                        }
                         return m.get_text("text").ok_or_else(|| "bad answer".into());
                     }
                 }
@@ -697,6 +723,7 @@ mod tests {
             vmx: "off".into(),
             nested: false,
             arch: "x86_64",
+            token: None,
         })
     }
 
@@ -728,6 +755,55 @@ mod tests {
         c.0 = 10;
         a.poll(&mut p, &mut c);
         assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    #[test]
+    fn resync_triggers_new_hello() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        a.poll(&mut p, &mut c);
+        p.take();
+        p.feed("RESYNC\n");
+        a.poll(&mut p, &mut c);
+        a.poll(&mut p, &mut c);
+        assert!(p.take().contains("HELLO node=n1"));
+    }
+
+    #[test]
+    fn call_waits_for_answer_or_error() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 8)
+                .kv("caps", "call")
+                .text("prog", "\"echo\" \"ping\" call emit")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 8)
+                .text("text", "pong")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 9)
+                .kv("caps", "call")
+                .text("prog", "\"nope\" \"x\" call emit")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 9)
+                .text("error", "service not found")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(tx.contains("CALL task=8 svc=echo"), "{tx}");
+        assert_eq!(result_of(&tx, 8), ("ok".into(), "pong".into()));
+        assert!(result_of(&tx, 9).1.contains("call: service not found"));
     }
 
     #[test]

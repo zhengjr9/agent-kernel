@@ -32,6 +32,10 @@ pub struct Req {
     pub path: String,
     pub query: HashMap<String, String>,
     pub body: String,
+    /// Authorization 请求头
+    pub auth: Option<String>,
+    /// 认证后的用户（handle 填写）
+    pub user: Option<crate::auth::User>,
 }
 
 pub struct Resp {
@@ -104,6 +108,7 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut len = 0usize;
+    let mut auth = None;
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -112,6 +117,8 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
         if let Some((k, v)) = h.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_string());
             }
         }
     }
@@ -121,6 +128,8 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
             path: target,
             query: HashMap::new(),
             body: String::new(),
+            auth: None,
+            user: None,
         }));
     }
     let mut body = vec![0u8; len];
@@ -139,14 +148,37 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
         path: path.to_string(),
         query,
         body: String::from_utf8_lossy(&body).into_owned(),
+        auth,
+        user: None,
     }))
 }
 
 fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let Some(req) = read_req(&stream)? else {
+    let Some(mut req) = read_req(&stream)? else {
         return Ok(());
     };
+    // 认证 + RBAC 授权（/healthz 除外）
+    if req.path != "/healthz" {
+        let s = st.lock().unwrap();
+        let Some(user) = s.auth.authenticate(req.auth.as_deref()) else {
+            drop(s);
+            let mut w = stream;
+            return write_resp(
+                &mut w,
+                &crate::k8s_api::status_err(401, "Unauthorized", "missing or invalid bearer token"),
+            );
+        };
+        if let Some(a) = attr_for(&req) {
+            if !crate::auth::authorize(&s, &user, &a) {
+                let msg = crate::auth::deny_message(&user, &a);
+                drop(s);
+                let mut w = stream;
+                return write_resp(&mut w, &crate::k8s_api::status_err(403, "Forbidden", &msg));
+            }
+        }
+        req.user = Some(user);
+    }
     let is_k8s = req.path.starts_with("/api/") || req.path.starts_with("/apis/");
     let watch = req
         .query
@@ -161,11 +193,52 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
     write_resp(&mut w, &resp)
 }
 
+/// 原生接口也映射到 RBAC（API 组 ak.agent）。
+fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
+    let is_k8s = req.path.starts_with("/api/")
+        || req.path.starts_with("/apis/")
+        || req.path == "/api"
+        || req.path == "/apis";
+    if is_k8s {
+        return crate::k8s_api::attr_of(req);
+    }
+    let segs: Vec<&str> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .filter(|x| !x.is_empty())
+        .collect();
+    let (group, resource) = match segs.first() {
+        Some(&"tasks") => ("ak.agent", "tasks"),
+        Some(&"hooks") => ("ak.agent", "hooks"),
+        Some(&"events") => ("ak.agent", "events"),
+        Some(&"nodes") => ("", "nodes"),
+        _ => ("*", "*"),
+    };
+    let named = segs.len() > 1;
+    let verb = match (req.method.as_str(), named) {
+        ("GET", false) => "list",
+        ("GET", true) => "get",
+        ("POST", _) => "create",
+        ("DELETE", _) => "delete",
+        _ => "unknown",
+    };
+    Some(crate::auth::Attr {
+        verb: verb.into(),
+        group: group.into(),
+        resource: resource.into(),
+        ns: None,
+        name: segs.get(1).map(|x| x.to_string()),
+    })
+}
+
 pub fn write_resp(w: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
     let reason = match resp.code {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
