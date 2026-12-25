@@ -672,6 +672,11 @@ kubectl delete pod gpu-1 >/dev/null
 wait_for "the second gpu pod runs once the first one is gone" 20 has "^Running sim-b$" kubectl get pod gpu-2 -o jsonpath='{.status.phase} {.spec.nodeName}'
 has "Limit must be set for non overcommitable resources" kubectl apply -f - <<<'{"apiVersion":"v1","kind":"Pod","metadata":{"name":"gpu-bad"},"spec":{"resources":{"requests":{"example.com/gpu":1}},"program":"x"}}' \
   && pass "an extended resource in requests without limits is rejected" || fail "ext requests only"
+kubectl create quota gpu-quota --hard=requests.example.com/gpu=1 >/dev/null
+has "exceeded quota: gpu-quota, requested: requests.example.com/gpu=1, used: requests.example.com/gpu=1, limited: requests.example.com/gpu=1" gp gpu-3 8703 \
+  && has "requests.example.com/gpu +1 +1" kubectl describe quota gpu-quota \
+  && pass "a ResourceQuota on requests.example.com/gpu counts the running gpu pod and rejects another" || fail "ext quota: $(gp gpu-3 8703; kubectl describe quota gpu-quota)"
+kubectl delete quota gpu-quota >/dev/null
 kubectl delete pod gpu-2 >/dev/null
 kubectl patch node sim-b --subresource=status --type=json -p '[{"op":"remove","path":"/status/capacity/example.com~1gpu"}]' >/dev/null
 has "^$" kubectl get node sim-b -o jsonpath='{.status.capacity.example\.com/gpu}' && pass "removing the capacity takes the extended resource away" || fail "ext remove"

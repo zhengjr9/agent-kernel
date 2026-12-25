@@ -7,7 +7,7 @@
 //!   超过就拒绝（403 Forbidden，`exceeded quota`）。支持 `pods`、`requests.cpu` / `cpu`、
 //!   `requests.memory` / `memory`、`limits.cpu`、`limits.memory`、`requests.storage`、
 //!   `persistentvolumeclaims`、`services`、`configmaps`、`secrets`、`serviceaccounts`，以及
-//!   `count/<资源>` 的写法。配额里有 CPU / 内存项时，没写对应 requests / limits 的 Pod 会被拒绝。
+//!   `count/<资源>` 的写法，和扩展资源的 `requests.<名字>`（`requests.example.com/gpu`，按 Pod 的 limits 计）。配额里有 CPU / 内存项时，没写对应 requests / limits 的 Pod 会被拒绝。
 //!   只算没结束的 Pod（Succeeded / Failed 的不算）。`status.used` 每次读时现算。
 //!
 //! - 作用范围（`spec.scopes` / `spec.scopeSelector`）：带范围的配额只管匹配的 Pod，只能写 Pod 相关的项
@@ -81,14 +81,26 @@ pub struct LimitRange {
 }
 
 fn is_cpu(k: &str) -> bool {
-    k.ends_with("cpu")
+    k.ends_with("cpu") && !k.contains('/')
+}
+
+/// `requests.example.com/gpu`：扩展资源的配额项（k8s 只认 requests. 前缀）
+fn is_ext_key(k: &str) -> bool {
+    k.strip_prefix("requests.")
+        .is_some_and(crate::resources::is_extended)
+}
+
+fn add_ext(u: &mut Usage, r: &Resources) {
+    for (k, v) in &r.extended {
+        u.add(&format!("requests.{k}"), *v);
+    }
 }
 
 /// 配额项的值：CPU 用毫核，其余用字节或个数
 fn parse_amount(k: &str, v: &str) -> Result<u64, String> {
     if is_cpu(k) {
         parse_cpu(v)
-    } else if k.ends_with("memory") || k.ends_with("storage") {
+    } else if (k.ends_with("memory") || k.ends_with("storage")) && !k.contains('/') {
         parse_quantity(v)
     } else {
         v.trim()
@@ -100,7 +112,7 @@ fn parse_amount(k: &str, v: &str) -> Result<u64, String> {
 fn format_amount(k: &str, v: u64) -> String {
     if is_cpu(k) {
         format_cpu(v)
-    } else if k.ends_with("memory") || k.ends_with("storage") {
+    } else if (k.ends_with("memory") || k.ends_with("storage")) && !k.contains('/') {
         format_quantity(v)
     } else {
         v.to_string()
@@ -146,9 +158,9 @@ impl ResourceQuota {
         let mut hard = Vec::new();
         for (k, v) in j.at(&["spec", "hard"]).and_then(Json::obj).unwrap_or(&[]) {
             let c = canonical(k);
-            if !KNOWN.contains(&c.as_str()) {
+            if !KNOWN.contains(&c.as_str()) && !is_ext_key(&c) {
                 return Err(format!(
-                    "spec.hard: {k} is not supported (supported: {})",
+                    "spec.hard: {k} is not supported (supported: {}, requests.<extended resource>)",
                     KNOWN.join(", ")
                 ));
             }
@@ -384,6 +396,7 @@ pub fn usage(s: &State, ns: &str) -> Usage {
         u.add("requests.memory", r.mem_req);
         u.add("limits.cpu", r.cpu_lim);
         u.add("limits.memory", r.mem_lim);
+        add_ext(&mut u, r);
     }
     let count = |n: usize| n as u64;
     u.add(
@@ -428,6 +441,7 @@ pub fn usage_for(s: &State, q: &ResourceQuota) -> Usage {
         u.add("requests.memory", r.mem_req);
         u.add("limits.cpu", r.cpu_lim);
         u.add("limits.memory", r.mem_lim);
+        add_ext(&mut u, r);
     }
     u
 }
@@ -622,18 +636,20 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
             }
         }
     }
-    check(
-        s,
-        ns,
-        &[
-            ("pods", 1),
-            ("requests.cpu", r.cpu_req),
-            ("requests.memory", r.mem_req),
-            ("limits.cpu", r.cpu_lim),
-            ("limits.memory", r.mem_lim),
-        ],
-        Some(spec),
-    )
+    let ext: Vec<(String, u64)> = r
+        .extended
+        .iter()
+        .map(|(k, v)| (format!("requests.{k}"), *v))
+        .collect();
+    let mut add: Vec<(&str, u64)> = vec![
+        ("pods", 1),
+        ("requests.cpu", r.cpu_req),
+        ("requests.memory", r.mem_req),
+        ("limits.cpu", r.cpu_lim),
+        ("limits.memory", r.mem_lim),
+    ];
+    add.extend(ext.iter().map(|(k, v)| (k.as_str(), *v)));
+    check(s, ns, &add, Some(spec))
 }
 
 pub fn quotas_json(s: &State) -> String {
