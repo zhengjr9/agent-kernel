@@ -30,6 +30,11 @@ pub fn untolerated(n: &Node, spec: &TaskSpec) -> Option<crate::placement::Taint>
     crate::placement::blocking_taint(&n.user.effective_taints(), &spec.tolerations).cloned()
 }
 
+/// 拓扑分布按这些节点算域（nodeAffinityPolicy: Honor）。
+pub fn fits_labels_pub(n: &Node, spec: &TaskSpec) -> bool {
+    fits_labels(n, spec)
+}
+
 /// 不看污点的部分：caps、vmx、runtimeClass、nodeSelector、nodeAffinity。
 fn fits_labels(n: &Node, spec: &TaskSpec) -> bool {
     let labels = crate::k8s::node_labels(n);
@@ -145,6 +150,7 @@ pub fn tick(s: &mut State) -> usize {
                     && !port_busy(n)
                     && pin.as_ref().is_none_or(|p| *p == n.name)
                     && (!disk || n.disk_mb > 0)
+                    && crate::topology::check(s, t, n).is_ok()
             })
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
@@ -156,7 +162,8 @@ pub fn tick(s: &mut State) -> usize {
                         * crate::placement::soft_taints(
                             &n.user.effective_taints(),
                             &t.spec.tolerations,
-                        ) as i64;
+                        ) as i64
+                    + crate::topology::score(s, t, n);
                 (pref, uplink, score(n), std::cmp::Reverse(n.name.clone()))
             })
             .map(|n| n.name.clone());
@@ -198,13 +205,16 @@ pub fn tick(s: &mut State) -> usize {
                 );
                 continue;
             }
-            if !t.spec.ports.is_empty()
-                && !ready.is_empty()
-                && ready
-                    .iter()
-                    .filter(|n| n.pod_ip.is_some())
-                    .all(|n| port_busy(n))
-            {
+            // 端口：只看在别的方面都放得下的节点（都放不下时下面按原因说明）
+            let cand: Vec<&&Node> = ready
+                .iter()
+                .filter(|n| {
+                    n.pod_ip.is_some()
+                        && fits(n, &t.spec)
+                        && crate::topology::check(s, t, n).is_ok()
+                })
+                .collect();
+            if !t.spec.ports.is_empty() && !cand.is_empty() && cand.iter().all(|n| port_busy(n)) {
                 let total = s.nodes.len();
                 let t = s.tasks.get_mut(&id).unwrap();
                 t.reason = format!(
@@ -213,7 +223,11 @@ pub fn tick(s: &mut State) -> usize {
                 continue;
             }
             // 没有一个就绪节点满足 nodeSelector / caps / runtimeClass 这些约束
-            if !ready.is_empty() && !ready.iter().any(|n| fits(n, &t.spec)) {
+            if !ready.is_empty()
+                && !ready
+                    .iter()
+                    .any(|n| fits(n, &t.spec) && crate::topology::check(s, t, n).is_ok())
+            {
                 let total = s.nodes.len();
                 // 和 kube-scheduler 一样按原因分组计数
                 let mut counts: Vec<(String, usize)> = Vec::new();
@@ -235,6 +249,10 @@ pub fn tick(s: &mut State) -> usize {
                         } else {
                             format!("had untolerated taint {{{}: {}}}", tn.key, tn.value)
                         }
+                    } else if !fits(n, &t.spec) {
+                        "don't have what the pod needs (caps, vmx or runtimeClass)".to_string()
+                    } else if let Err(r) = crate::topology::check(s, t, n) {
+                        r.to_string()
                     } else {
                         "don't have what the pod needs (caps, vmx or runtimeClass)".to_string()
                     };
@@ -426,7 +444,8 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
             && fits(n, &t.spec)
             && crate::resources::fits(n, &t.spec.resources).is_ok()
             && pin.is_none_or(|p| p == n.name)
-            && (!disk || n.disk_mb > 0);
+            && (!disk || n.disk_mb > 0)
+            && crate::topology::check(s, t, n).is_ok();
         if !base {
             continue;
         }

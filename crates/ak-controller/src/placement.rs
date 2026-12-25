@@ -83,6 +83,8 @@ pub struct Term {
 pub struct Affinity {
     pub required: Vec<Term>,
     pub preferred: Vec<(i64, Term)>,
+    /// podAffinity / podAntiAffinity（见 `topology.rs`）
+    pub pod: crate::topology::PodAffinity,
 }
 
 fn strs(j: Option<&Json>) -> Vec<String> {
@@ -282,10 +284,17 @@ fn parse_term(t: &Json, at: &str) -> Result<Term, String> {
 
 pub fn parse_affinity(spec: &Json) -> Result<Affinity, String> {
     let base = "spec.affinity.nodeAffinity";
+    let pod = crate::topology::parse_pod_affinity(spec)?;
     let Some(na) = spec.at(&["affinity", "nodeAffinity"]) else {
-        return Ok(Affinity::default());
+        return Ok(Affinity {
+            pod,
+            ..Default::default()
+        });
     };
-    let mut a = Affinity::default();
+    let mut a = Affinity {
+        pod,
+        ..Default::default()
+    };
     if let Some(r) = na.get("requiredDuringSchedulingIgnoredDuringExecution") {
         let terms = r
             .get("nodeSelectorTerms")
@@ -353,8 +362,19 @@ fn term_json(t: &Term) -> String {
 
 /// `spec.affinity`；没写时返回 None。
 pub fn affinity_json(a: &Affinity) -> Option<String> {
-    if a.required.is_empty() && a.preferred.is_empty() {
+    let (pa, anti) = crate::topology::pod_affinity_json(&a.pod);
+    if a.required.is_empty() && a.preferred.is_empty() && pa.is_none() && anti.is_none() {
         return None;
+    }
+    let mut out = Obj::new();
+    if let Some(p) = pa {
+        out = out.raw("podAffinity", &p);
+    }
+    if let Some(p) = anti {
+        out = out.raw("podAntiAffinity", &p);
+    }
+    if a.required.is_empty() && a.preferred.is_empty() {
+        return Some(out.finish());
     }
     let mut na = Obj::new();
     if !a.required.is_empty() {
@@ -379,7 +399,7 @@ pub fn affinity_json(a: &Affinity) -> Option<String> {
             })),
         );
     }
-    Some(Obj::new().raw("nodeAffinity", &na.finish()).finish())
+    Some(out.raw("nodeAffinity", &na.finish()).finish())
 }
 
 fn expr_ok(e: &Expr, get: &dyn Fn(&str) -> Option<String>) -> bool {

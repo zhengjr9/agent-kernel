@@ -161,6 +161,8 @@ pub struct TaskSpec {
     pub tolerations: Vec<crate::placement::Toleration>,
     /// `affinity.nodeAffinity`
     pub affinity: crate::placement::Affinity,
+    /// topologySpreadConstraints（见 `topology.rs`）
+    pub spread: Vec<crate::topology::Spread>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -610,6 +610,40 @@ has "evicted" kubectl drain "$node" --pod-selector=app=pdb-web --timeout=30s \
 kubectl uncordon "$node" >/dev/null
 kubectl delete pdb pdb-web >/dev/null && kubectl delete deployment pdb-web >/dev/null
 
+echo "== pod affinity, anti-affinity and topology spread"
+tpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {app: %s}}\nspec:\n  containers: [{name: agent, ports: [{containerPort: %s}]}]\n%s\n  program: x\n' "$1" "$2" "$3" "$4" | kubectl apply -f - 2>&1; }
+onb='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-b]}]}]}}}'
+ona='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-a]}]}]}}}'
+pa() { printf '  affinity: {%s: {requiredDuringSchedulingIgnoredDuringExecution: [{labelSelector: {matchLabels: {app: %s}}, topologyKey: %s}]}}' "$1" "$2" "$3"; }
+tpod kdb-1 kdb 8681 "$onb" >/dev/null
+wait_for "a database pod lands on sim-b" 20 has "^Running sim-b$" kubectl get pod kdb-1 -o jsonpath='{.status.phase} {.spec.nodeName}'
+tpod with-db kcache 8682 "$(pa podAffinity kdb kubernetes.io/hostname)" >/dev/null
+tpod away-db kaway 8683 "$(pa podAntiAffinity kdb kubernetes.io/hostname)" >/dev/null
+wait_for "required podAffinity puts the pod next to the database" 20 has "^Running sim-b$" kubectl get pod with-db -o jsonpath='{.status.phase} {.spec.nodeName}'
+wait_for "required podAntiAffinity keeps the pod away from the database" 20 has "^Running sim-a$" kubectl get pod away-db -o jsonpath='{.status.phase} {.spec.nodeName}'
+has "^kubernetes.io/hostname$" kubectl get pod with-db -o jsonpath='{.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey}' \
+  && pass "podAffinity reads back from the API" || fail "podAffinity readback: $(kubectl get pod with-db -o jsonpath='{.spec.affinity}')"
+kubectl label node sim-a sim-b kubectl-region=r1 >/dev/null
+tpod anti-region kanti 8684 "$(pa podAntiAffinity kdb kubectl-region)" >/dev/null
+tpod need-x kneed 8685 "$(pa podAffinity knobody kubernetes.io/hostname)" >/dev/null
+wait_for "anti-affinity on a shared region leaves the pod Pending with the reason" 10 has "2 node\(s\) didn't match pod anti-affinity rules" kubectl get pod anti-region -o jsonpath='{.status.reason}'
+wait_for "affinity to pods that don't exist leaves the pod Pending with the reason" 10 has "2 node\(s\) didn't match pod affinity rules" kubectl get pod need-x -o jsonpath='{.status.reason}'
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: loner, labels: {app: klonely}}\nspec:\n  containers: [{name: agent, ports: [{containerPort: 8687}]}]\n  affinity:\n    nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-a]}]}]}}\n    podAntiAffinity: {requiredDuringSchedulingIgnoredDuringExecution: [{labelSelector: {matchLabels: {app: kloner}}, topologyKey: kubernetes.io/hostname}]}\n  program: x\n' | kubectl apply -f - >/dev/null
+wait_for "a pod with anti-affinity runs on sim-a" 20 has "^Running sim-a$" kubectl get pod loner -o jsonpath='{.status.phase} {.spec.nodeName}'
+tpod friend kloner 8686 "$ona" >/dev/null
+wait_for "an existing pod's anti-affinity keeps a matching pod off its node" 10 has "didn't satisfy existing pods anti-affinity rules" kubectl get pod friend -o jsonpath='{.status.reason}'
+kubectl delete pod kdb-1 with-db away-db anti-region need-x friend loner --wait=false >/dev/null
+spod() { tpod "$1" kspread "$2" '  affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [{weight: 100, preference: {matchFields: [{key: metadata.name, operator: In, values: [sim-a]}]}}]}}
+  topologySpreadConstraints: [{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: kspread}}}]'; }
+for i in 1 2 3 4; do spod spread-$i 869$i >/dev/null; done
+wait_for "topologySpreadConstraints spread four pods 2 and 2 although they prefer sim-a" 30 bash -c '[[ $(kubectl get pods -l app=kspread -o jsonpath="{range .items[*]}{.status.phase} {.spec.nodeName}{\"\n\"}{end}" | sort | tr "\n" " ") == "Running sim-a Running sim-a Running sim-b Running sim-b " ]]'
+tpod spread-rack krack 8695 '  topologySpreadConstraints: [{maxSkew: 1, topologyKey: kubectl-rack, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: krack}}}]' >/dev/null
+wait_for "a spread constraint on a label no node has leaves the pod Pending" 10 has "2 node\(s\) didn't match pod topology spread constraints \(missing required label\)" kubectl get pod spread-rack -o jsonpath='{.status.reason}'
+has "maxSkew: Invalid value: 0" tpod bad-spread kbad 8696 '  topologySpreadConstraints: [{maxSkew: 0, topologyKey: zone, whenUnsatisfiable: DoNotSchedule}]' \
+  && pass "maxSkew 0 is rejected" || fail "maxSkew 0: $(tpod bad-spread kbad 8696 '  topologySpreadConstraints: [{maxSkew: 0, topologyKey: zone, whenUnsatisfiable: DoNotSchedule}]')"
+kubectl delete pod spread-1 spread-2 spread-3 spread-4 spread-rack --wait=false >/dev/null
+kubectl label node sim-a sim-b kubectl-region- >/dev/null
+
 echo "== PriorityClass and preemption"
 kubectl apply -f - >/dev/null <<'PC'
 apiVersion: scheduling.k8s.io/v1

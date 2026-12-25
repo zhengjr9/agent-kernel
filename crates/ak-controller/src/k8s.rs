@@ -643,9 +643,11 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     };
     let tolerations = crate::placement::parse_tolerations(spec)?;
     let affinity = crate::placement::parse_affinity(spec)?;
+    let spread = crate::topology::parse_spread(spec)?;
     Ok(TaskSpec {
         tolerations,
         affinity,
+        spread,
         priority_class,
         priority,
         preempt_never,
@@ -787,6 +789,14 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "affinity",
             &crate::placement::affinity_json(&s.affinity).unwrap_or("null".into()),
+        )
+        .raw(
+            "topologySpreadConstraints",
+            &if s.spread.is_empty() {
+                "null".to_string()
+            } else {
+                crate::topology::spread_json(&s.spread)
+            },
         )
         .finish()
 }
