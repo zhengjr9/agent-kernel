@@ -260,6 +260,11 @@ pub fn envelope(body: &[u8]) -> Result<(String, String, &[u8]), String> {
 }
 
 /// protobuf 请求体转成 JSON 文本；不认识的类型返回 None。
+/// 请求体里的 kind（TypeMeta），解不出来时 None。
+pub fn kind_of(body: &[u8]) -> Option<String> {
+    envelope(body).ok().map(|(_, k, _)| k)
+}
+
 pub fn to_json(body: &[u8]) -> Option<Result<String, String>> {
     let (api_version, kind, raw) = match envelope(body) {
         Ok(e) => e,

@@ -121,6 +121,12 @@ impl Phase {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct NamespaceObj {
+    pub labels: Vec<(String, String)>,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskSpec {
     pub src: String,
     pub fuel: u64,
@@ -361,6 +367,8 @@ pub struct Call {
 
 #[derive(Default)]
 pub struct State {
+    /// 显式创建过（或打过标签）的命名空间；其余命名空间由里面的对象隐式存在
+    pub namespaces: BTreeMap<String, NamespaceObj>,
     pub nodes: BTreeMap<String, Node>,
     pub tasks: BTreeMap<u64, Task>,
     pub hooks: BTreeMap<u64, HookReg>,

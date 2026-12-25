@@ -198,10 +198,7 @@ impl Kind {
         }
     }
     pub(crate) fn writable(self) -> bool {
-        !matches!(
-            self,
-            Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints
-        )
+        !matches!(self, Kind::Node | Kind::Event | Kind::Endpoints)
     }
     pub(crate) fn api(self) -> &'static str {
         match self {
@@ -498,12 +495,34 @@ fn view(ns: &str, name: &str, labels: Vec<(String, String)>, raw: String) -> Vie
     }
 }
 
-fn namespaces(s: &State) -> Vec<String> {
+/// 不能删的命名空间
+pub const PROTECTED_NS: &[&str] = &["default", "kube-system", "kube-public", "kube-node-lease"];
+
+pub fn namespaces(s: &State) -> Vec<String> {
     let mut v: Vec<String> = vec!["default".into()];
     let all = s
-        .tasks
-        .values()
-        .map(|t| t.meta.namespace.clone())
+        .namespaces
+        .keys()
+        .cloned()
+        .chain(s.tasks.values().map(|t| t.meta.namespace.clone()))
+        .chain(s.services.keys().map(|k| k.0.clone()))
+        .chain(s.serviceaccounts.keys().map(|k| k.0.clone()))
+        .chain(s.pvcs.keys().map(|k| k.0.clone()))
+        .chain(s.replicasets.keys().map(|k| k.0.clone()))
+        .chain(s.netpols.keys().map(|k| k.0.clone()))
+        .chain(s.leases.keys().map(|k| k.0.clone()))
+        .chain(
+            s.roles
+                .keys()
+                .map(|k| k.0.clone())
+                .filter(|n| !n.is_empty()),
+        )
+        .chain(
+            s.bindings
+                .keys()
+                .map(|k| k.0.clone())
+                .filter(|n| !n.is_empty()),
+        )
         .chain(s.jobs.keys().map(|k| k.0.clone()))
         .chain(s.deployments.keys().map(|k| k.0.clone()))
         .chain(s.daemonsets.keys().map(|k| k.0.clone()))
@@ -518,6 +537,18 @@ fn namespaces(s: &State) -> Vec<String> {
     }
     v.sort();
     v
+}
+
+/// 命名空间的标签：用户打的加上 `kubernetes.io/metadata.name`
+pub fn ns_labels(s: &State, ns: &str) -> Vec<(String, String)> {
+    let mut l = s
+        .namespaces
+        .get(ns)
+        .map(|n| n.labels.clone())
+        .unwrap_or_default();
+    l.retain(|(k, _)| k != "kubernetes.io/metadata.name");
+    l.push(("kubernetes.io/metadata.name".into(), ns.into()));
+    l
 }
 
 /// 某类资源的全部对象（可按命名空间过滤），带上 metadata.annotations。
@@ -650,16 +681,25 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
         Kind::Namespace => namespaces(s)
             .into_iter()
             .map(|n| {
+                let labels = ns_labels(s, &n);
+                let created = s.namespaces.get(&n).map(|x| x.created).unwrap_or(0);
                 let raw = Obj::new()
                     .s("apiVersion", "v1")
                     .s("kind", "Namespace")
                     .raw(
                         "metadata",
-                        &Obj::new().s("name", &n).s("resourceVersion", "0").finish(),
+                        &Obj::new()
+                            .s("name", &n)
+                            .s("uid", &format!("ns-{n}"))
+                            .s("resourceVersion", "0")
+                            .s("creationTimestamp", &crate::k8s::rfc3339(created))
+                            .raw("labels", &crate::k8s::labels_json(&labels))
+                            .finish(),
                     )
+                    .raw("spec", r#"{"finalizers":["kubernetes"]}"#)
                     .raw("status", r#"{"phase":"Active"}"#)
                     .finish();
-                view("", &n, vec![], raw)
+                view("", &n, labels, raw)
             })
             .collect(),
         Kind::Job => s
@@ -1547,9 +1587,15 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
             }
         }
         Kind::Namespace => {
-            let _ = writeln!(o, "NAME");
+            let _ = writeln!(o, "{:<24} {:<8} AGE", "NAME", "STATUS");
             for v in items {
-                let _ = writeln!(o, "{}", v.name);
+                let created = s.namespaces.get(&v.name).map(|x| x.created).unwrap_or(0);
+                let a = if created == 0 {
+                    "<unknown>".to_string()
+                } else {
+                    age(created)
+                };
+                let _ = writeln!(o, "{:<24} {:<8} {a}", v.name, "Active");
             }
         }
     }
@@ -1590,8 +1636,78 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::CronJob => s.cronjobs.contains_key(&k),
         Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.contains_key(&k),
+        Kind::Namespace => namespaces(s).iter().any(|n| n == name),
         _ => false,
     }
+}
+
+/// 命名空间名：DNS 标签（小写字母、数字、`-`，63 个字符以内）
+fn valid_ns_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !n.starts_with('-')
+        && !n.ends_with('-')
+}
+
+/// 删除命名空间：先删掉里面所有的对象（Pod、工作负载、配置、Service、卷声明、RBAC……），再删命名空间本身。
+pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
+    if PROTECTED_NS.contains(&ns) {
+        return Err(fail(
+            403,
+            "Forbidden",
+            format!("namespaces \"{ns}\" is forbidden: this namespace may not be deleted"),
+        ));
+    }
+    if !namespaces(s).iter().any(|n| n == ns) {
+        return Err(fail(
+            404,
+            "NotFound",
+            format!("namespaces \"{ns}\" not found"),
+        ));
+    }
+    // 先删控制器，免得它们在删的过程中又补出 Pod
+    let order = [
+        Kind::CronJob,
+        Kind::Job,
+        Kind::Deployment,
+        Kind::ReplicaSet,
+        Kind::DaemonSet,
+        Kind::StatefulSet,
+        Kind::Pod,
+        Kind::Service,
+        Kind::NetworkPolicy,
+        Kind::ConfigMap,
+        Kind::Secret,
+        Kind::PersistentVolumeClaim,
+        Kind::Lease,
+        Kind::RoleBinding,
+        Kind::Role,
+        Kind::ServiceAccount,
+    ];
+    let mut n = 0;
+    for kind in order {
+        let names: Vec<String> = views_raw(s, kind, Some(ns))
+            .into_iter()
+            .filter(|v| v.ns == ns)
+            .map(|v| v.name)
+            .collect();
+        for name in names {
+            if delete(s, kind, ns, &name) {
+                n += 1;
+            }
+        }
+    }
+    s.namespaces.remove(ns);
+    crate::netpol::sync_ns_labels(s);
+    s.event(
+        "control-plane",
+        "namespace-controller",
+        "namespace.delete",
+        &format!("{ns}: deleted with {n} object(s)"),
+    );
+    Ok(n)
 }
 
 fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
@@ -1799,7 +1915,24 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                 },
             );
         }
-        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => {
+        Kind::Namespace => {
+            if !valid_ns_name(&meta.name) {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    format!("namespaces \"{}\" is invalid: a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-'", meta.name),
+                ));
+            }
+            s.namespaces.insert(
+                meta.name.clone(),
+                crate::state::NamespaceObj {
+                    labels: meta.labels.clone(),
+                    created: now,
+                },
+            );
+            crate::netpol::sync_ns_labels(s);
+        }
+        Kind::Node | Kind::Event | Kind::Endpoints => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2087,7 +2220,27 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             b.subjects = subjects;
             b.meta.labels = labels;
         }
-        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => {
+        Kind::Namespace => {
+            if !namespaces(s).iter().any(|n| n == name) {
+                return Err(fail(
+                    404,
+                    "NotFound",
+                    format!("namespaces \"{name}\" not found"),
+                ));
+            }
+            let mut labels = labels;
+            labels.retain(|(k, _)| k != "kubernetes.io/metadata.name");
+            let now = unix_now();
+            s.namespaces
+                .entry(name.to_string())
+                .or_insert(crate::state::NamespaceObj {
+                    labels: vec![],
+                    created: now,
+                })
+                .labels = labels;
+            crate::netpol::sync_ns_labels(s);
+        }
+        Kind::Node | Kind::Event | Kind::Endpoints => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2158,7 +2311,8 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
-        Kind::Node | Kind::Namespace | Kind::Event | Kind::Endpoints => false,
+        Kind::Namespace => delete_namespace(s, name).is_ok(),
+        Kind::Node | Kind::Event | Kind::Endpoints => false,
     };
     if ok {
         s.annotations
@@ -2596,6 +2750,20 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 route(&r, st)
             }
             Some(Err(e)) => status_err(400, "BadRequest", &e),
+            // 这里不认识的资源（ResourceQuota 这类）：交给下面的路由回 404
+            None if parse_path(&req.path).is_none() => status_err(
+                404,
+                "NotFound",
+                "the server could not find the requested resource",
+            ),
+            None if matches!(
+                crate::pb::kind_of(&req.raw).as_deref(),
+                Some("Deployment" | "Job" | "CronJob" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Pod")
+            ) => status_err(
+                422,
+                "Invalid",
+                "this object came from a container image (kubectl create/run --image); agent-kernel workloads are AgentScript programs, so write a manifest with spec.program and use kubectl apply -f",
+            ),
             None => status_err(
                 415,
                 "UnsupportedMediaType",
@@ -2915,6 +3083,20 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     .map(|v| v.json)
                     .unwrap_or_default(),
             )
+        }
+        ("DELETE", Some(name), None) if t.kind == Kind::Namespace => {
+            let cur = find_view(&s, t.kind, Some(&ns), name);
+            match delete_namespace(&mut s, name) {
+                Ok(_) => Resp::json(
+                    200,
+                    cur.map(|v| {
+                        v.json
+                            .replace(r#""phase":"Active""#, r#""phase":"Terminating""#)
+                    })
+                    .unwrap_or_default(),
+                ),
+                Err((code, reason, msg)) => status_err(code, reason, &msg),
+            }
         }
         ("DELETE", Some(name), None) => {
             let cur = find_view(&s, t.kind, Some(&ns), name);

@@ -141,6 +141,41 @@ has "denied by NetworkPolicy" kubectl get --raw /api/v1/namespaces/default/servi
   && pass "services/proxy from outside the cluster is denied by the ingress rule" || fail "proxy with policy: $(kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/ 2>&1)"
 has "networkpolicy.networking.k8s.io \"counter-clients\" deleted" kubectl delete netpol counter-clients && pass "kubectl delete netpol" || fail "delete netpol"
 wait_for "without the policy, services/proxy reaches the serving pod" 10 has "hit [0-9]+ on sim-" kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/
+echo "== namespaces"
+has "namespace/prod-ns created" kubectl create namespace prod-ns && pass "kubectl create namespace" || fail "create ns: $(kubectl create namespace prod-ns 2>&1)"
+kubectl create namespace dev-ns >/dev/null
+has "namespace/prod-ns labeled" kubectl label namespace prod-ns env=prod && pass "kubectl label namespace" || fail "label ns"
+has "^prod-ns +Active" kubectl get ns && has '"env":"prod"' kubectl get ns prod-ns -o jsonpath='{.metadata.labels}' \
+  && pass "kubectl get ns shows it Active with its labels" || fail "get ns: $(kubectl get ns 2>&1)"
+kubectl apply -f - >/dev/null <<'NP'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: from-prod}
+spec:
+  podSelector: {matchLabels: {app: counter}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {env: prod}}
+NP
+for n in prod-ns dev-ns; do
+kubectl apply -n $n -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: ns-client}
+spec:
+  caps: [http]
+  program: '"GET" "http://counter.default/" "" http emit'
+POD
+done
+wait_for "namespaceSelector on a namespace label lets the prod namespace in" 30 has "hit [0-9]+ on sim-[ab] from prod-ns/ns-client" kubectl logs -n prod-ns ns-client
+wait_for "and keeps the dev namespace out" 30 has "denied by NetworkPolicy" kubectl logs -n dev-ns ns-client
+kubectl create configmap leftover -n dev-ns --from-literal=a=b >/dev/null
+has 'namespace "dev-ns" deleted' kubectl delete namespace dev-ns && pass "kubectl delete namespace" || fail "delete ns"
+has "No resources found" kubectl get pods,configmaps -n dev-ns && ! has "^dev-ns " kubectl get ns \
+  && pass "deleting a namespace deletes everything in it" || fail "ns leftovers: $(kubectl get pods,configmaps -n dev-ns 2>&1)"
+has "may not be deleted" kubectl delete namespace default && pass "the default namespace cannot be deleted" || fail "delete default"
+kubectl delete netpol from-prod >/dev/null; kubectl delete namespace prod-ns >/dev/null
 kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
 
 echo "== node-local volumes (hostPath, local-path)"

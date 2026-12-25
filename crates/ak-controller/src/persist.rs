@@ -338,6 +338,16 @@ pub fn snapshot(s: &State) -> String {
         .raw("deployments", &deps)
         .raw("replicasets", &rss)
         .raw("leases", &leases)
+        .raw(
+            "namespaces",
+            &json::arr(s.namespaces.iter().map(|(n, x)| {
+                Obj::new()
+                    .s("name", n)
+                    .raw("labels", &kv_obj(&x.labels))
+                    .n("created", x.created)
+                    .finish()
+            })),
+        )
         .raw("networkpolicies", &netpols)
         .raw("pod_index", &pod_index)
         .raw("daemonsets", &dss)
@@ -496,6 +506,18 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             }
         }
     }
+    for x in items(&j, "namespaces") {
+        if let Some(n) = x.get("name").and_then(Json::str) {
+            s.namespaces.insert(
+                n.to_string(),
+                crate::state::NamespaceObj {
+                    labels: kv_from(x.get("labels")),
+                    created: u(x, "created"),
+                },
+            );
+        }
+    }
+    crate::netpol::sync_ns_labels(s);
     for x in items(&j, "leases") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());

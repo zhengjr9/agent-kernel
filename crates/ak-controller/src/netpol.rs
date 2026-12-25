@@ -16,6 +16,7 @@
 //! `ipBlock` 包含 0.0.0.0/0 时才放行；只认 TCP（Agent 只发 HTTP）。
 use crate::json::{self, Json, Obj};
 use crate::state::{Meta, State, Task};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Selector {
@@ -304,8 +305,27 @@ impl End {
     }
 }
 
+/// 命名空间的标签（`namespaceSelector` 用）：State 里登记的标签，没登记时只有 `kubernetes.io/metadata.name`。
+/// 策略检查的调用链里拿不到 State，所以控制面在命名空间变化时把标签同步到这里（`sync_ns_labels`）。
+static NS_LABELS: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+pub fn sync_ns_labels(s: &State) {
+    let m: BTreeMap<String, Vec<(String, String)>> = s
+        .namespaces
+        .keys()
+        .map(|n| (n.clone(), crate::k8s_api::ns_labels(s, n)))
+        .collect();
+    *NS_LABELS.lock().unwrap() = m;
+}
+
 fn ns_labels(ns: &str) -> Vec<(String, String)> {
-    vec![("kubernetes.io/metadata.name".into(), ns.into())]
+    NS_LABELS
+        .lock()
+        .unwrap()
+        .get(ns)
+        .cloned()
+        .unwrap_or_else(|| vec![("kubernetes.io/metadata.name".into(), ns.into())])
 }
 
 fn peer_matches(p: &Peer, policy_ns: &str, other: &End) -> bool {
