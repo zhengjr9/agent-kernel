@@ -53,6 +53,7 @@ fn main() {
     let mut name = String::from("sim-0");
     let mut server = String::from("127.0.0.1:7000");
     let mut vmx = String::from("unsupported");
+    let mut virt: Option<String> = None;
     let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -60,10 +61,11 @@ fn main() {
             "--name" => name = args.next().expect("--name NAME"),
             "--server" => server = args.next().expect("--server ADDR"),
             "--vmx" => vmx = args.next().expect("--vmx on|off|unsupported"),
+            "--virt" => virt = Some(args.next().expect("--virt vmx|svm|none")),
             "--token" => token = Some(args.next().expect("--token TOKEN")),
             _ => {
                 eprintln!(
-                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported]"
+                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none]"
                 );
                 std::process::exit(2);
             }
@@ -87,6 +89,14 @@ fn main() {
                     mem_mb: 256,
                     vmx: vmx.clone(),
                     nested: false,
+                    virt: virt.clone().unwrap_or_else(|| {
+                        if vmx == "on" {
+                            "vmx".into()
+                        } else {
+                            "none".into()
+                        }
+                    }),
+                    l2: "skip".into(),
                     arch: "x86_64",
                     token: token.clone(),
                 };

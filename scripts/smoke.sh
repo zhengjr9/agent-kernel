@@ -162,9 +162,15 @@ $A apply -f examples/manifests/service.yaml >/dev/null
 wait_for "new work runs after restart" 40 has '"phase":"Succeeded"' $A get pod caller
 
 echo "== scheduling constraints"
+[[ $($A get nodes -l virt=svm,l2=pass | grep -c ' Ready') -ge 2 ]] \
+  && pass "kernel nodes report AMD-V with a passing L2 guest self-test (labels virt=svm, l2=pass)" || fail "virt labels"
 $A apply -f examples/manifests/vmx-pod.json
+wait_for "requireVmx pod runs on a node with hardware virtualization" 40 has '"phase":"Succeeded"' $A get pod needs-vmx
+$A apply -f examples/manifests/nested-pods.yaml
+wait_for "nodeSelector virt=svm,l2=pass schedules onto an L2-verified node" 40 has '"phase":"Succeeded"' $A get pod needs-l2
+has "L2-verified node: kernel-" $A logs needs-l2 && pass "pod ran on a kernel node" || fail "needs-l2 output"
 sleep 1
-has '"phase":"Pending"' $A get pod needs-vmx && pass "vmx pod stays Pending without VMX nodes" || fail "vmx pending"
+has '"phase":"Pending"' $A get pod needs-intel && pass "nodeSelector virt=vmx stays Pending (no Intel nodes)" || fail "needs-intel pending"
 
 echo
 $A get pods

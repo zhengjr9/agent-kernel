@@ -615,8 +615,8 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
         Kind::Node => {
             let _ = writeln!(
                 o,
-                "{:<14} {:<12} {:>6} {:<12} {:<6} {:>5} {:<8}",
-                "NAME", "STATUS", "MEM", "VMX", "NESTED", "HOOKS", "RUNNING"
+                "{:<14} {:<12} {:>6} {:<12} {:<5} {:<5} {:<6} {:>5} {:<8}",
+                "NAME", "STATUS", "MEM", "VMX", "VIRT", "L2", "NESTED", "HOOKS", "RUNNING"
             );
             for n in s
                 .nodes
@@ -625,11 +625,13 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
             {
                 let _ = writeln!(
                     o,
-                    "{:<14} {:<12} {:>5}M {:<12} {:<6} {:>5} {:<8}",
+                    "{:<14} {:<12} {:>5}M {:<12} {:<5} {:<5} {:<6} {:>5} {:<8}",
                     n.name,
                     n.status(),
                     n.mem_mb,
                     n.vmx,
+                    n.virt,
+                    n.l2,
                     n.nested,
                     n.hooks,
                     n.running.map(|t| t.to_string()).unwrap_or("-".into())
@@ -1529,6 +1531,8 @@ mod tests {
                 cpus: 1,
                 mem_mb: 256,
                 vmx: "off".into(),
+                virt: "none".into(),
+                l2: "skip".into(),
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),

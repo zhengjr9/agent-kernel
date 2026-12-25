@@ -1,0 +1,20 @@
+# 按虚拟化能力调度：节点启动时会报告 virt（vmx / svm / none）和 l2（L2 guest 自检 pass / fail / skip），
+# 作为节点标签参与 nodeSelector 匹配。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: needs-l2
+spec:
+  program: '"L2-verified node: " node cat emit'
+  nodeSelector:
+    virt: svm
+    l2: pass
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: needs-intel
+spec:
+  program: '"intel only" emit'
+  nodeSelector:
+    virt: vmx

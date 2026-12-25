@@ -247,12 +247,27 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         })
         .filter(|n| !n.is_empty())
         .map(String::from);
+    let mut selector = Vec::new();
+    if let Some(Json::Obj(m)) = sel {
+        for (k, v) in m {
+            if k == "vmx" && v.str() == Some("on") || k == "kubernetes.io/hostname" {
+                continue;
+            }
+            let v = match v {
+                Json::Str(s) => s.clone(),
+                Json::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            };
+            selector.push((k.clone(), v));
+        }
+    }
     Ok(TaskSpec {
         src: program.into(),
         fuel,
         caps,
         require_vmx,
         node,
+        selector,
         env: parse_env(spec)?,
     })
 }
@@ -319,14 +334,16 @@ pub fn spec_json(s: &TaskSpec) -> String {
         .raw("caps", &json::str_arr(&s.caps))
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref())
-        .raw(
-            "nodeSelector",
-            &if s.require_vmx {
-                r#"{"vmx":"on"}"#.to_string()
-            } else {
-                "{}".into()
-            },
-        )
+        .raw("nodeSelector", &{
+            let mut o = Obj::new();
+            if s.require_vmx {
+                o = o.s("vmx", "on");
+            }
+            for (k, v) in &s.selector {
+                o = o.s(k, v);
+            }
+            o.finish()
+        })
         .raw("env", &env)
         .raw("envFrom", &env_from)
         .s("restartPolicy", "Never")
@@ -506,6 +523,8 @@ pub fn node_labels(n: &Node) -> Vec<(String, String)> {
         ("kubernetes.io/arch".into(), "amd64".into()),
         ("vmx".into(), n.vmx.clone()),
         ("nested".into(), n.nested.to_string()),
+        ("virt".into(), n.virt.clone()),
+        ("l2".into(), n.l2.clone()),
     ]
 }
 
@@ -550,6 +569,8 @@ pub fn node_json(n: &Node) -> String {
                         .s("kernelVersion", &format!("ak-kernel {}", n.version))
                         .s("vmx", &n.vmx)
                         .b("nested", n.nested)
+                        .s("virt", &n.virt)
+                        .s("l2", &n.l2)
                         .raw("agentCaps", &json::str_arr(&n.caps))
                         .n("hooks", n.hooks)
                         .finish(),

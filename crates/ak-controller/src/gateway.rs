@@ -114,6 +114,8 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         mem_mb: m.get_u64("mem_mb").unwrap_or(0),
         vmx: m.get("vmx").unwrap_or("unknown").into(),
         nested: m.get_u64("nested") == Some(1),
+        virt: m.get("virt").unwrap_or("none").into(),
+        l2: m.get("l2").unwrap_or("skip").into(),
         caps,
         version: m.get("ver").unwrap_or("?").into(),
         free_mb: m.get_u64("mem_mb").unwrap_or(0),
@@ -134,7 +136,12 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
     }
     s.nodes.insert(name.into(), node);
     if fresh {
-        let msg = format!("node joined (vmx={})", m.get("vmx").unwrap_or("?"));
+        let msg = format!(
+            "node joined (vmx={} virt={} l2={})",
+            m.get("vmx").unwrap_or("?"),
+            m.get("virt").unwrap_or("none"),
+            m.get("l2").unwrap_or("skip")
+        );
         s.event(name, "gateway", "node.up", &msg);
     }
 }

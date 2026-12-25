@@ -6,7 +6,7 @@
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
 - **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）。
 - **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / Deployment），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、节点引导令牌、状态持久化，带 Job、Deployment 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。已覆盖和未覆盖的部分见设计文档 6 节。
-- **嵌套虚拟化**：内核检测并开启 VMX（VMXON），上报给调度器，支持 `require=vmx` 放置。
+- **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 上用 `VMRUN` + 嵌套页表跑起 L2 guest 并处理退出（CI 在真实 KVM 上验证）；Intel 上做到 `VMXON`。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -68,6 +68,7 @@ curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
 ```bash
 ./scripts/smoke.sh   # 冒烟：k8s API 全链路跑在 QEMU 内核节点上
 ./scripts/e2e.sh     # 端到端：Hook、ask、权限、燃料、VMX 放置、节点掉线重排
+./scripts/nested-test.sh  # 嵌套虚拟化：内核里跑 L2 guest（有 KVM 用 KVM，没有用 TCG 模拟）
 ```
 
 容器镜像（GitHub Actions 推送到 GHCR）：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`，本地起集群见 `deploy/docker-compose.yml`。内核镜像在每次 CI 运行的构建产物 `ak-kernel` 里。
@@ -105,4 +106,4 @@ docs/DESIGN.md          设计文档
 
 ## 现状
 
-v0.1：单核轮询内核，串口链路，控制面状态在内存里。在 QEMU TCG 下验证通过；VMXON 成功分支需要在开启嵌套虚拟化的 KVM 上验证。路线图见设计文档第 9 节。
+v0.1：单核轮询内核，串口链路，控制面状态在内存里。在 QEMU TCG 和 GitHub Actions 的 KVM（AMD，嵌套）上验证通过；Intel 的 VMXON 成功分支还没在真机验证，Agent 任务还没放进 L2。路线图见设计文档第 9 节。

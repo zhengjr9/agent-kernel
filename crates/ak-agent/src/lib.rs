@@ -55,6 +55,10 @@ pub struct NodeInfo {
     pub vmx: String,
     /// 是否运行在另一层 hypervisor 之上（CPUID hypervisor 位）
     pub nested: bool,
+    /// 硬件虚拟化类型：vmx（Intel VT-x）/ svm（AMD-V）/ none
+    pub virt: String,
+    /// 启动时 L2 guest 自检结果：pass / fail / skip
+    pub l2: String,
     pub arch: &'static str,
     /// 加入集群用的引导令牌（控制面开启 --node-token 时必须匹配）
     pub token: Option<String>,
@@ -189,6 +193,8 @@ impl Agent {
             .num("mem_mb", self.info.mem_mb)
             .kv("vmx", &self.info.vmx)
             .num("nested", self.info.nested as u64)
+            .kv("virt", &self.info.virt)
+            .kv("l2", &self.info.l2)
             .kv("arch", self.info.arch)
             .kv("caps", &TASK_CAPS.join(","))
             .kv("ver", ak_proto::VERSION);
@@ -721,6 +727,8 @@ mod tests {
             cpus: 1,
             mem_mb: 128,
             vmx: "off".into(),
+            virt: "none".into(),
+            l2: "skip".into(),
             nested: false,
             arch: "x86_64",
             token: None,

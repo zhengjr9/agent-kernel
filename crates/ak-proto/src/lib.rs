@@ -4,7 +4,7 @@
 //! 任意文本（程序、输出、提示词）一律十六进制编码，保证 no_std 端解析简单可靠。
 //!
 //! 节点 → 控制面：
-//! - `HELLO node=<名> cpus=<n> mem_mb=<n> vmx=<on|off|unsupported|locked> nested=<0|1> arch=x86_64 caps=<a,b> ver=<v> [token=<引导令牌>]`
+//! - `HELLO node=<名> cpus=<n> mem_mb=<n> vmx=<on|off|unsupported|locked> nested=<0|1> virt=<vmx|svm|none> l2=<pass|fail|skip> arch=x86_64 caps=<a,b> ver=<v> [token=<引导令牌>]`
 //! - `CALL task=<id> svc=<Service 名> req=<hex>`（任务调用另一个 Agent 服务，结果用 ANSWER 返回）
 //! - `HB node=<名> busy=<0|1> free_mb=<n> done=<n>`
 //! - `ASK task=<id> prompt=<hex>`            （任务调用 ask 工具，由控制面回答）

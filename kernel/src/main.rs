@@ -15,6 +15,7 @@ mod pvh;
 mod rtc;
 #[macro_use]
 mod serial;
+mod svm;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
@@ -78,12 +79,50 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         v.state, v.revision, v.under_hypervisor
     );
 
+    // AMD 机器上没有 VMX，走 SVM（AMD-V）：开 SVME，再用 VMRUN 跑一个嵌套页表隔离的 L2 guest 自检
+    let (virt, l2, hw) = if v.state == "on" {
+        ("vmx", "skip", "on")
+    } else {
+        let s = svm::probe_and_enable();
+        println!(
+            "[svm]  state={} nested_paging={} next_rip={} asids={}",
+            s.state, s.nested_paging, s.next_rip, s.asids
+        );
+        if s.state == "on" && !s.nested_paging {
+            println!("[svm]  no nested paging, skipping the L2 self-test");
+            ("svm", "skip", "on")
+        } else if s.state == "on" {
+            let r = svm::run_selftest(&s);
+            println!(
+                "[svm]  L2 guest exits: {} {} {}; sum(1..100)={} npf_gpa={:#x} -> {}",
+                svm::exit_name(r.exits[0]),
+                svm::exit_name(r.exits[1]),
+                svm::exit_name(r.exits[2]),
+                r.sum,
+                r.npf_gpa,
+                if r.ok { "pass" } else { "fail" }
+            );
+            ("svm", if r.ok { "pass" } else { "fail" }, "on")
+        } else {
+            ("none", "skip", v.state)
+        }
+    };
+    let vmtest = boot.arg("vmtest") == Some("1");
+    if vmtest {
+        println!(
+            "[vmtest] {} (virt={virt} l2={l2})",
+            if l2 == "pass" { "PASS" } else { "FAIL" }
+        );
+    }
+
     let info = NodeInfo {
         name,
         cpus: 1,
         mem_mb: boot.ram_bytes >> 20,
-        vmx: String::from(v.state),
+        vmx: String::from(hw),
         nested: v.under_hypervisor,
+        virt: String::from(virt),
+        l2: String::from(l2),
         arch: "x86_64",
         token: boot.arg("token").map(String::from),
     };
@@ -92,6 +131,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         info.name
     );
     if boot.arg("selftest") == Some("1") {
+        if vmtest && l2 != "pass" {
+            io::qemu_exit(0x11);
+        }
         selftest();
     }
     let mut agent = Agent::new(info);

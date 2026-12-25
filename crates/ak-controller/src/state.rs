@@ -22,6 +22,10 @@ pub struct Node {
     pub mem_mb: u64,
     pub vmx: String,
     pub nested: bool,
+    /// vmx / svm / none
+    pub virt: String,
+    /// 节点启动时 L2 guest 自检：pass / fail / skip
+    pub l2: String,
     pub caps: Vec<String>,
     pub version: String,
     pub free_mb: u64,
@@ -65,6 +69,8 @@ impl Node {
             .n("free_mb", self.free_mb)
             .s("vmx", &self.vmx)
             .b("nested", self.nested)
+            .s("virt", &self.virt)
+            .s("l2", &self.l2)
             .raw("caps", &json::str_arr(&self.caps))
             .n("tasks_done", self.done)
             .n("hooks", self.hooks)
@@ -107,6 +113,8 @@ pub struct TaskSpec {
     pub caps: Vec<String>,
     pub require_vmx: bool,
     pub node: Option<String>,
+    /// `nodeSelector` 里除 `vmx`、`kubernetes.io/hostname` 以外的键值，按节点标签精确匹配
+    pub selector: Vec<(String, String)>,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
 }

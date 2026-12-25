@@ -31,6 +31,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: build kernel
         run: cd kernel && cargo build --release --locked
+      - name: nested virtualization (QEMU TCG, emulated AMD-V)
+        run: ./scripts/nested-test.sh
       - name: smoke test (k8s API on QEMU kernel nodes)
         run: ./scripts/smoke.sh
       - name: e2e test (hooks, ask, failover)
@@ -78,7 +80,9 @@ jobs:
           echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: boot under KVM and probe VMX
+      - name: boot under KVM, run an L2 guest with VMRUN + nested paging
+        env:
+          AK_NESTED_REQUIRE_KVM: "1"
         run: ./scripts/nested-test.sh
 
   images:

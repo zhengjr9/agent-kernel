@@ -1,7 +1,8 @@
 //! 调度器：和 kube-scheduler 一样分两步 —— 过滤（filter）不满足条件的节点，再给剩下的打分（score）。
 //!
 //! 过滤条件：节点 Ready、空闲（每个内核实例一个任务槽）、支持任务所需的全部 caps、
-//! `require_vmx` 时节点必须已开启 VMX、指定了节点名时只能选它。
+//! `require_vmx` 时节点必须已开启硬件虚拟化（VT-x 或 AMD-V）、指定了节点名时只能选它、
+//! `nodeSelector` 的其余键值必须和节点标签（`virt`、`l2`、`nested` 等）完全一致。
 //! 打分：空闲内存越多越好，历史分配越少越好（把任务摊开）。
 use crate::state::{Node, Phase, State, Task};
 use crate::Shared;
@@ -15,6 +16,13 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
         && t.spec.caps.iter().all(|c| n.caps.contains(c))
         && (!t.spec.require_vmx || n.vmx == "on")
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
+        && (t.spec.selector.is_empty() || {
+            let labels = crate::k8s::node_labels(n);
+            t.spec
+                .selector
+                .iter()
+                .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
+        })
 }
 
 pub fn score(n: &Node) -> i64 {
@@ -116,6 +124,16 @@ mod tests {
                 cpus: 1,
                 mem_mb: 256,
                 vmx: vmx.into(),
+                virt: if vmx == "on" {
+                    "svm".into()
+                } else {
+                    "none".into()
+                },
+                l2: if vmx == "on" {
+                    "pass".into()
+                } else {
+                    "skip".into()
+                },
                 nested: false,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
@@ -166,6 +184,27 @@ mod tests {
         s.finish_task("b", t1, true, "1 ".into(), 3);
         assert_eq!(s.tasks[&t1].phase, Phase::Succeeded);
         assert!(s.nodes["b"].running.is_none());
+    }
+
+    #[test]
+    fn node_selector_matches_labels() {
+        let mut s = State::default();
+        let (a, _ra) = node("a", "unsupported", 50);
+        let (b, _rb) = node("b", "on", 10);
+        s.nodes.insert("a".into(), a);
+        s.nodes.insert("b".into(), b);
+        // 只能落在 AMD-V 且 L2 自检通过的节点上，尽管 a 的空闲内存更多
+        let t = s.submit(TaskSpec {
+            selector: vec![("virt".into(), "svm".into()), ("l2".into(), "pass".into())],
+            ..spec("1 .")
+        });
+        let none = s.submit(TaskSpec {
+            selector: vec![("virt".into(), "vmx".into())],
+            ..spec("2 .")
+        });
+        tick(&mut s);
+        assert_eq!(s.tasks[&t].node.as_deref(), Some("b"));
+        assert_eq!(s.tasks[&none].phase, Phase::Pending);
     }
 
     #[test]

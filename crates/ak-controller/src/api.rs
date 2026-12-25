@@ -325,6 +325,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     .map(|r| r.split(',').any(|x| x == "vmx"))
                     .unwrap_or(false),
                 node: req.query.get("node").filter(|n| !n.is_empty()).cloned(),
+                selector: Vec::new(),
                 env: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);
