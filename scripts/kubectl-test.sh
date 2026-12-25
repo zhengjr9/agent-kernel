@@ -881,6 +881,20 @@ NEW=$(kubectl get configmap kubectl-rv-a -o jsonpath='{.metadata.resourceVersion
 (( NEW > RV )) && pass "resourceVersion only goes up" || fail "rv: $NEW <= $RV"
 has '"reason":"Expired","code":410' bash -c "timeout 5 kubectl get --raw '/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=5&timeoutSeconds=1'" \
   && pass "a watch from a too old resourceVersion gets 410 Expired" || fail "410"
+timeout 10 kubectl get --raw '/api/v1/namespaces/default/pods?watch=true&fieldSelector=metadata.name%3Dkubectl-quick&timeoutSeconds=4' > target/quick-watch.out 2>&1 &
+wp=$!; sleep 0.5
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: kubectl-quick}\nspec:\n  program: %s\n' "'\"hi\" emit'" | kubectl apply -f - >/dev/null
+wait $wp 2>/dev/null
+phases=$(python3 -c '
+import json, sys
+out = []
+for l in open(sys.argv[1]):
+    try: e = json.loads(l)
+    except ValueError: continue
+    out.append(e["type"][0] + ":" + e["object"]["status"]["phase"])
+print(" ".join(out))' target/quick-watch.out)
+[[ $phases == "A:Pending M:Running M:Succeeded" ]] && pass "a watch sees a short pod go Pending, Running, Succeeded (no step merged)" || fail "quick watch: $phases"
+kubectl delete pod kubectl-quick >/dev/null
 kubectl delete configmap kubectl-rv-a >/dev/null
 [[ $(grep -c "kubectl-hello" target/kubectl-watch.out) -eq 1 ]] && pass "watch does not replay objects the list already showed" || fail "watch replay: $(cat target/kubectl-watch.out)"
 

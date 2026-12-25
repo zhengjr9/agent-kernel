@@ -557,7 +557,9 @@ pub fn run(st: Shared) {
             // 高可用：只有主副本跑控制器和调度器
             if s.is_leader() {
                 crate::k8s::reconcile(&mut s);
+                crate::k8s_api::observe_watched(&s);
                 tick(&mut s);
+                crate::k8s_api::observe_watched(&s);
             }
         }
         thread::sleep(Duration::from_millis(100));

@@ -1118,6 +1118,20 @@ fn one(s: &State, crd: &Crd, version: &str, ns: &str, name: &str) -> Option<View
         .find(|v| v.name == name)
 }
 
+/// `observe_watched` 用：按变更日志里的名字取一次快照。
+pub fn observe_key(s: &State, key: &str) {
+    if key == CRD_KEY {
+        crd_views(s);
+        return;
+    }
+    let Some((name, version)) = key.strip_prefix("cr:").and_then(|k| k.rsplit_once('/')) else {
+        return;
+    };
+    if let Some(crd) = s.crds.get(name) {
+        views(s, crd, version, None);
+    }
+}
+
 fn crd_views(s: &State) -> Vec<View> {
     let all = s
         .crds

@@ -481,6 +481,9 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let resp = route(&req, &st);
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") && resp.code < 300 {
+        crate::k8s_api::observe_watched(&st.lock().unwrap());
+    }
     sync_write(&st, &req.method, resp.code);
     write_resp(stream, &resp)
 }

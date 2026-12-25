@@ -67,6 +67,8 @@ fn handle(stream: TcpStream, st: Shared) {
         let line = String::from_utf8_lossy(&line).into_owned();
         let Some(m) = Msg::parse(&line) else { continue };
         let mut s = st.lock().unwrap();
+        // 上一条上报改了什么，先记进 watch 的变更日志，再处理这一条
+        crate::k8s_api::observe_watched(&s);
         // 这个副本不再是主副本了：断开，让节点去找新的主副本
         if !s.is_leader() {
             drop(s);

@@ -675,6 +675,18 @@ pub fn ns_labels(s: &State, ns: &str) -> Vec<(String, String)> {
     l
 }
 
+/// 给正在被 watch 的资源各取一次快照，把刚才的修改记进变更日志（见 `rv.rs`）。
+pub fn observe_watched(s: &State) {
+    for key in crate::rv::active_keys() {
+        match Kind::ALL.iter().find(|k| kind_key(**k) == key) {
+            Some(k) => {
+                views(s, *k, None);
+            }
+            None => crate::crd::observe_key(s, &key),
+        }
+    }
+}
+
 /// 变更日志里这类资源的名字。
 pub fn kind_key(kind: Kind) -> String {
     format!("{}/{}", kind.api(), kind.plural())
@@ -4797,6 +4809,7 @@ pub(crate) fn watch_loop<W: Write>(
     snapshot: impl Fn() -> Vec<View>,
     render: impl Fn(&View) -> String,
 ) -> std::io::Result<()> {
+    let _watching = crate::rv::watching(key);
     let sel = match Selector::parse(
         req.query
             .get("labelSelector")

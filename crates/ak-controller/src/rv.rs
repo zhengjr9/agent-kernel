@@ -4,6 +4,10 @@
 //! 的快照比较：内容（哈希）变了的对象拿一个新的版本号，新出现的记 ADDED，变了的记 MODIFIED，不见了的
 //! 记 DELETED，都写进变更日志。版本号是全局计数器（从启动时的 Unix 时间 × 2^20 开始，重启后也比以前的大）。
 //!
+//! 有人在 watch 某类资源时，除了 watch 自己每 250 毫秒取一次快照，每次 API 写入、每条节点上报、
+//! 每轮控制器和调度器之后也各取一次（`observe_watched`），所以连着的几次修改各自是一条 MODIFIED，
+//! 不会被合成一条。
+//!
 //! watch 带 `resourceVersion=N` 时从日志里回放 N 之后的变更，再接着发新的；N 早于日志保留的范围
 //! （或者这类资源那时还没被看过）时回 410 Expired，和 k8s 一样，客户端会重新 list。
 use crate::k8s_api::View;
@@ -37,6 +41,46 @@ struct Tracker {
 }
 
 static T: Mutex<Option<Tracker>> = Mutex::new(None);
+
+/// 正在被 watch 的资源类别（key → 打开的 watch 个数）。
+static ACTIVE: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+pub struct Watching(String);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let mut g = ACTIVE.lock().unwrap();
+        if let Some(m) = g.as_mut() {
+            if let Some(n) = m.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+/// 开始 watch `key`；返回的值丢掉时结束。
+pub fn watching(key: &str) -> Watching {
+    *ACTIVE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(key.to_string())
+        .or_insert(0) += 1;
+    Watching(key.to_string())
+}
+
+/// 现在有人在 watch 的资源类别。
+pub fn active_keys() -> Vec<String> {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
 
 fn with<R>(f: impl FnOnce(&mut Tracker) -> R) -> R {
     let mut g = T.lock().unwrap();
