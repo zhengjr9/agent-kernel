@@ -50,6 +50,37 @@ jobs:
             target/smoke-nodes/
             target/nodes/
 
+  nested-virt:
+    name: nested virtualization (KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kernel -> target
+      - name: install qemu
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - name: enable /dev/kvm for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: probe host
+        run: |
+          ls -l /dev/kvm || true
+          grep -m1 'model name' /proc/cpuinfo
+          echo "vmx flags: $(grep -c -w vmx /proc/cpuinfo)  svm flags: $(grep -c -w svm /proc/cpuinfo)"
+          echo "kvm_intel nested: $(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null || echo n/a)"
+          echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
+      - name: build kernel
+        run: cd kernel && cargo build --release --locked
+      - name: boot under KVM and probe VMX
+        run: ./scripts/nested-test.sh
+
   images:
     name: image (${{ matrix.target }})
     needs: test
