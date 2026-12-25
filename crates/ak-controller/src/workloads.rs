@@ -34,6 +34,9 @@ pub struct DaemonSet {
     pub updated: u64,
     pub gc_succeeded: u64,
     pub gc_failed: u64,
+    pub rollout: Rollout,
+    pub generation: u64,
+    pub observed: u64,
 }
 
 impl DaemonSet {
@@ -49,13 +52,30 @@ impl DaemonSet {
             updated: 0,
             gc_succeeded: 0,
             gc_failed: 0,
+            rollout: Rollout::parse(j)?,
+            generation: 1,
+            observed: 0,
         })
     }
     pub fn update(&mut self, j: &Json) -> Result<(), String> {
+        let mut changed = false;
         if j.at(&["spec", "template"]).is_some() {
-            self.template = template_of(j)?;
+            let t = template_of(j)?;
+            changed |= t != self.template;
+            self.template = t;
+        }
+        if j.get("spec").is_some() {
+            let r = Rollout::parse(j)?;
+            changed |= r != self.rollout;
+            self.rollout = r;
+        }
+        if changed {
+            self.generation += 1;
         }
         Ok(())
+    }
+    pub fn rollout_strategy_json(&self) -> String {
+        self.rollout.strategy_json(false)
     }
     pub fn to_json(&self, s: &State) -> String {
         let (ok, failed) = counts(
@@ -70,20 +90,36 @@ impl DaemonSet {
             .s("kind", "DaemonSet")
             .raw(
                 "metadata",
-                &meta_json(&self.meta, &format!("ds-{}", self.meta.name), self.created),
+                &with_generation(
+                    meta_json(&self.meta, &format!("ds-{}", self.meta.name), self.created),
+                    self.generation,
+                ),
             )
             .raw(
                 "spec",
                 &Obj::new()
+                    .raw(
+                        "selector",
+                        &format!(
+                            r#"{{"matchLabels":{}}}"#,
+                            labels_json(&self.template.labels)
+                        ),
+                    )
                     .raw("template", &template_json(&self.template))
+                    .raw("updateStrategy", &self.rollout.strategy_json(false))
+                    .n("revisionHistoryLimit", self.rollout.history)
                     .finish(),
             )
             .raw(
                 "status",
                 &Obj::new()
+                    .n("observedGeneration", self.observed)
                     .n("desiredNumberScheduled", self.desired)
                     .n("currentNumberScheduled", self.current)
                     .n("numberReady", self.ready)
+                    .n("numberAvailable", self.ready)
+                    .n("numberUnavailable", self.desired.saturating_sub(self.ready))
+                    .n("numberMisscheduled", 0)
                     .n("updatedNumberScheduled", self.updated)
                     .n("completedRuns", ok)
                     .n("failedRuns", failed)
@@ -91,6 +127,71 @@ impl DaemonSet {
             )
             .finish()
     }
+}
+
+/// StatefulSet / DaemonSet 共有的更新设置（`updateStrategy`、`revisionHistoryLimit`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rollout {
+    /// `updateStrategy.type: OnDelete`：模板改了也不替换还没开始跑的旧 Pod，等它们自己结束或被删掉
+    pub on_delete: bool,
+    /// `updateStrategy.rollingUpdate.partition`（只有 StatefulSet）：序号小于它的 Pod 留在旧版本
+    pub partition: u64,
+    pub history: u64,
+}
+
+impl Default for Rollout {
+    fn default() -> Rollout {
+        Rollout {
+            on_delete: false,
+            partition: 0,
+            history: 10,
+        }
+    }
+}
+
+impl Rollout {
+    fn parse(j: &Json) -> Result<Rollout, String> {
+        let mut r = Rollout::default();
+        let spec = j.get("spec");
+        let us = spec.and_then(|s| s.get("updateStrategy"));
+        match us.and_then(|u| u.get("type")).and_then(Json::str) {
+            None | Some("RollingUpdate") => {}
+            Some("OnDelete") => r.on_delete = true,
+            Some(o) => {
+                return Err(format!(
+                    "spec.updateStrategy.type: Unsupported value: {o:?}: supported values: \"OnDelete\", \"RollingUpdate\""
+                ))
+            }
+        }
+        if let Some(p) = us.and_then(|u| u.at(&["rollingUpdate", "partition"])) {
+            r.partition = p
+                .u64()
+                .ok_or("spec.updateStrategy.rollingUpdate.partition must be a number")?;
+        }
+        if let Some(h) = spec.and_then(|s| s.get("revisionHistoryLimit")) {
+            r.history = h
+                .u64()
+                .ok_or("spec.revisionHistoryLimit must be a number")?;
+        }
+        Ok(r)
+    }
+    fn strategy_json(&self, partition: bool) -> String {
+        if self.on_delete {
+            r#"{"type":"OnDelete"}"#.into()
+        } else if partition {
+            format!(
+                r#"{{"type":"RollingUpdate","rollingUpdate":{{"partition":{}}}}}"#,
+                self.partition
+            )
+        } else {
+            r#"{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1,"maxSurge":0}}"#.into()
+        }
+    }
+}
+
+/// `metadata.generation`：在 meta_json 的输出前面加上。
+fn with_generation(meta: String, generation: u64) -> String {
+    format!("{{\"generation\":{generation},{}", &meta[1..])
 }
 
 fn counts(s: &State, meta: &Meta, kind: &str, gc_ok: u64, gc_failed: u64) -> (u64, u64) {
@@ -168,11 +269,13 @@ fn spawn(
 fn reconcile_daemonsets(s: &mut State) {
     let keys: Vec<_> = s.daemonsets.keys().cloned().collect();
     for key in keys {
-        let (meta, tmpl) = {
+        let (meta, tmpl, rollout) = {
             let d = &s.daemonsets[&key];
-            (d.meta.clone(), d.template.clone())
+            (d.meta.clone(), d.template.clone(), d.rollout.clone())
         };
         let hash = tmpl.hash();
+        let rkey = (key.0.clone(), "DaemonSet".to_string(), key.1.clone());
+        crate::revision::record(s, &rkey, &tmpl, rollout.history, &[]);
         let eligible: Vec<String> = s
             .nodes
             .values()
@@ -195,8 +298,10 @@ fn reconcile_daemonsets(s: &mut State) {
         let mut ready = 0u64;
         let mut updated = 0u64;
         for (id, node, phase, fresh) in &active {
-            // 节点不再符合（掉线、标签变了）或模板已更新：还没开始跑的 Pod 直接删掉
-            if *phase == Phase::Pending && (!eligible.contains(node) || !fresh) {
+            // 节点不再符合（掉线、标签变了）或模板已更新：还没开始跑的 Pod 直接删掉（OnDelete 时旧模板的留着）
+            if *phase == Phase::Pending
+                && (!eligible.contains(node) || (!fresh && !rollout.on_delete))
+            {
                 s.delete_pod(*id);
                 continue;
             }
@@ -208,7 +313,27 @@ fn reconcile_daemonsets(s: &mut State) {
                 updated += 1;
             }
         }
-        let extra = vec![("pod-template-hash".to_string(), hash.clone())];
+        // 服务型 Pod：所有节点上的 Pod 都在跑的时候，一次替换一个旧模板的（maxUnavailable: 1）
+        if !rollout.on_delete && !tmpl.spec.ports.is_empty() {
+            let live: Vec<&(u64, String, Phase, bool)> = active
+                .iter()
+                .filter(|(id, ..)| s.tasks.contains_key(id))
+                .collect();
+            if live.iter().all(|(_, _, p, _)| *p == Phase::Running) {
+                if let Some((id, ..)) = live.iter().find(|(_, _, _, fresh)| !fresh) {
+                    s.delete_pod(*id);
+                    current = current.saturating_sub(1);
+                    ready = ready.saturating_sub(1);
+                }
+            }
+        }
+        let extra = vec![
+            ("pod-template-hash".to_string(), hash.clone()),
+            (
+                "controller-revision-hash".to_string(),
+                crate::revision::name(&meta.name, &hash),
+            ),
+        ];
         for node in &eligible {
             let has = owned(s, &key.0, "DaemonSet", &key.1)
                 .any(|t| !t.phase.finished() && t.spec.node.as_deref() == Some(node.as_str()));
@@ -240,6 +365,7 @@ fn reconcile_daemonsets(s: &mut State) {
         d.current = current;
         d.ready = ready;
         d.updated = updated;
+        d.observed = d.generation;
     }
 }
 
@@ -259,8 +385,43 @@ pub struct StatefulSet {
     pub current: u64,
     pub gc_succeeded: u64,
     pub gc_failed: u64,
-    /// `volumeClaimTemplates`：每个序号一份 PVC（`<模板名>-<名>-<序号>`），删掉 StatefulSet 后保留
+    /// `volumeClaimTemplates`：每个序号一份 PVC（`<模板名>-<名>-<序号>`）
     pub claims: Vec<Json>,
+    pub rollout: Rollout,
+    /// `podManagementPolicy: Parallel`：不等前一个序号跑起来，所有序号一起建
+    pub parallel: bool,
+    /// `persistentVolumeClaimRetentionPolicy`：删掉 StatefulSet / 缩容时 PVC 留着（Retain，默认）还是删掉（Delete）
+    pub delete_claims_on_delete: bool,
+    pub delete_claims_on_scale: bool,
+    pub generation: u64,
+    pub observed: u64,
+    /// status.currentRevision 的模板哈希（所有 Pod 都换到新模板后才变成 updateRevision）
+    pub current_rev: String,
+    pub updated: u64,
+}
+
+fn sts_policies(j: &Json) -> Result<(bool, bool, bool), String> {
+    let spec = j.get("spec");
+    let parallel = match spec.and_then(|s| s.get("podManagementPolicy")).and_then(Json::str) {
+        None | Some("OrderedReady") => false,
+        Some("Parallel") => true,
+        Some(o) => {
+            return Err(format!(
+                "spec.podManagementPolicy: Unsupported value: {o:?}: supported values: \"OrderedReady\", \"Parallel\""
+            ))
+        }
+    };
+    let pol = spec.and_then(|s| s.get("persistentVolumeClaimRetentionPolicy"));
+    let del = |k: &str| -> Result<bool, String> {
+        match pol.and_then(|p| p.get(k)).and_then(Json::str) {
+            None | Some("Retain") => Ok(false),
+            Some("Delete") => Ok(true),
+            Some(o) => Err(format!(
+                "spec.persistentVolumeClaimRetentionPolicy.{k}: Unsupported value: {o:?}: supported values: \"Retain\", \"Delete\""
+            )),
+        }
+    };
+    Ok((parallel, del("whenDeleted")?, del("whenScaled")?))
 }
 
 fn claim_templates(j: &Json) -> Result<Vec<Json>, String> {
@@ -328,6 +489,7 @@ fn sts_template(j: &Json, claims: &[Json]) -> Result<PodTemplate, String> {
 impl StatefulSet {
     pub fn parse(meta: Meta, j: &Json, now: u64) -> Result<StatefulSet, String> {
         let claims = claim_templates(j)?;
+        let (parallel, on_delete, on_scale) = sts_policies(j)?;
         Ok(StatefulSet {
             template: sts_template(j, &claims)?,
             claims,
@@ -340,9 +502,24 @@ impl StatefulSet {
             current: 0,
             gc_succeeded: 0,
             gc_failed: 0,
+            rollout: Rollout::parse(j)?,
+            parallel,
+            delete_claims_on_delete: on_delete,
+            delete_claims_on_scale: on_scale,
+            generation: 1,
+            observed: 0,
+            current_rev: String::new(),
+            updated: 0,
         })
     }
     pub fn update(&mut self, j: &Json) -> Result<(), String> {
+        let before = (
+            self.replicas,
+            self.template.clone(),
+            self.rollout.clone(),
+            self.delete_claims_on_delete,
+            self.delete_claims_on_scale,
+        );
         if let Some(r) = replicas_of(j) {
             self.replicas = r;
         }
@@ -355,7 +532,60 @@ impl StatefulSet {
                 return Err("spec.volumeClaimTemplates is immutable".into());
             }
         }
+        if j.get("spec").is_some() {
+            let (parallel, on_delete, on_scale) = sts_policies(j)?;
+            if parallel != self.parallel {
+                return Err("spec.podManagementPolicy is immutable".into());
+            }
+            self.delete_claims_on_delete = on_delete;
+            self.delete_claims_on_scale = on_scale;
+            self.rollout = Rollout::parse(j)?;
+        }
+        let after = (
+            self.replicas,
+            self.template.clone(),
+            self.rollout.clone(),
+            self.delete_claims_on_delete,
+            self.delete_claims_on_scale,
+        );
+        if before != after {
+            self.generation += 1;
+        }
         Ok(())
+    }
+
+    /// 持久化用：spec 里除了模板、副本数、卷模板以外的设置。
+    pub fn spec_extra_json(&self) -> String {
+        let policy = |d: bool| if d { "Delete" } else { "Retain" };
+        Obj::new()
+            .s(
+                "podManagementPolicy",
+                if self.parallel {
+                    "Parallel"
+                } else {
+                    "OrderedReady"
+                },
+            )
+            .raw("updateStrategy", &self.rollout.strategy_json(true))
+            .n("revisionHistoryLimit", self.rollout.history)
+            .raw(
+                "persistentVolumeClaimRetentionPolicy",
+                &Obj::new()
+                    .s("whenDeleted", policy(self.delete_claims_on_delete))
+                    .s("whenScaled", policy(self.delete_claims_on_scale))
+                    .finish(),
+            )
+            .finish()
+    }
+
+    /// 这个 StatefulSet 的 PVC 名字（`<模板名>-<名>-<序号>`）对应的序号。
+    pub fn claim_ordinal(&self, pvc: &str) -> Option<u64> {
+        self.claims.iter().find_map(|c| {
+            let cname = c.at(&["metadata", "name"]).and_then(Json::str)?;
+            pvc.strip_prefix(&format!("{cname}-{}-", self.meta.name))?
+                .parse()
+                .ok()
+        })
     }
     pub fn to_json(&self, s: &State) -> String {
         let (ok, failed) = counts(
@@ -369,18 +599,51 @@ impl StatefulSet {
         let sticky = self.sticky.iter().fold(sticky, |o, (i, n)| {
             o.s(&format!("{}-{i}", self.meta.name), n)
         });
+        let update = crate::revision::name(&self.meta.name, &self.template.hash());
+        let current = if self.current_rev.is_empty() {
+            update.clone()
+        } else {
+            crate::revision::name(&self.meta.name, &self.current_rev)
+        };
+        let policy = |d: bool| if d { "Delete" } else { "Retain" };
         Obj::new()
             .s("apiVersion", "apps/v1")
             .s("kind", "StatefulSet")
             .raw(
                 "metadata",
-                &meta_json(&self.meta, &format!("sts-{}", self.meta.name), self.created),
+                &with_generation(
+                    meta_json(&self.meta, &format!("sts-{}", self.meta.name), self.created),
+                    self.generation,
+                ),
             )
             .raw(
                 "spec",
                 &Obj::new()
                     .n("replicas", self.replicas)
-                    .s("podManagementPolicy", "OrderedReady")
+                    .raw(
+                        "selector",
+                        &format!(
+                            r#"{{"matchLabels":{}}}"#,
+                            labels_json(&self.template.labels)
+                        ),
+                    )
+                    .s(
+                        "podManagementPolicy",
+                        if self.parallel {
+                            "Parallel"
+                        } else {
+                            "OrderedReady"
+                        },
+                    )
+                    .raw("updateStrategy", &self.rollout.strategy_json(true))
+                    .n("revisionHistoryLimit", self.rollout.history)
+                    .raw(
+                        "persistentVolumeClaimRetentionPolicy",
+                        &Obj::new()
+                            .s("whenDeleted", policy(self.delete_claims_on_delete))
+                            .s("whenScaled", policy(self.delete_claims_on_scale))
+                            .finish(),
+                    )
                     .raw("template", &template_json(&self.template))
                     .raw(
                         "volumeClaimTemplates",
@@ -391,8 +654,15 @@ impl StatefulSet {
             .raw(
                 "status",
                 &Obj::new()
+                    .n("observedGeneration", self.observed)
                     .n("replicas", self.current)
                     .n("readyReplicas", self.ready)
+                    .n("availableReplicas", self.ready)
+                    .n("currentReplicas", self.current.saturating_sub(self.updated))
+                    .n("updatedReplicas", self.updated)
+                    .s("currentRevision", &current)
+                    .s("updateRevision", &update)
+                    .n("collisionCount", 0)
                     .n("completedRuns", ok)
                     .n("failedRuns", failed)
                     .raw("podNodes", &sticky.finish())
@@ -411,14 +681,65 @@ fn replicas_of(j: &Json) -> Option<u64> {
 fn reconcile_statefulsets(s: &mut State) {
     let keys: Vec<_> = s.statefulsets.keys().cloned().collect();
     for key in keys {
-        let (meta, tmpl, replicas) = {
+        let (meta, update_tmpl, replicas, rollout, parallel, mut cur_rev) = {
             let d = &s.statefulsets[&key];
-            (d.meta.clone(), d.template.clone(), d.replicas)
+            (
+                d.meta.clone(),
+                d.template.clone(),
+                d.replicas,
+                d.rollout.clone(),
+                d.parallel,
+                d.current_rev.clone(),
+            )
         };
-        let hash = tmpl.hash();
+        let update_hash = update_tmpl.hash();
+        if cur_rev.is_empty() {
+            cur_rev = update_hash.clone();
+        }
+        let rkey = (key.0.clone(), "StatefulSet".to_string(), key.1.clone());
+        crate::revision::record(s, &rkey, &update_tmpl, rollout.history, &[cur_rev.as_str()]);
+        // partition：序号小于它的 Pod 用 currentRevision 的模板
+        let cur_tmpl = crate::revision::find(s, &rkey, &cur_rev)
+            .map(|r| r.template.clone())
+            .unwrap_or_else(|| update_tmpl.clone());
         let name_of = |i: u64| format!("{}-{i}", meta.name);
+        // 服务型 Pod 不会自己结束：模板变了时和 k8s 的 RollingUpdate 一样，所有副本都在跑的时候
+        // 从最大的序号开始一次替换一个（partition 以下的不动；OnDelete 时不替换）
+        if !rollout.on_delete && !update_tmpl.spec.ports.is_empty() {
+            let pods: Vec<Option<(u64, Phase, bool)>> = (0..replicas)
+                .map(|i| {
+                    let id = s.find_pod(&key.0, &name_of(i))?;
+                    let t = &s.tasks[&id];
+                    let want = if i < rollout.partition {
+                        &cur_rev
+                    } else {
+                        &update_hash
+                    };
+                    Some((
+                        id,
+                        t.phase,
+                        label_of(&t.meta.labels, "pod-template-hash") == Some(want.as_str()),
+                    ))
+                })
+                .collect();
+            if pods
+                .iter()
+                .all(|p| matches!(p, Some((_, Phase::Running, _))))
+            {
+                if let Some(Some((id, _, _))) = pods
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, p)| matches!(p, Some((_, _, false))))
+                    .map(|(_, p)| p)
+                {
+                    s.delete_pod(*id);
+                }
+            }
+        }
         let mut current = 0u64;
         let mut ready = 0u64;
+        let mut updated = 0u64;
         let mut prev_ok = true; // OrderedReady：前一个序号跑起来过，才建下一个
         let total = {
             // 已有的最大序号（缩容时要处理到它）
@@ -430,6 +751,11 @@ fn reconcile_statefulsets(s: &mut State) {
             max_existing.max(replicas)
         };
         for i in 0..total {
+            let (tmpl, hash) = if i < rollout.partition && !rollout.on_delete {
+                (cur_tmpl.clone(), cur_rev.clone())
+            } else {
+                (update_tmpl.clone(), update_hash.clone())
+            };
             let pod = s.find_pod(&key.0, &name_of(i)).map(|id| {
                 let t = &s.tasks[&id];
                 (
@@ -440,9 +766,10 @@ fn reconcile_statefulsets(s: &mut State) {
                 )
             });
             if i >= replicas {
-                // 缩容：没开始跑的和已经跑完的删掉，正在跑的让它跑完
+                // 缩容：没开始跑的和已经跑完的删掉，正在跑的让它跑完（服务型 Pod 不会自己结束，直接停掉）
                 if let Some((id, phase, _, _)) = pod {
-                    if phase != Phase::Running {
+                    let serving = !s.tasks[&id].spec.ports.is_empty();
+                    if phase != Phase::Running || serving {
                         s.delete_pod(id);
                     }
                 }
@@ -467,20 +794,28 @@ fn reconcile_statefulsets(s: &mut State) {
                             s.tasks.remove(&id);
                             need_new = true;
                         }
-                        Phase::Pending if !fresh => {
+                        Phase::Pending if !fresh && !rollout.on_delete => {
                             s.delete_pod(id);
                             need_new = true;
                         }
                         Phase::Running => {
                             current += 1;
                             ready += 1;
+                            if fresh && hash == update_hash {
+                                updated += 1;
+                            }
                         }
-                        Phase::Pending => current += 1,
+                        Phase::Pending => {
+                            current += 1;
+                            if fresh && hash == update_hash {
+                                updated += 1;
+                            }
+                        }
                     }
                 }
             }
             if need_new {
-                if !prev_ok {
+                if !prev_ok && !parallel {
                     break;
                 }
                 let st = &s.statefulsets[&key];
@@ -492,6 +827,10 @@ fn reconcile_statefulsets(s: &mut State) {
                     .cloned();
                 let extra = vec![
                     ("pod-template-hash".to_string(), hash.clone()),
+                    (
+                        "controller-revision-hash".to_string(),
+                        crate::revision::name(&meta.name, &hash),
+                    ),
                     ("statefulset.kubernetes.io/pod-name".to_string(), name_of(i)),
                 ];
                 let env = vec![
@@ -547,6 +886,9 @@ fn reconcile_statefulsets(s: &mut State) {
                     &env,
                 );
                 current += 1;
+                if hash == update_hash {
+                    updated += 1;
+                }
             }
             // 这个序号跑起来过或跑完过一次，后面的序号才可以创建
             let st = &s.statefulsets[&key];
@@ -556,10 +898,33 @@ fn reconcile_statefulsets(s: &mut State) {
                     .unwrap_or(false);
             prev_ok = started;
         }
+        // whenScaled: Delete：缩容后多出来的序号没有 Pod 了，就删掉它们的 PVC
+        if s.statefulsets[&key].delete_claims_on_scale {
+            let st = &s.statefulsets[&key];
+            let gone: Vec<String> = s
+                .pvcs
+                .keys()
+                .filter(|(ns, _)| *ns == key.0)
+                .filter_map(|(_, n)| {
+                    let i = st.claim_ordinal(n)?;
+                    (i >= replicas && s.find_pod(&key.0, &name_of(i)).is_none()).then(|| n.clone())
+                })
+                .collect();
+            for n in gone {
+                crate::storage::delete_pvc(s, &key.0, &n);
+            }
+        }
+        // 所有副本都换到了新模板（partition 是 0 时）：currentRevision 跟上
+        if updated >= replicas && rollout.partition == 0 {
+            cur_rev = update_hash.clone();
+        }
         let st = s.statefulsets.get_mut(&key).unwrap();
         st.sticky.retain(|i, _| *i < replicas);
         st.current = current;
         st.ready = ready;
+        st.updated = updated;
+        st.current_rev = cur_rev;
+        st.observed = st.generation;
     }
 }
 

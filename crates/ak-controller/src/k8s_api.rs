@@ -56,10 +56,13 @@ pub enum Kind {
     Ingress,
     /// 内置的 IngressClass（只读，只有 akd 一个）
     IngressClass,
+    /// StatefulSet / DaemonSet 的模板历史（只读，控制器维护）
+    ControllerRevision,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 30] = [
+    pub const ALL: [Kind; 31] = [
+        Kind::ControllerRevision,
         Kind::Ingress,
         Kind::IngressClass,
         Kind::EventV1,
@@ -139,6 +142,7 @@ impl Kind {
             ("apps", "statefulsets") => Kind::StatefulSet,
             ("batch", "cronjobs") => Kind::CronJob,
             ("apps", "replicasets") => Kind::ReplicaSet,
+            ("apps", "controllerrevisions") => Kind::ControllerRevision,
             ("coordination.k8s.io", "leases") => Kind::Lease,
             ("networking.k8s.io", "networkpolicies") => Kind::NetworkPolicy,
             ("networking.k8s.io", "ingresses") => Kind::Ingress,
@@ -177,6 +181,7 @@ impl Kind {
             Kind::Lease => "Lease",
             Kind::NetworkPolicy => "NetworkPolicy",
             Kind::Ingress => "Ingress",
+            Kind::ControllerRevision => "ControllerRevision",
             Kind::IngressClass => "IngressClass",
             Kind::ResourceQuota => "ResourceQuota",
             Kind::LimitRange => "LimitRange",
@@ -210,6 +215,7 @@ impl Kind {
             Kind::Lease => "leases",
             Kind::NetworkPolicy => "networkpolicies",
             Kind::Ingress => "ingresses",
+            Kind::ControllerRevision => "controllerrevisions",
             Kind::IngressClass => "ingressclasses",
             Kind::Endpoints => "endpoints",
             Kind::ResourceQuota => "resourcequotas",
@@ -220,7 +226,11 @@ impl Kind {
     pub fn group(self) -> &'static str {
         match self {
             Kind::Job | Kind::CronJob => "batch",
-            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps",
+            Kind::Deployment
+            | Kind::DaemonSet
+            | Kind::StatefulSet
+            | Kind::ReplicaSet
+            | Kind::ControllerRevision => "apps",
             Kind::Lease => "coordination.k8s.io",
             Kind::NetworkPolicy | Kind::Ingress | Kind::IngressClass => "networking.k8s.io",
             Kind::EndpointSlice => "discovery.k8s.io",
@@ -241,12 +251,17 @@ impl Kind {
                 | Kind::Endpoints
                 | Kind::EndpointSlice
                 | Kind::IngressClass
+                | Kind::ControllerRevision
         )
     }
     pub(crate) fn api(self) -> &'static str {
         match self {
             Kind::Job | Kind::CronJob => "batch/v1",
-            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps/v1",
+            Kind::Deployment
+            | Kind::DaemonSet
+            | Kind::StatefulSet
+            | Kind::ReplicaSet
+            | Kind::ControllerRevision => "apps/v1",
             Kind::Lease => "coordination.k8s.io/v1",
             Kind::NetworkPolicy | Kind::Ingress | Kind::IngressClass => "networking.k8s.io/v1",
             Kind::EndpointSlice => "discovery.k8s.io/v1",
@@ -735,6 +750,26 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                     i.meta.labels.clone(),
                     i.to_json(),
                 )
+            })
+            .collect(),
+        Kind::ControllerRevision => s
+            .revisions
+            .iter()
+            .filter(|((ns, _, _), _)| in_ns(ns))
+            .flat_map(|(k, revs)| {
+                revs.iter().map(move |r| {
+                    let mut labels = r.template.labels.clone();
+                    labels.push((
+                        "controller-revision-hash".into(),
+                        crate::revision::name(&k.2, &r.hash),
+                    ));
+                    view(
+                        &k.0,
+                        &crate::revision::name(&k.2, &r.hash),
+                        labels,
+                        crate::revision::to_json(k, r),
+                    )
+                })
             })
             .collect(),
         Kind::IngressClass => vec![view(
@@ -1423,6 +1458,30 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::ControllerRevision => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<36} {:<32} {:>8} {:>5}",
+                "NAMESPACE", "NAME", "CONTROLLER", "REVISION", "AGE"
+            );
+            for ((ns, kind, owner), revs) in &s.revisions {
+                for r in revs {
+                    let name = crate::revision::name(owner, &r.hash);
+                    if !keys.contains(&(ns.as_str(), name.as_str())) {
+                        continue;
+                    }
+                    let _ = writeln!(
+                        o,
+                        "{:<10} {:<36} {:<32} {:>8} {:>5}",
+                        ns,
+                        name,
+                        format!("{}.apps/{owner}", kind.to_lowercase()),
+                        r.num,
+                        age(r.created)
+                    );
+                }
+            }
+        }
         Kind::IngressClass => {
             let _ = writeln!(
                 o,
@@ -1941,6 +2000,12 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::NetworkPolicy => s.netpols.contains_key(&k),
         Kind::Ingress => s.ingresses.contains_key(&k),
         Kind::IngressClass => name == crate::ingress::CLASS,
+        Kind::ControllerRevision => s.revisions.iter().any(|(k, revs)| {
+            k.0 == ns
+                && revs
+                    .iter()
+                    .any(|r| crate::revision::name(&k.2, &r.hash) == name)
+        }),
         Kind::ResourceQuota => s.quotas.contains_key(&k),
         Kind::LimitRange => s.limitranges.contains_key(&k),
         Kind::Endpoints => s.services.contains_key(&k),
@@ -2320,7 +2385,8 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         | Kind::EventV1
         | Kind::Endpoints
         | Kind::EndpointSlice
-        | Kind::IngressClass => {
+        | Kind::IngressClass
+        | Kind::ControllerRevision => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2689,7 +2755,8 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
         | Kind::EventV1
         | Kind::Endpoints
         | Kind::EndpointSlice
-        | Kind::IngressClass => {
+        | Kind::IngressClass
+        | Kind::ControllerRevision => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2744,15 +2811,29 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
             let ok = s.daemonsets.remove(&key).is_some();
             if ok {
                 cascade_delete(s, ns, "DaemonSet", name);
+                crate::revision::remove_owner(s, ns, "DaemonSet", name);
             }
             ok
         }
         Kind::StatefulSet => {
-            let ok = s.statefulsets.remove(&key).is_some();
-            if ok {
+            let gone = s.statefulsets.remove(&key);
+            if let Some(st) = &gone {
                 cascade_delete(s, ns, "StatefulSet", name);
+                crate::revision::remove_owner(s, ns, "StatefulSet", name);
+                // persistentVolumeClaimRetentionPolicy.whenDeleted: Delete
+                if st.delete_claims_on_delete {
+                    let claims: Vec<String> = s
+                        .pvcs
+                        .keys()
+                        .filter(|(n, c)| n == ns && st.claim_ordinal(c).is_some())
+                        .map(|(_, c)| c.clone())
+                        .collect();
+                    for c in claims {
+                        crate::storage::delete_pvc(s, ns, &c);
+                    }
+                }
             }
-            ok
+            gone.is_some()
         }
         Kind::CronJob => {
             let ok = s.cronjobs.remove(&key).is_some();
@@ -2769,7 +2850,8 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         | Kind::EventV1
         | Kind::Endpoints
         | Kind::EndpointSlice
-        | Kind::IngressClass => false,
+        | Kind::IngressClass
+        | Kind::ControllerRevision => false,
     };
     if ok {
         s.annotations

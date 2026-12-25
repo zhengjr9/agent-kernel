@@ -396,6 +396,8 @@ pub struct State {
     pub crds: BTreeMap<String, crate::crd::Crd>,
     pub custom: BTreeMap<String, BTreeMap<(String, String), crate::crd::CustomObj>>,
     pub next_custom_uid: u64,
+    /// StatefulSet / DaemonSet 的模板历史（ControllerRevision）
+    pub revisions: BTreeMap<(String, String, String), Vec<crate::revision::Revision>>,
     pub quotas: BTreeMap<(String, String), crate::quota::ResourceQuota>,
     pub limitranges: BTreeMap<(String, String), crate::quota::LimitRange>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,

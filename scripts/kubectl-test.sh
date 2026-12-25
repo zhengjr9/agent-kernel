@@ -263,6 +263,35 @@ kubectl set env deployment/kubectl-smp X=9 >/dev/null && kubectl set env deploym
 has '^B=22$' kubectl set env deployment/kubectl-smp --list && has '^X=9$' kubectl set env deployment/kubectl-smp --list && ! kubectl set env deployment/kubectl-smp --list | grep -q '^Z=' \
   && pass "kubectl set env adds and removes variables" || fail "set env: $(kubectl set env deployment/kubectl-smp --list)"
 kubectl delete deployment kubectl-smp >/dev/null
+echo "== StatefulSet and DaemonSet rollouts (ControllerRevision)"
+stsy() { printf 'apiVersion: apps/v1\nkind: StatefulSet\nmetadata: {name: kubectl-sts}\nspec:\n  replicas: 2\n  podManagementPolicy: Parallel\n  persistentVolumeClaimRetentionPolicy: {whenScaled: Delete, whenDeleted: Delete}\n  template:\n    metadata: {labels: {app: kubectl-sts}}\n    spec:\n      containers: [{name: agent, ports: [{containerPort: 8420}], volumeMounts: [{name: data, mountPath: /data}]}]\n      env: [{name: V, value: %s}]\n      program: %s\n  volumeClaimTemplates:\n  - metadata: {name: data}\n    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}\n' "$1" "'\"V\" env@ emit'"; }
+stsy one | kubectl apply -f - >/dev/null
+has "roll out complete: 2 new pods" kubectl rollout status sts/kubectl-sts --timeout=60s && pass "kubectl rollout status sts (Parallel pods start together)" || fail "sts status: $(kubectl get sts kubectl-sts -o jsonpath='{.status}')"
+stsy two | kubectl apply -f - >/dev/null
+has "roll out complete: 2 new pods" kubectl rollout status sts/kubectl-sts --timeout=60s && has "^two$" kubectl exec kubectl-sts-0 -- '"V" env@ emit' && has "^two$" kubectl exec kubectl-sts-1 -- '"V" env@ emit' \
+  && pass "a template change replaces the serving StatefulSet pods one by one" || fail "sts roll: $(kubectl exec kubectl-sts-0 -- '"V" env@ emit' 2>&1)"
+has "^2 +<none>" kubectl rollout history sts/kubectl-sts && has "kubectl-sts-[0-9a-f]+ +statefulset.apps/kubectl-sts +2" kubectl get controllerrevisions \
+  && pass "kubectl rollout history sts reads ControllerRevisions" || fail "sts history: $(kubectl rollout history sts/kubectl-sts 2>&1)"
+kubectl rollout undo sts/kubectl-sts >/dev/null 2>&1
+has "roll out complete" kubectl rollout status sts/kubectl-sts --timeout=60s && has "^one$" kubectl exec kubectl-sts-0 -- '"V" env@ emit' \
+  && pass "kubectl rollout undo sts goes back to the previous template" || fail "sts undo"
+kubectl scale sts kubectl-sts --replicas=1 >/dev/null
+wait_for "scaling down with whenScaled: Delete removes the extra PVC" 15 bash -c "kubectl get pvc --no-headers | grep -q '^data-kubectl-sts-0' && ! kubectl get pvc --no-headers | grep -q '^data-kubectl-sts-1'"
+kubectl delete sts kubectl-sts >/dev/null
+wait_for "deleting with whenDeleted: Delete removes the PVCs and the revisions" 10 bash -c "! kubectl get pvc --no-headers 2>&1 | grep -q kubectl-sts && ! kubectl get controllerrevisions --no-headers 2>&1 | grep -q kubectl-sts"
+dsy() { printf 'apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: kubectl-ds}\nspec:\n  template:\n    metadata: {labels: {app: kubectl-ds}}\n    spec:\n      containers: [{name: agent, ports: [{containerPort: 8430}]}]\n      env: [{name: V, value: %s}]\n      program: %s\n' "$1" "'\"V\" env@ emit'"; }
+dsy one | kubectl apply -f - >/dev/null
+has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s && pass "kubectl rollout status ds" || fail "ds status: $(kubectl get ds kubectl-ds -o jsonpath='{.status}')"
+dsy two | kubectl apply -f - >/dev/null
+has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
+  && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == two ]] \
+  && pass "a DaemonSet template change replaces its serving pods" || fail "ds roll"
+kubectl rollout undo ds/kubectl-ds --to-revision=1 >/dev/null 2>&1
+has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
+  && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == one ]] \
+  && pass "kubectl rollout undo ds --to-revision=1" || fail "ds undo"
+kubectl delete ds kubectl-ds >/dev/null
+
 echo "== CustomResourceDefinition"
 has "customresourcedefinition.apiextensions.k8s.io/agenttasks.ak.example.com created" kubectl apply -f examples/manifests/crd.yaml \
   && pass "kubectl apply a CRD" || fail "crd apply: $(kubectl apply -f examples/manifests/crd.yaml 2>&1)"

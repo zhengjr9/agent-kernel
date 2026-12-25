@@ -1468,13 +1468,15 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
             };
             let c = match Crd::parse(&new, cur.uid, cur.created) {
                 Ok(c) => c,
-                Err(e) => return status_err(
-                    422,
-                    "Invalid",
-                    &format!(
+                Err(e) => {
+                    return status_err(
+                        422,
+                        "Invalid",
+                        &format!(
                         "CustomResourceDefinition.apiextensions.k8s.io {name:?} is invalid: {e}"
                     ),
-                ),
+                    )
+                }
             };
             if c.name != cur.name {
                 return status_err(

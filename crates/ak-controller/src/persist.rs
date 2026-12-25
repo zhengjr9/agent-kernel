@@ -255,6 +255,15 @@ pub fn snapshot(s: &State) -> String {
             .n("seq", d.seq)
             .n("gc_succeeded", d.gc_succeeded)
             .n("gc_failed", d.gc_failed)
+            .raw(
+                "spec_extra",
+                &format!(
+                    r#"{{"updateStrategy":{},"revisionHistoryLimit":{}}}"#,
+                    d.rollout_strategy_json(),
+                    d.rollout.history
+                ),
+            )
+            .n("generation", d.generation)
             .finish()
     }));
     let stss = json::arr(s.statefulsets.values().map(|d| {
@@ -278,6 +287,9 @@ pub fn snapshot(s: &State) -> String {
             .raw("runs", &runs)
             .n("gc_succeeded", d.gc_succeeded)
             .n("gc_failed", d.gc_failed)
+            .raw("spec_extra", &d.spec_extra_json())
+            .n("generation", d.generation)
+            .s("current_rev", &d.current_rev)
             .finish()
     }));
     let cjs = json::arr(s.cronjobs.values().map(|c| {
@@ -383,6 +395,7 @@ pub fn snapshot(s: &State) -> String {
         .raw("networkpolicies", &netpols)
         .raw("ingresses", &ingresses)
         .raw("crds", &crds)
+        .raw("revisions", &crate::revision::persist_json(s))
         .raw("custom", &custom)
         .n("next_custom_uid", s.next_custom_uid)
         .raw("resourcequotas", &crate::quota::quotas_json(s))
@@ -548,6 +561,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         );
     }
     crate::crd::restore(s, &j)?;
+    crate::revision::restore(s, &j)?;
     for x in items(&j, "ingresses") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());
@@ -658,14 +672,16 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
     for x in items(&j, "daemonsets") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());
-        let manifest = Json::Obj(vec![(
-            "spec".into(),
-            Json::Obj(vec![(
-                "template".into(),
-                x.get("template").cloned().ok_or("missing template")?,
-            )]),
-        )]);
+        let mut spec = vec![(
+            "template".into(),
+            x.get("template").cloned().ok_or("missing template")?,
+        )];
+        if let Some(Json::Obj(extra)) = x.get("spec_extra") {
+            spec.extend(extra.iter().cloned());
+        }
+        let manifest = Json::Obj(vec![("spec".into(), Json::Obj(spec))]);
         let mut d = crate::workloads::DaemonSet::parse(meta, &manifest, u(x, "created"))?;
+        d.generation = u(x, "generation").max(1);
         d.seq = u(x, "seq");
         d.gc_succeeded = u(x, "gc_succeeded");
         d.gc_failed = u(x, "gc_failed");
@@ -676,19 +692,33 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         let key = (meta.namespace.clone(), meta.name.clone());
         let manifest = Json::Obj(vec![(
             "spec".into(),
-            Json::Obj(vec![
-                (
-                    "template".into(),
-                    x.get("template").cloned().ok_or("missing template")?,
-                ),
-                ("replicas".into(), Json::Num(u(x, "replicas") as f64)),
-                (
-                    "volumeClaimTemplates".into(),
-                    x.get("claims").cloned().unwrap_or(Json::Arr(vec![])),
-                ),
-            ]),
+            Json::Obj(
+                vec![
+                    (
+                        "template".into(),
+                        x.get("template").cloned().ok_or("missing template")?,
+                    ),
+                    ("replicas".into(), Json::Num(u(x, "replicas") as f64)),
+                    (
+                        "volumeClaimTemplates".into(),
+                        x.get("claims").cloned().unwrap_or(Json::Arr(vec![])),
+                    ),
+                ]
+                .into_iter()
+                .chain(match x.get("spec_extra") {
+                    Some(Json::Obj(extra)) => extra.clone(),
+                    _ => vec![],
+                })
+                .collect(),
+            ),
         )]);
         let mut d = crate::workloads::StatefulSet::parse(meta, &manifest, u(x, "created"))?;
+        d.generation = u(x, "generation").max(1);
+        d.current_rev = x
+            .get("current_rev")
+            .and_then(Json::str)
+            .unwrap_or("")
+            .to_string();
         if let Some(Json::Obj(m)) = x.get("sticky") {
             for (k, v) in m {
                 if let (Ok(i), Some(n)) = (k.parse::<u64>(), v.str()) {
