@@ -1,0 +1,33 @@
+# 节点本地磁盘上的卷（内核节点要接一块 virtio-blk 磁盘：AK_DISK=disk.img scripts/run-node.sh …）
+#  - hostPath：节点磁盘上的一个目录，同一个节点上的 Pod 共用，节点重启后还在；
+#  - local-path 存储类（内置）：PVC 先保持 Pending（WaitForFirstConsumer），第一个用它的 Pod 调度好后
+#    在那个节点的磁盘上建卷，之后用它的 Pod 都只能去那个节点。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: notes
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 64Ki}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: disk-writer
+spec:
+  volumes:
+  - name: data
+    hostPath: {path: /data, type: DirectoryOrCreate}
+  - name: notes
+    persistentVolumeClaim: {claimName: notes}
+  containers:
+  - name: agent
+    volumeMounts:
+    - {name: data, mountPath: /data}
+    - {name: notes, mountPath: /notes}
+  program: |
+    "/data/hello.txt" "hello from " node cat file!
+    "/notes/n1.txt" "first note" file!
+    "wrote on " emit node emit ": " emit "/data" files emit

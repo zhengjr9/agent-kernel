@@ -46,6 +46,8 @@ pub struct Node {
     /// 节点注册的时间（unix 秒）
     pub joined: u64,
     /// Pod 网络：`l2`（内核接在 akd 的二层网段上）或 `host`（模拟节点）
+    /// 节点本地磁盘（MiB，0 表示没有）：hostPath 和 local 卷只能用在有磁盘的节点上
+    pub disk_mb: u64,
     pub podnet: Option<String>,
     /// 控制面分配的 Pod 网络地址
     pub pod_ip: Option<String>,
@@ -400,6 +402,10 @@ pub struct State {
     pub next_invoke: u64,
     /// 高可用时调度结果先复制给多数副本再下发（写前复制）：等着发的 RUN（节点名, 消息）
     pub held_runs: Vec<(String, String)>,
+    /// 删掉的 local 卷：等节点上线后让它清掉磁盘上的文件（节点名, 路径）
+    pub disk_gc: Vec<(String, String)>,
+    /// 内置的 local-path 存储类已经加过（用户删了就不再加回来）
+    pub local_class_added: bool,
     pub auth: crate::auth::AuthConfig,
     /// 多副本高可用（`akd --peers` 时）
     pub ha: Option<crate::ha::HaState>,

@@ -281,6 +281,7 @@ pub fn snapshot(s: &State) -> String {
             .s("reclaim", &c.reclaim)
             .b("default", c.default)
             .n("created", c.created)
+            .s("binding_mode", &c.binding_mode)
             .finish()
     }));
     let pvs = json::arr(s.pvs.values().map(|p| {
@@ -299,7 +300,9 @@ pub fn snapshot(s: &State) -> String {
             .s("class", &p.class)
             .s("phase", &p.phase)
             .n("created", p.created)
-            .raw("files", &files);
+            .raw("files", &files)
+            .opt_s("local", p.local.as_deref())
+            .opt_s("node", p.node.as_deref());
         if let Some((ns, n)) = &p.claim {
             o = o.s("claim_ns", ns).s("claim", n);
         }
@@ -315,6 +318,7 @@ pub fn snapshot(s: &State) -> String {
             .n("created", c.created)
             .n("uid", c.uid)
             .b("deleting", c.deleting)
+            .opt_s("selected_node", c.selected_node.as_deref())
             .finish()
     }));
     let anns = json::arr(s.annotations.iter().map(|((k, ns, n), a)| {
@@ -342,6 +346,7 @@ pub fn snapshot(s: &State) -> String {
         .raw("annotations", &anns)
         .raw("serviceaccounts", &sas)
         .raw("storageclasses", &classes)
+        .b("local_class_added", s.local_class_added)
         .raw("persistentvolumes", &pvs)
         .raw("persistentvolumeclaims", &pvcs)
         .n("next_pvc_uid", s.next_pvc_uid)
@@ -619,6 +624,11 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             reclaim: st(x, "reclaim"),
             default: x.get("default").and_then(Json::bool).unwrap_or(false),
             created: u(x, "created"),
+            binding_mode: x
+                .get("binding_mode")
+                .and_then(Json::str)
+                .unwrap_or("Immediate")
+                .into(),
         };
         s.storage_classes.insert(c.name.clone(), c);
     }
@@ -645,6 +655,8 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             phase: st(x, "phase"),
             created: u(x, "created"),
             files,
+            local: x.get("local").and_then(Json::str).map(String::from),
+            node: x.get("node").and_then(Json::str).map(String::from),
         };
         s.pvs.insert(p.name.clone(), p);
     }
@@ -662,10 +674,15 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 created: u(x, "created"),
                 uid: u(x, "uid"),
                 deleting: x.get("deleting").and_then(Json::bool).unwrap_or(false),
+                selected_node: x.get("selected_node").and_then(Json::str).map(String::from),
             },
         );
     }
     s.next_pvc_uid = u(&j, "next_pvc_uid");
+    s.local_class_added = j
+        .get("local_class_added")
+        .and_then(Json::bool)
+        .unwrap_or(false);
     for x in items(&j, "serviceaccounts") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());

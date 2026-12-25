@@ -3201,6 +3201,7 @@ mod tests {
                 ip: None,
                 podnet: None,
                 pod_ip: None,
+                disk_mb: 0,
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),

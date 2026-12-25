@@ -4,7 +4,8 @@
 # 环境变量：AK_KERNEL 内核路径，AK_LOGDIR 日志目录，AK_CONSOLE=stdio 控制台输出到 stdout，
 #           AK_NODE_TOKEN 加入集群的引导令牌（控制面开了 --node-token 时需要），
 #           AK_NET=1 用 virtio-net 网卡 + TCP/IP 连控制面（节点有 IP，Agent 能用 http 工具），
-#           AK_PODNET=127.0.0.1:47100 再加一块网卡接到 akd --pod-net 的二层交换机（Pod 网络，节点之间直连）。
+#           AK_PODNET=127.0.0.1:47100 再加一块网卡接到 akd --pod-net 的二层交换机（Pod 网络，节点之间直连），
+#           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
 NAME=${1:?node name}
@@ -55,7 +56,12 @@ if [[ -n "${AK_PODNET:-}" ]]; then
   PODNET=(-netdev "dgram,id=pod,local.type=inet,local.host=127.0.0.1,local.port=$LPORT,remote.type=inet,remote.host=$SWHOST,remote.port=$SWPORT"
           -device "virtio-net-pci,netdev=pod,disable-modern=on,romfile=,mac=$MAC")
 fi
+DISK=()
+if [[ -n "${AK_DISK:-}" ]]; then
+  [[ -f "$AK_DISK" ]] || truncate -s "${AK_DISK_SIZE:-64M}" "$AK_DISK"
+  DISK=(-drive "file=$AK_DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,disable-modern=on")
+fi
 exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -m 256M -display none -no-reboot \
-  -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" \
+  -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" "${DISK[@]}" \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel "$KERNEL" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"

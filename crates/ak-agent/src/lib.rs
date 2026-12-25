@@ -80,6 +80,21 @@ pub trait Platform {
     fn http_poll(&mut self, _id: u32) -> Option<Result<(u16, String), String>> {
         Some(Err("non-blocking http is not supported here".into()))
     }
+    /// 节点本地磁盘（内核里是 virtio-blk 上的 akfs，模拟节点是宿主上的一个目录）。
+    /// 路径是磁盘上的完整路径；没有磁盘时返回错误。
+    fn disk_read(&mut self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this node has no disk".into())
+    }
+    fn disk_write(&mut self, _path: &str, _data: &[u8]) -> Result<(), String> {
+        Err("this node has no disk".into())
+    }
+    fn disk_delete(&mut self, _path: &str) -> Result<bool, String> {
+        Err("this node has no disk".into())
+    }
+    /// 前缀下的文件：(完整路径, 长度)
+    fn disk_list(&mut self, _prefix: &str) -> Result<Vec<(String, u64)>, String> {
+        Err("this node has no disk".into())
+    }
     /// 查一个完整域名的 A 记录（集群 DNS 或节点的 DNS 服务器）。
     fn resolve(&mut self, _name: &str) -> Result<[u8; 4], String> {
         Err("this node has no network".into())
@@ -137,6 +152,49 @@ pub struct NodeInfo {
     pub ip: Option<String>,
     /// Pod 网络：`l2`（内核接在控制面提供的二层网段上）、`host`（模拟节点，用宿主的回环地址），空表示没有
     pub podnet: Option<&'static str>,
+    /// 节点本地磁盘的大小（MiB，0 表示没有）；有磁盘的节点能跑 `hostPath` 和 `local` 卷
+    pub disk_mb: u64,
+}
+
+/// 落在节点本地磁盘上的挂载（`hostPath`、`local` PV）：Pod 里的挂载路径 → 磁盘上的路径前缀。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalMount {
+    pub path: String,
+    pub prefix: String,
+    pub read_only: bool,
+    /// 容量上限（字节，0 表示不限）
+    pub cap: u64,
+}
+
+/// RUN 的 `local=`：一行一个挂载，`挂载路径<TAB>磁盘前缀<TAB>ro|rw<TAB>容量`。
+pub fn parse_local_mounts(s: &str) -> Vec<LocalMount> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            Some(LocalMount {
+                path: f.next()?.to_string(),
+                prefix: f.next()?.to_string(),
+                read_only: f.next()? == "ro",
+                cap: f.next().and_then(|c| c.parse().ok()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// 规整 Pod 里的路径：必须是绝对路径，不能有 `..`，去掉多余的 `/`。
+fn clean_path(p: &str) -> Result<String, String> {
+    if !p.starts_with('/') {
+        return Err(format!("{p}: path must be absolute"));
+    }
+    let mut parts = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return Err(format!("{p}: '..' is not allowed")),
+            c => parts.push(c),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
 }
 
 /// 服务型 Pod 收到的一个请求（Pod 网络上的入站连接）。
@@ -165,6 +223,8 @@ struct Server {
     allow: Option<Vec<String>>,
     /// NetworkPolicy：这个 Pod 自己发请求时的出站白名单
     egress: Option<String>,
+    /// 落在节点磁盘上的挂载
+    local: Vec<LocalMount>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +313,8 @@ pub struct Agent {
     pod_ip: Option<String>,
     /// 当前任务是这个 Pod 的第几次运行（RUN 的 `run=`，RESULT 原样带回）
     task_run: u64,
+    /// 当前任务落在节点磁盘上的挂载（RUN 的 `local=`）
+    task_local: Vec<LocalMount>,
     /// 最近发出的 RESULT：重新注册后再发一遍（控制面换了主副本时，旧主副本可能没来得及复制），
     /// 控制面按 Pod 当前的运行次数去重
     recent: VecDeque<String>,
@@ -304,6 +366,7 @@ impl Agent {
             task_egress: None,
             pod_ip: None,
             task_run: 0,
+            task_local: Vec::new(),
             recent: VecDeque::new(),
         }
     }
@@ -349,6 +412,11 @@ impl Agent {
             )
             .kv("ver", ak_proto::VERSION)
             .kv("serving", &serving);
+        let l = if self.info.disk_mb > 0 {
+            l.num("disk", self.info.disk_mb)
+        } else {
+            l
+        };
         // 最近跑完的任务：结果在 WELCOME 之后重发，控制面先别把它们当成丢了
         let finished: Vec<String> = self
             .recent
@@ -454,6 +522,7 @@ impl Agent {
         }
         let (id, fuel, mem, caps, src) = (s.id, s.fuel, s.mem, s.caps.clone(), s.src.clone());
         self.task_egress = s.egress.clone();
+        self.task_local = s.local.clone();
         let mut env = s.env.clone();
         env.insert("REQUEST".into(), req.body.clone());
         env.insert("REQUEST_METHOD".into(), req.method.clone());
@@ -525,6 +594,10 @@ impl Agent {
                 let iso = m.get("iso").filter(|s| !s.is_empty()).map(String::from);
                 self.task_mem = m.get_u64("mem").unwrap_or(0) as usize;
                 self.task_run = m.get_u64("run").unwrap_or(0);
+                self.task_local = m
+                    .get_text("local")
+                    .map(|l| parse_local_mounts(&l))
+                    .unwrap_or_default();
                 self.task_egress = m.get_text("egress");
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
@@ -567,6 +640,7 @@ impl Agent {
                                         .collect()
                                 }),
                                 egress: self.task_egress.take(),
+                                local: core::mem::take(&mut self.task_local),
                             });
                             link.write_str(&reply("ok", ""));
                         }
@@ -602,6 +676,25 @@ impl Agent {
                         .text("body", &body)
                         .finish(),
                 );
+            }
+            "DISKRM" => {
+                // 控制面删了 local PV（回收策略 Delete）：清掉磁盘上这个卷的文件
+                let Some(prefix) = m
+                    .get_text("prefix")
+                    .filter(|p| p.starts_with('/') && p.len() > 1)
+                else {
+                    return;
+                };
+                let dir = format!("{}/", prefix.trim_end_matches('/'));
+                if let Ok(files) = plat.disk_list(&dir) {
+                    let n = files.len();
+                    for (f, _) in files {
+                        let _ = plat.disk_delete(&f);
+                    }
+                    plat.console(&format!(
+                        "[agent] removed {n} file(s) under {prefix} from the local disk\n"
+                    ));
+                }
             }
             "UNSERVE" => {
                 let Some(id) = m.get_u64("task") else { return };
@@ -797,8 +890,10 @@ impl Agent {
                     let nhooks = self.hooks.len() as u64;
                     let egress = self.task_egress.take();
                     let hello = self.hello_busy(Some(id));
+                    let mounts = core::mem::take(&mut self.task_local);
                     let mut host = TaskHost {
                         hello: &hello,
+                        mounts: &mounts,
                         task: id,
                         local: &self.servers,
                         pod_ip: self.pod_ip.as_deref(),
@@ -997,6 +1092,8 @@ impl Host for HookHost<'_> {
 struct TaskHost<'a> {
     /// 任务运行中控制面要求重新注册（RESYNC）时发的 HELLO（带 `busy=` 这个任务）
     hello: &'a str,
+    /// 落在节点磁盘上的挂载（`hostPath` / `local` 卷）：file 工具在节点上直接读写
+    mounts: &'a [LocalMount],
     /// 本节点的服务型 Pod：请求发给自己节点上的 Pod 时就地运行（单核轮询的 agent 不能自己连自己）
     local: &'a [Server],
     pod_ip: Option<&'a str>,
@@ -1058,8 +1155,12 @@ impl Host for TaskHost<'_> {
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => {
-                // 卷在控制面：请求经链路送过去，按 Pod 的 volumeMounts 找到卷
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                // 落在节点磁盘上的卷（hostPath、local）：在这里直接读写
+                if let Some(r) = self.local_file(t, &get(0), &get(1)) {
+                    return r;
+                }
+                // 其他卷在控制面：请求经链路送过去，按 Pod 的 volumeMounts 找到卷
                 let op = match t {
                     Tool::FileGet => "read",
                     Tool::FilePut => "write",
@@ -1359,6 +1460,7 @@ impl TaskHost<'_> {
                 };
                 let mut host = TaskHost {
                     hello: self.hello,
+                    mounts: &srv.local,
                     local: self.local,
                     pod_ip: self.pod_ip,
                     depth: self.depth + 1,
@@ -1392,6 +1494,88 @@ impl TaskHost<'_> {
                 .finish(),
         );
         (code, out)
+    }
+
+    /// file 工具访问落在节点磁盘上的挂载；路径不在这类挂载下时返回 None（交给控制面）。
+    fn local_file(
+        &mut self,
+        t: Tool,
+        path: &str,
+        data: &str,
+    ) -> Option<Result<Option<Value>, String>> {
+        let path = match clean_path(path) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let m = self
+            .mounts
+            .iter()
+            .filter(|m| path == m.path || path.starts_with(&format!("{}/", m.path)))
+            .max_by_key(|m| m.path.len())?
+            .clone();
+        let rel = path[m.path.len()..].trim_start_matches('/');
+        let prefix = m.prefix.trim_end_matches('/');
+        let full = if rel.is_empty() {
+            String::from(prefix)
+        } else {
+            format!("{prefix}/{rel}")
+        };
+        let writing = matches!(t, Tool::FilePut | Tool::FileDel);
+        if writing && m.read_only {
+            return Some(Err(format!("{path}: read-only file system")));
+        }
+        Some(match t {
+            Tool::FileGet => match self.plat.disk_read(&full) {
+                Ok(Some(b)) => Ok(Some(Value::Str(String::from_utf8_lossy(&b).into_owned()))),
+                Ok(None) => Err(format!("{path}: no such file")),
+                Err(e) => Err(e),
+            },
+            Tool::FilePut => {
+                if rel.is_empty() {
+                    return Some(Err(format!("{path}: is a directory")));
+                }
+                if m.cap > 0 {
+                    // 容量按卷里所有文件的大小算（覆盖写时不算旧内容）
+                    let used: u64 = match self.plat.disk_list(&format!("{prefix}/")) {
+                        Ok(v) => v.iter().filter(|(n, _)| *n != full).map(|(_, l)| *l).sum(),
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if used + data.len() as u64 > m.cap {
+                        return Some(Err(format!(
+                            "{path}: no space left on device (volume capacity {} bytes)",
+                            m.cap
+                        )));
+                    }
+                }
+                self.plat.disk_write(&full, data.as_bytes()).map(|_| None)
+            }
+            Tool::FileDel => match self.plat.disk_delete(&full) {
+                Ok(true) => Ok(None),
+                Ok(false) => Err(format!("{path}: no such file")),
+                Err(e) => Err(e),
+            },
+            _ => {
+                // 只列一层，子目录带 /（和控制面里的卷一样）
+                let dir = format!("{full}/");
+                match self.plat.disk_list(&dir) {
+                    Err(e) => Err(e),
+                    Ok(files) => {
+                        let mut names: Vec<String> = files
+                            .iter()
+                            .filter_map(|(n, _)| {
+                                let r = n.strip_prefix(&dir)?;
+                                Some(match r.split_once('/') {
+                                    Some((d, _)) => format!("{d}/"),
+                                    None => r.to_string(),
+                                })
+                            })
+                            .collect();
+                        names.dedup();
+                        Ok(Some(Value::Str(names.join("\n"))))
+                    }
+                }
+            }
+        })
     }
 
     fn check_egress(&self, ip: [u8; 4], port: u16) -> Result<(), String> {
@@ -1539,6 +1723,7 @@ mod tests {
             token: None,
             ip: None,
             podnet: None,
+            disk_mb: 0,
         })
     }
 

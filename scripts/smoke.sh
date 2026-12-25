@@ -61,10 +61,13 @@ start_akd() {
 }
 : > target/smoke-akd.log
 start_akd
-# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到 akd 的二层交换机
+# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到 akd 的二层交换机；
+# kernel-1 还有一块 virtio-blk 磁盘（hostPath / local 卷）
+mkdir -p "$ROOT/target/smoke-nodes" && rm -f "$ROOT/target/smoke-nodes/kernel-1.disk"
 for n in kernel-1 kernel-2; do
   NET=0; [[ $n == kernel-1 ]] && NET=1
-  AK_NET=$NET AK_PODNET=127.0.0.1:27100 AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
+  DISK=""; [[ $n == kernel-1 ]] && DISK=$ROOT/target/smoke-nodes/kernel-1.disk
+  AK_DISK=$DISK AK_NET=$NET AK_PODNET=127.0.0.1:27100 AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
   PIDS+=($!)
 done
 wait_for "2 kernel nodes Ready" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
@@ -336,6 +339,44 @@ code=$(curl -s -o target/smoke-proxy2.out -w '%{http_code}' -H "Authorization: B
 [[ "$code" == 200 ]] && grep -q "hit [0-9]* on kernel" target/smoke-proxy2.out && pass "services/proxy reaches a serving pod" || fail "proxy counter $code: $(cat target/smoke-proxy2.out)"
 $A delete deployment counter >/dev/null; $A delete service counter >/dev/null
 wait_for "deleting the Deployment removes the serving pods' Endpoints" 30 bash -c "! $A get pods | grep -q '^default *counter-'"
+
+echo "== node-local disk (virtio-blk): hostPath and local-path volumes"
+grep -q "\[disk\] virtio-blk 64 MiB, akfs" target/smoke-nodes/kernel-1.log && pass "kernel-1 found its virtio-blk disk and mounted akfs" || fail "no disk: $(grep disk target/smoke-nodes/kernel-1.log)"
+has '"ephemeral-storage":"[1-9][0-9]*Mi"' $A get node kernel-1 -o json && pass "kernel-1 reports ephemeral-storage capacity" || fail "node disk capacity"
+has "local-path .*WaitForFirstConsumer" $A get storageclass && pass "the built-in local-path storage class binds on first use" || fail "sc: $($A get storageclass)"
+$A apply -f examples/manifests/local-disk.yaml
+wait_for "disk-writer writes to hostPath and a local-path volume on the node with a disk" 60 has "wrote on kernel-1: hello.txt" $A logs disk-writer
+has "^notes +Bound" $A get pvc && pass "the local-path PVC was bound once its first pod was scheduled" || fail "pvc: $($A get pvc)"
+has '"values":\["kernel-1"\]' $A get pv -o json && has '"local":\{"path":"/local-path/' $A get pv -o json \
+  && pass "the provisioned PV is a local volume pinned to kernel-1 (nodeAffinity)" || fail "pv: $($A get pv -o json)"
+has 'selected-node":"kernel-1"' $A get pvc notes -o json && pass "PVC carries the volume.kubernetes.io/selected-node annotation" || fail "selected-node"
+# 重启 kernel-1（同一块磁盘），数据还在
+pkill -f "append node=kernel-1 " || true
+wait_for "kernel-1 goes away" 20 bash -c "! $A get nodes | grep -q 'kernel-1 *Ready'"
+AK_DISK=$ROOT/target/smoke-nodes/kernel-1.disk AK_NET=1 AK_PODNET=127.0.0.1:27100 AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes \
+  ./scripts/run-node.sh kernel-1 $GW >/dev/null 2>&1 &
+PIDS+=($!)
+wait_for "kernel-1 boots again with the same disk" 60 bash -c "$A get nodes | grep -q 'kernel-1 *Ready'"
+grep -q "akfs: [1-9][0-9]* file(s)" target/smoke-nodes/kernel-1.log && pass "akfs on the disk still has the files after the reboot" || fail "akfs after reboot: $(grep disk target/smoke-nodes/kernel-1.log)"
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: disk-reader}
+spec:
+  volumes:
+  - {name: data, hostPath: {path: /data}}
+  - {name: notes, persistentVolumeClaim: {claimName: notes, readOnly: true}}
+  volumeMounts:
+  - {name: data, mountPath: /in}
+  - {name: notes, mountPath: /notes}
+  program: |
+    "/in/hello.txt" file@ emit " | " emit "/notes/n1.txt" file@ emit
+    "/notes/n2.txt" "x" file!
+POD
+wait_for "a pod on the rebooted node reads both volumes back" 60 has "hello from kernel-1 \| first note" $A logs disk-reader
+has "read-only file system" $A logs disk-reader && pass "a readOnly local volume rejects writes" || fail "readOnly: $($A logs disk-reader)"
+$A delete pod disk-writer >/dev/null; $A delete pod disk-reader >/dev/null; $A delete pvc notes >/dev/null
+wait_for "deleting the PVC removes the PV and its files from the node's disk" 30 grep -q "removed 1 file(s) under /local-path/" target/smoke-nodes/kernel-1.log
 
 echo "== scheduling constraints"
 [[ $($A get nodes -l virt=svm,l2=pass | grep -c ' Ready') -ge 2 ]] \

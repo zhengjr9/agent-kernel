@@ -42,7 +42,8 @@ scripts/gen-cert.sh target/kubectl-tls 127.0.0.1 >/dev/null
 PIDS+=($!)
 sleep 0.5
 for n in sim-a sim-b; do
-  ./target/release/ak-node-sim --name $n --server $GW 2>/dev/null &
+  DISK=(); [[ $n == sim-a ]] && { rm -rf target/kubectl-disk-a; DISK=(--disk target/kubectl-disk-a); }
+  ./target/release/ak-node-sim --name $n --server $GW "${DISK[@]}" 2>/dev/null &
   PIDS+=($!)
 done
 export KUBECONFIG=$ROOT/target/kubeconfig
@@ -141,6 +142,17 @@ has "denied by NetworkPolicy" kubectl get --raw /api/v1/namespaces/default/servi
 has "networkpolicy.networking.k8s.io \"counter-clients\" deleted" kubectl delete netpol counter-clients && pass "kubectl delete netpol" || fail "delete netpol"
 wait_for "without the policy, services/proxy reaches the serving pod" 10 has "hit [0-9]+ on sim-" kubectl get --raw /api/v1/namespaces/default/services/counter/proxy/
 kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
+
+echo "== node-local volumes (hostPath, local-path)"
+has "local-path +ak.agent/local-path +Delete +WaitForFirstConsumer" kubectl get storageclass && pass "kubectl get sc shows local-path with WaitForFirstConsumer" || fail "sc: $(kubectl get sc 2>&1)"
+kubectl apply -f examples/manifests/local-disk.yaml >/dev/null
+wait_for "hostPath and local-path volumes work on the sim node with a disk" 30 has "wrote on sim-a: hello.txt" kubectl logs disk-writer
+[[ -f target/kubectl-disk-a/data/hello.txt ]] && pass "the file is on sim-a's disk (host directory)" || fail "no file on sim-a's disk"
+has "^kernel|^sim-a$" kubectl get pv -o jsonpath='{.items[0].spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}' \
+  && pass "kubectl reads the local PV's nodeAffinity (sim-a)" || fail "pv affinity: $(kubectl get pv -o yaml 2>&1 | head -40)"
+has "Bound" kubectl get pvc notes && pass "the local-path PVC is Bound" || fail "pvc notes"
+kubectl delete pod disk-writer >/dev/null; kubectl delete pvc notes >/dev/null
+wait_for "deleting the PVC removes its files from sim-a's disk" 20 bash -c "[[ -z \$(ls -A target/kubectl-disk-a/local-path 2>/dev/null) ]]"
 
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"

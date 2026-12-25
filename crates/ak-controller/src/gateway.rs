@@ -260,6 +260,7 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .filter(|p| matches!(*p, "l2" | "host"))
             .map(String::from),
         pod_ip: None,
+        disk_mb: m.get_u64("disk").unwrap_or(0),
     };
     let mut node = node;
     // Pod 网络：每个节点一个编号（持久化），地址是 10.244.<编号>.1（内核的二层网段）或 127.10.<编号>.1（模拟节点）
@@ -282,6 +283,17 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         node.send(h.line());
     }
     s.nodes.insert(name.into(), node);
+    // 删掉的 local 卷：节点不在线时没清掉的磁盘文件现在清
+    let gc: Vec<String> = s
+        .disk_gc
+        .iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, p)| p.clone())
+        .collect();
+    s.disk_gc.retain(|(n, _)| n != name);
+    for p in gc {
+        crate::storage::disk_cleanup(s, name, &p);
+    }
     if fresh && reports {
         let busy = m.get_u64("busy");
         let serving: Vec<u64> = m

@@ -22,12 +22,21 @@ mod sandbox;
 #[macro_use]
 mod serial;
 mod svm;
+mod virtio_blk;
 mod virtio_net;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
 use alloc::string::String;
 use core::panic::PanicInfo;
+
+/// 节点本地磁盘（virtio-blk 上的 akfs），没有磁盘时是 None。
+static mut DISK: Option<ak_proto::akfs::Fs<virtio_blk::VirtioBlk>> = None;
+
+fn disk() -> Result<&'static mut ak_proto::akfs::Fs<virtio_blk::VirtioBlk>, String> {
+    unsafe { (*core::ptr::addr_of_mut!(DISK)).as_mut() }
+        .ok_or_else(|| String::from("this node has no disk"))
+}
 
 struct KernelPlatform {
     uptime: rtc::Uptime,
@@ -117,6 +126,22 @@ impl Platform for KernelPlatform {
         if let Some(p) = podnet::get() {
             p.unlisten(port);
         }
+    }
+    fn disk_read(&mut self, path: &str) -> Result<Option<alloc::vec::Vec<u8>>, String> {
+        disk()?.read(path)
+    }
+    fn disk_write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        disk()?.write(path, data)
+    }
+    fn disk_delete(&mut self, path: &str) -> Result<bool, String> {
+        disk()?.delete(path)
+    }
+    fn disk_list(&mut self, prefix: &str) -> Result<alloc::vec::Vec<(String, u64)>, String> {
+        Ok(disk()?
+            .list(prefix)
+            .into_iter()
+            .map(|(n, l)| (n, l as u64))
+            .collect())
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         podnet::get()?.accept()
@@ -246,6 +271,25 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         None => println!("[net]  no network card"),
     }
     let podnet = podnet::init();
+    // 本地磁盘：有 virtio-blk 就挂上 akfs（没有就格式化）
+    let mut disk_mb = 0;
+    if let Some(b) = virtio_blk::VirtioBlk::probe() {
+        let sectors = b.sectors;
+        match ak_proto::akfs::Fs::mount(b) {
+            Ok(fs) => {
+                let (total, used) = fs.usage();
+                let files = fs.list("/").len();
+                println!(
+                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {} KiB used",
+                    sectors * 512 >> 20,
+                    used >> 10
+                );
+                disk_mb = (total >> 20).max(1);
+                unsafe { *core::ptr::addr_of_mut!(DISK) = Some(fs) };
+            }
+            Err(e) => println!("[disk] virtio-blk: {e}"),
+        }
+    }
     let ip = net
         .as_ref()
         .and_then(|n| n.ip)
@@ -263,6 +307,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         token: boot.arg("token").map(String::from),
         ip,
         podnet: podnet.then_some("l2"),
+        disk_mb,
     };
     match &cp {
         Some(eps) => println!(

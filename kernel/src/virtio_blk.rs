@@ -1,0 +1,211 @@
+//! virtio-blk 磁盘驱动（legacy 接口，I/O 端口 + 一条 split virtqueue，轮询）。
+//!
+//! QEMU：`-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on`。
+//! 每个请求三个描述符：请求头（类型、扇区号）→ 数据 → 状态字节，一次最多 [`CHUNK`] 字节，
+//! 提交后自旋等设备在 used 环里交回来。上面跑 [`ak_proto::akfs`]，给 `hostPath` / `local` 卷用。
+use crate::pci::{self, in32, inw, out32, out8, outw};
+use ak_proto::akfs::{BlockDev, SECTOR};
+use alloc::format;
+use alloc::string::String;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{fence, Ordering};
+
+const DEV_FEATURES: u16 = 0x00;
+const GUEST_FEATURES: u16 = 0x04;
+const QUEUE_PFN: u16 = 0x08;
+const QUEUE_SIZE: u16 = 0x0c;
+const QUEUE_SEL: u16 = 0x0e;
+const QUEUE_NOTIFY: u16 = 0x10;
+const STATUS: u16 = 0x12;
+/// 设备配置区：容量（扇区数，u64）
+const CAPACITY: u16 = 0x14;
+
+const T_IN: u32 = 0;
+const T_OUT: u32 = 1;
+const DESC_NEXT: u16 = 1;
+const DESC_WRITE: u16 = 2;
+/// 一次请求最多 64 KiB
+const CHUNK: usize = 64 * 1024;
+const QSIZE_MAX: usize = 1024;
+
+#[repr(C, align(4096))]
+struct QueueMem([u8; 4096 * 8]);
+#[repr(C, align(4096))]
+struct Data([u8; CHUNK]);
+#[repr(C, align(16))]
+struct Hdr {
+    kind: u32,
+    _reserved: u32,
+    sector: u64,
+}
+
+static mut QMEM: QueueMem = QueueMem([0; 4096 * 8]);
+static mut DATA: Data = Data([0; CHUNK]);
+static mut HDR: Hdr = Hdr {
+    kind: 0,
+    _reserved: 0,
+    sector: 0,
+};
+static mut STAT: [u8; 16] = [0xff; 16];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+pub struct VirtioBlk {
+    io: u16,
+    size: usize,
+    avail_off: usize,
+    used_off: usize,
+    next_avail: u16,
+    last_used: u16,
+    pub sectors: u64,
+}
+
+impl VirtioBlk {
+    pub fn probe() -> Option<VirtioBlk> {
+        let dev = pci::find_nth(0x1af4, 0x1001, 0)?;
+        let io = pci::io_bar0(&dev)?;
+        pci::enable(&dev);
+        unsafe {
+            out8(io + STATUS, 0);
+            out8(io + STATUS, 1);
+            out8(io + STATUS, 1 | 2);
+            let _ = in32(io + DEV_FEATURES);
+            out32(io + GUEST_FEATURES, 0);
+            outw(io + QUEUE_SEL, 0);
+            let size = inw(io + QUEUE_SIZE) as usize;
+            if size == 0 || size > QSIZE_MAX {
+                return None;
+            }
+            let avail_off = 16 * size;
+            let used_off = (avail_off + 6 + 2 * size + 4095) & !4095;
+            if used_off + 6 + 8 * size > 4096 * 8 {
+                return None;
+            }
+            let mem = core::ptr::addr_of_mut!(QMEM) as *mut u8;
+            core::ptr::write_bytes(mem, 0, 4096 * 8);
+            out32(io + QUEUE_PFN, (mem as u64 >> 12) as u32);
+            let lo = in32(io + CAPACITY) as u64;
+            let hi = in32(io + CAPACITY + 4) as u64;
+            out8(io + STATUS, 1 | 2 | 4);
+            Some(VirtioBlk {
+                io,
+                size,
+                avail_off,
+                used_off,
+                next_avail: 0,
+                last_used: 0,
+                sectors: lo | (hi << 32),
+            })
+        }
+    }
+
+    /// 一次请求：`write` 时把 DATA 的前 `len` 字节写到 `lba`，否则从 `lba` 读 `len` 字节到 DATA。
+    fn request(&mut self, write: bool, lba: u64, len: usize) -> Result<(), String> {
+        unsafe {
+            let mem = core::ptr::addr_of_mut!(QMEM) as *mut u8;
+            let hdr = core::ptr::addr_of_mut!(HDR);
+            write_volatile(
+                hdr,
+                Hdr {
+                    kind: if write { T_OUT } else { T_IN },
+                    _reserved: 0,
+                    sector: lba,
+                },
+            );
+            let stat = core::ptr::addr_of_mut!(STAT) as *mut u8;
+            write_volatile(stat, 0xff);
+            let d = mem as *mut Desc;
+            write_volatile(
+                d,
+                Desc {
+                    addr: hdr as u64,
+                    len: 16,
+                    flags: DESC_NEXT,
+                    next: 1,
+                },
+            );
+            write_volatile(
+                d.add(1),
+                Desc {
+                    addr: core::ptr::addr_of!(DATA) as u64,
+                    len: len as u32,
+                    flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
+                    next: 2,
+                },
+            );
+            write_volatile(
+                d.add(2),
+                Desc {
+                    addr: stat as u64,
+                    len: 1,
+                    flags: DESC_WRITE,
+                    next: 0,
+                },
+            );
+            let slot = self.next_avail as usize % self.size;
+            write_volatile(mem.add(self.avail_off + 4 + 2 * slot) as *mut u16, 0);
+            fence(Ordering::SeqCst);
+            self.next_avail = self.next_avail.wrapping_add(1);
+            write_volatile(mem.add(self.avail_off + 2) as *mut u16, self.next_avail);
+            fence(Ordering::SeqCst);
+            outw(self.io + QUEUE_NOTIFY, 0);
+            let mut spins: u64 = 0;
+            loop {
+                fence(Ordering::SeqCst);
+                let used = read_volatile(mem.add(self.used_off + 2) as *const u16);
+                if used != self.last_used {
+                    self.last_used = used;
+                    break;
+                }
+                spins += 1;
+                if spins > 2_000_000_000 {
+                    return Err("virtio-blk request timed out".into());
+                }
+                core::hint::spin_loop();
+            }
+            match read_volatile(stat) {
+                0 => Ok(()),
+                s => Err(format!("virtio-blk error status {s} at sector {lba}")),
+            }
+        }
+    }
+}
+
+impl BlockDev for VirtioBlk {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(CHUNK);
+            self.request(false, lba + (done / SECTOR) as u64, n)?;
+            unsafe {
+                let src = &*core::ptr::addr_of!(DATA);
+                buf[done..done + n].copy_from_slice(&src.0[..n]);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), String> {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(CHUNK);
+            unsafe {
+                let dst = &mut *core::ptr::addr_of_mut!(DATA);
+                dst.0[..n].copy_from_slice(&buf[done..done + n]);
+            }
+            self.request(true, lba + (done / SECTOR) as u64, n)?;
+            done += n;
+        }
+        Ok(())
+    }
+}

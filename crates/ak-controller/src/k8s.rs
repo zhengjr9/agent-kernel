@@ -967,6 +967,7 @@ pub fn node_json(n: &Node) -> String {
                         .s("cpu", &n.cpus.to_string())
                         .s("memory", &format!("{}Mi", n.mem_mb))
                         .s("pods", "1")
+                        .s("ephemeral-storage", &format!("{}Mi", n.disk_mb))
                         .finish(),
                 )
                 // 可分配：CPU 按核数，内存按节点当前上报的空闲内存（调度器用的就是它）

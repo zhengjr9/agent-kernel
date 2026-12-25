@@ -1,6 +1,6 @@
 //! 存储卷：StorageClass、PersistentVolume、PersistentVolumeClaim，以及 Pod 的 volumes / volumeMounts。
 //!
-//! 内核节点没有磁盘，卷的数据放在控制面（随状态持久化到 `state.json`），节点上的 Agent 用
+//! 默认的卷数据放在控制面（随状态持久化到 `state.json`），节点上的 Agent 用
 //! `file@` / `file!` / `files` 工具按挂载路径读写，请求经节点链路送到这里（`FILE` 行，结果用
 //! `ANSWER` 返回）。所以卷跟着 Pod 走：Pod 换到哪个节点，数据都在。相当于一个由控制面提供的
 //! 网络存储（CSI 驱动 `ak.agent/akd`）。
@@ -13,6 +13,10 @@
 //! - 写入时检查容量（PV 的 `capacity.storage`）。
 //!
 //! Pod 里还支持 `emptyDir`（跟着 Pod 的临时卷，Pod 删除时清掉）、`configMap`、`secret`（只读，键就是文件名）。
+//!
+//! 接了磁盘的节点（内核的 virtio-blk + akfs，模拟节点的 `--disk` 目录）上还有节点本地的卷：`hostPath`、
+//! `local` PV（必须有 nodeAffinity）和内置的 `local-path` 存储类（WaitForFirstConsumer：第一个用它的 Pod
+//! 调度好后在那个节点上建卷）。这些卷的文件由节点自己读写（RUN 的 `local=`），不经过控制面。
 use crate::json::{self, Json, Obj};
 use crate::k8s::{labels_json, labels_of, meta_json, rfc3339};
 use crate::state::{unix_now, Meta, Phase, State, Task};
@@ -35,6 +39,8 @@ pub struct StorageClass {
     pub reclaim: String,
     pub default: bool,
     pub created: u64,
+    /// Immediate（马上绑定）或 WaitForFirstConsumer（等第一个用它的 Pod 调度好再按那个节点建卷）
+    pub binding_mode: String,
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +56,12 @@ pub struct Pv {
     /// Available / Bound / Released
     pub phase: String,
     pub created: u64,
-    /// 卷里的文件：路径（不带开头的 /）→ 内容
+    /// 卷里的文件：路径（不带开头的 /）→ 内容（数据在控制面的卷）
     pub files: BTreeMap<String, Vec<u8>>,
+    /// `local` 卷：数据在节点本地磁盘上的这个路径下，由节点直接读写
+    pub local: Option<String>,
+    /// `nodeAffinity`：local 卷所在的节点（`kubernetes.io/hostname`）
+    pub node: Option<String>,
 }
 
 impl Pv {
@@ -72,15 +82,30 @@ pub struct Pvc {
     pub uid: u64,
     /// 删除请求已收到，还有 Pod 在用
     pub deleting: bool,
+    /// WaitForFirstConsumer：调度器给第一个用它的 Pod 选好的节点（注解 `volume.kubernetes.io/selected-node`）
+    pub selected_node: Option<String>,
 }
 
 /// Pod 的一个卷。
 #[derive(Debug, Clone, PartialEq)]
 pub enum VolSource {
-    Pvc { claim: String, read_only: bool },
-    ConfigMap { name: String, optional: bool },
-    Secret { name: String, optional: bool },
+    Pvc {
+        claim: String,
+        read_only: bool,
+    },
+    ConfigMap {
+        name: String,
+        optional: bool,
+    },
+    Secret {
+        name: String,
+        optional: bool,
+    },
     EmptyDir,
+    /// 节点本地磁盘上的路径（Pod 只能调度到有磁盘的节点，数据跟着节点）
+    HostPath {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +214,15 @@ pub fn parse_class(name: &str, j: &Json, now: u64) -> Result<StorageClass, Strin
         ])
         .and_then(Json::str)
         == Some("true");
+    let binding_mode = j
+        .get("volumeBindingMode")
+        .and_then(Json::str)
+        .unwrap_or("Immediate");
+    if binding_mode != "Immediate" && binding_mode != "WaitForFirstConsumer" {
+        return Err(format!(
+            "volumeBindingMode {binding_mode:?} not supported (Immediate or WaitForFirstConsumer)"
+        ));
+    }
     Ok(StorageClass {
         name: name.into(),
         labels: labels_of(j.at(&["metadata", "labels"])),
@@ -196,6 +230,7 @@ pub fn parse_class(name: &str, j: &Json, now: u64) -> Result<StorageClass, Strin
         reclaim: reclaim.into(),
         default,
         created: now,
+        binding_mode: binding_mode.into(),
     })
 }
 
@@ -210,6 +245,18 @@ pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
             "capacity {cap} is larger than this control plane allows ({})",
             format_quantity(MAX_VOLUME_BYTES)
         ));
+    }
+    let local = match j.at(&["spec", "local", "path"]).and_then(Json::str) {
+        Some(p) => Some(clean_path(p)?),
+        None => None,
+    };
+    // local 卷必须用 nodeAffinity 指明在哪个节点上（和 k8s 一样）
+    let node = node_affinity_host(j.at(&["spec", "nodeAffinity"]));
+    if local.is_some() && node.is_none() {
+        return Err(
+            "local volumes need spec.nodeAffinity.required with kubernetes.io/hostname In [node]"
+                .into(),
+        );
     }
     Ok(Pv {
         name: name.into(),
@@ -230,6 +277,20 @@ pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
         phase: "Available".into(),
         created: now,
         files: BTreeMap::new(),
+        local,
+        node,
+    })
+}
+
+/// `nodeAffinity.required.nodeSelectorTerms[].matchExpressions[]` 里 `kubernetes.io/hostname In [x]` 的 x。
+fn node_affinity_host(j: Option<&Json>) -> Option<String> {
+    let terms = j?.at(&["required", "nodeSelectorTerms"])?.arr()?;
+    terms.iter().find_map(|t| {
+        t.get("matchExpressions")?.arr()?.iter().find_map(|e| {
+            (e.get("key")?.str()? == "kubernetes.io/hostname" && e.get("operator")?.str()? == "In")
+                .then(|| e.get("values")?.arr()?.first()?.str().map(String::from))
+                .flatten()
+        })
     })
 }
 
@@ -261,6 +322,14 @@ pub fn parse_pvc(meta: Meta, j: &Json, now: u64, uid: u64) -> Result<Pvc, String
         created: now,
         uid,
         deleting: false,
+        selected_node: j
+            .at(&[
+                "metadata",
+                "annotations",
+                "volume.kubernetes.io/selected-node",
+            ])
+            .and_then(Json::str)
+            .map(String::from),
     })
 }
 
@@ -302,9 +371,27 @@ pub fn parse_pod_volumes(spec: &Json) -> Result<(Vec<Volume>, Vec<Mount>), Strin
             }
         } else if v.get("emptyDir").is_some() {
             VolSource::EmptyDir
+        } else if let Some(h) = v.get("hostPath") {
+            let path = clean_path(
+                h.get("path")
+                    .and_then(Json::str)
+                    .ok_or("hostPath.path is required")?,
+            )?;
+            match h.get("type").and_then(Json::str).unwrap_or("") {
+                "" | "DirectoryOrCreate" | "Directory" => {}
+                t => {
+                    return Err(format!(
+                        "volume {name}: hostPath type {t:?} not supported (Directory or DirectoryOrCreate)"
+                    ))
+                }
+            }
+            if path == "/" || path.starts_with("/local-path") {
+                return Err(format!("volume {name}: hostPath {path} is not allowed"));
+            }
+            VolSource::HostPath { path }
         } else {
             return Err(format!(
-                "volume {name}: only persistentVolumeClaim, emptyDir, configMap and secret are supported"
+                "volume {name}: only persistentVolumeClaim, hostPath, emptyDir, configMap and secret are supported"
             ));
         };
         if vols.iter().any(|x: &Volume| x.name == name) {
@@ -386,6 +473,13 @@ pub fn volumes_json(vols: &[Volume]) -> String {
                     .finish(),
             ),
             VolSource::EmptyDir => ("emptyDir", "{}".to_string()),
+            VolSource::HostPath { path } => (
+                "hostPath",
+                Obj::new()
+                    .s("path", path)
+                    .s("type", "DirectoryOrCreate")
+                    .finish(),
+            ),
         };
         Obj::new().s("name", &v.name).raw(src.0, &src.1).finish()
     }))
@@ -430,7 +524,7 @@ pub fn class_json(c: &StorageClass) -> String {
         .raw("metadata", &meta.finish())
         .s("provisioner", &c.provisioner)
         .s("reclaimPolicy", &c.reclaim)
-        .s("volumeBindingMode", "Immediate")
+        .s("volumeBindingMode", &c.binding_mode)
         .b("allowVolumeExpansion", true)
         .finish()
 }
@@ -446,14 +540,26 @@ pub fn pv_json(p: &Pv) -> String {
         .raw("accessModes", &json::str_arr(&p.access_modes))
         .s("persistentVolumeReclaimPolicy", &p.reclaim)
         .s("storageClassName", &p.class)
-        .s("volumeMode", "Filesystem")
-        .raw(
+        .s("volumeMode", "Filesystem");
+    spec = match &p.local {
+        Some(path) => spec.raw("local", &Obj::new().s("path", path).finish()),
+        None => spec.raw(
             "csi",
             &Obj::new()
                 .s("driver", PROVISIONER)
                 .s("volumeHandle", &p.name)
                 .finish(),
+        ),
+    };
+    if let Some(n) = &p.node {
+        spec = spec.raw(
+            "nodeAffinity",
+            &format!(
+                r#"{{"required":{{"nodeSelectorTerms":[{{"matchExpressions":[{{"key":"kubernetes.io/hostname","operator":"In","values":[{}]}}]}}]}}}}"#,
+                json::esc(n)
+            ),
         );
+    }
     if let Some((ns, n)) = &p.claim {
         spec = spec.raw(
             "claimRef",
@@ -496,6 +602,14 @@ pub fn pvc_json(c: &Pvc, s: &State) -> String {
         if let Json::Obj(m) = &mut meta {
             m.push(("deletionTimestamp".into(), Json::Str(rfc3339(unix_now()))));
         }
+    }
+    if let (Some(n), Json::Obj(m)) = (&c.selected_node, &mut meta) {
+        let mut a = match m.iter().position(|(k, _)| k == "annotations") {
+            Some(i) => m.remove(i).1,
+            None => Json::Obj(vec![]),
+        };
+        a.set("volume.kubernetes.io/selected-node", Json::Str(n.clone()));
+        m.push(("annotations".into(), a));
     }
     let mut status = Obj::new().s("phase", phase);
     if let Some(pv) = pv {
@@ -619,7 +733,7 @@ pub fn table(s: &State, kind: &str, names: &[(String, String)]) -> Vec<String> {
                     },
                     c.provisioner,
                     c.reclaim,
-                    "Immediate",
+                    c.binding_mode,
                     age(c.created)
                 ));
             }
@@ -642,9 +756,73 @@ pub fn bootstrap(s: &mut State) {
                 reclaim: "Delete".into(),
                 default: true,
                 created: unix_now(),
+                binding_mode: "Immediate".into(),
             },
         );
     }
+    // 节点本地磁盘上的卷（相当于 rancher 的 local-path-provisioner）：等第一个用它的 Pod 调度好，
+    // 在那个节点的磁盘上建卷，之后用它的 Pod 都钉在那个节点上
+    if !s.local_class_added {
+        s.local_class_added = true;
+        s.storage_classes
+            .entry(LOCAL_CLASS.into())
+            .or_insert_with(|| StorageClass {
+                name: LOCAL_CLASS.into(),
+                labels: vec![],
+                provisioner: LOCAL_PROVISIONER.into(),
+                reclaim: "Delete".into(),
+                default: false,
+                created: unix_now(),
+                binding_mode: "WaitForFirstConsumer".into(),
+            });
+    }
+}
+
+pub const LOCAL_CLASS: &str = "local-path";
+pub const LOCAL_PROVISIONER: &str = "ak.agent/local-path";
+
+/// Pod 落在节点磁盘上的挂载（RUN 的 `local=`，一行 `挂载路径\t磁盘前缀\tro|rw\t容量`）。
+pub fn local_mounts(s: &State, t: &Task) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in &t.spec.mounts {
+        let Some(v) = t.spec.volumes.iter().find(|v| v.name == m.volume) else {
+            continue;
+        };
+        let (prefix, ro, cap) = match &v.source {
+            VolSource::HostPath { path } => (path.clone(), false, 0),
+            VolSource::Pvc { claim, read_only } => {
+                let Some(pv) = s
+                    .pvcs
+                    .get(&(t.meta.namespace.clone(), claim.clone()))
+                    .and_then(|c| c.volume.as_ref())
+                    .and_then(|v| s.pvs.get(v))
+                else {
+                    continue;
+                };
+                let Some(local) = &pv.local else { continue };
+                (local.clone(), *read_only, pv.capacity)
+            }
+            _ => continue,
+        };
+        out.push(format!(
+            "{}\t{}\t{}\t{}",
+            m.path,
+            prefix,
+            if ro || m.read_only { "ro" } else { "rw" },
+            cap
+        ));
+    }
+    out
+}
+
+/// 一个 PVC 是不是在等第一个使用者（WaitForFirstConsumer 的类，还没绑定）。
+fn waits_for_consumer(s: &State, c: &Pvc) -> bool {
+    c.volume.is_none()
+        && c.class
+            .as_ref()
+            .or(default_class(s).as_ref())
+            .and_then(|n| s.storage_classes.get(n))
+            .is_some_and(|sc| sc.binding_mode == "WaitForFirstConsumer")
 }
 
 fn default_class(s: &State) -> Option<String> {
@@ -683,6 +861,9 @@ pub fn reconcile(s: &mut State) {
         if c.volume.as_ref().is_some_and(|v| s.pvs.contains_key(v)) {
             continue;
         }
+        if waits_for_consumer(s, &c) && c.selected_node.is_none() {
+            continue;
+        }
         let class = c.class.clone().or_else(|| default_class(s));
         // 先找静态 PV：指定了 volumeName 就用它，否则找同类、够大、模式兼容、没被占用的
         let candidate = match &c.volume {
@@ -698,6 +879,9 @@ pub fn reconcile(s: &mut State) {
                     p.claim.is_none()
                         && p.phase == "Available"
                         && p.capacity >= c.request
+                        && (p.node.is_none()
+                            || c.selected_node.is_none()
+                            || p.node == c.selected_node)
                         && class.as_deref().unwrap_or("") == p.class
                         && c.access_modes.iter().all(|m| p.access_modes.contains(m))
                 })
@@ -712,7 +896,11 @@ pub fn reconcile(s: &mut State) {
                 let Some(sc) = class.as_ref().and_then(|n| s.storage_classes.get(n)) else {
                     continue;
                 };
-                if sc.provisioner != PROVISIONER {
+                let local = sc.provisioner == LOCAL_PROVISIONER;
+                if sc.provisioner != PROVISIONER && !local {
+                    continue;
+                }
+                if local && c.selected_node.is_none() {
                     continue;
                 }
                 let name = format!("pvc-{}-{}", c.meta.namespace, c.uid);
@@ -727,16 +915,33 @@ pub fn reconcile(s: &mut State) {
                     phase: "Available".into(),
                     created: unix_now(),
                     files: BTreeMap::new(),
+                    local: local.then(|| format!("/local-path/{name}")),
+                    node: if local { c.selected_node.clone() } else { None },
                 };
                 s.pvs.insert(name.clone(), pv);
-                let msg = format!("Successfully provisioned volume {name}");
+                let msg = match (local, &c.selected_node) {
+                    (true, Some(n)) => {
+                        format!("Successfully provisioned volume {name} on node {n}'s local disk")
+                    }
+                    _ => format!("Successfully provisioned volume {name}"),
+                };
                 let obj = Some(crate::state::ObjRef {
                     kind: "PersistentVolumeClaim".into(),
                     ns: key.0.clone(),
                     name: key.1.clone(),
                     uid: format!("pvc-{}", c.uid),
                 });
-                s.event_for(obj, "control-plane", PROVISIONER, "pvc.provision", &msg);
+                s.event_for(
+                    obj,
+                    "control-plane",
+                    if local {
+                        LOCAL_PROVISIONER
+                    } else {
+                        PROVISIONER
+                    },
+                    "pvc.provision",
+                    &msg,
+                );
                 name
             }
         };
@@ -761,9 +966,24 @@ fn release(s: &mut State, claim: &(String, String), volume: Option<&str>) {
         return;
     }
     if p.reclaim == "Delete" {
-        s.pvs.remove(v);
+        let pv = s.pvs.remove(v);
+        if let Some((Some(path), Some(node))) = pv.map(|p| (p.local, p.node)) {
+            disk_cleanup(s, &node, &path);
+        }
     } else {
         p.phase = "Released".into();
+    }
+}
+
+/// 让节点删掉磁盘上一个 local 卷的文件；节点不在线就等它注册时再发。
+pub fn disk_cleanup(s: &mut State, node: &str, path: &str) {
+    let line = ak_proto::Line::new("DISKRM").text("prefix", path).finish();
+    let sent = s
+        .nodes
+        .get(node)
+        .is_some_and(|n| n.connected && n.send(line));
+    if !sent {
+        s.disk_gc.push((node.to_string(), path.to_string()));
     }
 }
 
@@ -794,8 +1014,26 @@ pub fn schedule_check(s: &State, t: &Task) -> Result<Option<String>, String> {
                         "persistentvolumeclaim \"{claim}\" is being deleted"
                     ));
                 }
+                if waits_for_consumer(s, c) {
+                    // 等这个 Pod 选好节点再建卷（调度器调用 select_node_for_claims）
+                    continue;
+                }
                 if !c.volume.as_ref().is_some_and(|v| s.pvs.contains_key(v)) {
                     return Err(format!("persistentvolumeclaim \"{claim}\" is not bound"));
+                }
+                // local 卷在哪个节点上，用它的 Pod 就只能去那个节点
+                if let Some(n) = c
+                    .volume
+                    .as_ref()
+                    .and_then(|v| s.pvs.get(v))
+                    .and_then(|p| p.node.clone())
+                {
+                    if pin.as_ref().is_some_and(|p| *p != n) {
+                        return Err(format!(
+                            "persistentvolumeclaim \"{claim}\" is on node {n}'s local disk, other volumes need another node"
+                        ));
+                    }
+                    pin = Some(n);
                 }
                 let others: Vec<&Task> = users_of(s, &t.meta.namespace, claim)
                     .filter(|o| o.id != t.id && o.phase == Phase::Running)
@@ -837,10 +1075,73 @@ pub fn schedule_check(s: &State, t: &Task) -> Result<Option<String>, String> {
                     return Err(format!("secret \"{name}\" not found"));
                 }
             }
-            VolSource::EmptyDir => {}
+            VolSource::EmptyDir | VolSource::HostPath { .. } => {}
         }
     }
     Ok(pin)
+}
+
+/// Pod 有没有落在节点磁盘上的卷（hostPath、local PV、等着建在节点上的 local-path PVC）：只能去有磁盘的节点。
+pub fn needs_disk(s: &State, t: &Task) -> bool {
+    t.spec.volumes.iter().any(|v| match &v.source {
+        VolSource::HostPath { .. } => true,
+        VolSource::Pvc { claim, .. } => s
+            .pvcs
+            .get(&(t.meta.namespace.clone(), claim.clone()))
+            .is_some_and(|c| {
+                waits_for_consumer(s, c)
+                    || c.volume
+                        .as_ref()
+                        .and_then(|v| s.pvs.get(v))
+                        .is_some_and(|p| p.local.is_some())
+            }),
+        _ => false,
+    })
+}
+
+/// 调度器给 Pod 选好节点以后：它用的 WaitForFirstConsumer PVC 记下这个节点，马上建卷、绑定。
+/// 绑不上（比如没有这个节点上的静态 local PV）返回原因，这次不调度。
+pub fn select_node_for_claims(s: &mut State, id: u64, node: &str) -> Result<(), String> {
+    let Some(t) = s.tasks.get(&id) else {
+        return Ok(());
+    };
+    let ns = t.meta.namespace.clone();
+    let claims: Vec<String> = t
+        .spec
+        .volumes
+        .iter()
+        .filter_map(|v| match &v.source {
+            VolSource::Pvc { claim, .. } => Some(claim.clone()),
+            _ => None,
+        })
+        .filter(|c| {
+            s.pvcs
+                .get(&(ns.clone(), c.clone()))
+                .is_some_and(|p| waits_for_consumer(s, p))
+        })
+        .collect();
+    if claims.is_empty() {
+        return Ok(());
+    }
+    for c in &claims {
+        if let Some(p) = s.pvcs.get_mut(&(ns.clone(), c.clone())) {
+            p.selected_node = Some(node.to_string());
+        }
+    }
+    reconcile(s);
+    for c in &claims {
+        let key = (ns.clone(), c.clone());
+        if s.pvcs.get(&key).is_some_and(|p| p.volume.is_none()) {
+            // 绑不上：撤回选择，下次换节点再试
+            if let Some(p) = s.pvcs.get_mut(&key) {
+                p.selected_node = None;
+            }
+            return Err(format!(
+                "persistentvolumeclaim \"{c}\": no volume could be provisioned on node {node}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ 文件操作
@@ -909,6 +1210,21 @@ pub fn file_op(
                 |f| data.get(f).map(|v| v.as_bytes().to_vec()),
                 || data.keys().cloned().collect(),
             )
+        }
+        VolSource::HostPath { path: hp } => Err(format!(
+            "{path}: hostPath {hp} is on the node's local disk (the node handles it, not the control plane)"
+        )),
+        VolSource::Pvc { claim, .. }
+            if s
+                .pvcs
+                .get(&(ns.clone(), claim.clone()))
+                .and_then(|c| c.volume.as_ref())
+                .and_then(|v| s.pvs.get(v))
+                .is_some_and(|p| p.local.is_some()) =>
+        {
+            Err(format!(
+                "{path}: persistentvolumeclaim \"{claim}\" is on a node's local disk (the node handles it, not the control plane)"
+            ))
         }
         VolSource::EmptyDir | VolSource::Pvc { .. } => {
             let files: &mut BTreeMap<String, Vec<u8>> = match &vol.source {
@@ -1031,6 +1347,60 @@ mod tests {
             user: Some(crate::auth::User::admin()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn local_path_waits_for_first_consumer() {
+        use crate::api::route;
+        let st = crate::new_state();
+        let post = |path: &str, body: &str| {
+            let r = route(&req("POST", path, body), &st);
+            assert_eq!(r.code, 201, "{path}: {}", r.body);
+        };
+        post(
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            r#"{"metadata":{"name":"loc"},"spec":{"storageClassName":"local-path","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Ki"}}}}"#,
+        );
+        post(
+            "/api/v1/namespaces/default/pods",
+            r#"{"metadata":{"name":"p"},"spec":{"program":"1 .","volumes":[{"name":"l","persistentVolumeClaim":{"claimName":"loc"}},{"name":"h","hostPath":{"path":"/data"}}],"volumeMounts":[{"name":"l","mountPath":"/l"},{"name":"h","mountPath":"/h","readOnly":true}]}}"#,
+        );
+        let mut s = st.lock().unwrap();
+        let key = ("default".to_string(), "loc".to_string());
+        // 没有 Pod 调度之前不绑定
+        assert!(s.pvcs[&key].volume.is_none());
+        let id = s.find_pod("default", "p").unwrap();
+        assert_eq!(schedule_check(&s, &s.tasks[&id]), Ok(None));
+        assert!(needs_disk(&s, &s.tasks[&id]));
+        // 调度器选了节点 d1：在 d1 的磁盘上建卷
+        select_node_for_claims(&mut s, id, "d1").unwrap();
+        let pv = s.pvcs[&key]
+            .volume
+            .clone()
+            .expect("bound after a node was picked");
+        assert_eq!(s.pvs[&pv].node.as_deref(), Some("d1"));
+        assert_eq!(
+            s.pvs[&pv].local.as_deref(),
+            Some(format!("/local-path/{pv}").as_str())
+        );
+        // RUN 的 local= 挂载
+        let m = local_mounts(&s, &s.tasks[&id]);
+        assert_eq!(
+            m,
+            vec![
+                format!("/l\t/local-path/{pv}\trw\t1024"),
+                "/h\t/data\tro\t0".to_string()
+            ]
+        );
+        // 之后用这个 PVC 的 Pod 只能去 d1；控制面不代理本地卷的文件
+        assert_eq!(schedule_check(&s, &s.tasks[&id]), Ok(Some("d1".into())));
+        assert!(file_op(&mut s, id, "read", "/l/x", "")
+            .unwrap_err()
+            .contains("local disk"));
+        // local PV 必须有 nodeAffinity
+        let bad = Json::parse(r#"{"spec":{"capacity":{"storage":"1Ki"},"local":{"path":"/x"}}}"#)
+            .unwrap();
+        assert!(parse_pv("x", &bad, 0).unwrap_err().contains("nodeAffinity"));
     }
 
     #[test]

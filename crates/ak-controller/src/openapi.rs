@@ -164,7 +164,7 @@ fn pod_spec() -> String {
             (
                 "volumes",
                 merge_list(
-                    "Volumes the agent can mount: persistentVolumeClaim, emptyDir, configMap, secret.",
+                    "Volumes the agent can mount: persistentVolumeClaim, hostPath, emptyDir, configMap, secret.",
                     "name",
                     obj(
                         "A volume.",
@@ -172,6 +172,7 @@ fn pod_spec() -> String {
                             ("name", s("Volume name, referenced by volumeMounts.")),
                             ("persistentVolumeClaim", free("{claimName, readOnly}")),
                             ("emptyDir", free("Scratch space that lives as long as the pod.")),
+                            ("hostPath", free("{path, type}: a directory on the node's local disk (nodes with a disk only).")),
                             ("configMap", free("{name, optional}: keys become read-only files.")),
                             ("secret", free("{secretName, optional}: keys become read-only files.")),
                         ],
@@ -371,7 +372,7 @@ fn kind_schema(k: Kind) -> String {
         Kind::StorageClass => {
             props.push(("provisioner", s("ak.agent/akd for dynamic volumes.")));
             props.push(("reclaimPolicy", s("Delete or Retain.")));
-            props.push(("volumeBindingMode", s("Immediate.")));
+            props.push(("volumeBindingMode", s("Immediate or WaitForFirstConsumer.")));
             props.push(("allowVolumeExpansion", boolean("Volumes can grow.")));
             props.push(("parameters", map("Ignored.")));
         }

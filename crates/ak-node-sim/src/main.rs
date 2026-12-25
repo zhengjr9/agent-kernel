@@ -85,7 +85,33 @@ struct Host(
     std::net::SocketAddr,
     Option<std::net::SocketAddr>,
     PodNet,
+    /// 节点本地磁盘：宿主上的一个目录（`--disk DIR`），磁盘上的路径 `/a/b` 是 `DIR/a/b`
+    Option<std::path::PathBuf>,
 );
+
+impl Host {
+    fn disk_path(&self, path: &str) -> Result<std::path::PathBuf, String> {
+        let dir = self.5.as_ref().ok_or("this node has no disk")?;
+        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+            return Err(format!("{path}: bad path"));
+        }
+        Ok(dir.join(path.trim_start_matches('/')))
+    }
+}
+
+fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(&p, base, out);
+        } else if let (Ok(rel), Ok(md)) = (p.strip_prefix(base), e.metadata()) {
+            out.push((format!("/{}", rel.to_string_lossy()), md.len()));
+        }
+    }
+}
 
 /// 模拟节点的 Pod 网络：控制面分配一个 127.x 的回环地址，服务型 Pod 在上面监听（同一台机器上的模拟节点之间互通）。
 #[derive(Default)]
@@ -247,6 +273,48 @@ impl Platform for Host {
     fn set_dns(&mut self, port: u16) {
         self.3 = Some(std::net::SocketAddr::new(self.2.ip(), port));
     }
+    fn disk_read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let p = self.disk_path(path)?;
+        match std::fs::read(&p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{path}: {e}")),
+        }
+    }
+    fn disk_write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        let p = self.disk_path(path)?;
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{path}: {e}"))?;
+        }
+        std::fs::write(&p, data).map_err(|e| format!("{path}: {e}"))
+    }
+    fn disk_delete(&mut self, path: &str) -> Result<bool, String> {
+        let p = self.disk_path(path)?;
+        match std::fs::remove_file(&p) {
+            Ok(()) => {
+                // 和 akfs 一样没有真正的目录：删掉变空的上级目录
+                let base = self.5.clone().unwrap_or_default();
+                let mut d = p.parent().map(|x| x.to_path_buf());
+                while let Some(dir) = d {
+                    if dir == base || std::fs::remove_dir(&dir).is_err() {
+                        break;
+                    }
+                    d = dir.parent().map(|x| x.to_path_buf());
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{path}: {e}")),
+        }
+    }
+    fn disk_list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+        let dir = self.5.clone().ok_or("this node has no disk")?;
+        let mut out = Vec::new();
+        walk(&dir, &dir, &mut out);
+        out.retain(|(n, _)| n.starts_with(prefix));
+        out.sort();
+        Ok(out)
+    }
     fn set_pod_ip(&mut self, ip: &str) {
         self.4.ip = ip.parse().ok();
     }
@@ -368,6 +436,7 @@ fn main() {
     let mut vmx = String::from("unsupported");
     let mut virt: Option<String> = None;
     let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
+    let mut disk: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -376,9 +445,10 @@ fn main() {
             "--vmx" => vmx = args.next().expect("--vmx on|off|unsupported"),
             "--virt" => virt = Some(args.next().expect("--virt vmx|svm|none")),
             "--token" => token = Some(args.next().expect("--token TOKEN")),
+            "--disk" => disk = Some(args.next().expect("--disk DIR").into()),
             _ => {
                 eprintln!(
-                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none]"
+                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR]"
                 );
                 std::process::exit(2);
             }
@@ -402,12 +472,17 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let peer = link.peer.expect("connected socket");
+    if let Some(d) = &disk {
+        std::fs::create_dir_all(d).expect("create --disk directory");
+    }
+    let disk_mb = if disk.is_some() { 1024 } else { 0 };
     let mut plat = Host(
         Instant::now(),
         link.local.clone(),
         peer,
         None,
         PodNet::default(),
+        disk,
     );
     let info = NodeInfo {
         name: name.clone(),
@@ -427,6 +502,7 @@ fn main() {
         token: token.clone(),
         ip: plat.1.clone(),
         podnet: Some("host"),
+        disk_mb,
     };
     let mut agent = Agent::new(info);
     loop {

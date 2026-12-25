@@ -89,16 +89,29 @@ pub fn tick(s: &mut State) -> usize {
                         && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
                 })
         };
+        // 落在节点磁盘上的卷（hostPath、local）：只能去有磁盘的节点
+        let disk = crate::storage::needs_disk(s, t);
         let best = s
             .nodes
             .values()
             .filter(|n| {
-                feasible(n, t) && !port_busy(n) && pin.as_ref().is_none_or(|p| *p == n.name)
+                feasible(n, t)
+                    && !port_busy(n)
+                    && pin.as_ref().is_none_or(|p| *p == n.name)
+                    && (!disk || n.disk_mb > 0)
             })
             .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
             .map(|n| n.name.clone());
         let Some(name) = best else {
             let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();
+            if disk && !ready.is_empty() && ready.iter().all(|n| n.disk_mb == 0) {
+                let total = s.nodes.len();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!(
+                    "Unschedulable: 0/{total} nodes are available: {total} node(s) have no local disk"
+                );
+                continue;
+            }
             // 服务型 Pod 要节点在 Pod 网络里（内核节点要接 akd --pod-net，模拟节点自带）
             if !t.spec.ports.is_empty()
                 && !ready.is_empty()
@@ -154,6 +167,13 @@ pub fn tick(s: &mut State) -> usize {
             }
             continue;
         };
+        // WaitForFirstConsumer 的 PVC：节点选好了，在这个节点上建卷并绑定
+        if let Err(why) = crate::storage::select_node_for_claims(s, id, &name) {
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.reason = format!("Unschedulable: {why}");
+            continue;
+        }
+        let t = &s.tasks[&id];
         // 绑定前解析 env（ConfigMap / Secret 取当时的最新值）
         let env = match crate::k8s::resolve_env(s, &t.meta.namespace, &t.spec.env) {
             Ok(mut e) => {
@@ -194,6 +214,11 @@ pub fn tick(s: &mut State) -> usize {
         }
         if !env.is_empty() {
             line = line.text("env", &crate::k8s::env_wire(&env));
+        }
+        // 落在节点磁盘上的挂载：节点直接读写
+        let local = crate::storage::local_mounts(s, t);
+        if !local.is_empty() {
+            line = line.text("local", &local.join("\n"));
         }
         // NetworkPolicy：直连 IP 时的出站白名单；服务型 Pod 允许的来源
         if let Some(list) = crate::netpol::egress_list(s, t) {
@@ -299,6 +324,7 @@ mod tests {
                 ip: None,
                 podnet: None,
                 pod_ip: None,
+                disk_mb: 0,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
                 free_mb: free,

@@ -23,6 +23,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod akfs;
 pub mod dns;
 pub mod policy;
 
