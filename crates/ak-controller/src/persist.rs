@@ -385,8 +385,17 @@ pub fn snapshot(s: &State) -> String {
             .raw("annotations", &kv_obj(a))
             .finish()
     }));
+    let managed = json::arr(s.managed.iter().map(|((k, ns, n), e)| {
+        Obj::new()
+            .s("kind", k)
+            .s("namespace", ns)
+            .s("name", n)
+            .raw("fields", &crate::ssa::persist_json(e).to_string())
+            .finish()
+    }));
     Obj::new()
         .n("version", VERSION)
+        .raw("managed", &managed)
         .n("next_task", s.next_task)
         .n("next_hook", s.next_hook)
         .raw("pods", &pods)
@@ -864,6 +873,13 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         .and_then(Json::str)
         .and_then(ak_proto::hex_decode)
         .unwrap_or_default();
+    for x in items(&j, "managed") {
+        let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
+        let e = crate::ssa::entries_from(x.get("fields"));
+        if !e.is_empty() {
+            s.managed.insert((g("kind"), g("namespace"), g("name")), e);
+        }
+    }
     for x in items(&j, "annotations") {
         let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
         s.annotations.insert(

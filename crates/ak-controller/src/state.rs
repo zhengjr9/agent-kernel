@@ -408,6 +408,8 @@ pub struct State {
     pub cronjobs: BTreeMap<(String, String), crate::workloads::CronJob>,
     /// metadata.annotations：(kind, 命名空间, 名字) → 键值（kubectl apply 的 last-applied-configuration 存在这里）
     pub annotations: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    /// metadata.managedFields（server-side apply），键和 annotations 一样：(kind, namespace, name)
+    pub managed: BTreeMap<(String, String, String), Vec<crate::ssa::Entry>>,
     pub serviceaccounts: BTreeMap<(String, String), crate::serviceaccount::ServiceAccount>,
     pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
     pub pvs: BTreeMap<String, crate::storage::Pv>,

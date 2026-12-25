@@ -276,6 +276,41 @@ kubectl patch deploy kubectl-pd --type=merge -p '{"spec":{"template":{"spec":{"n
 has "exceeded its progress deadline" kubectl rollout status deploy/kubectl-pd --timeout=40s \
   && pass "progressDeadlineSeconds: a stuck rollout reports ProgressDeadlineExceeded" || fail "deadline: $(kubectl get deploy kubectl-pd -o jsonpath='{.status.conditions}')"
 kubectl delete deployment kubectl-pd >/dev/null
+echo "== server-side apply"
+cat > target/kubectl-ssa.yaml <<'DEP'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kubectl-ssa, labels: {team: a, tier: x}}
+spec:
+  replicas: 1
+  template:
+    metadata: {labels: {app: kubectl-ssa}}
+    spec:
+      env: [{name: A, value: "1"}]
+      program: '"A" env@ emit'
+DEP
+has "deployment.apps/kubectl-ssa serverside-applied" kubectl apply --server-side -f target/kubectl-ssa.yaml \
+  && has "^kubectl/Apply $" kubectl get deploy kubectl-ssa -o jsonpath='{range .metadata.managedFields[*]}{.manager}/{.operation} {end}' \
+  && pass "kubectl apply --server-side creates the object and records managedFields" || fail "ssa create: $(kubectl get deploy kubectl-ssa -o yaml --show-managed-fields 2>&1 | head -30)"
+kubectl scale deploy kubectl-ssa --replicas=3 >/dev/null
+sed -i 's/replicas: 1/replicas: 2/' target/kubectl-ssa.yaml
+has 'Apply failed with 1 conflict: conflict with "kubectl" with subresource "scale": \.spec\.replicas' kubectl apply --server-side -f target/kubectl-ssa.yaml \
+  && has "^3$" kubectl get deploy kubectl-ssa -o jsonpath='{.spec.replicas}' \
+  && pass "a field changed through the scale subresource conflicts with the next apply" || fail "ssa conflict: $(kubectl apply --server-side -f target/kubectl-ssa.yaml 2>&1)"
+has "serverside-applied" kubectl apply --server-side --force-conflicts -f target/kubectl-ssa.yaml \
+  && has "^2 kubectl/Apply/ $" kubectl get deploy kubectl-ssa -o jsonpath='{.spec.replicas} {range .metadata.managedFields[*]}{.manager}/{.operation}/{.subresource} {end}' \
+  && pass "--force-conflicts takes the field over" || fail "ssa force: $(kubectl get deploy kubectl-ssa -o yaml --show-managed-fields 2>&1 | head -30)"
+kubectl label deploy kubectl-ssa extra=1 >/dev/null
+sed -i 's/labels: {team: a, tier: x}/labels: {team: a}/' target/kubectl-ssa.yaml
+kubectl apply --server-side -f target/kubectl-ssa.yaml >/dev/null
+has '^\{"extra":"1","team":"a"\}$|^\{"team":"a","extra":"1"\}$' kubectl get deploy kubectl-ssa -o jsonpath='{.metadata.labels}' \
+  && pass "a field dropped from the applied config is removed; fields owned by others stay" || fail "ssa prune: $(kubectl get deploy kubectl-ssa -o jsonpath='{.metadata.labels}')"
+sed -i 's/value: "1"/value: "2"/' target/kubectl-ssa.yaml
+kubectl apply --server-side -f target/kubectl-ssa.yaml >/dev/null
+has "successfully rolled out" kubectl rollout status deployment/kubectl-ssa --timeout=60s \
+  && has '^2$' kubectl get deploy kubectl-ssa -o jsonpath='{.spec.template.spec.env[0].value}' \
+  && pass "server-side apply of a template change rolls the Deployment" || fail "ssa rollout"
+kubectl delete deploy kubectl-ssa >/dev/null
 echo "== strategic merge patch"
 cat > target/kubectl-smp.yaml <<'DEP'
 apiVersion: apps/v1
@@ -349,6 +384,19 @@ kubectl patch at nightly --subresource=status --type=merge -p '{"status":{"phase
 kubectl patch at nightly --type=merge -p '{"status":{"phase":"Hacked"},"spec":{"goal":"new goal"}}' >/dev/null
 has "^new goal Running$" kubectl get at nightly -o jsonpath='{.spec.goal} {.status.phase}' \
   && pass "status is only written through the status subresource" || fail "status sub: $(kubectl get at nightly -o jsonpath='{.spec.goal} {.status.phase}')"
+cat > target/kubectl-ssa-cr.yaml <<'CR'
+apiVersion: ak.example.com/v1
+kind: AgentTask
+metadata: {name: ssa-cr}
+spec: {goal: one, tools: [kv], replicas: 1}
+CR
+has "serverside-applied" kubectl apply --server-side -f target/kubectl-ssa-cr.yaml && kubectl scale at ssa-cr --replicas=4 >/dev/null \
+  && sed -i 's/replicas: 1/replicas: 2/' target/kubectl-ssa-cr.yaml \
+  && has 'conflict with "kubectl" with subresource "scale": \.spec\.replicas' kubectl apply --server-side -f target/kubectl-ssa-cr.yaml \
+  && has "serverside-applied" kubectl apply --server-side --force-conflicts -f target/kubectl-ssa-cr.yaml \
+  && has "^2$" kubectl get at ssa-cr -o jsonpath='{.spec.replicas}' \
+  && pass "server-side apply on a custom resource: conflict with the scale subresource, --force-conflicts takes it" || fail "ssa cr: $(kubectl get at ssa-cr -o yaml --show-managed-fields 2>&1 | head -30)"
+kubectl delete at ssa-cr >/dev/null
 has "FIELD: goal <string>" kubectl explain agenttask.spec.goal && pass "kubectl explain reads the CRD schema" || fail "explain cr: $(kubectl explain agenttask.spec.goal 2>&1)"
 ( kubectl get at --watch-only -o name --request-timeout=6s > target/kubectl-crwatch.txt 2>&1 & )
 sleep 1.5; kubectl patch at nightly --type=merge -p '{"spec":{"goal":"watched"}}' >/dev/null

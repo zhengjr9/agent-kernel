@@ -16,7 +16,7 @@
 use crate::json::Json;
 
 /// 字段名 → 合并键。`ports` 的键看元素里有什么：Pod 的端口用 `containerPort`，Service 的用 `port`。
-fn merge_key(field: &str, sample: &[Json]) -> Option<&'static str> {
+pub(crate) fn merge_key(field: &str, sample: &[Json]) -> Option<&'static str> {
     Some(match field {
         "containers"
         | "initContainers"
@@ -48,7 +48,7 @@ fn merge_key(field: &str, sample: &[Json]) -> Option<&'static str> {
 }
 
 /// 按值合并的字符串列表。
-fn merge_primitive(field: &str) -> bool {
+pub(crate) fn merge_primitive(field: &str) -> bool {
     matches!(field, "finalizers")
 }
 

@@ -36,6 +36,7 @@ pub mod rv;
 pub mod scheduler;
 pub mod serviceaccount;
 pub mod smp;
+pub mod ssa;
 pub mod state;
 pub mod storage;
 pub mod tz;

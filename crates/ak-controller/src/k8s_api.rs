@@ -664,26 +664,34 @@ pub fn views(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
 }
 
 fn annotated(s: &State, kind: Kind, mut v: Vec<View>) -> Vec<View> {
-    if s.annotations.is_empty() {
+    if s.annotations.is_empty() && s.managed.is_empty() {
         return v;
     }
     for x in v.iter_mut() {
         let key = (kind.name().to_string(), x.ns.clone(), x.name.clone());
-        let Some(ann) = s.annotations.get(&key) else {
+        let ann = s.annotations.get(&key);
+        let mf = s.managed.get(&key);
+        if ann.is_none() && mf.is_none() {
             continue;
-        };
+        }
         let Ok(mut j) = Json::parse(&x.json) else {
             continue;
         };
         if let Json::Obj(top) = &mut j {
             if let Some((_, Json::Obj(m))) = top.iter_mut().find(|(k, _)| k == "metadata") {
-                let a = Json::Obj(
-                    ann.iter()
-                        .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
-                        .collect(),
-                );
-                m.retain(|(k, _)| k != "annotations");
-                m.push(("annotations".into(), a));
+                if let Some(ann) = ann {
+                    let a = Json::Obj(
+                        ann.iter()
+                            .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
+                            .collect(),
+                    );
+                    m.retain(|(k, _)| k != "annotations");
+                    m.push(("annotations".into(), a));
+                }
+                if let Some(mf) = mf {
+                    m.retain(|(k, _)| k != "managedFields");
+                    m.push(("managedFields".into(), crate::ssa::managed_json(mf)));
+                }
                 for (k, val) in m.iter_mut() {
                     if k == "resourceVersion" {
                         *val = Json::Str("0".into());
@@ -694,6 +702,98 @@ fn annotated(s: &State, kind: Kind, mut v: Vec<View>) -> Vec<View> {
         *x = view(&x.ns, &x.name, x.labels.clone(), j.to_string());
     }
     v
+}
+
+/// 普通写操作之后更新 managedFields（见 `ssa.rs`）。
+fn record_fields(s: &mut State, req: &Req, kind: Kind, ns: &str, old: Option<&Json>, new: &Json) {
+    let Some(name) = new.at(&["metadata", "name"]).and_then(Json::str) else {
+        return;
+    };
+    let nsk = if kind.namespaced() { ns } else { "" };
+    let key = (kind.name().to_string(), nsk.to_string(), name.to_string());
+    let manager = crate::ssa::manager_of(req);
+    let e = s.managed.entry(key.clone()).or_default();
+    crate::ssa::record_update(e, old, new, &manager, true, kind.api(), unix_now());
+    if e.is_empty() {
+        s.managed.remove(&key);
+    }
+}
+
+/// `kubectl apply --server-side`：按字段管理者合并，冲突回 409，对象不存在时创建。
+fn server_side_apply(s: &mut State, req: &Req, kind: Kind, ns: &str, name: &str) -> Resp {
+    if !kind.writable() {
+        return status_err(
+            405,
+            "MethodNotAllowed",
+            &format!("{} are read-only", kind.plural()),
+        );
+    }
+    let Some(manager) = req.query.get("fieldManager").filter(|m| !m.is_empty()) else {
+        return bad(
+            "PATCH with application/apply-patch+yaml requires the fieldManager query parameter",
+        );
+    };
+    let mut body = match parse_body(&req.body) {
+        Ok(j) => j,
+        Err(e) => return bad(&e),
+    };
+    match body.at(&["metadata", "name"]).and_then(Json::str) {
+        Some(n) if n != name => {
+            return bad(&format!(
+                "the name of the object ({n}) does not match the name on the URL ({name})"
+            ))
+        }
+        Some(_) => {}
+        None => {
+            if let Json::Obj(top) = &mut body {
+                match top.iter_mut().find(|(k, _)| k == "metadata") {
+                    Some((_, Json::Obj(m))) => m.push(("name".into(), Json::Str(name.into()))),
+                    _ => top.push((
+                        "metadata".into(),
+                        Json::Obj(vec![("name".into(), Json::Str(name.into()))]),
+                    )),
+                }
+            }
+        }
+    }
+    let nsk = if kind.namespaced() { ns } else { "" };
+    let key = (kind.name().to_string(), nsk.to_string(), name.to_string());
+    let nsq = kind.namespaced().then_some(ns);
+    let cur = find_view(s, kind, nsq, name).and_then(|v| Json::parse(&v.json).ok());
+    let force = req.query.get("force").map(String::as_str) == Some("true");
+    let mut entries = s.managed.get(&key).cloned().unwrap_or_default();
+    let merged = match crate::ssa::apply(
+        &mut entries,
+        cur.as_ref(),
+        &body,
+        manager,
+        force,
+        true,
+        kind.api(),
+        unix_now(),
+    ) {
+        Ok(m) => m,
+        Err(c) => return Resp::json(409, crate::ssa::conflict_status(&c)),
+    };
+    let (res, code) = match &cur {
+        None => (create(s, kind, ns, &merged), 201),
+        Some(old) => {
+            let mut m = merged.clone();
+            sync_env(old, &mut m);
+            (update(s, kind, ns, name, &m), 200)
+        }
+    };
+    if let Err(f) = res {
+        return fail_resp(f);
+    }
+    set_annotations(s, kind, nsk, &merged);
+    s.managed.insert(key, entries);
+    Resp::json(
+        code,
+        find_view(s, kind, nsq, name)
+            .map(|v| v.json)
+            .unwrap_or_default(),
+    )
 }
 
 /// 记下（或清掉）对象的 metadata.annotations。
@@ -2887,6 +2987,8 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
     if ok {
         s.annotations
             .remove(&(kind.name().to_string(), ns.to_string(), name.to_string()));
+        s.managed
+            .remove(&(kind.name().to_string(), ns.to_string(), name.to_string()));
     }
     if ok && kind != Kind::Pod {
         s.event(
@@ -3503,6 +3605,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                         if t.kind.namespaced() { &ns } else { "" },
                         &j,
                     );
+                    record_fields(&mut s, req, t.kind, &ns, None, &j);
                     let name = j
                         .at(&["metadata", "name"])
                         .and_then(Json::str)
@@ -3534,6 +3637,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             Some(id) => Resp::text(s.tasks[&id].output.clone()),
             None => not_found(t.kind, name),
         },
+        ("PATCH", Some(name), None) if req.ctype.contains("apply-patch") => {
+            server_side_apply(&mut s, req, t.kind, &ns, name)
+        }
         ("PUT" | "PATCH", Some(name), None) => {
             let Some(cur) = find_view(&s, t.kind, Some(&ns), name).filter(|_| t.kind.writable())
             else {
@@ -3571,12 +3677,6 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     if let Err(e) = json_patch(&mut base, &body) {
                         return invalid(&e);
                     }
-                } else if req.ctype.contains("apply-patch") {
-                    return status_err(
-                        415,
-                        "UnsupportedMediaType",
-                        "server-side apply is not supported; use client-side kubectl apply",
-                    );
                 } else if req.ctype.contains("strategic-merge-patch") {
                     if let Err(e) = crate::smp::apply(&mut base, &body) {
                         return invalid(&e);
@@ -3592,6 +3692,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             match update(&mut s, t.kind, &ns, name, &new) {
                 Ok(()) => {
                     set_annotations(&mut s, t.kind, &ns, &new);
+                    record_fields(&mut s, req, t.kind, &ns, Some(&old), &new);
                     Resp::json(
                         200,
                         find_view(&s, t.kind, Some(&ns), name)
@@ -3667,6 +3768,19 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 if found.is_none() {
                     return not_found(t.kind, name);
                 }
+                let manager = crate::ssa::manager_of(req);
+                let e = s
+                    .managed
+                    .entry((t.kind.name().to_string(), ns.clone(), name.to_string()))
+                    .or_default();
+                crate::ssa::take(
+                    e,
+                    &["f:spec", "f:replicas"],
+                    &manager,
+                    "scale",
+                    t.kind.api(),
+                    unix_now(),
+                );
                 s.event(
                     "control-plane",
                     "api",
@@ -4941,7 +5055,8 @@ mod tests {
         );
         let mut p = req("PATCH", "/api/v1/namespaces/default/pods/k", r#"{}"#);
         p.ctype = "application/apply-patch+yaml".into();
-        assert_eq!(route(&p, &st).code, 415);
+        // server-side apply 要 fieldManager
+        assert_eq!(route(&p, &st).code, 400);
         assert_eq!(
             route(&req("DELETE", "/api/v1/namespaces/default/pods/k", ""), &st).code,
             200

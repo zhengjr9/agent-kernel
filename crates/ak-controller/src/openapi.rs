@@ -507,7 +507,7 @@ fn op(k: Kind, action: &str, params: bool) -> String {
         o = o.raw(
             "requestBody",
             &format!(
-                r#"{{"required":true,"content":{{"application/json-patch+json":{body},"application/merge-patch+json":{body},"application/strategic-merge-patch+json":{body}}}}}"#
+                r#"{{"required":true,"content":{{"application/json-patch+json":{body},"application/merge-patch+json":{body},"application/strategic-merge-patch+json":{body},"application/apply-patch+yaml":{body}}}}}"#
             ),
         );
     }

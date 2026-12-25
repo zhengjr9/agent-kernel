@@ -73,6 +73,8 @@ pub struct CustomObj {
     pub created: u64,
     pub uid: u64,
     pub generation: u64,
+    /// metadata.managedFields（见 `ssa.rs`；自定义资源的列表都是 atomic）
+    pub managed: Vec<crate::ssa::Entry>,
 }
 
 fn strs(j: Option<&Json>) -> Vec<String> {
@@ -709,6 +711,11 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
         );
         m.set("generation", Json::Num(o.generation as f64));
         m.set("resourceVersion", Json::Str("0".into()));
+        if o.managed.is_empty() {
+            m.remove("managedFields");
+        } else {
+            m.set("managedFields", crate::ssa::managed_json(&o.managed));
+        }
     }
     // resourceVersion 是内容的哈希（和内置对象一样）；不同版本的输出内容只差 apiVersion，所以先按
     // 存储的 apiVersion 算，各版本拿到的版本号一样
@@ -1030,12 +1037,6 @@ fn spec_part(j: &Json) -> Json {
 fn patch(base: &mut Json, req: &Req, body: &Json) -> Result<(), Resp> {
     if req.ctype.contains("json-patch") {
         crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
-    } else if req.ctype.contains("apply-patch") {
-        Err(status_err(
-            415,
-            "UnsupportedMediaType",
-            "server-side apply is not supported; use client-side kubectl apply",
-        ))
     } else if req.ctype.contains("strategic-merge-patch") {
         Err(status_err(
             415,
@@ -1190,6 +1191,20 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             };
             set_path(&mut o.obj, &spec_p, Json::Num(n as f64));
             o.generation += 1;
+            let segs: Vec<String> = spec_p
+                .trim_start_matches('.')
+                .split('.')
+                .map(|k| format!("f:{k}"))
+                .collect();
+            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            crate::ssa::take(
+                &mut o.managed,
+                &segs,
+                &crate::ssa::manager_of(req),
+                "scale",
+                &api,
+                unix_now(),
+            );
             let out = scale_json(&o.obj, &ns, name, &spec_p, &status_p);
             Resp::json(200, out)
         }
@@ -1218,11 +1233,22 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 );
             }
             s.next_custom_uid += 1;
+            let mut managed = Vec::new();
+            crate::ssa::record_update(
+                &mut managed,
+                None,
+                &j,
+                &crate::ssa::manager_of(req),
+                false,
+                &api,
+                unix_now(),
+            );
             let o = CustomObj {
                 obj: j,
                 created: unix_now(),
                 uid: s.next_custom_uid,
                 generation: 1,
+                managed,
             };
             s.custom
                 .entry(crd.name.clone())
@@ -1241,8 +1267,73 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     "the server could not find the requested resource",
                 );
             }
-            let Some(cur) = s.custom.get(&crd.name).and_then(|m| m.get(&key)).cloned() else {
-                return not_found(name);
+            let is_apply = req.method == "PATCH" && req.ctype.contains("apply-patch");
+            let manager = crate::ssa::manager_of(req);
+            if is_apply && !req.query.get("fieldManager").is_some_and(|m| !m.is_empty()) {
+                return status_err(
+                    400,
+                    "BadRequest",
+                    "PATCH with application/apply-patch+yaml requires the fieldManager query parameter",
+                );
+            }
+            let force = req.query.get("force").map(String::as_str) == Some("true");
+            let existing = s.custom.get(&crd.name).and_then(|m| m.get(&key)).cloned();
+            let Some(cur) = existing else {
+                if !is_apply || sub.is_some() {
+                    return not_found(name);
+                }
+                // server-side apply 一个还不存在的对象：直接创建
+                let mut body = match body_of(req) {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                if body
+                    .at(&["metadata", "name"])
+                    .and_then(Json::str)
+                    .is_some_and(|n| n != name)
+                {
+                    return status_err(
+                        400,
+                        "BadRequest",
+                        "the name of the object does not match the name in the URL",
+                    );
+                }
+                body.set_path_name(name);
+                let mut managed = Vec::new();
+                let body = crate::ssa::apply(
+                    &mut managed,
+                    None,
+                    &body,
+                    &manager,
+                    force,
+                    false,
+                    &api,
+                    unix_now(),
+                )
+                .unwrap_or(body);
+                let (_, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req)) {
+                    Ok(x) => x,
+                    Err(r) => return r,
+                };
+                if status_sub {
+                    j.remove("status");
+                }
+                s.next_custom_uid += 1;
+                let o = CustomObj {
+                    obj: j,
+                    created: unix_now(),
+                    uid: s.next_custom_uid,
+                    generation: 1,
+                    managed,
+                };
+                s.custom
+                    .entry(crd.name.clone())
+                    .or_default()
+                    .insert(key.clone(), o);
+                let v = one(&s, crd, version, &key.0, &key.1)
+                    .map(|v| v.json)
+                    .unwrap_or_default();
+                return Resp::json(201, v);
             };
             let body = match body_of(req) {
                 Ok(b) => b,
@@ -1251,6 +1342,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             let Some(cur_view) = one(&s, crd, version, &key.0, name) else {
                 return not_found(name);
             };
+            let mut managed = cur.managed.clone();
             if let Some(rv) = body
                 .at(&["metadata", "resourceVersion"])
                 .and_then(Json::str)
@@ -1263,8 +1355,23 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     );
                 }
             }
-            let mut new = if req.method == "PATCH" {
-                let mut base = Json::parse(&cur_view.json).unwrap_or(Json::Null);
+            let old_json = Json::parse(&cur_view.json).unwrap_or(Json::Null);
+            let mut new = if is_apply {
+                match crate::ssa::apply(
+                    &mut managed,
+                    Some(&old_json),
+                    &body,
+                    &manager,
+                    force,
+                    false,
+                    &api,
+                    unix_now(),
+                ) {
+                    Ok(m) => m,
+                    Err(c) => return Resp::json(409, crate::ssa::conflict_status(&c)),
+                }
+            } else if req.method == "PATCH" {
+                let mut base = old_json.clone();
                 if let Err(r) = patch(&mut base, req, &body) {
                     return r;
                 }
@@ -1272,6 +1379,17 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             } else {
                 body
             };
+            if !is_apply {
+                crate::ssa::record_update(
+                    &mut managed,
+                    Some(&old_json),
+                    &new,
+                    &manager,
+                    false,
+                    &api,
+                    unix_now(),
+                );
+            }
             if new
                 .at(&["metadata", "name"])
                 .and_then(Json::str)
@@ -1319,6 +1437,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 created: cur.created,
                 uid: cur.uid,
                 generation,
+                managed,
             };
             s.custom
                 .entry(crd.name.clone())
@@ -1873,7 +1992,7 @@ fn ops(kind: &str, group: &str, version: &str, schema: &str) -> (String, String)
             let body = r#"{"schema":{"type":"object"}}"#;
             o = o.raw(
                 "requestBody",
-                &format!(r#"{{"required":true,"content":{{"application/json-patch+json":{body},"application/merge-patch+json":{body}}}}}"#),
+                &format!(r#"{{"required":true,"content":{{"application/json-patch+json":{body},"application/merge-patch+json":{body},"application/apply-patch+yaml":{body}}}}}"#),
             );
         }
         if matches!(action, "post" | "put" | "patch") {
@@ -1938,6 +2057,7 @@ pub fn persist_json(s: &State) -> (String, String) {
                         .n("created", o.created)
                         .n("uid", o.uid)
                         .n("generation", o.generation)
+                        .raw("managed", &crate::ssa::persist_json(&o.managed).to_string())
                         .finish()
                 })),
             )
@@ -1991,6 +2111,7 @@ pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
                     created: o.get("created").and_then(Json::u64).unwrap_or(0),
                     uid: o.get("uid").and_then(Json::u64).unwrap_or(0),
                     generation: o.get("generation").and_then(Json::u64).unwrap_or(1),
+                    managed: crate::ssa::entries_from(o.get("managed")),
                 },
             );
         }
