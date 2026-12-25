@@ -15,12 +15,18 @@
 //!   新主副本接手 Running 的 Pod，节点重新注册时报告还在跑的就接着用（见 `State::adopt_on_register`），
 //!   所以切换主副本时 Pod 不会两处都跑。
 //!
-//! 这不是完整的 Raft：复制的是整份快照而不是操作日志，每次变化都发全量（状态大时开销大）；
-//! 调度绑定以外的控制器改动在两次心跳之间还没复制时主副本挂了会丢，新主副本重新算出来。
+//! - 增量复制：主副本把每一版状态和上一版的差异记成一条日志（按序号排列，保留最近 64 条）：
+//!   哪些顶层字段变了，列表类的字段（Pod、Job、ConfigMap……）按对象的身份（`id` 或命名空间/名字）
+//!   只带变了的对象和新的顺序。跟随者确认过序号 `a` 时，主副本只发 `a` 之后的日志；跟随者按顺序
+//!   应用到自己那份快照上，用哈希核对结果和主副本的一致，再整体替换状态。跟随者落后太多（日志
+//!   已经滚掉）、核对不上或者刚重启时，主副本改发完整快照。
+//!
+//! 这不是完整的 Raft：日志里是状态的差异而不是操作本身，跟随者还是要整体重建状态（省的是网络，
+//! 不是 CPU）；调度绑定以外的控制器改动在两次心跳之间还没复制时主副本挂了会丢，新主副本重新算出来。
 use crate::json::{Json, Obj};
 use crate::state::State;
 use crate::Shared;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -31,6 +37,8 @@ use std::time::{Duration, Instant};
 const HEARTBEAT: Duration = Duration::from_millis(200);
 const QUORUM_LOST: Duration = Duration::from_secs(3);
 const SYNC_WAIT: Duration = Duration::from_secs(2);
+/// 主副本保留的差异日志条数
+const LOG_KEEP: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct HaConfig {
@@ -75,6 +83,16 @@ pub struct HaState {
     /// 主副本：每个副本确认过的序号
     acked: BTreeMap<u64, u64>,
     majority_at: Instant,
+    /// 主副本：差异日志（序号, 差异的 JSON），和上一版快照解析后的样子
+    log: VecDeque<(u64, String)>,
+    last_json: Option<Json>,
+    /// 要发完整快照的副本（核对失败、刚重启）
+    need_full: BTreeSet<u64>,
+    /// 统计：发了多少次完整快照 / 差异，各多少字节
+    pub sent_full: u64,
+    pub sent_delta: u64,
+    pub bytes_full: u64,
+    pub bytes_delta: u64,
 }
 
 impl HaState {
@@ -91,6 +109,13 @@ impl HaState {
             timeout: Duration::ZERO,
             acked: BTreeMap::new(),
             majority_at: Instant::now(),
+            log: VecDeque::new(),
+            last_json: None,
+            need_full: BTreeSet::new(),
+            sent_full: 0,
+            sent_delta: 0,
+            bytes_full: 0,
+            bytes_delta: 0,
         };
         h.reset_timeout();
         h.load_meta();
@@ -165,7 +190,17 @@ impl HaState {
             .s("role", self.role.name())
             .n("term", self.term)
             .n("seq", self.seq)
-            .n("replicas", self.cfg.peers.len() as u64);
+            .n("replicas", self.cfg.peers.len() as u64)
+            .raw(
+                "replication",
+                &Obj::new()
+                    .n("fullSnapshots", self.sent_full)
+                    .n("fullBytes", self.bytes_full)
+                    .n("deltas", self.sent_delta)
+                    .n("deltaBytes", self.bytes_delta)
+                    .n("logEntries", self.log.len() as u64)
+                    .finish(),
+            );
         if let Some(l) = self.leader {
             o = o.n("leader", l);
         }
@@ -187,6 +222,167 @@ fn apply_snapshot(s: &mut State, snap: &str) -> Result<(), String> {
     fresh.copy_counters_from(s);
     *s = fresh;
     Ok(())
+}
+
+// ------------------------------------------------------------------ 差异日志
+
+/// 列表里对象的身份：`id`，或者 `meta` 的命名空间/名字，或者 `name`。
+fn elem_key(e: &Json) -> Option<String> {
+    if let Some(id) = e.get("id").and_then(Json::u64) {
+        return Some(format!("#{id}"));
+    }
+    if let Some(m) = e.get("meta") {
+        let ns = m.get("namespace").and_then(Json::str).unwrap_or("");
+        let name = m.get("name").and_then(Json::str)?;
+        return Some(format!("{ns}/{name}"));
+    }
+    e.get("name").and_then(Json::str).map(|n| format!("n:{n}"))
+}
+
+/// 列表能不能按身份做差异：每个元素都有身份，而且不重复
+fn keyed(a: &[Json]) -> Option<Vec<String>> {
+    let keys: Vec<String> = a.iter().map(elem_key).collect::<Option<_>>()?;
+    let uniq: BTreeSet<&String> = keys.iter().collect();
+    (uniq.len() == keys.len()).then_some(keys)
+}
+
+/// 两版快照之间的差异。
+pub fn delta(old: &Json, new: &Json, base: u64, seq: u64) -> String {
+    let (Some(o), Some(n)) = (old.obj(), new.obj()) else {
+        return Obj::new()
+            .n("base", base)
+            .n("seq", seq)
+            .s(
+                "hash",
+                &format!("{:016x}", crate::json::fnv(&new.to_string())),
+            )
+            .raw("replace", &new.to_string())
+            .finish();
+    };
+    let mut set = Obj::new();
+    let mut arrays = Obj::new();
+    let keys: Vec<String> = n.iter().map(|(k, _)| k.clone()).collect();
+    for (k, v) in n {
+        let prev = o.iter().find(|(ok, _)| ok == k).map(|x| &x.1);
+        if prev == Some(v) {
+            continue;
+        }
+        match (prev.and_then(Json::arr), v.arr()) {
+            (Some(pa), Some(na)) if keyed(pa).is_some() && keyed(na).is_some() => {
+                let pk = keyed(pa).unwrap();
+                let nk = keyed(na).unwrap();
+                let mut up = Obj::new();
+                for (key, e) in nk.iter().zip(na) {
+                    let same = pk
+                        .iter()
+                        .position(|x| x == key)
+                        .is_some_and(|i| &pa[i] == e);
+                    if !same {
+                        up = up.raw(key, &e.to_string());
+                    }
+                }
+                arrays = arrays.raw(
+                    k,
+                    &Obj::new()
+                        .raw("order", &crate::json::str_arr(&nk))
+                        .raw("up", &up.finish())
+                        .finish(),
+                );
+            }
+            _ => set = set.raw(k, &v.to_string()),
+        }
+    }
+    Obj::new()
+        .n("base", base)
+        .n("seq", seq)
+        .s(
+            "hash",
+            &format!("{:016x}", crate::json::fnv(&new.to_string())),
+        )
+        .raw("keys", &crate::json::str_arr(&keys))
+        .raw("set", &set.finish())
+        .raw("arrays", &arrays.finish())
+        .finish()
+}
+
+/// 跟随者：把一条差异应用到上一版快照上。
+pub fn apply_delta(old: &Json, d: &Json) -> Result<Json, String> {
+    if let Some(r) = d.get("replace") {
+        return Ok(r.clone());
+    }
+    let o = old.obj().ok_or("snapshot is not an object")?;
+    let set = d.get("set").and_then(Json::obj).unwrap_or(&[]);
+    let arrays = d.get("arrays").and_then(Json::obj).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for k in d
+        .get("keys")
+        .and_then(Json::arr)
+        .ok_or("delta without keys")?
+    {
+        let k = k.str().ok_or("bad key")?;
+        let prev = o.iter().find(|(ok, _)| ok == k).map(|x| &x.1);
+        let v = if let Some((_, v)) = set.iter().find(|(sk, _)| sk == k) {
+            v.clone()
+        } else if let Some((_, a)) = arrays.iter().find(|(ak, _)| ak == k) {
+            let pa = prev.and_then(Json::arr).ok_or("delta for a missing list")?;
+            let pk = keyed(pa).ok_or("list is not keyed")?;
+            let up = a.get("up").and_then(Json::obj).unwrap_or(&[]);
+            let mut items = Vec::new();
+            for key in a
+                .get("order")
+                .and_then(Json::arr)
+                .ok_or("delta without order")?
+            {
+                let key = key.str().ok_or("bad element key")?;
+                let e = match up.iter().find(|(uk, _)| uk == key) {
+                    Some((_, e)) => e.clone(),
+                    None => pk
+                        .iter()
+                        .position(|x| x == key)
+                        .map(|i| pa[i].clone())
+                        .ok_or_else(|| format!("delta refers to a missing element {key}"))?,
+                };
+                items.push(e);
+            }
+            Json::Arr(items)
+        } else {
+            prev.cloned()
+                .ok_or_else(|| format!("delta refers to a missing field {k}"))?
+        };
+        out.push((k.to_string(), v));
+    }
+    Ok(Json::Obj(out))
+}
+
+/// 主副本：状态变了，记一条差异日志。快照不能无损地往返 JSON 解析时（不会发生，保险起见）只发完整快照。
+fn record_delta(h: &mut HaState, snap: &str) {
+    let new = Json::parse(snap).ok().filter(|j| j.to_string() == snap);
+    match (&h.last_json, &new) {
+        (Some(old), Some(n)) => {
+            let d = delta(old, n, h.seq - 1, h.seq);
+            h.log.push_back((h.seq, d));
+            while h.log.len() > LOG_KEEP {
+                h.log.pop_front();
+            }
+        }
+        _ => h.log.clear(),
+    }
+    h.last_json = new;
+}
+
+/// 主副本：给确认到 `acked` 的副本发哪些日志（不连续或已经滚掉时返回 None）
+fn deltas_since(h: &HaState, acked: u64) -> Option<String> {
+    let first = h.log.front()?.0;
+    if acked + 1 < first || acked >= h.seq {
+        return None;
+    }
+    let items: Vec<String> = h
+        .log
+        .iter()
+        .filter(|(s, _)| *s > acked)
+        .map(|(_, d)| d.clone())
+        .collect();
+    (items.len() as u64 == h.seq - acked).then(|| crate::json::arr(items))
 }
 
 // ------------------------------------------------------------------ 副本之间的 HTTP
@@ -298,6 +494,60 @@ pub fn handle(
             h.leader = Some(leader);
             h.reset_timeout();
             let my_seq = h.seq;
+            if let Some(ds) = j.get("deltas").and_then(Json::arr) {
+                if seq != my_seq {
+                    let result = (|| -> Result<String, String> {
+                        let mut cur = Json::parse(&h.last_snap).map_err(|_| "no base snapshot")?;
+                        let mut at = my_seq;
+                        let mut hash = String::new();
+                        for d in ds {
+                            // 两次复制交错时可能收到已经应用过的条目：跳过
+                            if d.get("seq").and_then(Json::u64).is_some_and(|x| x <= at) {
+                                continue;
+                            }
+                            if d.get("base").and_then(Json::u64) != Some(at) {
+                                return Err(format!("delta does not start at {at}"));
+                            }
+                            cur = apply_delta(&cur, d)?;
+                            at = d.get("seq").and_then(Json::u64).unwrap_or(0);
+                            hash = d.get("hash").and_then(Json::str).unwrap_or("").to_string();
+                        }
+                        if at != seq {
+                            return Err(format!("deltas end at {at}, not {seq}"));
+                        }
+                        if hash.is_empty() {
+                            return Err("no deltas to apply".into());
+                        }
+                        let text = cur.to_string();
+                        if format!("{:016x}", crate::json::fnv(&text)) != hash {
+                            return Err("state after the deltas does not match the leader".into());
+                        }
+                        Ok(text)
+                    })();
+                    match result.and_then(|text| apply_snapshot(&mut s, &text).map(|_| text)) {
+                        Ok(text) => {
+                            if let Some(h) = s.ha.as_mut() {
+                                h.seq = seq;
+                                h.last_snap = text;
+                                h.save_meta();
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[ha] could not apply deltas up to {seq}: {e}; asking for a full snapshot");
+                            let h = s.ha.as_ref().unwrap();
+                            return (
+                                200,
+                                Obj::new()
+                                    .b("ok", true)
+                                    .n("term", h.term)
+                                    .n("seq", h.seq)
+                                    .b("need_full", true)
+                                    .finish(),
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(snap) = j.get("snapshot").and_then(Json::str) {
                 if seq != my_seq {
                     let snap = snap.to_string();
@@ -328,7 +578,7 @@ pub fn handle(
 
 /// 把当前状态推给其他副本。`wait` 时等到多数副本确认收到这一版（最多 2 秒），返回是否确认。
 pub fn replicate(st: &Shared, wait: bool) -> bool {
-    let (term, id, seq, snap, peers, token, acked) = {
+    let (term, id, seq, mut payload, peers, token) = {
         let mut s = st.lock().unwrap();
         let snap = crate::persist::snapshot(&s);
         let Some(h) = s.ha.as_mut() else { return true };
@@ -337,25 +587,57 @@ pub fn replicate(st: &Shared, wait: bool) -> bool {
         }
         if snap != h.last_snap {
             h.seq += 1;
+            record_delta(h, &snap);
             h.last_snap = snap;
             h.save_meta();
+        }
+        // 每个副本发什么：已经是最新的什么都不带，日志接得上就发差异，否则发完整快照
+        let mut payload: BTreeMap<u64, Option<(bool, String)>> = BTreeMap::new();
+        for (pid, _) in h.cfg.peers.iter().filter(|(p, _)| *p != h.cfg.id) {
+            let a = h.acked.get(pid).copied();
+            let p = if a == Some(h.seq) {
+                None
+            } else if let Some(d) = a
+                .filter(|_| !h.need_full.contains(pid))
+                .and_then(|a| deltas_since(h, a))
+            {
+                Some((false, d))
+            } else {
+                Some((true, h.last_snap.clone()))
+            };
+            payload.insert(*pid, p);
+        }
+        for (pid, p) in &payload {
+            match p {
+                Some((true, body)) => {
+                    h.sent_full += 1;
+                    h.bytes_full += body.len() as u64;
+                    h.need_full.remove(pid);
+                }
+                Some((false, body)) => {
+                    h.sent_delta += 1;
+                    h.bytes_delta += body.len() as u64;
+                }
+                None => {}
+            }
         }
         (
             h.term,
             h.cfg.id,
             h.seq,
-            h.last_snap.clone(),
+            payload,
             h.cfg.peers.clone(),
             h.cfg.token.clone(),
-            h.acked.clone(),
         )
     };
     let (tx, rx) = mpsc::channel();
     let mut sent = 0;
     for (pid, addr) in peers.iter().filter(|(p, _)| *p != id) {
         let mut body = Obj::new().n("term", term).n("leader", id).n("seq", seq);
-        if acked.get(pid).copied() != Some(seq) {
-            body = body.s("snapshot", &snap);
+        match payload.remove(pid).flatten() {
+            Some((true, snap)) => body = body.s("snapshot", &snap),
+            Some((false, deltas)) => body = body.raw("deltas", &deltas),
+            None => {}
         }
         let body = body.finish();
         let (tx, addr, token, pid) = (tx.clone(), addr.clone(), token.clone(), *pid);
@@ -389,6 +671,9 @@ pub fn replicate(st: &Shared, wait: bool) -> bool {
         if j.get("ok").and_then(Json::bool) == Some(true) {
             let rseq = j.get("seq").and_then(Json::u64).unwrap_or(0);
             h.acked.insert(pid, rseq);
+            if j.get("need_full").and_then(Json::bool) == Some(true) {
+                h.need_full.insert(pid);
+            }
             if rseq == seq {
                 confirmed += 1;
             }
@@ -581,6 +866,42 @@ mod tests {
         let (c, b) = handle(st, "POST", path, Some("t"), body);
         assert_eq!(c, 200, "{b}");
         Json::parse(&b).unwrap()
+    }
+
+    #[test]
+    fn deltas_round_trip() {
+        let st = crate::new_state();
+        let mut s = st.lock().unwrap();
+        crate::storage::bootstrap(&mut s);
+        let a = crate::persist::snapshot(&s);
+        for i in 0..5 {
+            s.submit(crate::state::TaskSpec {
+                src: format!("{i} ."),
+                ..Default::default()
+            });
+        }
+        let b = crate::persist::snapshot(&s);
+        let id = *s.tasks.keys().next().unwrap();
+        s.tasks.get_mut(&id).unwrap().output = "changed".into();
+        let last = *s.tasks.keys().last().unwrap();
+        s.delete_pod(last);
+        let c = crate::persist::snapshot(&s);
+        let (ja, jb, jc) = (
+            Json::parse(&a).unwrap(),
+            Json::parse(&b).unwrap(),
+            Json::parse(&c).unwrap(),
+        );
+        assert_eq!(ja.to_string(), a, "snapshots round-trip through Json");
+        let d1 = Json::parse(&delta(&ja, &jb, 1, 2)).unwrap();
+        let d2 = Json::parse(&delta(&jb, &jc, 2, 3)).unwrap();
+        let got = apply_delta(&apply_delta(&ja, &d1).unwrap(), &d2).unwrap();
+        assert_eq!(got.to_string(), c);
+        // 第二条差异只带变了的那个 Pod，不带其他 Pod
+        let text = d2.to_string();
+        assert!(text.contains("changed"));
+        assert!(text.len() < c.len() / 2, "{} vs {}", text.len(), c.len());
+        // 差异接不上（缺元素）时报错，而不是悄悄算错
+        assert!(apply_delta(&ja, &d2).is_err());
     }
 
     #[test]

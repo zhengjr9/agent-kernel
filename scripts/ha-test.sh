@@ -106,6 +106,13 @@ for i in 1 2 3; do
 done
 wait_for "followers applied the replicated state" 10 bash -c \
   "grep -q '\"mode\"' $D/r$F/state.json"
+REP=$(status "$L")
+DELTAS=$(grep -oE '"deltas":[0-9]+' <<<"$REP" | cut -d: -f2)
+DB=$(grep -oE '"deltaBytes":[0-9]+' <<<"$REP" | cut -d: -f2)
+SNAPB=$(wc -c < "$D/r$L/state.json")
+[[ ${DELTAS:-0} -gt 0 && $(( DB / DELTAS )) -lt $SNAPB ]] \
+  && pass "the leader replicates changes as deltas ($DELTAS deltas averaging $(( DB / DELTAS )) bytes; a full snapshot is $SNAPB bytes)" \
+  || fail "replication stats: $REP"
 
 echo "== pods in flight during the failover"
 # 一个慢的 Web 服务（8 秒才回）：Pod 等它的时候杀主副本

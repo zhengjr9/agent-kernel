@@ -100,7 +100,11 @@ pub fn tick(s: &mut State) -> usize {
                     && pin.as_ref().is_none_or(|p| *p == n.name)
                     && (!disk || n.disk_mb > 0)
             })
-            .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
+            .max_by_key(|n| {
+                // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
+                let uplink = t.spec.caps.iter().any(|c| c == "http") && n.ip.is_some();
+                (uplink, score(n), std::cmp::Reverse(n.name.clone()))
+            })
             .map(|n| n.name.clone());
         let Some(name) = best else {
             let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();

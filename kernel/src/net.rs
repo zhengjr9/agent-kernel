@@ -354,7 +354,9 @@ impl TcpLink {
         let s = n.tcp(h);
         // 3 秒还没连上也算失败
         let stuck = !s.may_send() && !self.connected_once && clock::millis() > self.since + 3000;
-        if !s.is_open() || stuck {
+        // 对方关了连接（比如连到的副本不是主副本，回 REJECT 后关掉）：收完剩下的数据就换下一个地址
+        let peer_closed = self.connected_once && !s.may_recv() && !s.can_recv();
+        if !s.is_open() || stuck || peer_closed {
             // 连接断了（或没连上）：换下一个地址，稍后重连
             n.close(h);
             self.sock = None;

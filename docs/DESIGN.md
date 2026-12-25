@@ -270,13 +270,13 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 **高可用**（`ha.rs`）：`akd --id N --peers 1=IP:端口,2=IP:端口,3=IP:端口 --ha-token 令牌` 起多个副本（`--peers` 是各副本的 `--api` 地址，包括自己）。
 
 - 选主照 Raft 的做法：任期（term）+ 多数票。跟随者在随机的 1.5–3 秒里没收到主副本的心跳就发起选举；只投给状态序号不比自己旧的候选者，一个任期只投一次；任期和投票记录写到 `--data-dir` 里的 `ha.json`。
-- 复制：主副本每 200 ms 发一次心跳，状态有变化时附上整份状态快照（和 `state.json` 同一格式），跟随者用它整体替换自己的状态并写到自己的数据目录。API 的写请求要等多数副本确认收到新状态（最多 2 秒）才回复，所以确认过的写入在切换主副本后不会丢；Agent 用 `api` 工具做的写入也一样。
+- 复制：主副本每 200 ms 发一次心跳。状态每变一次，主副本给它一个序号，并把它和上一版的差异记成一条日志（保留最近 64 条）：哪些顶层字段变了，列表类的字段（Pod、Job、ConfigMap……）按对象的身份只带变了的对象和新的顺序。副本确认过序号 `a` 时只发 `a` 之后的日志；跟随者按顺序应用到自己那份快照上，用哈希核对结果和主副本一致，再整体替换自己的状态并写到自己的数据目录。跟随者落后太多（日志已经滚掉）、核对不上、刚重启或者刚换了主副本时，改发整份快照（和 `state.json` 同一格式）。`/ha/status` 的 `replication` 里有完整快照和差异各发了多少次、多少字节。API 的写请求要等多数副本确认收到新状态（最多 2 秒）才回复，所以确认过的写入在切换主副本后不会丢；Agent 用 `api` 工具做的写入也一样。
 - 主副本连续 3 秒联系不上多数副本时自己退位；只剩少数副本时没有主副本，API 返回 503，不接受写入。
 - 只有主副本跑调度器和控制器、接受节点连接。跟随者把收到的 API 请求（包括 watch 和 HTTPS 进来的 kubectl 请求）原样转发给主副本，认证和授权由主副本做。节点连到跟随者时被拒绝（`REJECT reason=not-leader`），主副本退位时也会断开节点。
-- 客户端和节点可以给多个地址：`akctl --server a,b,c`（或 `AK_SERVER`），`ak-node-sim --server a,b,c`，内核命令行 `cp=IP:端口,IP:端口,…`（`AK_NET=1 scripts/run-node.sh 名字 a,b,c`）；连不上或被拒绝就换下一个。串口链路只能接一个地址，没法切换。
+- 客户端和节点可以给多个地址（节点连到跟随者时收到 `REJECT` 后对方关掉连接，节点马上换下一个地址）：`akctl --server a,b,c`（或 `AK_SERVER`），`ak-node-sim --server a,b,c`，内核命令行 `cp=IP:端口,IP:端口,…`（`AK_NET=1 scripts/run-node.sh 名字 a,b,c`）；连不上或被拒绝就换下一个。串口链路只能接一个地址，没法切换。
 - 写前复制：调度器把 Pod 绑到节点后，先等这个绑定复制到多数副本，再给节点发 `RUN`。主副本在这之前挂了，节点根本没收到 `RUN`；之后挂了，新主副本也知道 Pod 绑在哪个节点上。
 - 切换后接手正在跑的 Pod（Pod 不重跑）：恢复出来的 Running Pod 保持 Running，等节点重新注册。节点的 `HELLO` 报告手上的任务：`busy=` 是正在跑的（任务等回答或等网络时控制面换了，节点当场重新注册，再把请求发一遍），`serving=` 是服务型 Pod，`finished=` 是最近跑完、结果会在 `WELCOME` 之后重发的。报告了的 Pod 接着用（`pod.adopted` 事件），没报告的重排，节点报告了但控制面不认的服务型 Pod 让节点停掉。20 秒内节点没回来的 Pod 才重排。`RUN` 带 `run=第几次运行`，`RESULT` 原样带回，重排过的 Pod 收到旧一次运行的结果时不算。节点断线后同样等 10 秒再重排，重连回来的节点上的 Pod 不重跑。控制面单副本重启（`--data-dir`）也走这条路。
-- 和 etcd/Raft 的区别：复制整份快照而不是操作日志（状态大时开销大）；除了调度绑定，其他控制器的改动（比如刚建好的 Pod 对象）在两次心跳之间还没复制时主副本挂了会丢，新主副本会重新算出来；emptyDir 卷和事件流不复制。
+- 和 etcd/Raft 的区别：日志里是状态的差异而不是操作本身，跟随者每次还要按整份快照重建状态（省的是网络，不是 CPU）；除了调度绑定，其他控制器的改动（比如刚建好的 Pod 对象）在两次心跳之间还没复制时主副本挂了会丢，新主副本会重新算出来；emptyDir 卷和事件流不复制。
 
 **持久化**（`persist.rs`）：`akd --data-dir DIR` 时，状态每秒检查一次，有变化就原子地写入 `DIR/state.json`（权限 0600），启动时读回。保存 Pod、Job、Deployment（含 revision 和上一个模板）、DaemonSet、StatefulSet（含每个序号固定的节点）、CronJob（含上次运行时间）、ConfigMap、Secret、Service、ServiceAccount 和令牌签名密钥、StorageClass、PV（含卷里的文件）、PVC、RBAC 对象、Hook 和计数器（emptyDir 不保存）；不保存节点（内核节点会自动重连注册：控制面在新连接上发 `RESYNC`，节点重新 `HELLO`）、事件流和进行中的调用。重启时处于 Running 的 Pod 先保持 Running，节点重新注册时报告它还在跑就接着用，没报告或 20 秒内节点没回来才重排（见上面“高可用”）。
 
@@ -287,7 +287,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - **DaemonSet 控制器**（`workloads.rs`）：每个 Ready、且满足模板约束（caps、nodeSelector、runtimeClassName……）的节点上始终有一个活跃 Pod，钉在该节点上；节点掉线或不再符合时，它上面还没开始的 Pod 删掉；模板变化时没开始的旧 Pod 替换成新模板。
 - **StatefulSet 控制器**：`replicas` 个有固定名字的 Pod（`<名>-0`、`<名>-1`……），按序号依次创建（OrderedReady：前一个跑起来或跑完过一次才建下一个），缩容从最大序号开始。每个序号第一次落到某个节点后就钉在那里，所以它的 `kv` 记忆一直跟着它；固定节点掉线时暂时解除。`volumeClaimTemplates` 给每个序号建一份自己的 PVC（`<模板名>-<名>-<序号>`），作为同名卷挂进 Pod；删除 StatefulSet 时 PVC 保留，再建同名 StatefulSet 时接着用。Pod 里能用 `env@` 读 `POD_NAME`、`POD_ORDINAL`，标签带 `statefulset.kubernetes.io/pod-name`。
 - **CronJob 控制器**：按 `schedule` 建 Job。支持标准 5 段 cron（默认按 UTC，`spec.timeZone` 写 IANA 时区名时按那个时区的当地时间，比如 `Asia/Tokyo`；时区数据读 akd 所在机器的 /usr/share/zoneinfo（或 `$ZONEINFO`），控制面镜像里带着一份，TZif 文件末尾的夏令时规则也认；不认识的时区在创建时就被拒绝，`CRON_TZ=` 写在 schedule 里也被拒绝，和 Kubernetes 一样；夏令时开始时跳过的当地时间不触发，结束时重复的那个小时会触发两次；`*`、`*/n`、`a-b`、`a-b/n`、列表；日和星期都限定时满足其一即可）、`@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`，以及扩展写法 `@every 30s`/`5m`/`1h`。`concurrencyPolicy` 支持 Allow / Forbid（上一个没跑完就跳过并记 `skippedRuns`）/ Replace，`suspend`，`successfulJobsHistoryLimit`（默认 3）、`failedJobsHistoryLimit`（默认 1）。控制面停机期间错过的运行只补最近一次；设了 `startingDeadlineSeconds` 时，比计划时间晚了超过这么多秒就不补，记一条 `cronjob.missed` 事件，等下一个计划时间。
-- **调度器**：等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`runtimeClassName: l2`（只选装了 L2 沙箱的节点）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
+- **调度器**：等价于 kube-scheduler 的 filter/score（要 `http` 工具的 Pod 优先选有上联网卡的节点，只接了 Pod 网络的节点只能访问集群里的地址）；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`runtimeClassName: l2`（只选装了 L2 沙箱的节点）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
 - **kubelet**：就是内核里的节点 agent。
 
 **kubectl 直接对接**：官方 kubectl 可以直接连 akd（CI 里用 kubectl 1.37 跑 `scripts/kubectl-test.sh`）。kubectl 不在明文 HTTP 上发送令牌，所以要用 HTTPS：`akd --https 0.0.0.0:6443 --tls-cert server.crt --tls-key server.key`（TLS 用 rustls + ring；`scripts/gen-cert.sh DIR [主机…]` 用 openssl 生成自签名 CA 和证书），kubeconfig 里 `server: https://…:6443`、`certificate-authority: ca.crt`、`token: …`。为此实现了：
@@ -308,7 +308,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`describe`（对象 YAML + 相关事件）、`logs`、`delete`、`patch -p`、`scale deployment|statefulset|replicaset`、`rollout status|undo`、`create configmap|secret --from-literal`、`create serviceaccount`、`create token`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：每个 Pod 自己的 IP 和网络命名空间（同一节点上的 Pod 共用节点的 Pod IP，用端口区分）、跨宿主机的 Pod 网络（二层交换机在 akd 里，经 UDP 转发，适合同一台宿主机上的内核节点；没有 VXLAN / 路由那样的跨机方案，也没有 IP 地址池回收）、非 HTTP 的 Pod 流量（服务型 Pod 只接 HTTP/1.1 请求，没有任意 TCP/UDP 和 iptables/IPVS 那样的转发；NetworkPolicy 也只有 TCP）、NetworkPolicy 的命名空间标签（`namespaceSelector` 只认 `kubernetes.io/metadata.name`）和对节点自己发起的流量的管控（只管 Pod）、DNS 的 AAAA/SRV/PTR 记录和缓存、EndpointSlice 对象、Ingress、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、ServiceAccount 级别的 `automountServiceAccountToken`、`kubectl exec` 的 SPDY 协议、TTY 和交互式会话、`port-forward` / `attach` / `cp`、准入 webhook（由内核 Hook 替代）、etcd 那样的强一致存储（高可用复制的是整份状态快照，不是 Raft 日志，只有调度绑定是写前复制的；见上面“高可用”）、正在跑的任务被取消（节点上没有中止任务的办法，被重排的 Pod 在旧节点上会跑完，结果被丢掉）、ControllerRevision 对象（DaemonSet / StatefulSet 的版本历史）、Deployment 的 `maxSurge` / `maxUnavailable`（滚动更新按 Agent 跑完一轮就换的方式进行）、StatefulSet 的 `Parallel` 策略和 `persistentVolumeClaimRetentionPolicy`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源配额 ResourceQuota / LimitRange、扩展资源（GPU 等）和 `ephemeral-storage`、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对嵌套字段的严格校验（只查顶层字段）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
+**还没有覆盖的部分**：每个 Pod 自己的 IP 和网络命名空间（同一节点上的 Pod 共用节点的 Pod IP，用端口区分）、跨宿主机的 Pod 网络（二层交换机在 akd 里，经 UDP 转发，适合同一台宿主机上的内核节点；没有 VXLAN / 路由那样的跨机方案，也没有 IP 地址池回收）、非 HTTP 的 Pod 流量（服务型 Pod 只接 HTTP/1.1 请求，没有任意 TCP/UDP 和 iptables/IPVS 那样的转发；NetworkPolicy 也只有 TCP）、NetworkPolicy 的命名空间标签（`namespaceSelector` 只认 `kubernetes.io/metadata.name`）和对节点自己发起的流量的管控（只管 Pod）、DNS 的 AAAA/SRV/PTR 记录和缓存、EndpointSlice 对象、Ingress、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC/客户端证书认证（只有静态令牌和 ServiceAccount 令牌）、ServiceAccount 级别的 `automountServiceAccountToken`、`kubectl exec` 的 SPDY 协议、TTY 和交互式会话、`port-forward` / `attach` / `cp`、准入 webhook（由内核 Hook 替代）、etcd 那样的强一致存储（高可用复制的是状态差异的日志，不是操作的 Raft 日志，只有调度绑定和 API 写入是等多数副本确认的；见上面“高可用”）、正在跑的任务被取消（节点上没有中止任务的办法，被重排的 Pod 在旧节点上会跑完，结果被丢掉）、ControllerRevision 对象（DaemonSet / StatefulSet 的版本历史）、Deployment 的 `maxSurge` / `maxUnavailable`（滚动更新按 Agent 跑完一轮就换的方式进行）、StatefulSet 的 `Parallel` 策略和 `persistentVolumeClaimRetentionPolicy`、strategic merge patch 的按键合并列表（现在列表整体替换）、server-side apply、单调递增的 resourceVersion 和从任意历史版本回放的 watch（只认最近 32 次 list 的版本号）、events.k8s.io/v1 和事件聚合（count 总是 1）、资源配额 ResourceQuota / LimitRange、扩展资源（GPU 等）和 `ephemeral-storage`、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对嵌套字段的严格校验（只查顶层字段）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型）、聚合发现文档（kubectl 会自动退回旧格式）。
 
 ## 7. 线协议
 
@@ -339,7 +339,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 2. virtio-vsock 链路；网卡中断代替轮询；内核里的 TLS（现在 `https://` 由控制面代发）。
 3. L2 沙箱：多个 L2 并发（多 vCPU / 多核，先要节点能同时跑多个任务）；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
-5. 高可用改成复制操作日志（真正的 Raft），增量复制代替整份快照；节点上中止任务（被重排的 Pod 在旧节点上停下来）。
+5. 高可用改成复制操作日志（真正的 Raft），跟随者按操作增量应用而不是整份重建；节点上中止任务（被重排的 Pod 在旧节点上停下来）。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
 
 ## 10. 构建与发布
