@@ -348,12 +348,18 @@ fn env_json(env: &[EnvVar]) -> (String, String) {
 }
 
 pub fn spec_json(s: &TaskSpec) -> String {
+    spec_json_on(s, None)
+}
+
+/// `bound`：Pod 已绑定的节点，写进 `spec.nodeName`（和 k8s 一样，调度器绑定后 spec.nodeName 就是节点）。
+/// 持久化用 [`spec_json`]，不写绑定结果，重启后 Pod 照常重新调度。
+pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
     let (env, env_from) = env_json(&s.env);
     Obj::new()
         .s("program", &s.src)
         .raw("caps", &json::str_arr(&s.caps))
         .n("fuel", s.fuel)
-        .opt_s("nodeName", s.node.as_deref())
+        .opt_s("nodeName", s.node.as_deref().or(bound))
         .opt_s("runtimeClassName", s.runtime.as_deref())
         .s(
             "serviceAccountName",
@@ -541,6 +547,10 @@ pub fn pod_json(t: &Task) -> String {
                 .map(|x| esc(&rfc3339(x)))
                 .unwrap_or("null".into()),
         )
+        .opt_s("startTime", t.started.map(rfc3339).as_deref())
+        .s("qosClass", "BestEffort")
+        .raw("conditions", &pod_conditions(t))
+        .raw("containerStatuses", &container_status(t))
         .finish();
     Obj::new()
         .s("apiVersion", "v1")
@@ -549,9 +559,111 @@ pub fn pod_json(t: &Task) -> String {
             "metadata",
             &meta_json(&t.meta, &format!("pod-{}", t.id), t.created),
         )
-        .raw("spec", &spec_json(&t.spec))
+        .raw("spec", &spec_json_on(&t.spec, t.node.as_deref()))
         .raw("status", &status)
         .finish()
+}
+
+fn pod_conditions(t: &Task) -> String {
+    let running = t.phase == Phase::Running;
+    let cond = |ty: &str, ok: bool, reason: &str| {
+        let mut o = Obj::new()
+            .s("type", ty)
+            .s("status", if ok { "True" } else { "False" });
+        if !reason.is_empty() {
+            o = o.s("reason", reason);
+        }
+        o.finish()
+    };
+    let done = if t.phase.finished() {
+        "PodCompleted"
+    } else {
+        ""
+    };
+    json::arr([
+        cond("Initialized", true, ""),
+        cond("Ready", running, done),
+        cond("ContainersReady", running, done),
+        cond(
+            "PodScheduled",
+            t.node.is_some() || t.phase.finished(),
+            if t.node.is_none() && !t.phase.finished() {
+                "Unschedulable"
+            } else {
+                ""
+            },
+        ),
+    ])
+}
+
+/// Pod 里唯一的 "agent" 容器的状态：等待、运行中、已结束（退出码 0 / 1）。
+fn container_status(t: &Task) -> String {
+    let started = t.started.map(rfc3339);
+    let state = match t.phase {
+        Phase::Running => Obj::new()
+            .raw(
+                "running",
+                &Obj::new().opt_s("startedAt", started.as_deref()).finish(),
+            )
+            .finish(),
+        Phase::Succeeded | Phase::Failed => {
+            let ok = t.phase == Phase::Succeeded;
+            Obj::new()
+                .raw(
+                    "terminated",
+                    &Obj::new()
+                        .n("exitCode", if ok { 0 } else { 1 })
+                        .s("reason", if ok { "Completed" } else { "Error" })
+                        .opt_s(
+                            "message",
+                            (!ok && !t.reason.is_empty()).then_some(t.reason.as_str()),
+                        )
+                        .opt_s("startedAt", started.as_deref())
+                        .opt_s("finishedAt", t.finished.map(rfc3339).as_deref())
+                        .finish(),
+                )
+                .finish()
+        }
+        _ => Obj::new()
+            .raw(
+                "waiting",
+                &Obj::new()
+                    .s(
+                        "reason",
+                        if t.reason.is_empty() {
+                            "Pending"
+                        } else {
+                            t.reason.as_str()
+                        },
+                    )
+                    .finish(),
+            )
+            .finish(),
+    };
+    json::arr([Obj::new()
+        .s("name", "agent")
+        .s("image", "agentscript")
+        .s("imageID", "")
+        .s("containerID", &format!("agentscript://task-{}", t.id))
+        .raw(
+            "ready",
+            if t.phase == Phase::Running {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .raw(
+            "started",
+            if t.phase == Phase::Running {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .n("restartCount", t.attempts.saturating_sub(1) as u64)
+        .raw("state", &state)
+        .finish()])
 }
 
 pub fn node_labels(n: &Node) -> Vec<(String, String)> {
@@ -574,6 +686,9 @@ pub fn node_json(n: &Node) -> String {
             "metadata",
             &Obj::new()
                 .s("name", &n.name)
+                // 节点事件的 involvedObject.uid 是节点名（和 kubelet 一样），kubectl describe node 两种都会查
+                .s("uid", &format!("node-{}", n.name))
+                .s("creationTimestamp", &rfc3339(n.joined))
                 .s("resourceVersion", "0")
                 .raw("labels", &labels_json(&node_labels(n)))
                 .finish(),
@@ -597,6 +712,13 @@ pub fn node_json(n: &Node) -> String {
                             .s("type", "Ready")
                             .s("status", if ready { "True" } else { "False" })
                             .s("reason", n.status())
+                            .s(
+                                "lastHeartbeatTime",
+                                &rfc3339(
+                                    unix_now().saturating_sub(n.last_seen.elapsed().as_secs())
+                                ),
+                            )
+                            .s("lastTransitionTime", &rfc3339(n.joined))
                             .finish()
                     ),
                 )
@@ -668,6 +790,12 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
             "spec",
             &Obj::new()
                 .n("replicas", d.replicas)
+                .raw(
+                    "selector",
+                    &Obj::new()
+                        .raw("matchLabels", &labels_json(&d.template.labels))
+                        .finish(),
+                )
                 .raw("strategy", r#"{"type":"RollingUpdate"}"#)
                 .raw("template", &template_json(&d.template))
                 .finish(),
@@ -680,6 +808,8 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                 .n("replicas", d.active)
                 .n("readyReplicas", d.running)
                 .n("updatedReplicas", d.updated)
+                .n("availableReplicas", d.active)
+                .n("unavailableReplicas", d.replicas.saturating_sub(d.active))
                 .n("completedRuns", ok)
                 .n("failedRuns", failed)
                 .b("rolloutComplete", rollout_complete(d))
@@ -1030,7 +1160,8 @@ fn reconcile_jobs(s: &mut State) {
                 "job {ns}/{name} {c} ({ok}/{} succeeded, {failed} failed)",
                 j.completions
             );
-            s.event("control-plane", "job-controller", "job.finish", &msg);
+            let obj = Some(crate::state::ObjRef::of("Job", ns, name, "job"));
+            s.event_for(obj, "control-plane", "job-controller", "job.finish", &msg);
             continue;
         }
         let want = j.parallelism.min(j.completions - ok).saturating_sub(active);

@@ -37,6 +37,8 @@ pub struct Node {
     pub running: Option<u64>,
     pub tx: Option<Sender<String>>,
     pub assigned: u64,
+    /// 节点注册的时间（unix 秒）
+    pub joined: u64,
 }
 
 impl Node {
@@ -167,6 +169,8 @@ pub struct Task {
     pub reason: String,
     pub created: u64,
     pub finished: Option<u64>,
+    /// 最近一次开始运行（绑定到节点）的时间
+    pub started: Option<u64>,
 }
 
 impl Task {
@@ -250,6 +254,44 @@ pub struct Event {
     pub source: String,
     pub point: String,
     pub text: String,
+    /// 事件关于哪个对象（kubectl describe / get events 用）
+    pub obj: Option<ObjRef>,
+}
+
+/// 事件涉及的对象：kind、命名空间、名字、uid（和对象 metadata.uid 一致）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjRef {
+    pub kind: String,
+    pub ns: String,
+    pub name: String,
+    pub uid: String,
+}
+
+impl ObjRef {
+    pub fn pod(t: &Task) -> ObjRef {
+        ObjRef {
+            kind: "Pod".into(),
+            ns: t.meta.namespace.clone(),
+            name: t.meta.name.clone(),
+            uid: format!("pod-{}", t.id),
+        }
+    }
+    pub fn of(kind: &str, ns: &str, name: &str, uid_prefix: &str) -> ObjRef {
+        ObjRef {
+            kind: kind.into(),
+            ns: ns.into(),
+            name: name.into(),
+            uid: format!("{uid_prefix}-{name}"),
+        }
+    }
+    pub fn node(name: &str) -> ObjRef {
+        ObjRef {
+            kind: "Node".into(),
+            ns: String::new(),
+            name: name.into(),
+            uid: name.into(),
+        }
+    }
 }
 
 impl Event {
@@ -328,7 +370,13 @@ impl State {
             return false;
         };
         let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);
-        self.event("control-plane", "api", "pod.delete", &msg);
+        self.event_for(
+            Some(ObjRef::pod(&t)),
+            "control-plane",
+            "api",
+            "pod.delete",
+            &msg,
+        );
         true
     }
 
@@ -353,9 +401,11 @@ impl State {
                 reason: String::new(),
                 created: unix_now(),
                 finished: None,
+                started: None,
             },
         );
-        self.event("control-plane", "api", "pod.create", &msg);
+        let obj = self.tasks.get(&id).map(ObjRef::pod);
+        self.event_for(obj, "control-plane", "api", "pod.create", &msg);
         Ok(id)
     }
 
@@ -396,6 +446,24 @@ impl State {
     }
 
     pub fn event(&mut self, node: &str, source: &str, point: &str, text: &str) {
+        // 任务自己发的事件（source = task:<id>）归到它的 Pod
+        let obj = source
+            .strip_prefix("task:")
+            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(|id| self.tasks.get(&id))
+            .map(ObjRef::pod);
+        self.event_for(obj, node, source, point, text);
+    }
+
+    /// 带上涉及对象的事件。
+    pub fn event_for(
+        &mut self,
+        obj: Option<ObjRef>,
+        node: &str,
+        source: &str,
+        point: &str,
+        text: &str,
+    ) {
         self.next_event += 1;
         self.events.push_back(Event {
             seq: self.next_event,
@@ -404,6 +472,7 @@ impl State {
             source: source.into(),
             point: point.into(),
             text: text.into(),
+            obj,
         });
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -430,7 +499,8 @@ impl State {
             t.node = None;
         }
         let msg = format!("task {id}: {why}");
-        self.event("control-plane", "scheduler", "task.requeue", &msg);
+        let obj = self.tasks.get(&id).map(ObjRef::pod);
+        self.event_for(obj, "control-plane", "scheduler", "task.requeue", &msg);
     }
 
     pub fn finish_task(&mut self, node: &str, id: u64, ok: bool, out: String, fuel: u64) {
@@ -455,6 +525,21 @@ impl State {
             "task error".into()
         };
         let out = t.output.clone();
+        let obj = Some(ObjRef::pod(t));
+        let msg = if ok {
+            format!("agent exited successfully (fuel {fuel})")
+        } else {
+            let first = out
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("task error");
+            format!(
+                "agent failed: {}",
+                first.chars().take(200).collect::<String>()
+            )
+        };
+        self.event_for(obj, node, "kubelet", "task.exit", &msg);
         self.resolve_call(id, ok, &out);
     }
 

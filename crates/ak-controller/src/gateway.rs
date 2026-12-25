@@ -56,7 +56,13 @@ fn handle(stream: TcpStream, st: Shared) {
                 if let Some(want) = &s.auth.node_token {
                     if m.get("token") != Some(want.as_str()) {
                         eprintln!("[gateway] rejected node {n} from {peer}: bad bootstrap token");
-                        s.event(&n, "gateway", "node.rejected", "bad bootstrap token");
+                        s.event_for(
+                            Some(crate::state::ObjRef::node(&n)),
+                            &n,
+                            "gateway",
+                            "node.rejected",
+                            "bad bootstrap token",
+                        );
                         let _ = tx.send(Line::new("REJECT").kv("reason", "bad-token").finish());
                         break;
                     }
@@ -92,7 +98,13 @@ fn handle(stream: TcpStream, st: Shared) {
                 node.tx = None;
             }
             s.node_lost(&n, "disconnected");
-            s.event(&n, "gateway", "node.down", "connection closed");
+            s.event_for(
+                Some(crate::state::ObjRef::node(&n)),
+                &n,
+                "gateway",
+                "node.down",
+                "connection closed",
+            );
             eprintln!("[gateway] node {n} disconnected");
         }
     }
@@ -210,6 +222,11 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         running: None,
         tx: Some(tx),
         assigned: s.nodes.get(name).map(|n| n.assigned).unwrap_or(0),
+        joined: s
+            .nodes
+            .get(name)
+            .map(|n| n.joined)
+            .unwrap_or_else(crate::state::unix_now),
     };
     let welcome = Line::new("WELCOME").kv("node", name).finish();
     node.send(welcome);
@@ -225,7 +242,13 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             m.get("virt").unwrap_or("none"),
             m.get("l2").unwrap_or("skip")
         );
-        s.event(name, "gateway", "node.up", &msg);
+        s.event_for(
+            Some(crate::state::ObjRef::node(name)),
+            name,
+            "gateway",
+            "node.up",
+            &msg,
+        );
     }
 }
 

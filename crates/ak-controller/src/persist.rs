@@ -87,6 +87,7 @@ pub fn snapshot(s: &State) -> String {
             .s("reason", &t.reason)
             .n("created", t.created)
             .raw("finished", &opt_num(t.finished))
+            .raw("started", &opt_num(t.started))
             .finish()
     }));
     let jobs = json::arr(s.jobs.values().map(|j| {
@@ -311,6 +312,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 reason: p.get("reason").and_then(Json::str).unwrap_or("").into(),
                 created: u(p, "created"),
                 finished: opt_u(p, "finished"),
+                started: opt_u(p, "started"),
             },
         );
         s.next_task = s.next_task.max(id);

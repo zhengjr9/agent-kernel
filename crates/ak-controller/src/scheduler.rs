@@ -100,8 +100,13 @@ pub fn tick(s: &mut State) -> usize {
         t.node = Some(name.clone());
         t.attempts += 1;
         t.reason.clear();
-        let msg = format!("task {id} -> {name}");
-        s.event(&name, "scheduler", "task.bind", &msg);
+        t.started = Some(crate::state::unix_now());
+        let msg = format!(
+            "Successfully assigned {}/{} to {name}",
+            t.meta.namespace, t.meta.name
+        );
+        let obj = Some(crate::state::ObjRef::pod(t));
+        s.event_for(obj, &name, "scheduler", "task.bind", &msg);
         bound += 1;
     }
     bound
@@ -155,6 +160,7 @@ mod tests {
                 running: None,
                 tx: Some(tx),
                 assigned: 0,
+                joined: crate::state::unix_now(),
             },
             rx,
         )

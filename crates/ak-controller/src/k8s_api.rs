@@ -36,6 +36,7 @@ pub enum Kind {
     Secret,
     Service,
     ServiceAccount,
+    Event,
     Role,
     ClusterRole,
     RoleBinding,
@@ -43,7 +44,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
@@ -51,6 +52,7 @@ impl Kind {
         Kind::Secret,
         Kind::Service,
         Kind::ServiceAccount,
+        Kind::Event,
         Kind::Job,
         Kind::CronJob,
         Kind::Deployment,
@@ -69,6 +71,7 @@ impl Kind {
             Kind::ConfigMap => &["cm"],
             Kind::Service => &["svc"],
             Kind::ServiceAccount => &["sa"],
+            Kind::Event => &["ev"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -85,6 +88,7 @@ impl Kind {
             ("", "secrets") => Kind::Secret,
             ("", "services") => Kind::Service,
             ("", "serviceaccounts") => Kind::ServiceAccount,
+            ("", "events") => Kind::Event,
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -111,6 +115,7 @@ impl Kind {
             Kind::Secret => "Secret",
             Kind::Service => "Service",
             Kind::ServiceAccount => "ServiceAccount",
+            Kind::Event => "Event",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -131,6 +136,7 @@ impl Kind {
             Kind::Secret => "secrets",
             Kind::Service => "services",
             Kind::ServiceAccount => "serviceaccounts",
+            Kind::Event => "events",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -148,7 +154,7 @@ impl Kind {
         }
     }
     fn writable(self) -> bool {
-        !matches!(self, Kind::Node | Kind::Namespace)
+        !matches!(self, Kind::Node | Kind::Namespace | Kind::Event)
     }
     fn api(self) -> &'static str {
         match self {
@@ -301,6 +307,7 @@ impl Selector {
 
 // ------------------------------------------------------------------ 对象视图
 
+#[derive(Clone)]
 pub struct View {
     pub ns: String,
     pub name: String,
@@ -467,6 +474,15 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 )
             })
             .collect(),
+        Kind::Event => s
+            .events
+            .iter()
+            .filter_map(|e| {
+                let j = event_json(e)?;
+                let ns = j.1;
+                in_ns(&ns).then(|| view(&ns, &j.0, vec![], j.2))
+            })
+            .collect(),
         Kind::ServiceAccount => {
             let mut v: Vec<View> = s
                 .serviceaccounts
@@ -601,6 +617,110 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
 
 fn find_view(s: &State, kind: Kind, ns: Option<&str>, name: &str) -> Option<View> {
     views(s, kind, ns).into_iter().find(|v| v.name == name)
+}
+
+/// 最近几次 list 的结果，按列表的 resourceVersion 记下来：客户端（kubectl get -w、informer）
+/// 拿着这个版本号来 watch 时，从这一刻的状态开始做差分，list 和 watch 之间的变化不会丢。
+type ListCache = std::collections::VecDeque<(Kind, String, Vec<View>)>;
+static LISTS: std::sync::Mutex<ListCache> = std::sync::Mutex::new(ListCache::new());
+const LISTS_KEPT: usize = 32;
+
+fn remember_list(kind: Kind, rv: &str, items: &[View]) {
+    let mut l = LISTS.lock().unwrap();
+    if l.iter().any(|(k, r, _)| *k == kind && r == rv) {
+        return;
+    }
+    l.push_back((kind, rv.to_string(), items.to_vec()));
+    while l.len() > LISTS_KEPT {
+        l.pop_front();
+    }
+}
+
+fn recall_list(kind: Kind, rv: &str) -> Option<Vec<View>> {
+    LISTS
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(k, r, _)| *k == kind && r == rv)
+        .map(|(_, _, v)| v.clone())
+}
+
+/// 事件流里的一条转成 v1 Event：(名字, 命名空间, JSON)。和对象无关的事件不出现在这里（原生 /events 仍有）。
+fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
+    let o = match &e.obj {
+        Some(o) => o.clone(),
+        None if e.node != "control-plane" && !e.node.is_empty() => {
+            crate::state::ObjRef::node(&e.node)
+        }
+        None => return None,
+    };
+    // 集群级对象（节点）的事件和 k8s 一样放在 default 命名空间
+    let ns = if o.ns.is_empty() {
+        "default".to_string()
+    } else {
+        o.ns.clone()
+    };
+    let name = format!("{}.{:016x}", o.name, e.seq);
+    let (reason, warning) = match e.point.as_str() {
+        "task.bind" => ("Scheduled", false),
+        "pod.create" => ("Created", false),
+        "pod.delete" => ("Killing", false),
+        "task.requeue" => ("Requeued", true),
+        "task.exit" if e.text.starts_with("agent failed") => ("Failed", true),
+        "task.exit" => ("Completed", false),
+        "api" => ("APICall", false),
+        "ask" => ("Ask", false),
+        "notify" => ("Notify", false),
+        "service.call" => ("ServiceCall", false),
+        "job.finish" if e.text.contains(" Failed ") => ("BackoffLimitExceeded", true),
+        "job.finish" => ("Completed", false),
+        "cronjob.run" => ("SuccessfulCreate", false),
+        "cronjob.skip" => ("JobAlreadyActive", true),
+        "node.up" => ("NodeReady", false),
+        "node.down" => ("NodeNotReady", true),
+        "node.rejected" => ("Rejected", true),
+        p => (p, false),
+    };
+    let ts = crate::k8s::rfc3339(e.ts);
+    let mut io = Obj::new()
+        .s("kind", &o.kind)
+        .s("name", &o.name)
+        .s("uid", &o.uid);
+    if !o.ns.is_empty() {
+        io = io.s("namespace", &o.ns);
+    }
+    let j = Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "Event")
+        .raw(
+            "metadata",
+            &Obj::new()
+                .s("name", &name)
+                .s("namespace", &ns)
+                .s("uid", &format!("ev-{}", e.seq))
+                .s("resourceVersion", &e.seq.to_string())
+                .s("creationTimestamp", &ts)
+                .finish(),
+        )
+        .raw("involvedObject", &io.finish())
+        .s("reason", reason)
+        .s("message", &e.text)
+        .s("type", if warning { "Warning" } else { "Normal" })
+        .raw(
+            "source",
+            &Obj::new()
+                .s("component", &e.source)
+                .s("host", &e.node)
+                .finish(),
+        )
+        .s("firstTimestamp", &ts)
+        .s("lastTimestamp", &ts)
+        .n("count", 1)
+        .s("reportingComponent", &e.source)
+        .s("reportingInstance", &e.node)
+        .finish();
+    Some((name, ns, j))
 }
 
 fn list_rv(items: &[View]) -> String {
@@ -891,6 +1011,36 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::Event => {
+            let _ = writeln!(
+                o,
+                "{:<9} {:<8} {:<20} {:<32} MESSAGE",
+                "LAST-SEEN", "TYPE", "REASON", "OBJECT"
+            );
+            for v in items {
+                let j = Json::parse(&v.json).unwrap_or(Json::Null);
+                let g = |p: &[&str]| j.at(p).and_then(Json::str).unwrap_or("").to_string();
+                let ts = s
+                    .events
+                    .iter()
+                    .find(|e| v.name.ends_with(&format!(".{:016x}", e.seq)))
+                    .map(|e| e.ts)
+                    .unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "{:<9} {:<8} {:<20} {:<32} {}",
+                    age(ts),
+                    g(&["type"]),
+                    g(&["reason"]),
+                    format!(
+                        "{}/{}",
+                        g(&["involvedObject", "kind"]).to_lowercase(),
+                        g(&["involvedObject", "name"])
+                    ),
+                    g(&["message"]).replace('\n', " ")
+                );
+            }
+        }
         Kind::ServiceAccount => {
             let _ = writeln!(o, "{:<24} {:>7} {:>5}", "NAME", "SECRETS", "AGE");
             for v in items {
@@ -1079,6 +1229,7 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Service => s.services.contains_key(&k),
         Kind::DaemonSet => s.daemonsets.contains_key(&k),
         Kind::ServiceAccount => s.serviceaccounts.contains_key(&k),
+        Kind::Event => false,
         Kind::StatefulSet => s.statefulsets.contains_key(&k),
         Kind::CronJob => s.cronjobs.contains_key(&k),
         Kind::Role | Kind::ClusterRole => s.roles.contains_key(&k),
@@ -1256,7 +1407,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                 },
             );
         }
-        Kind::Node | Kind::Namespace => {
+        Kind::Node | Kind::Namespace | Kind::Event => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -1295,8 +1446,13 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .find_pod(ns, name)
                 .ok_or_else(|| fail(404, "NotFound", "pod not found"))?;
             if let Some(spec) = j.get("spec") {
-                let new = parse_pod_spec(spec).map_err(e400)?;
-                if new != s.tasks[&id].spec {
+                let mut new = parse_pod_spec(spec).map_err(e400)?;
+                let t = &s.tasks[&id];
+                // GET 出来的 spec.nodeName 是调度结果；原样写回不算改规格
+                if t.spec.node.is_none() && new.node.is_some() && new.node == t.node {
+                    new.node = None;
+                }
+                if new != t.spec {
                     return Err(fail(
                         422,
                         "Invalid",
@@ -1443,7 +1599,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             b.subjects = subjects;
             b.meta.labels = labels;
         }
-        Kind::Node | Kind::Namespace => {
+        Kind::Node | Kind::Namespace | Kind::Event => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -1502,7 +1658,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
-        Kind::Node | Kind::Namespace => false,
+        Kind::Node | Kind::Namespace | Kind::Event => false,
     };
     if ok {
         s.annotations
@@ -1659,17 +1815,34 @@ impl FieldSel {
                 return Err(format!("invalid field selector {term:?}"));
             };
             let k = k.trim();
-            if k != "metadata.name" && k != "metadata.namespace" {
+            if k.is_empty() || !k.split('.').all(|p| !p.is_empty()) {
                 return Err(format!("field label not supported: {k}"));
             }
             v.push((k.to_string(), val.trim().to_string(), eq));
         }
         Ok(FieldSel(v))
     }
+    /// `metadata.name`、`metadata.namespace` 直接比较；其他字段按点分路径在对象 JSON 里找
+    /// （比如 `spec.nodeName`、`status.phase`、`involvedObject.uid`），找不到当作空字符串。
     pub fn matches(&self, v: &View) -> bool {
+        let mut parsed: Option<Json> = None;
         self.0.iter().all(|(k, want, eq)| {
-            let have = if k == "metadata.name" { &v.name } else { &v.ns };
-            (have == want) == *eq
+            let have = match k.as_str() {
+                "metadata.name" => v.name.clone(),
+                "metadata.namespace" => v.ns.clone(),
+                _ => {
+                    let j =
+                        parsed.get_or_insert_with(|| Json::parse(&v.json).unwrap_or(Json::Null));
+                    let path: Vec<&str> = k.split('.').collect();
+                    match j.at(&path) {
+                        Some(Json::Str(s)) => s.clone(),
+                        Some(Json::Bool(b)) => b.to_string(),
+                        Some(Json::Num(n)) => n.to_string(),
+                        _ => String::new(),
+                    }
+                }
+            };
+            (have == *want) == *eq
         })
     }
 }
@@ -1937,6 +2110,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 return Resp::text(table(&s, t.kind, &items));
             }
             let rv = list_rv(&items);
+            remember_list(t.kind, &rv, &items);
             if wants_table(req) {
                 return Resp::json(200, table_json(&s, t.kind, &items, &rv));
             }
@@ -2320,48 +2494,91 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
             .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
             .collect()
     };
-    let mut prev: HashMap<(String, String), (String, String)> = HashMap::new();
-    let first = snapshot(st);
-    // 客户端带着当前列表的版本号来 watch：说明它已经有了这些对象，不再重发
-    let skip_initial = !from_rv.is_empty() && from_rv != "0" && from_rv == list_rv(&first);
-    for v in first {
-        if !skip_initial {
-            send_event(stream, "ADDED", &v.json)?;
+    let bookmarks = req
+        .query
+        .get("allowWatchBookmarks")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    // kubectl get -w 要的是表格：每个事件的对象是只有一行的 Table
+    let table = wants_table(req);
+    let kind = t.kind;
+    let emit = |stream: &mut W, ty: &str, v: &View| -> std::io::Result<()> {
+        if table {
+            let j = {
+                let s = st.lock().unwrap();
+                table_json(&s, kind, std::slice::from_ref(v), &v.rv)
+            };
+            send_event(stream, ty, &j)
+        } else {
+            send_event(stream, ty, &v.json)
         }
-        prev.insert((v.ns, v.name), (v.rv, v.json));
+    };
+    let key = |v: &View| (v.ns.clone(), v.name.clone());
+    let first = snapshot(st);
+    let mut prev: HashMap<(String, String), View> = HashMap::new();
+    if let Some(seen) = (!from_rv.is_empty() && from_rv != "0")
+        .then(|| recall_list(kind, &from_rv))
+        .flatten()
+    {
+        // 客户端拿着某次 list 的版本号来：从那次 list 的状态开始差分
+        prev = seen.into_iter().map(|v| (key(&v), v)).collect();
+    } else if !from_rv.is_empty() && from_rv != "0" {
+        // 不认识的版本号（比如控制面重启过）：当作客户端已经有当前状态
+        prev = first.iter().map(|v| (key(v), v.clone())).collect();
     }
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut idle = Instant::now();
+    let mut now_items = Some(first);
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
-        let now: HashMap<(String, String), (String, String)> = snapshot(st)
-            .into_iter()
-            .map(|v| ((v.ns, v.name), (v.rv, v.json)))
-            .collect();
+        let items = match now_items.take() {
+            Some(i) => i,
+            None => {
+                std::thread::sleep(Duration::from_millis(250));
+                snapshot(st)
+            }
+        };
+        let now: HashMap<(String, String), View> =
+            items.into_iter().map(|v| (key(&v), v)).collect();
         let mut sent = false;
-        for (k, (rv, j)) in &now {
-            match prev.get(k) {
+        let mut keys: Vec<_> = now.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            let v = &now[&k];
+            match prev.get(&k) {
                 None => {
-                    send_event(stream, "ADDED", j)?;
+                    emit(stream, "ADDED", v)?;
                     sent = true;
                 }
-                Some((old, _)) if old != rv => {
-                    send_event(stream, "MODIFIED", j)?;
+                Some(old) if old.rv != v.rv => {
+                    emit(stream, "MODIFIED", v)?;
                     sent = true;
                 }
                 _ => {}
             }
         }
-        for (k, (_, j)) in &prev {
+        for (k, v) in &prev {
             if !now.contains_key(k) {
-                send_event(stream, "DELETED", j)?;
+                emit(stream, "DELETED", v)?;
                 sent = true;
             }
         }
         prev = now;
         // 长时间没事件时发一个空块探测连接是否还在
-        if !sent && idle.elapsed() > Duration::from_secs(15) {
-            send_event(stream, "BOOKMARK", "{}")?;
+        // （客户端要了 allowWatchBookmarks 才发，形状和 k8s 一样：只带 kind 和 resourceVersion）
+        if !sent && bookmarks && idle.elapsed() > Duration::from_secs(15) {
+            let mut cur: Vec<View> = prev.values().cloned().collect();
+            cur.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
+            let rv = list_rv(&cur);
+            send_event(
+                stream,
+                "BOOKMARK",
+                &Obj::new()
+                    .s("kind", kind.name())
+                    .s("apiVersion", kind.api())
+                    .raw("metadata", &Obj::new().s("resourceVersion", &rv).finish())
+                    .finish(),
+            )?;
+            idle = Instant::now();
         }
         if sent {
             idle = Instant::now();
@@ -2435,6 +2652,7 @@ mod tests {
                 running: None,
                 tx: Some(tx),
                 assigned: 0,
+                joined: crate::state::unix_now(),
             },
         );
         rx
@@ -3041,8 +3259,15 @@ mod tests {
             &reqq(
                 "GET",
                 "/api/v1/pods",
-                &[("fieldSelector", "spec.nodeName=a")],
+                &[("fieldSelector", "spec.nodeName=nope")],
             ),
+            &st,
+        );
+        // 任意字段路径都能当字段选择器用
+        assert_eq!(r.code, 200, "{}", r.body);
+        assert!(r.body.contains(r#""items":[]"#), "{}", r.body);
+        let r = route(
+            &reqq("GET", "/api/v1/pods", &[("fieldSelector", "spec..x=1")]),
             &st,
         );
         assert_eq!(r.code, 400);

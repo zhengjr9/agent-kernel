@@ -92,6 +92,28 @@ has "No resources found|NAME" kubectl get cronjobs && pass "kubectl get cronjobs
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
 
+echo "== describe, events, get -w"
+out=$(kubectl describe pod kubectl-hello 2>&1) || fail "describe pod: $out"
+grep -qE "Node: +sim-[ab]" <<<"$out" && grep -q "Exit Code: *0" <<<"$out" && pass "kubectl describe pod shows node and container exit code" || fail "describe pod: $out"
+grep -qE "Scheduled +.*Successfully assigned default/kubectl-hello to sim-" <<<"$out" && pass "describe pod lists the pod's events" || fail "describe events: $out"
+has "Completed +pod/kubectl-hello" kubectl get events && pass "kubectl get events" || fail "get events: $(kubectl get events 2>&1)"
+has "NodeReady" kubectl describe node sim-a && pass "kubectl describe node shows node events" || fail "describe node: $(kubectl describe node sim-a 2>&1 | tail -20)"
+has "Selector: +app=kubectl-loop" kubectl describe deployment kubectl-loop && pass "kubectl describe deployment" || fail "describe deploy: $(kubectl describe deployment kubectl-loop 2>&1 | head -20)"
+kubectl get pods -w --request-timeout=0 > target/kubectl-watch.out 2>&1 &
+WATCH=$!
+PIDS+=($WATCH)
+sleep 2
+kubectl apply --validate=false -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-watched}
+spec: {program: "\"watched\" emit"}
+POD
+wait_for "kubectl get -w prints a newly created pod" 20 grep -q "kubectl-watched" target/kubectl-watch.out
+kill $WATCH 2>/dev/null || true
+head -1 target/kubectl-watch.out | grep -q "^NAME\|^NAMESPACE" && pass "watch output starts with the table header" || fail "watch: $(head -3 target/kubectl-watch.out)"
+[[ $(grep -c "kubectl-hello" target/kubectl-watch.out) -eq 1 ]] && pass "watch does not replay objects the list already showed" || fail "watch replay: $(cat target/kubectl-watch.out)"
+
 echo "== ServiceAccount"
 has "serviceaccount/ci-bot created" kubectl create serviceaccount ci-bot && pass "kubectl create serviceaccount" || fail "create sa: $(kubectl create serviceaccount ci-bot 2>&1)"
 has "^ci-bot " kubectl get sa && has "^default " kubectl get sa && pass "kubectl get sa lists ci-bot and the implicit default" || fail "get sa: $(kubectl get sa 2>&1)"

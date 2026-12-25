@@ -11,6 +11,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   apply -f <清单.yaml|.json>          创建或更新（支持多文档 YAML、List、数组；spec 里可用 programFile）
   get <资源> [名字] [-l 选择器] [-o json|yaml] [-w]
                                       资源：pods nodes namespaces jobs cronjobs deployments daemonsets statefulsets configmaps secrets
+  describe <资源> <名字>              对象详情和相关事件
   logs <pod>                          Pod 的输出
   delete <资源> <名字>
   patch <资源> <名字> -p '<JSON merge patch>'
@@ -138,6 +139,7 @@ fn res(word: &str) -> Option<Res> {
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
         "service" | "services" | "svc" | "Service" => r("Service", "services", "", true),
+        "event" | "events" | "ev" | "Event" => r("Event", "events", "", true),
         "serviceaccount" | "serviceaccounts" | "sa" | "ServiceAccount" => {
             r("ServiceAccount", "serviceaccounts", "", true)
         }
@@ -484,6 +486,44 @@ fn main() {
                     print_obj(&get(&path), output.as_deref() == Some("yaml"));
                 }
                 _ => die("usage: get <resource> [name]"),
+            }
+        }
+        ["describe", kind, name] if res(kind).is_some() => {
+            // 对象本身（YAML）+ 和它有关的事件，相当于 kubectl describe 的简化版
+            let r = res_or_die(kind);
+            let path = if r.namespaced {
+                format!("{}/{name}", r.path(Some(&nsv)))
+            } else {
+                format!("{}/{name}", r.path(None))
+            };
+            print_obj(&get(&path), true);
+            let ev_ns = if r.namespaced {
+                nsv.as_str()
+            } else {
+                "default"
+            };
+            let fs = enc(&format!(
+                "involvedObject.kind={},involvedObject.name={name}",
+                r.kind
+            ));
+            let evs = get(&format!(
+                "/api/v1/namespaces/{ev_ns}/events?fieldSelector={fs}"
+            ));
+            let j = Json::parse(&evs).unwrap_or(Json::Null);
+            let items = j.get("items").and_then(Json::arr).unwrap_or(&[]);
+            println!("Events:");
+            if items.is_empty() {
+                println!("  <none>");
+            }
+            for e in items {
+                let g = |k: &str| e.get(k).and_then(Json::str).unwrap_or("");
+                println!(
+                    "  {:<8} {:<18} {:<20} {}",
+                    g("type"),
+                    g("reason"),
+                    g("lastTimestamp"),
+                    g("message")
+                );
             }
         }
         ["auth", "can-i", verb, what] => {

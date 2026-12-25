@@ -832,7 +832,14 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
                 Concurrency::Forbid => {
                     c.skipped += 1;
                     let msg = format!("{ns}/{name}: skipped, previous run still active");
-                    s.event("control-plane", "cronjob-controller", "cronjob.skip", &msg);
+                    let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+                    s.event_for(
+                        obj,
+                        "control-plane",
+                        "cronjob-controller",
+                        "cronjob.skip",
+                        &msg,
+                    );
                     continue;
                 }
                 Concurrency::Replace => {
@@ -869,7 +876,14 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
         };
         s.jobs.insert((ns.clone(), job_name.clone()), job);
         let msg = format!("{ns}/{name} -> job {job_name}");
-        s.event("control-plane", "cronjob-controller", "cronjob.run", &msg);
+        let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+        s.event_for(
+            obj,
+            "control-plane",
+            "cronjob-controller",
+            "cronjob.run",
+            &msg,
+        );
     }
 }
 

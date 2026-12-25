@@ -88,6 +88,10 @@ echo "== Pod"
 $A apply -f examples/manifests/pod.json
 wait_for "pod/hello Succeeded" 30 has '"phase":"Succeeded"' $A get pod hello
 has "1 4 9 16 25 36 49 64 81 100" $A logs hello && pass "pod logs" || fail "pod logs"
+has "Successfully assigned default/hello to kernel-[12]" $A describe pod hello && has "Completed .*agent exited successfully" $A describe pod hello \
+  && pass "akctl describe shows the pod's events (Scheduled, Completed)" || fail "describe: $($A describe pod hello)"
+has '"exitCode":0' $A get pod hello -o json && has '"nodeName":"kernel-[12]"' $A get pod hello -o json \
+  && pass "pod status has containerStatuses and spec.nodeName" || fail "pod status: $($A get pod hello -o json)"
 out=$($A apply -f examples/manifests/pod.json)
 grep -q unchanged <<<"$out" && pass "apply is idempotent" || fail "apply idempotent: $out"
 
@@ -216,7 +220,7 @@ has "L2-verified node: kernel-" $A logs needs-l2 && pass "pod ran on a kernel no
 $A apply -f examples/manifests/l2-pod.yaml
 wait_for "runtimeClassName: l2 pod runs inside the L2 sandbox" 60 has '"phase":"Succeeded"' $A get pod sandboxed
 has "in L2 on kernel-[12], answer 42" $A logs sandboxed && pass "L2 task's tool calls (kv, node) are served by the L1 agent" || fail "sandboxed output: $($A logs sandboxed)"
-L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | grep -oE 'kernel-[12]')
+L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | grep -oE 'kernel-[12]' | head -1)
 grep -q "runtime=l2" "target/smoke-nodes/$L2NODE.log" && pass "node log shows the task started with runtime=l2" || fail "runtime=l2 log"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -X POST "http://$API/api/v1/namespaces/default/pods" -d '{"metadata":{"name":"bad-rt"},"spec":{"program":"1 .","runtimeClassName":"gvisor"}}')
