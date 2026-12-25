@@ -13,6 +13,7 @@
 //! - [`storage`]：存储卷（PVC / PV / StorageClass）
 pub mod api;
 pub mod auth;
+pub mod cel;
 pub mod crd;
 pub mod exec;
 pub mod gateway;

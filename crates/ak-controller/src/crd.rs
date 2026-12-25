@@ -384,6 +384,71 @@ struct Check<'a> {
     strict: bool,
     unknown: &'a mut Vec<String>,
     errs: &'a mut Vec<String>,
+    /// 更新时的旧对象（转换规则的 `oldSelf`）
+    old: Option<&'a Json>,
+}
+
+/// 旧对象里同一位置的值。列表里的元素不对应（转换规则只在对象字段上生效）。
+fn old_at<'a>(old: Option<&'a Json>, path: &str) -> Option<&'a Json> {
+    let o = old?;
+    if path.is_empty() {
+        return Some(o);
+    }
+    if path.contains('[') {
+        return None;
+    }
+    let keys: Vec<&str> = path.split('.').collect();
+    o.at(&keys)
+}
+
+/// `x-kubernetes-validations`：每条规则在它所在的 schema 位置求值，`self` 是那里的值。
+fn run_rules(v: &Json, sch: &Json, path: &str, c: &mut Check<'_>) {
+    let Some(rules) = sch.get("x-kubernetes-validations").and_then(Json::arr) else {
+        return;
+    };
+    let at = if path.is_empty() { "<root>" } else { path };
+    for r in rules {
+        let Some(src) = r.get("rule").and_then(Json::str) else {
+            continue;
+        };
+        let p = match crate::cel::compile(src) {
+            Ok(p) => p,
+            Err(e) => {
+                c.errs.push(format!(
+                    "{at}: Invalid value: {src:?}: compilation failed: {e}"
+                ));
+                continue;
+            }
+        };
+        let old = old_at(c.old, path);
+        // 转换规则：没有旧值（新建、或者这个字段是新加的）时不检查
+        if p.uses_old && old.is_none() {
+            continue;
+        }
+        let field = match r.get("fieldPath").and_then(Json::str) {
+            Some(fp) => format!("{}{fp}", if path.is_empty() { "" } else { path }),
+            None => at.to_string(),
+        };
+        let field = field.trim_start_matches('.').to_string();
+        match crate::cel::eval(&p, v, old) {
+            Ok(true) => {}
+            Ok(false) => {
+                let msg = r
+                    .get("message")
+                    .and_then(Json::str)
+                    .map(String::from)
+                    .unwrap_or(format!("failed rule: {src}"));
+                c.errs.push(format!(
+                    "{field}: Invalid value: \"{}\": {msg}",
+                    type_name(v)
+                ));
+            }
+            Err(e) => c.errs.push(format!(
+                "{field}: Invalid value: \"{}\": rule evaluation error: {src}: {e}",
+                type_name(v)
+            )),
+        }
+    }
 }
 
 fn type_name(v: &Json) -> &'static str {
@@ -413,6 +478,20 @@ fn check_schema(sch: &Json, path: &str) -> Result<(), String> {
     if let Some(p) = sch.get("pattern").and_then(Json::str) {
         crate::regex::Regex::new(p)
             .map_err(|e| format!("{path}.pattern: Invalid value: {p:?}: {e}"))?;
+    }
+    for (i, r) in sch
+        .get("x-kubernetes-validations")
+        .and_then(Json::arr)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let src = r.get("rule").and_then(Json::str).ok_or(format!(
+            "{path}.x-kubernetes-validations[{i}].rule: Required value"
+        ))?;
+        crate::cel::compile(src).map_err(|e| {
+            format!("{path}.x-kubernetes-validations[{i}].rule: Invalid value: {src:?}: compilation failed: {e}")
+        })?;
     }
     if sch.get("uniqueItems").and_then(Json::bool) == Some(true) {
         return Err(format!(
@@ -874,6 +953,7 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
         }
         _ => {}
     }
+    run_rules(v, sch, path, c);
 }
 
 /// 简单的 JSONPath（`additionalPrinterColumns` 和 scale 的路径）：`.a.b`、`.a[0]`、`.a[?(@.k=="v")].b`。
@@ -1183,6 +1263,7 @@ fn admit(
     ns: Option<&str>,
     mut j: Json,
     strict: bool,
+    old: Option<&Json>,
 ) -> Result<(String, Json), Resp> {
     let what = format!("{}.{}", crd.kind, crd.group);
     let api = format!("{}/{version}", crd.group);
@@ -1271,6 +1352,7 @@ fn admit(
             strict,
             unknown: &mut unknown,
             errs: &mut errs,
+            old,
         };
         apply_schema(&mut j, sch, "", &mut c);
         if !unknown.is_empty() {
@@ -1493,7 +1575,8 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let (name, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req)) {
+            let (name, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None)
+            {
                 Ok(x) => x,
                 Err(r) => return r,
             };
@@ -1588,7 +1671,8 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     unix_now(),
                 )
                 .unwrap_or(body);
-                let (_, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req)) {
+                let (_, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None)
+                {
                     Ok(x) => x,
                     Err(r) => return r,
                 };
@@ -1700,7 +1784,14 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     },
                 }
             }
-            let (_, j) = match admit(crd, version, t.ns.as_deref(), new, strict(req)) {
+            let (_, j) = match admit(
+                crd,
+                version,
+                t.ns.as_deref(),
+                new,
+                strict(req),
+                Some(&cur.obj),
+            ) {
                 Ok(x) => x,
                 Err(r) => return r,
             };
@@ -2424,7 +2515,7 @@ mod tests {
     fn schema_prunes_defaults_and_validates() {
         let c = crd();
         let j = Json::parse(r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w"},"spec":{"size":3,"bogus":1,"extra":{"any":"thing"}}}"#).unwrap();
-        let (name, out) = admit(&c, "v1", Some("default"), j.clone(), false).unwrap();
+        let (name, out) = admit(&c, "v1", Some("default"), j.clone(), false, None).unwrap();
         assert_eq!(name, "w");
         assert_eq!(out.at(&["spec", "color"]).and_then(Json::str), Some("red"));
         assert!(out.at(&["spec", "bogus"]).is_none());
@@ -2437,7 +2528,7 @@ mod tests {
             Some("default")
         );
         // Strict：不剪，报 unknown field
-        let r = admit(&c, "v1", Some("default"), j, true).unwrap_err();
+        let r = admit(&c, "v1", Some("default"), j, true, None).unwrap_err();
         assert!(
             r.body.contains(r#"unknown field \"spec.bogus\""#),
             "{}",
@@ -2454,7 +2545,7 @@ mod tests {
         ] {
             let mut j = Json::parse(bad).unwrap();
             j.set("metadata", Json::parse(r#"{"name":"w"}"#).unwrap());
-            let r = admit(&c, "v1", Some("default"), j, false).unwrap_err();
+            let r = admit(&c, "v1", Some("default"), j, false, None).unwrap_err();
             assert_eq!(r.code, 422, "{bad}");
             assert!(r.body.contains(want), "{bad}: {}", r.body);
         }

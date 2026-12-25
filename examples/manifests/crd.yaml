@@ -37,6 +37,12 @@ spec:
           spec:
             type: object
             required: [goal]
+            # CEL 规则（x-kubernetes-validations）：self 是这一层的值，oldSelf 是更新前的值
+            x-kubernetes-validations:
+            - rule: "self.replicas <= 5 || self.model == 'large'"
+              message: more than 5 replicas needs the large model
+            - rule: "!has(self.tools) || self.tools.all(t, t in ['kv', 'http', 'call', 'api'])"
+              message: unknown tool
             properties:
               goal: {type: string, description: What the agent should do., minLength: 1}
               replicas: {type: integer, minimum: 0, maximum: 10, default: 1}
@@ -45,7 +51,11 @@ spec:
                 type: array
                 x-kubernetes-list-type: set
                 items: {type: string}
-              owner: {type: string, pattern: '^[a-z][a-z0-9-]*$'}
+              owner:
+                type: string
+                pattern: '^[a-z][a-z0-9-]*$'
+                x-kubernetes-validations:
+                - {rule: self == oldSelf, message: owner is immutable}
               deadline: {type: string, format: date-time}
               batch: {type: integer, multipleOf: 5}
           status:

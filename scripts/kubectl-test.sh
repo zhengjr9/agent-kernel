@@ -411,7 +411,14 @@ has "spec.owner in body should match '\^\[a-z\]" cr 'owner: Bad_Name' \
   && has 'spec.tools\[1\]: Duplicate value: "kv"' cr 'tools: [kv, kv]' \
   && has "agenttask.ak.example.com/bad created" cr 'owner: team-a, deadline: "2027-01-02T03:04:05Z", batch: 10, tools: [kv, http]' \
   && pass "schema pattern, format, multipleOf and list-type set are enforced" || fail "schema extras: $(cr 'owner: Bad_Name'; cr 'deadline: tomorrow'; cr 'batch: 7'; cr 'tools: [kv, kv]')"
+has "spec: Invalid value: \"object\": more than 5 replicas needs the large model" cr 'replicas: 7' \
+  && has "agenttask.ak.example.com/bad configured" cr 'replicas: 7, model: large, owner: team-a, deadline: "2027-01-02T03:04:05Z", batch: 10, tools: [kv, http]' \
+  && has "spec: Invalid value: \"object\": unknown tool" cr 'replicas: 7, model: large, owner: team-a, tools: [kv, shell]' \
+  && has "spec.owner: Invalid value: \"string\": owner is immutable" cr 'replicas: 7, model: large, owner: team-b' \
+  && pass "x-kubernetes-validations (CEL) rules, including a transition rule with oldSelf" || fail "cel: $(cr 'replicas: 7'; cr 'replicas: 7, model: large, owner: team-b')"
 kubectl delete at bad >/dev/null 2>&1 || true
+has "compilation failed" bash -c "printf 'apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata: {name: others.x.example.com}\nspec:\n  group: x.example.com\n  scope: Namespaced\n  names: {plural: others, singular: other, kind: Other}\n  versions:\n  - name: v1\n    served: true\n    storage: true\n    schema:\n      openAPIV3Schema:\n        type: object\n        x-kubernetes-validations: [{rule: \\\"self.spec.a >\\\"}]\n' | kubectl apply -f - 2>&1" \
+  && pass "a CRD whose CEL rule does not compile is refused" || fail "crd cel compile"
 has "uniqueItems cannot be set to true" bash -c "printf 'apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata: {name: things.x.example.com}\nspec:\n  group: x.example.com\n  scope: Namespaced\n  names: {plural: things, singular: thing, kind: Thing}\n  versions:\n  - name: v1\n    served: true\n    storage: true\n    schema:\n      openAPIV3Schema:\n        type: object\n        properties:\n          spec: {type: object, properties: {a: {type: array, uniqueItems: true, items: {type: string}}, b: {type: string, pattern: \\\"[a-\\\"}}}\n' | kubectl apply -f - 2>&1" \
   && pass "a CRD with uniqueItems: true is refused" || fail "crd uniqueItems"
 has "scaled" kubectl scale agenttask nightly --replicas=3 && has "^3$" kubectl get at nightly -o jsonpath='{.spec.replicas}' \
