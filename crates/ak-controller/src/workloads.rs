@@ -39,11 +39,22 @@ pub struct DaemonSet {
     pub observed: u64,
 }
 
+fn check_surge(r: &Rollout, t: &PodTemplate) -> Result<(), String> {
+    if crate::k8s::int_or_pct(&r.max_surge, 100, true).unwrap_or(0) > 0 && !t.spec.ports.is_empty()
+    {
+        return Err("spec.updateStrategy.rollingUpdate.maxSurge: Invalid value: may not be set when the pod template has ports (pod ports act like hostPorts: the old and new pod cannot run on one node at the same time)".into());
+    }
+    Ok(())
+}
+
 impl DaemonSet {
     pub fn parse(meta: Meta, j: &Json, now: u64) -> Result<DaemonSet, String> {
+        let template = template_of(j)?;
+        let rollout = Rollout::parse(j)?;
+        check_surge(&rollout, &template)?;
         Ok(DaemonSet {
             meta,
-            template: template_of(j)?,
+            template,
             created: now,
             seq: 0,
             desired: 0,
@@ -52,12 +63,20 @@ impl DaemonSet {
             updated: 0,
             gc_succeeded: 0,
             gc_failed: 0,
-            rollout: Rollout::parse(j)?,
+            rollout,
             generation: 1,
             observed: 0,
         })
     }
     pub fn update(&mut self, j: &Json) -> Result<(), String> {
+        if j.get("spec").is_some() {
+            let t = if j.at(&["spec", "template"]).is_some() {
+                template_of(j)?
+            } else {
+                self.template.clone()
+            };
+            check_surge(&Rollout::parse(j)?, &t)?;
+        }
         let mut changed = false;
         if j.at(&["spec", "template"]).is_some() {
             let t = template_of(j)?;
@@ -137,6 +156,11 @@ pub struct Rollout {
     /// `updateStrategy.rollingUpdate.partition`（只有 StatefulSet）：序号小于它的 Pod 留在旧版本
     pub partition: u64,
     pub history: u64,
+    /// `rollingUpdate.maxUnavailable`（整数或百分比，默认 1）：服务型 Pod 一次最多换掉几个
+    pub max_unavailable: String,
+    /// `rollingUpdate.maxSurge`（只有 DaemonSet，默认 0）。Pod 的端口相当于 hostPort，
+    /// 同一节点上新旧 Pod 不能同时跑，所以写了端口的模板不能用（和 k8s 里用 hostPort 的 DaemonSet 一样）
+    pub max_surge: String,
 }
 
 impl Default for Rollout {
@@ -145,6 +169,8 @@ impl Default for Rollout {
             on_delete: false,
             partition: 0,
             history: 10,
+            max_unavailable: "1".into(),
+            max_surge: "0".into(),
         }
     }
 }
@@ -163,6 +189,32 @@ impl Rollout {
                 ))
             }
         }
+        let ios = |k: &str| -> Result<Option<String>, String> {
+            match us.and_then(|u| u.at(&["rollingUpdate", k])) {
+                None | Some(Json::Null) => Ok(None),
+                Some(Json::Str(s)) => Ok(Some(s.clone())),
+                Some(v @ Json::Num(_)) => Ok(Some(v.to_string())),
+                Some(_) => Err(format!(
+                    "spec.updateStrategy.rollingUpdate.{k}: must be an integer or a percentage"
+                )),
+            }
+        };
+        if let Some(v) = ios("maxUnavailable")? {
+            crate::k8s::int_or_pct(&v, 100, false)
+                .map_err(|e| format!("spec.updateStrategy.rollingUpdate.maxUnavailable: {e}"))?;
+            r.max_unavailable = v;
+        }
+        if let Some(v) = ios("maxSurge")? {
+            crate::k8s::int_or_pct(&v, 100, true)
+                .map_err(|e| format!("spec.updateStrategy.rollingUpdate.maxSurge: {e}"))?;
+            r.max_surge = v;
+        }
+        let zero = |v: &str| crate::k8s::int_or_pct(v, 100, true).unwrap_or(1) == 0;
+        if zero(&r.max_unavailable) && zero(&r.max_surge) {
+            return Err(
+                "spec.updateStrategy.rollingUpdate.maxUnavailable: Invalid value: may not be 0 when maxSurge is 0".into(),
+            );
+        }
         if let Some(p) = us.and_then(|u| u.at(&["rollingUpdate", "partition"])) {
             r.partition = p
                 .u64()
@@ -176,16 +228,35 @@ impl Rollout {
         Ok(r)
     }
     fn strategy_json(&self, partition: bool) -> String {
+        let v = |x: &str| {
+            if x.ends_with('%') {
+                crate::json::esc(x)
+            } else {
+                x.to_string()
+            }
+        };
         if self.on_delete {
             r#"{"type":"OnDelete"}"#.into()
         } else if partition {
             format!(
-                r#"{{"type":"RollingUpdate","rollingUpdate":{{"partition":{}}}}}"#,
-                self.partition
+                r#"{{"type":"RollingUpdate","rollingUpdate":{{"partition":{},"maxUnavailable":{}}}}}"#,
+                self.partition,
+                v(&self.max_unavailable)
             )
         } else {
-            r#"{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1,"maxSurge":0}}"#.into()
+            format!(
+                r#"{{"type":"RollingUpdate","rollingUpdate":{{"maxUnavailable":{},"maxSurge":{}}}}}"#,
+                v(&self.max_unavailable),
+                v(&self.max_surge)
+            )
         }
+    }
+
+    /// 这一轮最多还能让几个 Pod 不可用（百分比按 `total` 向下取整，算出 0 时按 1，免得卡住）。
+    fn unavailable_budget(&self, total: u64) -> u64 {
+        crate::k8s::int_or_pct(&self.max_unavailable, total, false)
+            .unwrap_or(1)
+            .max(1)
     }
 }
 
@@ -313,18 +384,30 @@ fn reconcile_daemonsets(s: &mut State) {
                 updated += 1;
             }
         }
-        // 服务型 Pod：所有节点上的 Pod 都在跑的时候，一次替换一个旧模板的（maxUnavailable: 1）
+        // 服务型 Pod：按 maxUnavailable 替换旧模板的（不可用的 = 还没跑起来的和缺的节点）
         if !rollout.on_delete && !tmpl.spec.ports.is_empty() {
             let live: Vec<&(u64, String, Phase, bool)> = active
                 .iter()
                 .filter(|(id, ..)| s.tasks.contains_key(id))
                 .collect();
-            if live.iter().all(|(_, _, p, _)| *p == Phase::Running) {
-                if let Some((id, ..)) = live.iter().find(|(_, _, _, fresh)| !fresh) {
-                    s.delete_pod(*id);
-                    current = current.saturating_sub(1);
-                    ready = ready.saturating_sub(1);
-                }
+            let running = live
+                .iter()
+                .filter(|(_, _, p, _)| *p == Phase::Running)
+                .count() as u64;
+            let unavailable = (eligible.len() as u64).saturating_sub(running);
+            let budget = rollout
+                .unavailable_budget(eligible.len() as u64)
+                .saturating_sub(unavailable);
+            let stale: Vec<u64> = live
+                .iter()
+                .filter(|(_, _, p, fresh)| !fresh && *p == Phase::Running)
+                .map(|(id, ..)| *id)
+                .take(budget as usize)
+                .collect();
+            for id in stale {
+                s.delete_pod(id);
+                current = current.saturating_sub(1);
+                ready = ready.saturating_sub(1);
             }
         }
         let extra = vec![
@@ -722,19 +805,25 @@ fn reconcile_statefulsets(s: &mut State) {
                     ))
                 })
                 .collect();
-            if pods
+            // maxUnavailable（默认 1）：不可用的（缺的、还没跑起来的）算在里面
+            let unavailable = pods
                 .iter()
-                .all(|p| matches!(p, Some((_, Phase::Running, _))))
-            {
-                if let Some(Some((id, _, _))) = pods
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, p)| matches!(p, Some((_, _, false))))
-                    .map(|(_, p)| p)
-                {
-                    s.delete_pod(*id);
-                }
+                .filter(|p| !matches!(p, Some((_, Phase::Running, _))))
+                .count() as u64;
+            let budget = rollout
+                .unavailable_budget(replicas)
+                .saturating_sub(unavailable);
+            let stale: Vec<u64> = pods
+                .iter()
+                .rev()
+                .filter_map(|p| match p {
+                    Some((id, Phase::Running, false)) => Some(*id),
+                    _ => None,
+                })
+                .take(budget as usize)
+                .collect();
+            for id in stale {
+                s.delete_pod(id);
             }
         }
         let mut current = 0u64;

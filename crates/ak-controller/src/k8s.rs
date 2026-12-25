@@ -117,7 +117,7 @@ impl Default for Strategy {
     }
 }
 
-fn int_or_pct(v: &str, total: u64, round_up: bool) -> Result<u64, String> {
+pub(crate) fn int_or_pct(v: &str, total: u64, round_up: bool) -> Result<u64, String> {
     if let Some(p) = v.strip_suffix('%') {
         let p: u64 = p.parse().map_err(|_| format!("invalid percentage {v:?}"))?;
         let x = total * p;

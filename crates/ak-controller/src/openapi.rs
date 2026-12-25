@@ -284,7 +284,82 @@ fn spec_for(k: Kind) -> String {
             if matches!(k, Kind::Deployment | Kind::StatefulSet | Kind::ReplicaSet) {
                 props.push(("replicas", int("Number of agent replicas.")));
             }
+            let ios = |d: &str| {
+                Obj::new()
+                    .b("x-kubernetes-int-or-string", true)
+                    .s("description", d)
+                    .finish()
+            };
+            let rolling = |extra: &[(&str, String)]| {
+                let mut v = vec![
+                    (
+                        "maxUnavailable",
+                        ios("Pods that may be unavailable during the update."),
+                    ),
+                    ("maxSurge", ios("Extra pods during the update.")),
+                ];
+                v.extend(extra.iter().cloned());
+                obj("Rolling update parameters.", &v)
+            };
+            match k {
+                Kind::Deployment => {
+                    props.push((
+                        "strategy",
+                        obj(
+                            "Deployment update strategy.",
+                            &[
+                                ("type", s("RollingUpdate or Recreate.")),
+                                ("rollingUpdate", rolling(&[])),
+                            ],
+                        ),
+                    ));
+                    props.push((
+                        "minReadySeconds",
+                        int("Seconds a serving pod must run to count as available."),
+                    ));
+                    props.push((
+                        "progressDeadlineSeconds",
+                        int("Seconds without progress before Progressing=False."),
+                    ));
+                    props.push(("paused", boolean("Hold rollouts (kubectl rollout pause).")));
+                    props.push(("revisionHistoryLimit", int("Old ReplicaSets to keep.")));
+                }
+                Kind::DaemonSet | Kind::StatefulSet => {
+                    let extra = if k == Kind::StatefulSet {
+                        vec![(
+                            "partition",
+                            int("Ordinals below this stay on the current revision."),
+                        )]
+                    } else {
+                        vec![]
+                    };
+                    props.push((
+                        "updateStrategy",
+                        obj(
+                            "Update strategy.",
+                            &[
+                                ("type", s("RollingUpdate or OnDelete.")),
+                                ("rollingUpdate", rolling(&extra)),
+                            ],
+                        ),
+                    ));
+                    props.push(("revisionHistoryLimit", int("ControllerRevisions to keep.")));
+                }
+                _ => {}
+            }
             if k == Kind::StatefulSet {
+                props.push(("serviceName", s("Governing headless service.")));
+                props.push(("podManagementPolicy", s("OrderedReady or Parallel.")));
+                props.push((
+                    "persistentVolumeClaimRetentionPolicy",
+                    obj(
+                        "What happens to PVCs when the set is deleted or scaled down.",
+                        &[
+                            ("whenDeleted", s("Retain or Delete.")),
+                            ("whenScaled", s("Retain or Delete.")),
+                        ],
+                    ),
+                ));
                 props.push((
                     "volumeClaimTemplates",
                     atomic_list(

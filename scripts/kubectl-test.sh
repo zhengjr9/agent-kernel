@@ -389,7 +389,22 @@ kubectl rollout undo ds/kubectl-ds --to-revision=1 >/dev/null 2>&1
 has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
   && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == one ]] \
   && pass "kubectl rollout undo ds --to-revision=1" || fail "ds undo"
+has "maxSurge: Invalid value: may not be set when the pod template has ports" kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}' \
+  && has "may not be 0 when maxSurge is 0" kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxUnavailable":0}}}}' \
+  && kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxUnavailable":"100%"}}}}' >/dev/null \
+  && has '"maxUnavailable":"100%"' kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}' \
+  && pass "DaemonSet maxUnavailable is kept; maxSurge with pod ports and both 0 are refused" || fail "ds strategy: $(kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}')"
 kubectl delete ds kubectl-ds >/dev/null
+# StatefulSet maxUnavailable: 2 换掉两个 Pod 时不按序号一个个等
+sed 's/podManagementPolicy: Parallel/updateStrategy: {rollingUpdate: {maxUnavailable: 2}}/' <<<"$(stsy a)" | kubectl apply -f - >/dev/null
+kubectl rollout status sts/kubectl-sts --timeout=60s >/dev/null 2>&1 || true
+U0=$(kubectl get pod kubectl-sts-0 -o jsonpath='{.metadata.uid}'); U1=$(kubectl get pod kubectl-sts-1 -o jsonpath='{.metadata.uid}')
+sed 's/podManagementPolicy: Parallel/updateStrategy: {rollingUpdate: {maxUnavailable: 2}}/' <<<"$(stsy b)" | kubectl apply -f - >/dev/null
+has "roll out complete: 2 new pods" kubectl rollout status sts/kubectl-sts --timeout=60s \
+  && [[ "$(kubectl get pod kubectl-sts-0 -o jsonpath='{.metadata.uid}')" != "$U0" && "$(kubectl get pod kubectl-sts-1 -o jsonpath='{.metadata.uid}')" != "$U1" ]] \
+  && has '"maxUnavailable":2' kubectl get sts kubectl-sts -o jsonpath='{.spec.updateStrategy}' \
+  && pass "StatefulSet maxUnavailable: 2 replaces both serving pods" || fail "sts maxUnavailable: $(kubectl get sts kubectl-sts -o jsonpath='{.spec.updateStrategy} {.status}')"
+kubectl delete sts kubectl-sts >/dev/null
 
 echo "== CustomResourceDefinition"
 has "customresourcedefinition.apiextensions.k8s.io/agenttasks.ak.example.com created" kubectl apply -f examples/manifests/crd.yaml \
