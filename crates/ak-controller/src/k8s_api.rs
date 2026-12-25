@@ -53,10 +53,15 @@ pub enum Kind {
     EndpointSlice,
     /// events.k8s.io/v1 Event：和 v1 Event 是同一批事件，换成新格式（regarding、note、series）
     EventV1,
+    Ingress,
+    /// 内置的 IngressClass（只读，只有 akd 一个）
+    IngressClass,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 28] = [
+    pub const ALL: [Kind; 30] = [
+        Kind::Ingress,
+        Kind::IngressClass,
         Kind::EventV1,
         Kind::EndpointSlice,
         Kind::ResourceQuota,
@@ -104,6 +109,7 @@ impl Kind {
             Kind::StatefulSet => &["sts"],
             Kind::ReplicaSet => &["rs"],
             Kind::NetworkPolicy => &["netpol"],
+            Kind::Ingress => &["ing"],
             Kind::Endpoints => &["ep"],
             Kind::ResourceQuota => &["quota"],
             Kind::LimitRange => &["limits"],
@@ -135,6 +141,8 @@ impl Kind {
             ("apps", "replicasets") => Kind::ReplicaSet,
             ("coordination.k8s.io", "leases") => Kind::Lease,
             ("networking.k8s.io", "networkpolicies") => Kind::NetworkPolicy,
+            ("networking.k8s.io", "ingresses") => Kind::Ingress,
+            ("networking.k8s.io", "ingressclasses") => Kind::IngressClass,
             ("", "endpoints") => Kind::Endpoints,
             ("", "resourcequotas") => Kind::ResourceQuota,
             ("", "limitranges") => Kind::LimitRange,
@@ -168,6 +176,8 @@ impl Kind {
             Kind::ReplicaSet => "ReplicaSet",
             Kind::Lease => "Lease",
             Kind::NetworkPolicy => "NetworkPolicy",
+            Kind::Ingress => "Ingress",
+            Kind::IngressClass => "IngressClass",
             Kind::ResourceQuota => "ResourceQuota",
             Kind::LimitRange => "LimitRange",
             Kind::EndpointSlice => "EndpointSlice",
@@ -199,6 +209,8 @@ impl Kind {
             Kind::ReplicaSet => "replicasets",
             Kind::Lease => "leases",
             Kind::NetworkPolicy => "networkpolicies",
+            Kind::Ingress => "ingresses",
+            Kind::IngressClass => "ingressclasses",
             Kind::Endpoints => "endpoints",
             Kind::ResourceQuota => "resourcequotas",
             Kind::LimitRange => "limitranges",
@@ -210,7 +222,7 @@ impl Kind {
             Kind::Job | Kind::CronJob => "batch",
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps",
             Kind::Lease => "coordination.k8s.io",
-            Kind::NetworkPolicy => "networking.k8s.io",
+            Kind::NetworkPolicy | Kind::Ingress | Kind::IngressClass => "networking.k8s.io",
             Kind::EndpointSlice => "discovery.k8s.io",
             Kind::EventV1 => "events.k8s.io",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
@@ -223,7 +235,12 @@ impl Kind {
     pub(crate) fn writable(self) -> bool {
         !matches!(
             self,
-            Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice
+            Kind::Node
+                | Kind::Event
+                | Kind::EventV1
+                | Kind::Endpoints
+                | Kind::EndpointSlice
+                | Kind::IngressClass
         )
     }
     pub(crate) fn api(self) -> &'static str {
@@ -231,7 +248,7 @@ impl Kind {
             Kind::Job | Kind::CronJob => "batch/v1",
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps/v1",
             Kind::Lease => "coordination.k8s.io/v1",
-            Kind::NetworkPolicy => "networking.k8s.io/v1",
+            Kind::NetworkPolicy | Kind::Ingress | Kind::IngressClass => "networking.k8s.io/v1",
             Kind::EndpointSlice => "discovery.k8s.io/v1",
             Kind::EventV1 => "events.k8s.io/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
@@ -250,6 +267,7 @@ impl Kind {
                 | Kind::ClusterRoleBinding
                 | Kind::PersistentVolume
                 | Kind::StorageClass
+                | Kind::IngressClass
         )
     }
 }
@@ -284,6 +302,43 @@ pub fn parse_proxy(path: &str) -> Option<(String, String, Option<u16>, String)> 
 /// 和 Agent 用 http 工具访问 ClusterIP 走同一条路：起一个后端 Pod 处理请求，等它的输出。
 fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
     let (ns, name, port, path) = parse_proxy(&req.path)?;
+    let mut q: Vec<String> = req.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    q.sort();
+    let full = if q.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", q.join("&"))
+    };
+    let who = req
+        .user
+        .as_ref()
+        .map(|u| u.name.clone())
+        .unwrap_or_else(|| "anonymous".into());
+    Some(call_service(
+        st,
+        &ns,
+        &name,
+        port,
+        &req.method,
+        &full,
+        &req.body,
+        &format!("proxy:{who}"),
+    ))
+}
+
+/// 从集群外访问 Service（`services/{name}/proxy` 和 Ingress 入口）：`full` 是路径加查询串。
+#[allow(clippy::too_many_arguments)]
+pub fn call_service(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    port: Option<u16>,
+    method: &str,
+    full: &str,
+    body: &str,
+    who: &str,
+) -> Resp {
+    let (ns, name) = (ns.to_string(), name.to_string());
     let (tx, rx) = std::sync::mpsc::channel();
     let started = {
         let mut s = st.lock().unwrap();
@@ -293,41 +348,23 @@ fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
             })
         });
         match ok_port {
-            None => {
-                return Some(status_err(
-                    404,
-                    "NotFound",
-                    &format!("services \"{name}\" not found"),
-                ))
-            }
+            None => return status_err(404, "NotFound", &format!("services \"{name}\" not found")),
             Some(false) => {
-                return Some(status_err(
+                return status_err(
                     503,
                     "ServiceUnavailable",
                     &format!("service {ns}/{name} has no port {}", port.unwrap_or(0)),
-                ))
+                )
             }
             Some(true) => {}
         }
-        let mut q: Vec<String> = req.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        q.sort();
-        let full = if q.is_empty() {
-            path
-        } else {
-            format!("{path}?{}", q.join("&"))
-        };
         let hr = crate::netsvc::HttpReq {
-            method: req.method.clone(),
+            method: method.to_string(),
             url: format!("http://{name}.{ns}.svc.cluster.local{full}"),
-            body: req.body.clone(),
+            body: body.to_string(),
         };
-        let who = req
-            .user
-            .as_ref()
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| "anonymous".into());
         if let Err(e) = crate::netpol::check_proxy(&s, &ns, &name) {
-            return Some(status_err(403, "Forbidden", &e));
+            return status_err(403, "Forbidden", &e);
         }
         // 后端是服务型 Pod：经它所在节点的链路转过去（控制面不在 Pod 网络上）
         if let Some((pod, ep_node, _, _)) = crate::netsvc::pick_endpoint(&mut s, &ns, &name) {
@@ -342,32 +379,28 @@ fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
             );
             drop(s);
             if let Err(e) = r {
-                return Some(status_err(503, "ServiceUnavailable", &e));
+                return status_err(503, "ServiceUnavailable", &e);
             }
-            return Some(
-                match rx2.recv_timeout(std::time::Duration::from_secs(120)) {
-                    Ok((code, body)) if code < 300 => Resp::text(body),
-                    Ok((code, body)) => Resp {
-                        code,
-                        ctype: "text/plain",
-                        body,
-                    },
-                    Err(_) => status_err(504, "Timeout", "service backend did not answer in 120s"),
+            return match rx2.recv_timeout(std::time::Duration::from_secs(120)) {
+                Ok((code, body)) if code < 300 => Resp::text(body),
+                Ok((code, body)) => Resp {
+                    code,
+                    ctype: "text/plain",
+                    body,
                 },
-            );
+                Err(_) => status_err(504, "Timeout", "service backend did not answer in 120s"),
+            };
         }
-        crate::netsvc::start_service_http(&mut s, &ns, &name, &hr, &format!("proxy:{who}"), 0).map(
-            |id| {
-                if let Some(c) = s.calls.get_mut(&id) {
-                    c.waiter = Some(tx);
-                }
-            },
-        )
+        crate::netsvc::start_service_http(&mut s, &ns, &name, &hr, who, 0).map(|id| {
+            if let Some(c) = s.calls.get_mut(&id) {
+                c.waiter = Some(tx);
+            }
+        })
     };
     if let Err(e) = started {
-        return Some(status_err(503, "ServiceUnavailable", &e));
+        return status_err(503, "ServiceUnavailable", &e);
     }
-    Some(match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
         Ok((true, out)) => Resp::text(out),
         Ok((false, out)) => status_err(
             502,
@@ -375,7 +408,7 @@ fn service_proxy(req: &Req, st: &Shared) -> Option<Resp> {
             &format!("service backend failed: {}", out.trim_end()),
         ),
         Err(_) => status_err(504, "Timeout", "service backend did not answer in 120s"),
-    })
+    }
 }
 
 pub fn parse_path(path: &str) -> Option<Target> {
@@ -538,6 +571,7 @@ pub fn namespaces(s: &State) -> Vec<String> {
         .chain(s.pvcs.keys().map(|k| k.0.clone()))
         .chain(s.replicasets.keys().map(|k| k.0.clone()))
         .chain(s.netpols.keys().map(|k| k.0.clone()))
+        .chain(s.ingresses.keys().map(|k| k.0.clone()))
         .chain(s.leases.keys().map(|k| k.0.clone()))
         .chain(
             s.roles
@@ -684,6 +718,25 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 )
             })
             .collect(),
+        Kind::Ingress => s
+            .ingresses
+            .values()
+            .filter(|i| in_ns(&i.meta.namespace))
+            .map(|i| {
+                view(
+                    &i.meta.namespace,
+                    &i.meta.name,
+                    i.meta.labels.clone(),
+                    i.to_json(),
+                )
+            })
+            .collect(),
+        Kind::IngressClass => vec![view(
+            "",
+            crate::ingress::CLASS,
+            vec![],
+            crate::ingress::class_json(),
+        )],
         Kind::NetworkPolicy => s
             .netpols
             .values()
@@ -1330,6 +1383,55 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 }
             }
         }
+        Kind::Ingress => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<24} {:<8} {:<32} {:<16} {:<8} {:>5}",
+                "NAMESPACE", "NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"
+            );
+            let addr = crate::ingress::ADDRESS.lock().unwrap().clone();
+            for i in s
+                .ingresses
+                .values()
+                .filter(|i| keys.contains(&(i.meta.namespace.as_str(), i.meta.name.as_str())))
+            {
+                let address = match (&addr, i.ours()) {
+                    (Some(a), true) => a
+                        .rsplit_once(':')
+                        .map(|(h, _)| if h == "0.0.0.0" { "127.0.0.1" } else { h })
+                        .unwrap_or(a)
+                        .to_string(),
+                    _ => "<none>".into(),
+                };
+                let ports = if i.tls.is_empty() { "80" } else { "80,443" };
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<24} {:<8} {:<32} {:<16} {:<8} {:>5}",
+                    i.meta.namespace,
+                    i.meta.name,
+                    i.class.as_deref().unwrap_or("<none>"),
+                    i.hosts(),
+                    address,
+                    ports,
+                    age(i.created)
+                );
+            }
+        }
+        Kind::IngressClass => {
+            let _ = writeln!(
+                o,
+                "{:<12} {:<20} {:<12} {:>5}",
+                "NAME", "CONTROLLER", "PARAMETERS", "AGE"
+            );
+            let _ = writeln!(
+                o,
+                "{:<12} {:<20} {:<12} {:>5}",
+                crate::ingress::CLASS,
+                "ak.agent/akd",
+                "<none>",
+                "-"
+            );
+        }
         Kind::NetworkPolicy => {
             let _ = writeln!(
                 o,
@@ -1831,6 +1933,8 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Deployment => s.deployments.contains_key(&k),
         Kind::ReplicaSet => s.replicasets.contains_key(&k),
         Kind::NetworkPolicy => s.netpols.contains_key(&k),
+        Kind::Ingress => s.ingresses.contains_key(&k),
+        Kind::IngressClass => name == crate::ingress::CLASS,
         Kind::ResourceQuota => s.quotas.contains_key(&k),
         Kind::LimitRange => s.limitranges.contains_key(&k),
         Kind::Endpoints => s.services.contains_key(&k),
@@ -1891,6 +1995,7 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
         Kind::DaemonSet,
         Kind::StatefulSet,
         Kind::Pod,
+        Kind::Ingress,
         Kind::Service,
         Kind::NetworkPolicy,
         Kind::ConfigMap,
@@ -2040,6 +2145,10 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         Kind::Lease => {
             let l = crate::lease::Lease::parse(meta, j, now).map_err(e400)?;
             s.leases.insert(key, l);
+        }
+        Kind::Ingress => {
+            let i = crate::ingress::Ingress::parse(meta, j, now).map_err(e400)?;
+            s.ingresses.insert(key, i);
         }
         Kind::NetworkPolicy => {
             let p = crate::netpol::NetworkPolicy::parse(meta, j, now).map_err(e400)?;
@@ -2199,7 +2308,12 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             );
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => {
+        Kind::Node
+        | Kind::Event
+        | Kind::EventV1
+        | Kind::Endpoints
+        | Kind::EndpointSlice
+        | Kind::IngressClass => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2341,6 +2455,17 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             let created = old.created;
             let l = crate::quota::LimitRange::parse(meta, j, created).map_err(e400)?;
             s.limitranges.insert(key, l);
+        }
+        Kind::Ingress => {
+            let old = s
+                .ingresses
+                .get(&key)
+                .ok_or_else(|| fail(404, "NotFound", "ingress not found"))?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let created = old.created;
+            let i = crate::ingress::Ingress::parse(meta, j, created).map_err(e400)?;
+            s.ingresses.insert(key, i);
         }
         Kind::NetworkPolicy => {
             let old = s
@@ -2552,7 +2677,12 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .labels = labels;
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => {
+        Kind::Node
+        | Kind::Event
+        | Kind::EventV1
+        | Kind::Endpoints
+        | Kind::EndpointSlice
+        | Kind::IngressClass => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2596,6 +2726,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::Lease => s.leases.remove(&key).is_some(),
         Kind::NetworkPolicy => s.netpols.remove(&key).is_some(),
+        Kind::Ingress => s.ingresses.remove(&key).is_some(),
         Kind::ResourceQuota => s.quotas.remove(&key).is_some(),
         Kind::LimitRange => s.limitranges.remove(&key).is_some(),
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
@@ -2626,7 +2757,12 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Namespace => delete_namespace(s, name).is_ok(),
-        Kind::Node | Kind::Event | Kind::EventV1 | Kind::Endpoints | Kind::EndpointSlice => false,
+        Kind::Node
+        | Kind::Event
+        | Kind::EventV1
+        | Kind::Endpoints
+        | Kind::EndpointSlice
+        | Kind::IngressClass => false,
     };
     if ok {
         s.annotations
@@ -3124,7 +3260,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service and RBAC objects; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota and RBAC objects; send JSON (kubectl apply does)",
             ),
         };
     }

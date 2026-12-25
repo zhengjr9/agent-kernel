@@ -38,6 +38,7 @@ printf '%s,alice,system:masters\n' "$TOKEN" > target/kubectl-tokens.csv
 scripts/gen-cert.sh target/kubectl-tls 127.0.0.1 >/dev/null
 ./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 \
   --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key \
+  --ingress 127.0.0.1:38081 --ingress-https 127.0.0.1:38444 \
   2>target/kubectl-akd.log &
 PIDS+=($!)
 sleep 0.5
@@ -125,6 +126,25 @@ wait_for "agent on a sim node reaches the Service by name (DNS over UDP to akd)"
 has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello \
   && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
 has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
+
+echo "== Ingress"
+scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
+kubectl create secret tls greeter-tls --cert=target/kubectl-ing/server.crt --key=target/kubectl-ing/server.key >/dev/null
+has "ingress.networking.k8s.io/greeter created" kubectl apply -f examples/manifests/ingress.yaml && pass "kubectl apply an Ingress" || fail "ingress apply: $(kubectl apply -f examples/manifests/ingress.yaml 2>&1)"
+has "^greeter +akd +greeter\.example\.com +127\.0\.0\.1 +80,443" kubectl get ingress && has "^akd +ak.agent/akd" kubectl get ingressclass \
+  && pass "kubectl get ingress / ingressclass show the class, host and address" || fail "get ingress: $(kubectl get ingress 2>&1)"
+ING=(curl -s --noproxy '*' --max-time 60)
+has "^GET /hello: +\(from sim-[ab]\)" "${ING[@]}" -H 'Host: greeter.example.com' http://127.0.0.1:38081/hello \
+  && pass "the ingress routes by Host header to the Service" || fail "ingress http: $("${ING[@]}" -H 'Host: greeter.example.com' http://127.0.0.1:38081/hello)"
+has "default backend - 404" "${ING[@]}" -H 'Host: other.example.com' http://127.0.0.1:38081/hello \
+  && pass "a host with no rule gets the default 404" || fail "ingress 404"
+has "^POST /greet: body \(from sim-[ab]\)" "${ING[@]}" --resolve greeter.example.com:38444:127.0.0.1 --cacert target/kubectl-ing/ca.crt -d body https://greeter.example.com:38444/greet \
+  && pass "the HTTPS ingress serves the certificate from the Ingress tls Secret (SNI)" || fail "ingress https: $("${ING[@]}" -v --resolve greeter.example.com:38444:127.0.0.1 --cacert target/kubectl-ing/ca.crt https://greeter.example.com:38444/greet 2>&1 | tail -5)"
+has "ingress.networking.k8s.io/kubectl-ing created" kubectl create ingress kubectl-ing --rule="a.example.com/x*=greeter:http" \
+  && has "^GET /x/y: " "${ING[@]}" -H 'Host: a.example.com' http://127.0.0.1:38081/x/y \
+  && has "default backend - 404" "${ING[@]}" -H 'Host: a.example.com' http://127.0.0.1:38081/xy \
+  && pass "kubectl create ingress (protobuf body) with a Prefix rule by port name" || fail "create ingress: $(kubectl get ingress kubectl-ing -o jsonpath='{.spec}' 2>&1)"
+kubectl delete ingress greeter kubectl-ing >/dev/null && kubectl delete secret greeter-tls >/dev/null
 
 echo "== serving pods, Endpoints, NetworkPolicy"
 has "networkpolicy.networking.k8s.io/counter-clients created" kubectl apply -f examples/manifests/pod-net.yaml \

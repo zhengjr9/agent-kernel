@@ -1,0 +1,26 @@
+# Ingress：akd --ingress / --ingress-https 开的入口按 Host 和路径把集群外的 HTTP(S) 请求转给 Service。
+# 需要先 kubectl apply -f examples/manifests/cluster-net.yaml（greeter Service 和它的后端），
+# HTTPS 还要一个 kubernetes.io/tls 类型的 Secret：
+#   kubectl create secret tls greeter-tls --cert=server.crt --key=server.key
+# 然后：
+#   curl -H 'Host: greeter.example.com' http://127.0.0.1:8081/hello
+#   curl --resolve greeter.example.com:8444:127.0.0.1 --cacert ca.crt https://greeter.example.com:8444/hello
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: greeter
+spec:
+  ingressClassName: akd
+  tls:
+  - hosts: [greeter.example.com]
+    secretName: greeter-tls
+  rules:
+  - host: greeter.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: greeter
+            port: {name: http}

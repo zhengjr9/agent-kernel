@@ -58,6 +58,8 @@ enum F {
     MapQty,
     Msg(&'static [(u64, &'static str, F)]),
     RepMsg(&'static [(u64, &'static str, F)]),
+    /// 内嵌的消息，JSON 里字段直接放在外层（Go 的 `json:",inline"`，比如 IngressRule.ingressRuleValue）
+    Inline(&'static [(u64, &'static str, F)]),
 }
 
 type Schema = &'static [(u64, &'static str, F)];
@@ -118,6 +120,39 @@ const SERVICE_SPEC: Schema = &[
     (4, "type", F::Str),
 ];
 
+const SERVICE_BACKEND_PORT: Schema = &[(1, "name", F::Str), (2, "number", F::Int)];
+const INGRESS_BACKEND: Schema = &[(
+    4,
+    "service",
+    F::Msg(&[
+        (1, "name", F::Str),
+        (2, "port", F::Msg(SERVICE_BACKEND_PORT)),
+    ]),
+)];
+const INGRESS_PATH: Schema = &[
+    (1, "path", F::Str),
+    (2, "backend", F::Msg(INGRESS_BACKEND)),
+    (3, "pathType", F::Str),
+];
+const INGRESS_RULE: Schema = &[
+    (1, "host", F::Str),
+    (
+        2,
+        "ingressRuleValue",
+        F::Inline(&[(1, "http", F::Msg(&[(1, "paths", F::RepMsg(INGRESS_PATH))]))]),
+    ),
+];
+const INGRESS_SPEC: Schema = &[
+    (1, "defaultBackend", F::Msg(INGRESS_BACKEND)),
+    (
+        2,
+        "tls",
+        F::RepMsg(&[(1, "hosts", F::RepStr), (2, "secretName", F::Str)]),
+    ),
+    (3, "rules", F::RepMsg(INGRESS_RULE)),
+    (4, "ingressClassName", F::Str),
+];
+
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
         "ServiceAccount" | "Namespace" => &[(1, "metadata", F::Msg(META))],
@@ -150,6 +185,10 @@ fn schema(kind: &str) -> Option<Schema> {
         "Service" => &[
             (1, "metadata", F::Msg(META)),
             (2, "spec", F::Msg(SERVICE_SPEC)),
+        ],
+        "Ingress" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "spec", F::Msg(INGRESS_SPEC)),
         ],
         _ => return None,
     })
@@ -246,6 +285,12 @@ fn decode(b: &[u8], s: Schema) -> Result<Json, String> {
                     .collect::<Result<_, String>>()?,
             ),
             F::Msg(sub) => decode(bytes(last)?, sub)?,
+            F::Inline(sub) => {
+                if let Json::Obj(inner) = decode(bytes(last)?, sub)? {
+                    out.extend(inner);
+                }
+                continue;
+            }
             F::RepMsg(sub) => Json::Arr(
                 vals.into_iter()
                     .map(|v| decode(bytes(v)?, sub))

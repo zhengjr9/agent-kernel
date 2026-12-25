@@ -391,6 +391,7 @@ pub struct State {
     pub replicasets: BTreeMap<(String, String), crate::k8s::Deployment>,
     pub leases: BTreeMap<(String, String), crate::lease::Lease>,
     pub netpols: BTreeMap<(String, String), crate::netpol::NetworkPolicy>,
+    pub ingresses: BTreeMap<(String, String), crate::ingress::Ingress>,
     pub quotas: BTreeMap<(String, String), crate::quota::ResourceQuota>,
     pub limitranges: BTreeMap<(String, String), crate::quota::LimitRange>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,

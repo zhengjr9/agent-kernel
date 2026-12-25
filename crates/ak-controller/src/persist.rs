@@ -144,6 +144,13 @@ pub fn snapshot(s: &State) -> String {
     };
     let deps = json::arr(s.deployments.values().map(set_json));
     let rss = json::arr(s.replicasets.values().map(set_json));
+    let ingresses = json::arr(s.ingresses.values().map(|i| {
+        Obj::new()
+            .raw("meta", &meta_obj(&i.meta))
+            .raw("spec", &i.spec)
+            .n("created", i.created)
+            .finish()
+    }));
     let netpols = json::arr(s.netpols.values().map(|p| {
         Obj::new()
             .raw("meta", &meta_obj(&p.meta))
@@ -373,6 +380,7 @@ pub fn snapshot(s: &State) -> String {
             })),
         )
         .raw("networkpolicies", &netpols)
+        .raw("ingresses", &ingresses)
         .raw("resourcequotas", &crate::quota::quotas_json(s))
         .raw("limitranges", &crate::quota::limitranges_json(s))
         .raw("pod_index", &pod_index)
@@ -533,6 +541,18 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         s.netpols.insert(
             key,
             crate::netpol::NetworkPolicy::parse(meta, &wrapped, u(x, "created"))?,
+        );
+    }
+    for x in items(&j, "ingresses") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let wrapped = Json::Obj(vec![(
+            "spec".into(),
+            x.get("spec").cloned().unwrap_or(Json::Null),
+        )]);
+        s.ingresses.insert(
+            key,
+            crate::ingress::Ingress::parse(meta, &wrapped, u(x, "created"))?,
         );
     }
     if let Some(Json::Obj(m)) = j.get("pod_index") {

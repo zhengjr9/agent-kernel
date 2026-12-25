@@ -176,7 +176,7 @@ pub(crate) fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
+pub(crate) fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
     let mut r = BufReader::new(stream);
     let mut first = String::new();
     if r.read_line(&mut first)? == 0 {

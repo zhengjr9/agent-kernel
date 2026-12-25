@@ -19,6 +19,8 @@ const HELP: &str = "akd [选项]
   --ha-token TOKEN    高可用：副本之间互相认证的共享令牌（也可用环境变量 AK_HA_TOKEN）
   --dns ADDR          集群 DNS（UDP，比如 0.0.0.0:5353）：Service 名字解析成 ClusterIP，其他名字转发上游
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
+  --ingress ADDR      Ingress 入口（HTTP，比如 0.0.0.0:8081）：按 Ingress 规则把请求转给 Service
+  --ingress-https ADDR Ingress 的 HTTPS 入口：按 SNI 用 Ingress spec.tls 里 Secret 的证书
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
@@ -41,6 +43,8 @@ fn main() {
     let mut peers: Option<String> = None;
     let mut ha_token = std::env::var("AK_HA_TOKEN").ok().filter(|t| !t.is_empty());
     let mut dns: Option<String> = None;
+    let mut ingress: Option<String> = None;
+    let mut ingress_https: Option<String> = None;
     let mut pod_net: Option<String> = None;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
@@ -73,6 +77,8 @@ fn main() {
             "--peers" => peers = Some(val("--peers")),
             "--ha-token" => ha_token = Some(val("--ha-token")),
             "--dns" => dns = Some(val("--dns")),
+            "--ingress" => ingress = Some(val("--ingress")),
+            "--ingress-https" => ingress_https = Some(val("--ingress-https")),
             "--pod-net" => pod_net = Some(val("--pod-net")),
             "--dns-upstream" => {
                 let v = val("--dns-upstream");
@@ -158,6 +164,33 @@ fn main() {
         }));
         let st = st.clone();
         thread::spawn(move || ha::run(st));
+    }
+    if let Some(addr) = &ingress {
+        let l = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| die(&format!("--ingress {addr}: {e}")));
+        let bound = l
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or(addr.clone());
+        eprintln!("[akd] ingress on http://{bound}");
+        *ak_controller::ingress::ADDRESS.lock().unwrap() = Some(bound);
+        let st = st.clone();
+        thread::spawn(move || ak_controller::ingress::serve(l, st));
+    }
+    if let Some(addr) = &ingress_https {
+        let l = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| die(&format!("--ingress-https {addr}: {e}")));
+        eprintln!(
+            "[akd] ingress on https://{}",
+            l.local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or(addr.clone())
+        );
+        if ingress.is_none() {
+            *ak_controller::ingress::ADDRESS.lock().unwrap() =
+                l.local_addr().ok().map(|a| a.to_string());
+        }
+        ak_controller::ingress::serve_tls(l, st.clone()).unwrap_or_else(|e| die(&e));
     }
     if let Some(addr) = &dns {
         let sock =

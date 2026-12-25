@@ -16,6 +16,7 @@ pub mod auth;
 pub mod exec;
 pub mod gateway;
 pub mod ha;
+pub mod ingress;
 pub mod json;
 pub mod k8s;
 pub mod k8s_api;
