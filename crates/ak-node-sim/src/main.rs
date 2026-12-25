@@ -129,7 +129,12 @@ fn main() {
             }
         }
     }
+    // 多个控制面地址（高可用）：连不上或被拒绝（不是主副本）就换下一个
+    let servers: Vec<String> = server.split(',').map(|s| s.trim().to_string()).collect();
+    let mut idx = 0usize;
     loop {
+        let server = servers[idx % servers.len()].clone();
+        idx += 1;
         match TcpStream::connect(&server) {
             Ok(s) => {
                 s.set_nonblocking(true).unwrap();
@@ -164,9 +169,18 @@ fn main() {
                 while !link.closed {
                     agent.poll(&mut link, &mut plat);
                 }
-                eprintln!("[sim] connection lost, reconnecting");
+                eprintln!("[sim] connection to {server} lost, reconnecting");
+                if servers.len() == 1 {
+                    std::thread::sleep(Duration::from_millis(500));
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            Err(_) => std::thread::sleep(Duration::from_millis(if servers.len() > 1 {
+                200
+            } else {
+                1000
+            })),
         }
     }
 }

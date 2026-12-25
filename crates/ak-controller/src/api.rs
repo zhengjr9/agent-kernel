@@ -43,6 +43,10 @@ pub struct Req {
     pub ctype: String,
     /// 原始请求体（protobuf 这类二进制内容用它）
     pub raw: Vec<u8>,
+    /// 请求行里的原始目标（路径 + 查询串），转发给主副本时用
+    pub target: String,
+    /// X-AK-HA-Token：副本之间互相调用 /ha/* 用
+    pub ha_token: Option<String>,
 }
 
 pub struct Resp {
@@ -167,6 +171,7 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
     let mut auth = None;
     let mut accept = String::new();
     let mut ctype = String::new();
+    let mut ha_token = None;
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -181,10 +186,18 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
                 accept = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("content-type") {
                 ctype = v.trim().to_string();
+            } else if k.eq_ignore_ascii_case("x-ak-ha-token") {
+                ha_token = Some(v.trim().to_string());
             }
         }
     }
-    if len > MAX_BODY {
+    // 副本之间复制的状态快照可能很大（里面有卷的数据）
+    let limit = if target.starts_with("/ha/") {
+        512 * 1024 * 1024
+    } else {
+        MAX_BODY
+    };
+    if len > limit {
         return Ok(Some(Req {
             method: "TOOBIG".into(),
             path: target,
@@ -216,13 +229,107 @@ fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
         accept,
         ctype,
         raw: body,
+        target,
+        ha_token,
     }))
+}
+
+/// 跟随者把请求原样转发给主副本，再把响应（包括 watch 的分块流）原样抄回去。
+fn proxy<S: Read + Write>(stream: &mut S, req: &Req, leader: &str) -> std::io::Result<()> {
+    let up = std::net::TcpStream::connect_timeout(
+        &match leader.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                return write_resp(
+                    stream,
+                    &crate::k8s_api::status_err(502, "BadGateway", "bad leader address"),
+                )
+            }
+        },
+        Duration::from_secs(3),
+    );
+    let mut up = match up {
+        Ok(u) => u,
+        Err(e) => {
+            return write_resp(
+                stream,
+                &crate::k8s_api::status_err(
+                    503,
+                    "ServiceUnavailable",
+                    &format!("leader {leader} is not reachable: {e}"),
+                ),
+            )
+        }
+    };
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {leader}\r\nConnection: close\r\n",
+        req.method, req.target
+    );
+    if let Some(a) = &req.auth {
+        head.push_str(&format!("Authorization: {a}\r\n"));
+    }
+    if !req.accept.is_empty() {
+        head.push_str(&format!("Accept: {}\r\n", req.accept));
+    }
+    if !req.ctype.is_empty() {
+        head.push_str(&format!("Content-Type: {}\r\n", req.ctype));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nX-AK-Forwarded: 1\r\n\r\n",
+        req.raw.len()
+    ));
+    up.write_all(head.as_bytes())?;
+    up.write_all(&req.raw)?;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = up.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n])?;
+        stream.flush()?;
+    }
+    Ok(())
 }
 
 fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     let Some(mut req) = read_req(stream)? else {
         return Ok(());
     };
+    // 高可用：副本之间的投票和复制
+    if req.path.starts_with("/ha/") {
+        let (code, body) = crate::ha::handle(
+            &st,
+            &req.method,
+            &req.path,
+            req.ha_token.as_deref(),
+            &req.body,
+        );
+        return write_resp(stream, &Resp::json(code, body));
+    }
+    // 跟随者不处理 API 请求，转发给主副本（主副本自己做认证和授权）
+    if req.path != "/healthz" {
+        let fwd = {
+            let s = st.lock().unwrap();
+            match &s.ha {
+                Some(h) if h.role != crate::ha::Role::Leader => Some(h.leader_api()),
+                _ => None,
+            }
+        };
+        if let Some(leader) = fwd {
+            return match leader {
+                Some(addr) => proxy(stream, &req, &addr),
+                None => write_resp(
+                    stream,
+                    &crate::k8s_api::status_err(
+                        503,
+                        "ServiceUnavailable",
+                        "no leader elected yet, retry in a moment",
+                    ),
+                ),
+            };
+        }
+    }
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
         let s = st.lock().unwrap();
@@ -270,7 +377,19 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let resp = route(&req, &st);
+    sync_write(&st, &req.method, resp.code);
     write_resp(stream, &resp)
+}
+
+/// 高可用：写请求成功后，等多数副本收到新状态再回复客户端。
+fn sync_write(st: &Shared, method: &str, code: u16) {
+    if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+        && code < 300
+        && st.lock().unwrap().ha.is_some()
+        && !crate::ha::replicate(st, true)
+    {
+        eprintln!("[ha] write was not confirmed by a majority of replicas");
+    }
 }
 
 /// 以某个身份执行一次 API 请求（RBAC 检查 + 路由），给 Agent 的 `api` 工具用。
@@ -288,7 +407,9 @@ pub fn call_as(st: &Shared, user: crate::auth::User, mut req: Req) -> (u16, Stri
         }
     }
     req.user = Some(user);
+    let method = req.method.clone();
     let r = route(&req, st);
+    sync_write(st, &method, r.code);
     (r.code, r.body)
 }
 

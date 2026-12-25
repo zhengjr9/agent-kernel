@@ -9,9 +9,12 @@
 //! - [`llm`]：`ask` 工具的后端
 //! - [`auth`]：令牌认证和 RBAC
 //! - [`persist`]：状态快照持久化
+//! - [`ha`]：多副本高可用（选主 + 状态复制）
+//! - [`storage`]：存储卷（PVC / PV / StorageClass）
 pub mod api;
 pub mod auth;
 pub mod gateway;
+pub mod ha;
 pub mod json;
 pub mod k8s;
 pub mod k8s_api;

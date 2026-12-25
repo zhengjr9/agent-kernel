@@ -175,6 +175,12 @@ impl Net {
     }
 }
 
+/// `IP:端口[,IP:端口…]`（高可用时有多个控制面副本）。
+pub fn parse_endpoints(s: &str) -> Option<Vec<IpEndpoint>> {
+    let v: Option<Vec<IpEndpoint>> = s.split(',').map(parse_endpoint).collect();
+    v.filter(|v| !v.is_empty())
+}
+
 pub fn parse_endpoint(s: &str) -> Option<IpEndpoint> {
     let (host, port) = s.rsplit_once(':')?;
     let ip: Ipv4Address = host.parse().ok()?;
@@ -184,8 +190,12 @@ pub fn parse_endpoint(s: &str) -> Option<IpEndpoint> {
 // ------------------------------------------------------------------ 控制面链路
 
 /// 走 TCP 的控制面链路：断了就重连，重连后控制面发 RESYNC，节点重新 HELLO。
+/// 有多个控制面地址时，连不上、被断开（比如连到的副本不是主副本）就换下一个。
 pub struct TcpLink {
+    eps: Vec<IpEndpoint>,
+    idx: usize,
     to: IpEndpoint,
+    since: u64,
     sock: Option<SocketHandle>,
     out: VecDeque<u8>,
     inb: VecDeque<u8>,
@@ -194,9 +204,12 @@ pub struct TcpLink {
 }
 
 impl TcpLink {
-    pub fn new(to: IpEndpoint) -> TcpLink {
+    pub fn new(eps: Vec<IpEndpoint>) -> TcpLink {
         TcpLink {
-            to,
+            to: eps[0],
+            eps,
+            idx: 0,
+            since: 0,
             sock: None,
             out: VecDeque::new(),
             inb: VecDeque::new(),
@@ -217,9 +230,11 @@ impl TcpLink {
                 if clock::millis() < self.retry_at {
                     return;
                 }
+                self.to = self.eps[self.idx % self.eps.len()];
                 match n.connect(self.to, 64 * 1024, 64 * 1024) {
                     Ok(h) => {
                         self.sock = Some(h);
+                        self.since = clock::millis();
                         h
                     }
                     Err(e) => {
@@ -231,11 +246,15 @@ impl TcpLink {
             }
         };
         let s = n.tcp(h);
-        if !s.is_open() {
-            // 连接断了（或没连上）：1 秒后重连
+        // 3 秒还没连上也算失败
+        let stuck = !s.may_send() && !self.connected_once && clock::millis() > self.since + 3000;
+        if !s.is_open() || stuck {
+            // 连接断了（或没连上）：换下一个地址，稍后重连
             n.close(h);
             self.sock = None;
-            self.retry_at = clock::millis() + 1000;
+            self.idx += 1;
+            let multi = self.eps.len() > 1;
+            self.retry_at = clock::millis() + if multi { 200 } else { 1000 };
             if self.connected_once {
                 println!("[net]  control plane connection lost, reconnecting");
                 self.connected_once = false;

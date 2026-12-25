@@ -6,7 +6,7 @@
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
 - **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）、`call`（调用另一个 Agent）、`api`（以 Pod 的 ServiceAccount 身份在 RBAC 允许的范围内操作集群）、`http`（经节点网卡发 HTTP 请求）。
 - **网络**：内核带 virtio-net 网卡驱动和 TCP/IP 协议栈（smoltcp），用 DHCP 拿地址，控制面链路可以走 TCP 代替串口（`AK_NET=1 scripts/run-node.sh …`），节点和 Pod 有 IP。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / ServiceAccount / PersistentVolumeClaim / PersistentVolume / StorageClass / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、ServiceAccount 和签名令牌（TokenRequest）、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 HTTPS 用的 rustls 外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / ServiceAccount / PersistentVolumeClaim / PersistentVolume / StorageClass / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、ServiceAccount 和签名令牌（TokenRequest）、节点引导令牌、状态持久化、多副本高可用（多数派选主 + 状态复制，主副本挂了自动切换），带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 rustls（HTTPS）和 ring（签名）外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
 - **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 用 VMCB + 嵌套页表、Intel 用 VMCS + EPT，跑起一个内存被隔离的 L2 guest 并处理退出（CI 在真实 KVM 上验证）。Pod 写 `runtimeClassName: l2` 时，节点内核把自己 fork 一份放进 L2 里执行这个 Agent，工具调用经 hypercall 回到 L1 的 Hook。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -77,6 +77,7 @@ curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
 ./scripts/e2e.sh     # 端到端：Hook、ask、权限、燃料、VMX 放置、节点掉线重排
 ./scripts/nested-test.sh  # 嵌套虚拟化：内核里跑 L2 guest（有 KVM 用 KVM，没有用 TCG 模拟）
 ./scripts/kubectl-test.sh # 官方 kubectl 直接操作 akd（需要本机装了 kubectl）
+./scripts/ha-test.sh      # 控制面高可用：3 个副本，杀掉主副本后自动切换
 ```
 
 容器镜像（GitHub Actions 推送到 GHCR）：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`，本地起集群见 `deploy/docker-compose.yml`。内核镜像在每次 CI 运行的构建产物 `ak-kernel` 里。
@@ -118,4 +119,4 @@ docs/DESIGN.md          设计文档
 
 ## 现状
 
-v0.1：单核轮询内核，串口或 virtio-net + TCP 链路，控制面状态在内存里（`--data-dir` 时持久化到本地文件）。在 QEMU TCG 和 GitHub Actions 的 KVM（AMD 和 Intel，嵌套）上验证通过。路线图见设计文档第 9 节。
+v0.1：单核轮询内核，串口或 virtio-net + TCP 链路；控制面状态在内存里（`--data-dir` 时持久化到本地文件，`--peers` 时在多个副本之间复制）。在 QEMU TCG 和 GitHub Actions 的 KVM（AMD 和 Intel，嵌套）上验证通过。路线图见设计文档第 9 节。

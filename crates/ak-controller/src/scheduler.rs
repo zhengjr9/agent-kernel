@@ -127,8 +127,11 @@ pub fn run(st: Shared) {
     loop {
         {
             let mut s = st.lock().unwrap();
-            crate::k8s::reconcile(&mut s);
-            tick(&mut s);
+            // 高可用：只有主副本跑控制器和调度器
+            if s.is_leader() {
+                crate::k8s::reconcile(&mut s);
+                tick(&mut s);
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }

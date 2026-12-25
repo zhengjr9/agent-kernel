@@ -20,12 +20,31 @@ pub fn serve(listener: TcpListener, st: Shared) {
     }
 }
 
+/// 高可用：不是主副本时拒绝节点，节点会换下一个控制面地址。
+fn reject_not_leader(mut stream: &TcpStream) {
+    let _ = stream.write_all(
+        Line::new("REJECT")
+            .kv("reason", "not-leader")
+            .finish()
+            .as_bytes(),
+    );
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 fn handle(stream: TcpStream, st: Shared) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_default();
     let _ = stream.set_nodelay(true);
+    if !st.lock().unwrap().is_leader() {
+        reject_not_leader(&stream);
+        return;
+    }
+    let ctl = match stream.try_clone() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
     let (tx, rx) = mpsc::channel::<String>();
     let mut wr = match stream.try_clone() {
         Ok(w) => w,
@@ -48,6 +67,12 @@ fn handle(stream: TcpStream, st: Shared) {
         let line = String::from_utf8_lossy(&line).into_owned();
         let Some(m) = Msg::parse(&line) else { continue };
         let mut s = st.lock().unwrap();
+        // 这个副本不再是主副本了：断开，让节点去找新的主副本
+        if !s.is_leader() {
+            drop(s);
+            reject_not_leader(&ctl);
+            break;
+        }
         match m.verb {
             "HELLO" => {
                 let Some(n) = m.get("node") else { continue };

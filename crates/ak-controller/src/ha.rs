@@ -1,0 +1,611 @@
+//! 控制面高可用：多个 akd 副本，多数派选主，主副本把状态复制给其他副本。
+//!
+//! - 选主照 Raft 的做法：每个副本有任期（term）；跟随者在随机的 1.5–3 秒里没收到主副本的心跳就
+//!   发起选举（任期加一、投自己、向其他副本要票），拿到多数票就成为主副本。投票时只投给状态不比
+//!   自己旧的候选者（比较已应用的状态序号），一个任期只投一次。任期和投票记录写到数据目录的
+//!   `ha.json`，重启后不会在同一任期里投两次票。
+//! - 复制：主副本每 200 ms 给其他副本发一次心跳；状态有变化时附上完整的状态快照（和 `state.json`
+//!   同一格式），跟随者用它整体替换自己的状态。API 的写请求在主副本处理完以后，要等多数副本确认
+//!   收到新状态（最多等 2 秒）再返回，所以确认过的写入在切换主副本后不会丢。
+//! - 主副本连续 3 秒联系不上多数副本时自己退位，避免网络分区时两边都在写。
+//! - 只有主副本运行调度器和控制器、接受节点连接。跟随者收到的 API 请求原样转发给主副本
+//!   （包括 watch）；节点连到跟随者时被拒绝（`REJECT reason=not-leader`），节点换下一个地址。
+//!
+//! 这不是完整的 Raft：复制的是整份快照而不是操作日志，每次变化都发全量（状态大时开销大）；
+//! 控制器在两次心跳之间做的改动（比如调度结果）还没复制时主副本挂了，新主副本会从上一份快照
+//! 接着跑（Running 的 Pod 会被重新调度）。
+use crate::json::{Json, Obj};
+use crate::state::State;
+use crate::Shared;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HEARTBEAT: Duration = Duration::from_millis(200);
+const QUORUM_LOST: Duration = Duration::from_secs(3);
+const SYNC_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct HaConfig {
+    /// 本副本的编号
+    pub id: u64,
+    /// 所有副本（包括自己）：编号 → API 地址
+    pub peers: Vec<(u64, String)>,
+    /// 副本之间互相调用 /ha/* 用的共享令牌
+    pub token: String,
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Follower => "follower",
+            Role::Candidate => "candidate",
+            Role::Leader => "leader",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct HaState {
+    pub cfg: HaConfig,
+    pub role: Role,
+    pub term: u64,
+    pub voted_for: Option<u64>,
+    pub leader: Option<u64>,
+    /// 已应用（跟随者）/ 已产生（主副本）的状态序号
+    pub seq: u64,
+    last_snap: String,
+    heard: Instant,
+    timeout: Duration,
+    /// 主副本：每个副本确认过的序号
+    acked: BTreeMap<u64, u64>,
+    majority_at: Instant,
+}
+
+impl HaState {
+    pub fn new(cfg: HaConfig) -> HaState {
+        let mut h = HaState {
+            cfg,
+            role: Role::Follower,
+            term: 0,
+            voted_for: None,
+            leader: None,
+            seq: 0,
+            last_snap: String::new(),
+            heard: Instant::now(),
+            timeout: Duration::ZERO,
+            acked: BTreeMap::new(),
+            majority_at: Instant::now(),
+        };
+        h.reset_timeout();
+        h.load_meta();
+        h
+    }
+
+    fn reset_timeout(&mut self) {
+        // 1.5–3 秒之间随机，避免大家同时发起选举
+        let mut b = [0u8; 2];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
+        let jitter = u16::from_le_bytes(b) as u64 % 1500;
+        self.timeout = Duration::from_millis(1500 + jitter);
+        self.heard = Instant::now();
+    }
+
+    pub fn leader_api(&self) -> Option<String> {
+        let l = self.leader?;
+        self.cfg
+            .peers
+            .iter()
+            .find(|(id, _)| *id == l)
+            .map(|(_, a)| a.clone())
+    }
+
+    fn meta_file(&self) -> Option<PathBuf> {
+        self.cfg.dir.as_ref().map(|d| d.join("ha.json"))
+    }
+
+    fn load_meta(&mut self) {
+        let Some(f) = self.meta_file() else { return };
+        let Ok(t) = std::fs::read_to_string(f) else {
+            return;
+        };
+        let Ok(j) = Json::parse(&t) else { return };
+        self.term = j.get("term").and_then(Json::u64).unwrap_or(0);
+        self.voted_for = j.get("voted_for").and_then(Json::u64);
+        self.seq = j.get("seq").and_then(Json::u64).unwrap_or(0);
+    }
+
+    fn save_meta(&self) {
+        let Some(f) = self.meta_file() else { return };
+        let mut o = Obj::new().n("term", self.term).n("seq", self.seq);
+        if let Some(v) = self.voted_for {
+            o = o.n("voted_for", v);
+        }
+        let tmp = f.with_extension("json.tmp");
+        if std::fs::write(&tmp, o.finish()).is_ok() {
+            let _ = std::fs::rename(tmp, f);
+        }
+    }
+
+    fn step_down(&mut self, term: u64) {
+        if term > self.term {
+            self.term = term;
+            self.voted_for = None;
+        }
+        if self.role == Role::Leader {
+            eprintln!(
+                "[ha] replica {} steps down (term {})",
+                self.cfg.id, self.term
+            );
+        }
+        self.role = Role::Follower;
+        self.leader = None;
+        self.reset_timeout();
+        self.save_meta();
+    }
+
+    pub fn status_json(&self) -> String {
+        let mut o = Obj::new()
+            .n("id", self.cfg.id)
+            .s("role", self.role.name())
+            .n("term", self.term)
+            .n("seq", self.seq)
+            .n("replicas", self.cfg.peers.len() as u64);
+        if let Some(l) = self.leader {
+            o = o.n("leader", l);
+        }
+        o.finish()
+    }
+}
+
+// ------------------------------------------------------------------ 状态替换
+
+/// 用主副本发来的快照整体替换状态，保留本地才有的东西（认证配置、高可用状态、节点连接、事件）。
+fn apply_snapshot(s: &mut State, snap: &str) -> Result<(), String> {
+    let mut fresh = State::default();
+    crate::persist::restore(&mut fresh, snap)?;
+    fresh.auth = std::mem::take(&mut s.auth);
+    fresh.ha = s.ha.take();
+    fresh.nodes = std::mem::take(&mut s.nodes);
+    fresh.events = std::mem::take(&mut s.events);
+    fresh.copy_counters_from(s);
+    *s = fresh;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ 副本之间的 HTTP
+
+fn post(
+    addr: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<Json, String> {
+    let sa: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("bad peer address {addr}"))?;
+    let mut s = TcpStream::connect_timeout(&sa, timeout).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(timeout)).ok();
+    s.set_write_timeout(Some(timeout)).ok();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-AK-HA-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .map_err(|e| e.to_string())?;
+    s.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&resp);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|x| x.1)
+        .ok_or("malformed response")?;
+    Json::parse(body)
+}
+
+fn token_ok(h: &HaState, got: Option<&str>) -> bool {
+    let want = &h.cfg.token;
+    got.is_some_and(|g| {
+        g.len() == want.len()
+            && g.bytes()
+                .zip(want.bytes())
+                .fold(0u8, |a, (x, y)| a | (x ^ y))
+                == 0
+    })
+}
+
+/// `/ha/*` 请求：投票、心跳/复制、状态。返回 (状态码, JSON)。
+pub fn handle(
+    st: &Shared,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut s = st.lock().unwrap();
+    let Some(h) = s.ha.as_mut() else {
+        return (
+            404,
+            r#"{"message":"high availability is not enabled"}"#.into(),
+        );
+    };
+    if path == "/ha/status" && method == "GET" {
+        return (200, h.status_json());
+    }
+    if !token_ok(h, token) {
+        return (401, r#"{"message":"bad replica token"}"#.into());
+    }
+    let Ok(j) = Json::parse(body) else {
+        return (400, r#"{"message":"bad JSON"}"#.into());
+    };
+    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
+    match path {
+        "/ha/vote" => {
+            let (term, cand, cseq) = (n("term"), n("candidate"), n("seq"));
+            if term > h.term {
+                h.step_down(term);
+            }
+            let granted = term == h.term && h.voted_for.is_none_or(|v| v == cand) && cseq >= h.seq;
+            if granted {
+                h.voted_for = Some(cand);
+                h.reset_timeout();
+                h.save_meta();
+            }
+            (
+                200,
+                Obj::new().n("term", h.term).b("granted", granted).finish(),
+            )
+        }
+        "/ha/append" => {
+            let (term, leader, seq) = (n("term"), n("leader"), n("seq"));
+            if term < h.term {
+                return (
+                    200,
+                    Obj::new()
+                        .b("ok", false)
+                        .n("term", h.term)
+                        .n("seq", h.seq)
+                        .finish(),
+                );
+            }
+            if term > h.term || h.role != Role::Follower {
+                h.step_down(term);
+            }
+            if h.leader != Some(leader) {
+                eprintln!(
+                    "[ha] replica {} follows leader {leader} (term {term})",
+                    h.cfg.id
+                );
+            }
+            h.leader = Some(leader);
+            h.reset_timeout();
+            let my_seq = h.seq;
+            if let Some(snap) = j.get("snapshot").and_then(Json::str) {
+                if seq != my_seq {
+                    let snap = snap.to_string();
+                    if let Err(e) = apply_snapshot(&mut s, &snap) {
+                        eprintln!("[ha] could not apply snapshot {seq}: {e}");
+                    } else if let Some(h) = s.ha.as_mut() {
+                        h.seq = seq;
+                        h.last_snap = snap;
+                        h.save_meta();
+                    }
+                }
+            }
+            let h = s.ha.as_ref().unwrap();
+            (
+                200,
+                Obj::new()
+                    .b("ok", true)
+                    .n("term", h.term)
+                    .n("seq", h.seq)
+                    .finish(),
+            )
+        }
+        _ => (404, r#"{"message":"not found"}"#.into()),
+    }
+}
+
+// ------------------------------------------------------------------ 主副本：复制
+
+/// 把当前状态推给其他副本。`wait` 时等到多数副本确认收到这一版（最多 2 秒），返回是否确认。
+pub fn replicate(st: &Shared, wait: bool) -> bool {
+    let (term, id, seq, snap, peers, token, acked) = {
+        let mut s = st.lock().unwrap();
+        let snap = crate::persist::snapshot(&s);
+        let Some(h) = s.ha.as_mut() else { return true };
+        if h.role != Role::Leader {
+            return false;
+        }
+        if snap != h.last_snap {
+            h.seq += 1;
+            h.last_snap = snap;
+            h.save_meta();
+        }
+        (
+            h.term,
+            h.cfg.id,
+            h.seq,
+            h.last_snap.clone(),
+            h.cfg.peers.clone(),
+            h.cfg.token.clone(),
+            h.acked.clone(),
+        )
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut sent = 0;
+    for (pid, addr) in peers.iter().filter(|(p, _)| *p != id) {
+        let mut body = Obj::new().n("term", term).n("leader", id).n("seq", seq);
+        if acked.get(pid).copied() != Some(seq) {
+            body = body.s("snapshot", &snap);
+        }
+        let body = body.finish();
+        let (tx, addr, token, pid) = (tx.clone(), addr.clone(), token.clone(), *pid);
+        sent += 1;
+        thread::spawn(move || {
+            let _ = tx.send((
+                pid,
+                post(&addr, "/ha/append", &token, &body, Duration::from_secs(2)),
+            ));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + if wait { SYNC_WAIT } else { HEARTBEAT * 2 };
+    let mut got = 0;
+    let mut confirmed = 1usize;
+    let majority = peers.len() / 2 + 1;
+    while got < sent {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok((pid, r)) = rx.recv_timeout(left) else {
+            break;
+        };
+        got += 1;
+        let Ok(j) = r else { continue };
+        let rterm = j.get("term").and_then(Json::u64).unwrap_or(0);
+        let mut s = st.lock().unwrap();
+        let Some(h) = s.ha.as_mut() else { return false };
+        if rterm > h.term {
+            h.step_down(rterm);
+            return false;
+        }
+        if j.get("ok").and_then(Json::bool) == Some(true) {
+            let rseq = j.get("seq").and_then(Json::u64).unwrap_or(0);
+            h.acked.insert(pid, rseq);
+            if rseq == seq {
+                confirmed += 1;
+            }
+        }
+        if confirmed >= majority {
+            h.majority_at = Instant::now();
+            if wait {
+                return true;
+            }
+        }
+    }
+    let mut s = st.lock().unwrap();
+    let Some(h) = s.ha.as_mut() else { return false };
+    if confirmed >= majority {
+        h.majority_at = Instant::now();
+        return true;
+    }
+    // 联系不上多数副本太久：退位，免得分区的两边各有一个主副本
+    if h.role == Role::Leader && h.majority_at.elapsed() > QUORUM_LOST {
+        eprintln!("[ha] replica {} lost contact with a majority", h.cfg.id);
+        h.step_down(h.term);
+    }
+    false
+}
+
+// ------------------------------------------------------------------ 选举
+
+fn election(st: &Shared) {
+    let (term, id, seq, peers, token) = {
+        let mut s = st.lock().unwrap();
+        let Some(h) = s.ha.as_mut() else { return };
+        h.term += 1;
+        h.role = Role::Candidate;
+        h.voted_for = Some(h.cfg.id);
+        h.leader = None;
+        h.reset_timeout();
+        h.save_meta();
+        (
+            h.term,
+            h.cfg.id,
+            h.seq,
+            h.cfg.peers.clone(),
+            h.cfg.token.clone(),
+        )
+    };
+    let body = Obj::new()
+        .n("term", term)
+        .n("candidate", id)
+        .n("seq", seq)
+        .finish();
+    let (tx, rx) = mpsc::channel();
+    let mut asked = 0;
+    for (_, addr) in peers.iter().filter(|(p, _)| *p != id) {
+        let (tx, addr, token, body) = (tx.clone(), addr.clone(), token.clone(), body.clone());
+        asked += 1;
+        thread::spawn(move || {
+            let _ = tx.send(post(
+                &addr,
+                "/ha/vote",
+                &token,
+                &body,
+                Duration::from_millis(800),
+            ));
+        });
+    }
+    drop(tx);
+    let majority = peers.len() / 2 + 1;
+    let mut votes = 1;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for _ in 0..asked {
+        if votes >= majority {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(r) = rx.recv_timeout(left) else { break };
+        let Ok(j) = r else { continue };
+        let rterm = j.get("term").and_then(Json::u64).unwrap_or(0);
+        if rterm > term {
+            let mut s = st.lock().unwrap();
+            if let Some(h) = s.ha.as_mut() {
+                h.step_down(rterm);
+            }
+            return;
+        }
+        if j.get("granted").and_then(Json::bool) == Some(true) {
+            votes += 1;
+        }
+    }
+    let mut s = st.lock().unwrap();
+    let Some(h) = s.ha.as_mut() else { return };
+    if h.role == Role::Candidate && h.term == term && votes >= majority {
+        h.role = Role::Leader;
+        h.leader = Some(h.cfg.id);
+        h.acked.clear();
+        h.majority_at = Instant::now();
+        // 新主副本：下一份快照的序号接着自己已应用的往后数
+        h.last_snap.clear();
+        eprintln!(
+            "[ha] replica {} is the leader (term {term}, {votes}/{} votes)",
+            h.cfg.id,
+            peers.len()
+        );
+    }
+}
+
+/// 后台线程：跟随者等心跳、超时发起选举；主副本定期复制。
+pub fn run(st: Shared) {
+    loop {
+        let (role, expired) = {
+            let s = st.lock().unwrap();
+            let Some(h) = s.ha.as_ref() else { return };
+            (h.role, h.heard.elapsed() > h.timeout)
+        };
+        match role {
+            Role::Leader => {
+                replicate(&st, false);
+                thread::sleep(HEARTBEAT);
+            }
+            _ if expired => election(&st),
+            _ => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// 解析 `--peers 1=127.0.0.1:8080,2=127.0.0.1:8081,3=…`。
+pub fn parse_peers(s: &str) -> Result<Vec<(u64, String)>, String> {
+    let mut v = Vec::new();
+    for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (id, addr) = p
+            .split_once('=')
+            .ok_or_else(|| format!("peer {p:?} should look like 1=127.0.0.1:8080"))?;
+        let id: u64 = id.parse().map_err(|_| format!("bad peer id in {p:?}"))?;
+        addr.parse::<std::net::SocketAddr>()
+            .map_err(|_| format!("peer address must be IP:port in {p:?}"))?;
+        if v.iter().any(|(i, _)| *i == id) {
+            return Err(format!("duplicate peer id {id}"));
+        }
+        v.push((id, addr.to_string()));
+    }
+    if v.is_empty() {
+        return Err("--peers is empty".into());
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replica(id: u64) -> Shared {
+        let st = crate::new_state();
+        st.lock().unwrap().ha = Some(HaState::new(HaConfig {
+            id,
+            peers: vec![
+                (1, "127.0.0.1:1".into()),
+                (2, "127.0.0.1:2".into()),
+                (3, "127.0.0.1:3".into()),
+            ],
+            token: "t".into(),
+            dir: None,
+        }));
+        st
+    }
+
+    fn call(st: &Shared, path: &str, body: &str) -> Json {
+        let (c, b) = handle(st, "POST", path, Some("t"), body);
+        assert_eq!(c, 200, "{b}");
+        Json::parse(&b).unwrap()
+    }
+
+    #[test]
+    fn votes_and_snapshots() {
+        let a = replica(1);
+        // 令牌不对
+        assert_eq!(handle(&a, "POST", "/ha/vote", Some("x"), "{}").0, 401);
+        // 一个任期只投一次
+        let r = call(&a, "/ha/vote", r#"{"term":1,"candidate":2,"seq":0}"#);
+        assert_eq!(r.get("granted"), Some(&Json::Bool(true)));
+        let r = call(&a, "/ha/vote", r#"{"term":1,"candidate":3,"seq":0}"#);
+        assert_eq!(r.get("granted"), Some(&Json::Bool(false)));
+        // 主副本发来快照：整体替换状态
+        let src = crate::new_state();
+        crate::storage::bootstrap(&mut src.lock().unwrap());
+        let snap = crate::persist::snapshot(&src.lock().unwrap());
+        let body = Obj::new()
+            .n("term", 1)
+            .n("leader", 2)
+            .n("seq", 5)
+            .s("snapshot", &snap)
+            .finish();
+        let r = call(&a, "/ha/append", &body);
+        assert_eq!(r.get("seq").and_then(Json::u64), Some(5));
+        {
+            let s = a.lock().unwrap();
+            assert!(s.storage_classes.contains_key("standard"));
+            assert_eq!(s.ha.as_ref().unwrap().leader, Some(2));
+            assert_eq!(
+                s.ha.as_ref().unwrap().leader_api().as_deref(),
+                Some("127.0.0.1:2")
+            );
+        }
+        // 状态比自己旧的候选者拿不到票，任期更旧的心跳被拒绝
+        let r = call(&a, "/ha/vote", r#"{"term":2,"candidate":3,"seq":4}"#);
+        assert_eq!(r.get("granted"), Some(&Json::Bool(false)));
+        let r = call(&a, "/ha/append", r#"{"term":1,"leader":2,"seq":5}"#);
+        assert_eq!(r.get("ok"), Some(&Json::Bool(false)));
+        let r = call(&a, "/ha/vote", r#"{"term":3,"candidate":3,"seq":5}"#);
+        assert_eq!(r.get("granted"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn single_replica_elects_itself() {
+        let st = crate::new_state();
+        st.lock().unwrap().ha = Some(HaState::new(HaConfig {
+            id: 1,
+            peers: vec![(1, "127.0.0.1:1".into())],
+            token: "t".into(),
+            dir: None,
+        }));
+        election(&st);
+        assert!(st.lock().unwrap().is_leader());
+        assert!(replicate(&st, true));
+    }
+}

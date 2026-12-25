@@ -17,20 +17,29 @@ CONSOLE="file:$LOGDIR/$NAME.log"
 [[ "${AK_CONSOLE:-file}" == stdio ]] && CONSOLE=stdio   # 容器里把内核控制台打到 stdout
 ACCEL=(-accel tcg -cpu max)
 if [[ -w /dev/kvm ]]; then ACCEL=(-accel kvm -cpu host); fi
-CPHOST=${CP%:*}
-CPPORT=${CP##*:}
+FIRST=${CP%%,*}
+CPHOST=${FIRST%:*}
+CPPORT=${FIRST##*:}
 if [[ "${AK_NET:-0}" == 1 ]]; then
   # 网络模式：virtio-net 网卡接 QEMU user 网络（DHCP 给 10.0.2.15，10.0.2.2 是宿主机），
-  # 控制面链路走 TCP（内核命令行 cp=IP:端口），COM2 不接
-  case "$CPHOST" in
-    127.*|localhost) CPIP=10.0.2.2 ;;
-    *[!0-9.]*) CPIP=$(getent ahostsv4 "$CPHOST" | awk 'NR==1{print $1}') ;;
-    *) CPIP=$CPHOST ;;
-  esac
-  [[ "$CPIP" == 127.* ]] && CPIP=10.0.2.2
+  # 控制面链路走 TCP（内核命令行 cp=IP:端口[,IP:端口…]），COM2 不接。
+  # 多个地址（高可用的多个副本）时，内核连不上或被拒绝就换下一个。
+  CPS=()
+  IFS=',' read -ra ADDRS <<<"$CP"
+  for a in "${ADDRS[@]}"; do
+    h=${a%:*}; p=${a##*:}
+    case "$h" in
+      127.*|localhost) ip=10.0.2.2 ;;
+      *[!0-9.]*) ip=$(getent ahostsv4 "$h" | awk 'NR==1{print $1}') ;;
+      *) ip=$h ;;
+    esac
+    [[ "$ip" == 127.* ]] && ip=10.0.2.2
+    CPS+=("$ip:$p")
+  done
   LINK=(-serial null -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=)
-  CMDLINE="node=$NAME cp=$CPIP:$CPPORT"
+  CMDLINE="node=$NAME cp=$(IFS=,; echo "${CPS[*]}")"
 else
+  # 串口链路只能接一个控制面地址（取第一个）
   LINK=(-chardev "socket,id=cp,host=$CPHOST,port=$CPPORT,reconnect=1" -serial chardev:cp)
   CMDLINE="node=$NAME"
 fi

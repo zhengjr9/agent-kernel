@@ -348,6 +348,8 @@ pub struct State {
     /// Service 调用：被调用的 Pod id → (调用方节点, 调用方任务 id)
     pub calls: BTreeMap<u64, (String, u64)>,
     pub auth: crate::auth::AuthConfig,
+    /// 多副本高可用（`akd --peers` 时）
+    pub ha: Option<crate::ha::HaState>,
     pub next_task: u64,
     pub next_hook: u64,
     next_event: u64,
@@ -355,6 +357,19 @@ pub struct State {
 }
 
 impl State {
+    /// 没开高可用时总是主副本。
+    pub fn is_leader(&self) -> bool {
+        self.ha
+            .as_ref()
+            .is_none_or(|h| h.role == crate::ha::Role::Leader)
+    }
+
+    /// 替换状态时保留只在本进程里有意义的计数器。
+    pub fn copy_counters_from(&mut self, other: &State) {
+        self.next_event = self.next_event.max(other.next_event);
+        self.next_conn = self.next_conn.max(other.next_conn);
+    }
+
     pub fn conn_id(&mut self) -> u64 {
         self.next_conn += 1;
         self.next_conn

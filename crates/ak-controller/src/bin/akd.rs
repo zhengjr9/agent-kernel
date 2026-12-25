@@ -1,5 +1,5 @@
 //! akd：控制面守护进程（API server + 控制器 + 调度器 + 节点网关）。
-use ak_controller::{api, auth, gateway, new_state, persist, scheduler};
+use ak_controller::{api, auth, gateway, ha, new_state, persist, scheduler};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
@@ -13,6 +13,9 @@ const HELP: &str = "akd [选项]
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
+  --id N              高可用：本副本的编号
+  --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）
+  --ha-token TOKEN    高可用：副本之间互相认证的共享令牌（也可用环境变量 AK_HA_TOKEN）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）";
 
@@ -27,6 +30,9 @@ fn main() {
     let mut node_token = std::env::var("AK_NODE_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
+    let mut ha_id: Option<u64> = None;
+    let mut peers: Option<String> = None;
+    let mut ha_token = std::env::var("AK_HA_TOKEN").ok().filter(|t| !t.is_empty());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -42,6 +48,15 @@ fn main() {
             "--https" => https = Some(val("--https")),
             "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
             "--tls-key" => tls_key = Some(val("--tls-key").into()),
+            "--id" => {
+                ha_id = Some(
+                    val("--id")
+                        .parse()
+                        .unwrap_or_else(|_| die("--id needs a number")),
+                )
+            }
+            "--peers" => peers = Some(val("--peers")),
+            "--ha-token" => ha_token = Some(val("--ha-token")),
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;
@@ -83,6 +98,28 @@ fn main() {
     }
     if st.lock().unwrap().auth.enabled() {
         auth::bootstrap(&mut st.lock().unwrap());
+    }
+    if let Some(p) = &peers {
+        let peers = ha::parse_peers(p).unwrap_or_else(|e| die(&e));
+        let id = ha_id.unwrap_or_else(|| die("--peers needs --id"));
+        if !peers.iter().any(|(i, _)| *i == id) {
+            die(&format!("--id {id} is not in --peers"));
+        }
+        let token = ha_token
+            .clone()
+            .unwrap_or_else(|| die("--peers needs --ha-token (or AK_HA_TOKEN)"));
+        eprintln!(
+            "[akd] high availability: replica {id} of {} (leader is elected by majority)",
+            peers.len()
+        );
+        st.lock().unwrap().ha = Some(ha::HaState::new(ha::HaConfig {
+            id,
+            peers,
+            token,
+            dir: data_dir.clone(),
+        }));
+        let st = st.clone();
+        thread::spawn(move || ha::run(st));
     }
     let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
     let http =

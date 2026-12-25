@@ -152,7 +152,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
 
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
-    let cp = boot.arg("cp").and_then(net::parse_endpoint);
+    let cp = boot.arg("cp").and_then(net::parse_endpoints);
     let net = if boot.arg("selftest") == Some("1") && cp.is_none() {
         None
     } else {
@@ -194,9 +194,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         ip,
     };
     match &cp {
-        Some(ep) => println!(
-            "[agent] node agent '{}' starting, control plane on tcp {ep}",
-            info.name
+        Some(eps) => println!(
+            "[agent] node agent '{}' starting, control plane on tcp {}",
+            info.name,
+            eps.iter()
+                .map(|e| alloc::format!("{e}"))
+                .collect::<alloc::vec::Vec<_>>()
+                .join(",")
         ),
         None => println!(
             "[agent] node agent '{}' starting, control plane on COM2",
@@ -217,8 +221,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         uptime: rtc::Uptime::new(),
     };
     match cp {
-        Some(ep) if net::get().is_some() => {
-            let mut link = net::TcpLink::new(ep);
+        Some(eps) if net::get().is_some() => {
+            let mut link = net::TcpLink::new(eps);
             loop {
                 agent.poll(&mut link, &mut plat);
             }

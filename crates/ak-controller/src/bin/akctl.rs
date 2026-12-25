@@ -47,7 +47,34 @@ fn auth_header() -> String {
     }
 }
 
+/// `--server` 可以是逗号分隔的多个地址（高可用的多个副本），连不上就换下一个；
+/// 副本还在选主时（503）稍等再试。
 fn http(server: &str, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
+    let list: Vec<&str> = server
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut last = String::from("no server");
+    for round in 0..20 {
+        for srv in &list {
+            match http1(srv, method, path, body) {
+                Ok((503, b)) if b.contains("no leader") || b.contains("not reachable") => {
+                    last = b;
+                }
+                Ok(r) => return Ok(r),
+                Err(e) => last = e,
+            }
+        }
+        if list.len() == 1 && round == 0 && !last.contains("no leader") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Err(last)
+}
+
+fn http1(server: &str, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     let mut s = TcpStream::connect(server).map_err(|e| format!("connect {server}: {e}"))?;
     write!(
         s,
@@ -364,8 +391,11 @@ fn print_obj(body: &str, yaml_out: bool) {
 
 /// watch：读分块响应，把每个事件打印成一行。
 fn watch(server: &str, path: &str) {
-    let mut s =
-        TcpStream::connect(server).unwrap_or_else(|e| die(&format!("connect {server}: {e}")));
+    let mut s = server
+        .split(',')
+        .map(str::trim)
+        .find_map(|a| TcpStream::connect(a).ok())
+        .unwrap_or_else(|| die(&format!("connect {server}: no server reachable")));
     let _ = write!(
         s,
         "GET {path} HTTP/1.1\r\nHost: {server}\r\n{}Connection: close\r\n\r\n",
