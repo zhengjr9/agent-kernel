@@ -47,6 +47,7 @@ pub mod smp;
 pub mod ssa;
 pub mod state;
 pub mod storage;
+pub mod strict;
 pub mod topology;
 pub mod tz;
 pub mod workloads;

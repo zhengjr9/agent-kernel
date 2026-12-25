@@ -4012,7 +4012,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         Ok(f) => f,
         Err(e) => return bad(&e),
     };
-    // fieldValidation=Strict（kubectl apply/create 默认）：顶层出现 schema 里没有的字段就拒绝
+    // fieldValidation=Strict（kubectl apply/create 默认）：顶层出现 schema 里没有的字段就拒绝，
+    // Pod 规格和工作负载模板里 Kubernetes 也没有的字段也拒绝（见 strict.rs）
     if req.query.get("fieldValidation").map(String::as_str) == Some("Strict")
         && matches!(req.method.as_str(), "POST" | "PUT" | "PATCH")
         && t.sub.is_none()
@@ -4027,6 +4028,23 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                         "{} in version \"v1\" cannot be handled as a {}: strict decoding error: unknown field \"{k}\"",
                         t.kind.name(),
                         t.kind.name()
+                    ),
+                );
+            }
+            let nested = crate::strict::unknown_fields(t.kind, &Json::Obj(top));
+            if !nested.is_empty() {
+                return status_err(
+                    400,
+                    "BadRequest",
+                    &format!(
+                        "{} in version \"v1\" cannot be handled as a {}: strict decoding error: {}",
+                        t.kind.name(),
+                        t.kind.name(),
+                        nested
+                            .iter()
+                            .map(|f| format!("unknown field \"{f}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 );
             }
