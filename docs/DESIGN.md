@@ -206,10 +206,9 @@
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）和 GitHub Actions（另有一台开了 KVM 的 AMD EPYC 机器）上：
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
-- `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下都通过；
+- `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
 - `scripts/smoke.sh`（冒烟测试，47 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
-- Intel 路径：`VMXON` 在 CI 分到的 Intel Xeon 8573C（KVM 嵌套）上成功过；VMCS + EPT 跑 L2 的部分见第 3 轮汇报里的 CI 结果（TCG 不模拟 VMX，只能等 CI 分到 Intel 机器）；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
 ## 9. 路线图
