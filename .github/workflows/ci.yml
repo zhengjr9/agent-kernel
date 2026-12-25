@@ -53,9 +53,14 @@ jobs:
             target/nodes/
 
   nested-virt:
-    name: nested virtualization (KVM)
+    # GitHub 的机器有时是 AMD EPYC、有时是 Intel Xeon：并行跑几份，尽量两条路径（SVM / VMX）都覆盖到
+    name: nested virtualization (KVM ${{ matrix.slot }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [a, b, c]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

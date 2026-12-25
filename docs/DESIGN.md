@@ -84,7 +84,20 @@
   三步都对才算 `l2=pass`。每次启动都跑一遍，耗时可以忽略。
 - 上报给控制面：`vmx=on|off|unsupported|locked|failed`（字段名沿用 v0.1，含义是“硬件虚拟化是否已开启”，Intel 和 AMD 都算）、`virt=vmx|svm|none`、`l2=pass|fail|skip`。这三个值都是 Node 标签，`nodeSelector` 可以直接选，例如 `{virt: svm, l2: pass}`；`requireVmx` / `nodeSelector: {vmx: on}` 仍然可用。
 
-**尚未完成**：Agent 任务本身还是跑在 L1 内核的 AgentScript 解释器里，没有放进 L2（L2 目前是固定的自检程序）；L2 没有设备、中断注入、多 vCPU。
+### L2 沙箱运行时（`runtimeClassName: l2`）
+
+Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一个 L2 guest（`kernel/src/sandbox.rs`）：
+
+1. **fork 内核**：把整个内核映像（代码、数据、32 MiB 堆，约 35 MiB）复制到一块专用物理内存（宿主物理 128 MiB 起的 64 MiB），第二层页表（AMD NPT / Intel EPT）把 guest 物理 `[0, 64 MiB)` 映射到这块内存。guest 看到的地址和 L1 一模一样，所以直接复用内核自己的页表、GDT、IDT 和 AgentScript 解释器，不需要单独的 guest 镜像。
+2. 把程序、caps、燃料等写进 guest 副本里的任务区，guest 以 64 位长模式从 `guest_main` 进入，在 L2 里**重新编译并执行**程序（L1 只做一次预检和 task.start Hook）。
+3. **工具调用走 hypercall**：guest 把 `kv@ / kv! / ask / call / notify / node / clock / env@` 请求写进自己的邮箱，执行 `vmmcall` / `vmcall` 退出；L1 把请求交给 ak-agent 的 TaskHost 处理，tool.call Hook、kv 记忆、ask、Service 调用全部照常，再把结果写回邮箱继续运行。长任务的心跳也经 hypercall 回到 L1。
+4. 任务结束时 guest 发 DONE hypercall 交回输出、燃料、结果。
+
+隔离：guest 碰不到 L1 的内存（第二层页表里没有，越界即 NPF / EPT violation，任务失败）；端口 I/O 和 MSR 访问全部拦截（guest 的 COM1 输出由 L1 模拟并转到控制台，方便看 guest 的 panic 信息，其他端口一律让任务失败）；每个任务都从一份全新的内核副本开始，任务之间不共享 guest 内存。VMRUN / VMLAUNCH 不保存 guest 的通用寄存器，L1 在每次退出时存下、进入前放回。
+
+节点只有在 L2 自检通过、内存 ≥ 192 MiB 时才装上这个运行时并上报 `l2=pass`；调度器只把 `runtimeClassName: l2` 的 Pod 放到这样的节点。不认识的 runtimeClassName 直接拒绝。
+
+**尚未完成**：L2 里一次只跑一个任务、单 vCPU、没有设备和中断注入；每个任务复制约 35 MiB（KVM 上很快，TCG 下明显）。
 
 验证方式见 `scripts/nested-test.sh`：有 `/dev/kvm` 时用 `-accel kvm -cpu host`，没有时用 QEMU TCG 的 `-cpu max`（它模拟 AMD-V 和 NPT）。CI 里两种都跑：`test + smoke` job 跑 TCG，`nested virtualization (KVM)` job 在 GitHub 的 AMD EPYC 机器上（`kvm_amd nested=1`）跑真正的 KVM 嵌套。GitHub 分配的机器有时是 AMD EPYC、有时是 Intel Xeon，两条路径哪个被分到就验证哪个。
 
@@ -183,7 +196,7 @@
 
 - **Job 控制器**：按 `parallelism` 创建 Pod，直到 `completions` 个成功；失败数超过 `backoffLimit` 即 Failed。
 - **Deployment 控制器**：保持 `replicas` 个活跃 Pod。Agent Pod 是“跑完一轮就退出”的，所以控制器在 Pod 结束后立刻补一个新的，副本就成了持续运行的 Agent 循环。每个 Pod 带 `pod-template-hash` 和 `deployment.kubernetes.io/revision` 标签。**滚动更新**：模板变化时 revision 加一，旧模板里还没开始的 Pod 立即替换，正在跑的跑完即退出，新 Pod 全部用新模板；`status.rolloutComplete` 表示所有活跃副本都是新模板。`/rollback` 切回上一个模板。每个 Deployment 只保留最近 5 个已结束 Pod，更早的回收并计入 `completedRuns`/`failedRuns`。
-- **调度器**：等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
+- **调度器**：等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`runtimeClassName: l2`（只选装了 L2 沙箱的节点）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
 - **kubelet**：就是内核里的节点 agent。
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`logs`、`delete`、`patch -p`、`scale`、`rollout status|undo`、`create configmap|secret --from-literal`。示例清单在 `examples/manifests/`。
@@ -206,8 +219,8 @@
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）和 GitHub Actions（另有一台开了 KVM 的 AMD EPYC 机器）上：
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
-- `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
-- `scripts/smoke.sh`（冒烟测试，47 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；
+- `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
+- `scripts/smoke.sh`（冒烟测试，51 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
@@ -215,7 +228,7 @@
 
 1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
 2. virtio-vsock / virtio-net 链路，替代串口。
-3. 嵌套虚拟化下一步：把 Agent 任务放进 L2（给 L2 一个最小运行时和 hypercall 接口，工具调用经 `VMMCALL` 回到 L1 的 Hook 总线）。
+3. L2 沙箱：按需复制（写时复制）代替整份复制；多个 L2 并发（多 vCPU / 多核）；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 控制面高可用（多副本 + 共识）、ServiceAccount、OpenAPI 发现文档，让 kubectl 能直接对接；DaemonSet / StatefulSet / CronJob。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
