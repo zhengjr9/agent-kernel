@@ -4101,8 +4101,8 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         ("DELETE", _) => "delete",
         _ => "unknown",
     };
-    // exec 不管是 GET（WebSocket）还是 POST 都按 create 授权，和 Kubernetes 一样
-    let verb = if t.sub.as_deref() == Some("exec") {
+    // exec / portforward 不管是 GET（WebSocket）还是 POST 都按 create 授权，和 Kubernetes 一样
+    let verb = if matches!(t.sub.as_deref(), Some("exec" | "portforward")) {
         "create"
     } else {
         verb

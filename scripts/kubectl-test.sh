@@ -145,6 +145,32 @@ kubectl delete svc greeter-alias >/dev/null
 has "Unsupported value: \"NodePort\"" kubectl create service nodeport np --tcp=80 \
   && pass "NodePort services are refused with a clear error" || fail "nodeport: $(kubectl create service nodeport np --tcp=80 2>&1)"
 
+echo "== port-forward"
+cat > target/kubectl-pf.yaml <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-pf}
+spec:
+  containers:
+  - name: agent
+    ports: [{containerPort: 8090}]
+  program: |
+    "REQUEST_METHOD" env@ " " cat "REQUEST_PATH" env@ cat " body=" cat "REQUEST" env@ cat emit
+POD
+kubectl apply -f target/kubectl-pf.yaml >/dev/null
+wait_for "the port-forward target pod is running" 30 has "^Running$" kubectl get pod kubectl-pf -o jsonpath='{.status.phase}'
+( kubectl port-forward pod/kubectl-pf 38190:8090 > target/kubectl-pf.log 2>&1 & echo $! > target/kubectl-pf.pid )
+wait_for "kubectl port-forward listens" 10 grep -q "Forwarding from 127.0.0.1:38190 -> 8090" target/kubectl-pf.log
+has "^GET /hello body=$" curl -s --noproxy '*' -m 10 http://127.0.0.1:38190/hello \
+  && has "^POST /echo body=abc$" curl -s --noproxy '*' -m 10 -d abc http://127.0.0.1:38190/echo \
+  && pass "kubectl port-forward carries HTTP requests to the serving pod (SPDY over WebSocket)" || fail "port-forward: $(cat target/kubectl-pf.log)"
+timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/38190; printf "SSH-2.0-x\r\n" >&3; sleep 1' >/dev/null 2>&1 || true
+wait_for "non-HTTP traffic is refused with a clear error" 10 grep -q "AgentScript serving pods only take HTTP/1.1 requests" target/kubectl-pf.log
+kill "$(cat target/kubectl-pf.pid)" 2>/dev/null || true
+has "does not serve port 9999" bash -c '( kubectl port-forward pod/kubectl-pf 38191:9999 2>&1 & p=$!; sleep 2; curl -s --noproxy "*" -m 5 http://127.0.0.1:38191/ >/dev/null; sleep 1; kill $p ) 2>&1' \
+  && pass "port-forward to a port the pod does not serve is refused" || fail "pf bad port"
+kubectl delete pod kubectl-pf >/dev/null
+
 echo "== Ingress"
 scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
 kubectl create secret tls greeter-tls --cert=target/kubectl-ing/server.crt --key=target/kubectl-ing/server.key >/dev/null

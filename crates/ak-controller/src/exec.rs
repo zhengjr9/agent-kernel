@@ -82,7 +82,7 @@ fn chan(c: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// 读一个客户端帧（客户端的帧都带掩码）：(opcode, payload)。
-fn read_frame<S: Read>(s: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
+pub(crate) fn read_frame<S: Read>(s: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
     let mut h = [0u8; 2];
     s.read_exact(&mut h)?;
     let op = h[0] & 0x0f;

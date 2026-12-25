@@ -24,7 +24,7 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_BODY: usize = 256 * 1024;
+pub(crate) const MAX_BODY: usize = 256 * 1024;
 const MAX_WAIT: u64 = 300;
 
 #[derive(Default, Clone)]
@@ -424,6 +424,11 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     if let Some((ns, name)) = crate::exec::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             return crate::exec::serve(stream, &req, &st, &ns, &name);
+        }
+    }
+    if let Some((ns, name)) = crate::portforward::parse(&req.path) {
+        if matches!(req.method.as_str(), "GET" | "POST") {
+            return crate::portforward::serve(stream, &req, &st, &ns, &name);
         }
     }
     if is_k8s && watch && req.method == "GET" {
