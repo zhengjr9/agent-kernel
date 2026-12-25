@@ -404,6 +404,16 @@ has "spec.replicas: Invalid value: 99.*less than or equal to 10" bash -c "printf
   && pass "the openAPIV3Schema is enforced (maximum)" || fail "schema max"
 has "spec.goal: Required value" bash -c "printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: bad}\nspec: {replicas: 2}\n' | kubectl apply -f - 2>&1" \
   && pass "required fields are enforced" || fail "schema required"
+cr() { printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: bad}\nspec: {goal: x, %s}\n' "$1" | kubectl apply -f - 2>&1; }
+has "spec.owner in body should match '\^\[a-z\]" cr 'owner: Bad_Name' \
+  && has "spec.deadline in body must be of type date-time" cr 'deadline: tomorrow' \
+  && has "spec.batch in body should be a multiple of 5" cr 'batch: 7' \
+  && has 'spec.tools\[1\]: Duplicate value: "kv"' cr 'tools: [kv, kv]' \
+  && has "agenttask.ak.example.com/bad created" cr 'owner: team-a, deadline: "2027-01-02T03:04:05Z", batch: 10, tools: [kv, http]' \
+  && pass "schema pattern, format, multipleOf and list-type set are enforced" || fail "schema extras: $(cr 'owner: Bad_Name'; cr 'deadline: tomorrow'; cr 'batch: 7'; cr 'tools: [kv, kv]')"
+kubectl delete at bad >/dev/null 2>&1 || true
+has "uniqueItems cannot be set to true" bash -c "printf 'apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata: {name: things.x.example.com}\nspec:\n  group: x.example.com\n  scope: Namespaced\n  names: {plural: things, singular: thing, kind: Thing}\n  versions:\n  - name: v1\n    served: true\n    storage: true\n    schema:\n      openAPIV3Schema:\n        type: object\n        properties:\n          spec: {type: object, properties: {a: {type: array, uniqueItems: true, items: {type: string}}, b: {type: string, pattern: \\\"[a-\\\"}}}\n' | kubectl apply -f - 2>&1" \
+  && pass "a CRD with uniqueItems: true is refused" || fail "crd uniqueItems"
 has "scaled" kubectl scale agenttask nightly --replicas=3 && has "^3$" kubectl get at nightly -o jsonpath='{.spec.replicas}' \
   && pass "kubectl scale uses the scale subresource" || fail "scale cr"
 kubectl patch at nightly --subresource=status --type=merge -p '{"status":{"phase":"Running"}}' >/dev/null

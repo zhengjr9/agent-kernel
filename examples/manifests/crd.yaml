@@ -43,7 +43,11 @@ spec:
               model: {type: string, enum: [small, large], default: small}
               tools:
                 type: array
+                x-kubernetes-list-type: set
                 items: {type: string}
+              owner: {type: string, pattern: '^[a-z][a-z0-9-]*$'}
+              deadline: {type: string, format: date-time}
+              batch: {type: integer, multipleOf: 5}
           status:
             type: object
             x-kubernetes-preserve-unknown-fields: true

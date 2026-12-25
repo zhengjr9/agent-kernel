@@ -31,6 +31,7 @@ pub mod pb;
 pub mod persist;
 pub mod portforward;
 pub mod quota;
+pub mod regex;
 pub mod replicaset;
 pub mod resources;
 pub mod revision;

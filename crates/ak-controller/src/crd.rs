@@ -183,6 +183,9 @@ impl Crd {
                 return Err(format!("spec.versions[{i}].name {vname:?} is not valid"));
             }
             let schema = v.at(&["schema", "openAPIV3Schema"]).cloned();
+            if let Some(sch) = &schema {
+                check_schema(sch, &format!("spec.versions[{i}].schema.openAPIV3Schema"))?;
+            }
             let sub = v.get("subresources");
             let scale = sub.and_then(|s| s.get("scale")).map(|s| {
                 (
@@ -404,6 +407,181 @@ fn shown(v: &Json) -> String {
     }
 }
 
+/// CRD 里的 schema 本身：`pattern` 要能编译，`uniqueItems: true` 不允许（和 Kubernetes 一样，
+/// 用 `x-kubernetes-list-type: set` 代替），`x-kubernetes-list-type: map` 要有 `x-kubernetes-list-map-keys`。
+fn check_schema(sch: &Json, path: &str) -> Result<(), String> {
+    if let Some(p) = sch.get("pattern").and_then(Json::str) {
+        crate::regex::Regex::new(p)
+            .map_err(|e| format!("{path}.pattern: Invalid value: {p:?}: {e}"))?;
+    }
+    if sch.get("uniqueItems").and_then(Json::bool) == Some(true) {
+        return Err(format!(
+            "{path}.uniqueItems: Forbidden: uniqueItems cannot be set to true since the runtime complexity becomes quadratic"
+        ));
+    }
+    match sch.get("x-kubernetes-list-type").and_then(Json::str) {
+        None | Some("atomic") | Some("set") => {}
+        Some("map") => {
+            if strs(sch.get("x-kubernetes-list-map-keys")).is_empty() {
+                return Err(format!(
+                    "{path}.x-kubernetes-list-map-keys: Required value: must not be empty if x-kubernetes-list-type is map"
+                ));
+            }
+        }
+        Some(o) => {
+            return Err(format!(
+                "{path}.x-kubernetes-list-type: Unsupported value: {o:?}: supported values: \"atomic\", \"map\", \"set\""
+            ))
+        }
+    }
+    if let Some(props) = sch.get("properties").and_then(Json::obj) {
+        for (k, v) in props {
+            check_schema(v, &format!("{path}.properties[{k}]"))?;
+        }
+    }
+    for k in ["items", "additionalProperties"] {
+        if let Some(v @ Json::Obj(_)) = sch.get(k) {
+            check_schema(v, &format!("{path}.{k}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Go 的 time.ParseDuration 认的写法：`1h30m`、`300ms`、`1.5s`、`-2m`。
+fn go_duration(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if s == "0" {
+        return true;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    if b.is_empty() {
+        return false;
+    }
+    while i < b.len() {
+        let st = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if i == st || s[st..i].parse::<f64>().is_err() {
+            return false;
+        }
+        let us = i;
+        while i < b.len() && !(b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if !matches!(
+            &s[us..i],
+            "ns" | "us" | "µs" | "μs" | "ms" | "s" | "m" | "h"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `format` 的检查（Kubernetes 认的格式里常用的几种；不认识的格式不检查，和 Kubernetes 一样）。
+fn format_ok(f: &str, s: &str) -> bool {
+    let digits = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_digit());
+    let date = |d: &str| {
+        let p: Vec<&str> = d.split('-').collect();
+        p.len() == 3
+            && digits(p[0], 4)
+            && digits(p[1], 2)
+            && digits(p[2], 2)
+            && (1..=12).contains(&p[1].parse::<u32>().unwrap_or(0))
+            && (1..=31).contains(&p[2].parse::<u32>().unwrap_or(0))
+    };
+    let ipv4 = |x: &str| x.parse::<std::net::Ipv4Addr>().is_ok();
+    let ipv6 = |x: &str| x.parse::<std::net::Ipv6Addr>().is_ok();
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let hex = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit());
+    match f {
+        "date" => date(s),
+        "date-time" | "datetime" => {
+            let Some((d, t)) = s.split_once(['T', 't']) else {
+                return false;
+            };
+            let (clock, zone_ok) = if let Some(c) = t.strip_suffix(['Z', 'z']) {
+                (c, true)
+            } else if let Some(i) = t.rfind(['+', '-']) {
+                let z = &t[i + 1..];
+                (
+                    &t[..i],
+                    z.len() == 5 && digits(&z[..2], 2) && &z[2..3] == ":" && digits(&z[3..], 2),
+                )
+            } else {
+                (t, false)
+            };
+            let hms = clock.split('.').next().unwrap_or("");
+            let p: Vec<&str> = hms.split(':').collect();
+            date(d)
+                && zone_ok
+                && p.len() == 3
+                && p.iter().all(|x| digits(x, 2))
+                && p[0].parse::<u32>().unwrap_or(99) < 24
+                && p[1].parse::<u32>().unwrap_or(99) < 60
+                && p[2].parse::<u32>().unwrap_or(99) < 61
+        }
+        "ipv4" => ipv4(s),
+        "ipv6" => ipv6(s),
+        "cidr" => s.split_once('/').is_some_and(|(ip, n)| {
+            let bits = n.parse::<u8>().unwrap_or(255);
+            (ipv4(ip) && bits <= 32) || (ipv6(ip) && bits <= 128)
+        }),
+        "hostname" => s.len() <= 253 && s.split('.').all(label),
+        "email" => s.split_once('@').is_some_and(|(u, d)| {
+            !u.is_empty()
+                && !u.contains(char::is_whitespace)
+                && d.contains('.')
+                && d.split('.').all(label)
+        }),
+        "uri" => s.split_once(':').is_some_and(|(sc, rest)| {
+            !sc.is_empty()
+                && sc.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && sc
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+                && !rest.is_empty()
+                && !rest.contains(char::is_whitespace)
+        }),
+        "uuid" | "uuid3" | "uuid4" | "uuid5" => {
+            let p: Vec<&str> = s.split('-').collect();
+            let ok = p.len() == 5
+                && hex(p[0], 8)
+                && hex(p[1], 4)
+                && hex(p[2], 4)
+                && hex(p[3], 4)
+                && hex(p[4], 12);
+            ok && match f {
+                "uuid3" => p[2].starts_with('3'),
+                "uuid4" => p[2].starts_with('4'),
+                "uuid5" => p[2].starts_with('5'),
+                _ => true,
+            }
+        }
+        "mac" => {
+            let p: Vec<&str> = s.split([':', '-']).collect();
+            p.len() == 6 && p.iter().all(|x| hex(x, 2))
+        }
+        "byte" => {
+            s.len() % 4 == 0
+                && s.trim_end_matches('=')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        }
+        "duration" => go_duration(s),
+        "hexcolor" => s.strip_prefix('#').is_some_and(|h| hex(h, 6) || hex(h, 3)),
+        _ => true,
+    }
+}
+
 /// 按结构化 schema 剪枝、补默认值、校验。`path` 是给报错看的路径（`spec.replicas`）。
 fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
     let at = |p: &str| {
@@ -489,7 +667,53 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
             }
         }
     }
+    if let Json::Num(n) = v {
+        if let Some(m) = num("multipleOf").filter(|m| *m > 0.0) {
+            let q = *n / m;
+            if (q - q.round()).abs() > 1e-9 {
+                c.errs.push(format!(
+                    "{}: Invalid value: {n}: {} in body should be a multiple of {m}",
+                    at(path),
+                    at(path)
+                ));
+            }
+        }
+        if sch.get("format").and_then(Json::str) == Some("int32")
+            && (n.fract() != 0.0 || *n < i32::MIN as f64 || *n > i32::MAX as f64)
+        {
+            c.errs.push(format!(
+                "{}: Invalid value: {n}: {} in body must be of type int32",
+                at(path),
+                at(path)
+            ));
+        }
+    }
     if let Json::Str(s) = v {
+        if let Some(p) = sch.get("pattern").and_then(Json::str) {
+            match crate::regex::Regex::new(p).and_then(|r| r.is_match(s)) {
+                Ok(true) => {}
+                Ok(false) => c.errs.push(format!(
+                    "{}: Invalid value: {:?}: {} in body should match '{p}'",
+                    at(path),
+                    s,
+                    at(path)
+                )),
+                Err(e) => c
+                    .errs
+                    .push(format!("{}: Invalid value: {:?}: {e}", at(path), s)),
+            }
+        }
+        if let Some(f) = sch.get("format").and_then(Json::str) {
+            if !format_ok(f, s) {
+                c.errs.push(format!(
+                    "{}: Invalid value: {:?}: {} in body must be of type {f}: {:?}",
+                    at(path),
+                    s,
+                    at(path),
+                    s
+                ));
+            }
+        }
         let len = s.chars().count() as f64;
         if num("minLength").is_some_and(|m| len < m) {
             c.errs.push(format!(
@@ -534,6 +758,43 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
                 for (i, e) in items.iter_mut().enumerate() {
                     apply_schema(e, it, &format!("{path}[{i}]"), c);
                 }
+            }
+            // x-kubernetes-list-type：set 的元素、map 的键不能重复
+            match sch.get("x-kubernetes-list-type").and_then(Json::str) {
+                Some("set") => {
+                    for (i, e) in items.iter().enumerate() {
+                        if items[..i].contains(e) {
+                            c.errs.push(format!("{path}[{i}]: Duplicate value: {e}"));
+                        }
+                    }
+                }
+                Some("map") => {
+                    let keys = strs(sch.get("x-kubernetes-list-map-keys"));
+                    let key_of = |e: &Json| -> Vec<Option<Json>> {
+                        keys.iter().map(|k| e.get(k).cloned()).collect()
+                    };
+                    for (i, e) in items.iter().enumerate() {
+                        let k = key_of(e);
+                        if items[..i].iter().any(|x| key_of(x) == k) {
+                            let shown: Vec<String> = keys
+                                .iter()
+                                .zip(&k)
+                                .map(|(n, v)| {
+                                    format!(
+                                        "{}:{}",
+                                        Json::Str(n.clone()),
+                                        v.as_ref().map(|v| v.to_string()).unwrap_or("null".into())
+                                    )
+                                })
+                                .collect();
+                            c.errs.push(format!(
+                                "{path}[{i}]: Duplicate value: map[string]interface {{}}{{{}}}",
+                                shown.join(", ")
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Json::Obj(m) => {
@@ -584,6 +845,22 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
                 // 不认识的字段：剪掉
             }
             *m = keep;
+            let n = m.len() as f64;
+            if num("minProperties").is_some_and(|x| n < x) {
+                c.errs.push(format!(
+                    "{}: Invalid value: {n}: {} in body should have at least {} properties",
+                    at(path),
+                    at(path),
+                    num("minProperties").unwrap_or(0.0)
+                ));
+            }
+            if num("maxProperties").is_some_and(|x| n > x) {
+                c.errs.push(format!(
+                    "{}: Too many: {n}: must have at most {} items",
+                    at(path),
+                    num("maxProperties").unwrap_or(0.0)
+                ));
+            }
             for r in strs(sch.get("required")) {
                 if !m.iter().any(|(k, _)| *k == r) {
                     let p = if path.is_empty() {
