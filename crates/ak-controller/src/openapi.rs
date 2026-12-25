@@ -98,7 +98,7 @@ fn reference(name: &str) -> String {
         .finish()
 }
 
-fn object_meta() -> String {
+pub(crate) fn object_meta() -> String {
     obj(
         "Standard object metadata.",
         &[

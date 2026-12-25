@@ -1,0 +1,8 @@
+# examples/manifests/crd.yaml 里 CRD 的一个对象：没写的 replicas 和 model 由 schema 的 default 补上。
+apiVersion: ak.example.com/v1
+kind: AgentTask
+metadata:
+  name: nightly
+spec:
+  goal: summarize the logs
+  tools: [kv, http]

@@ -67,6 +67,7 @@ impl Req {
     }
 }
 
+#[derive(Debug)]
 pub struct Resp {
     pub code: u16,
     pub ctype: &'static str,
@@ -575,7 +576,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .filter(|s| !s.is_empty())
         .collect();
     if req.method == "GET" && segs.first() == Some(&"openapi") {
-        return match crate::openapi::serve(&req.path) {
+        let custom = crate::crd::openapi(&st.lock().unwrap(), &req.path);
+        return match custom.or_else(|| crate::openapi::serve(&req.path)) {
             Some(doc) => Resp::json(200, doc),
             None => crate::k8s_api::status_err(
                 404,

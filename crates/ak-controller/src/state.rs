@@ -392,6 +392,10 @@ pub struct State {
     pub leases: BTreeMap<(String, String), crate::lease::Lease>,
     pub netpols: BTreeMap<(String, String), crate::netpol::NetworkPolicy>,
     pub ingresses: BTreeMap<(String, String), crate::ingress::Ingress>,
+    /// CustomResourceDefinition（名字 `<plural>.<group>`）和它们的对象（CRD 名 → (命名空间, 名字) → 对象）
+    pub crds: BTreeMap<String, crate::crd::Crd>,
+    pub custom: BTreeMap<String, BTreeMap<(String, String), crate::crd::CustomObj>>,
+    pub next_custom_uid: u64,
     pub quotas: BTreeMap<(String, String), crate::quota::ResourceQuota>,
     pub limitranges: BTreeMap<(String, String), crate::quota::LimitRange>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,

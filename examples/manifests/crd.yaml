@@ -1,0 +1,49 @@
+# 自定义资源：一个 CRD（Namespaced，带 status 和 scale 子资源、打印列和 schema），再建一个对象。
+#   kubectl apply -f examples/manifests/crd.yaml
+#   kubectl apply -f examples/manifests/crd-object.yaml   # CRD 建好以后再建对象（和 k8s 一样）
+#   kubectl get agenttasks            # 或者 kubectl get at
+#   kubectl explain agenttask.spec
+#   kubectl scale agenttask nightly --replicas=3
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agenttasks.ak.example.com
+spec:
+  group: ak.example.com
+  scope: Namespaced
+  names:
+    plural: agenttasks
+    singular: agenttask
+    kind: AgentTask
+    shortNames: [at]
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+      scale:
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
+    additionalPrinterColumns:
+    - {name: Goal, type: string, jsonPath: .spec.goal}
+    - {name: Replicas, type: integer, jsonPath: .spec.replicas}
+    - {name: Phase, type: string, jsonPath: .status.phase}
+    - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [goal]
+            properties:
+              goal: {type: string, description: What the agent should do., minLength: 1}
+              replicas: {type: integer, minimum: 0, maximum: 10, default: 1}
+              model: {type: string, enum: [small, large], default: small}
+              tools:
+                type: array
+                items: {type: string}
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true

@@ -144,6 +144,7 @@ pub fn snapshot(s: &State) -> String {
     };
     let deps = json::arr(s.deployments.values().map(set_json));
     let rss = json::arr(s.replicasets.values().map(set_json));
+    let (crds, custom) = crate::crd::persist_json(s);
     let ingresses = json::arr(s.ingresses.values().map(|i| {
         Obj::new()
             .raw("meta", &meta_obj(&i.meta))
@@ -381,6 +382,9 @@ pub fn snapshot(s: &State) -> String {
         )
         .raw("networkpolicies", &netpols)
         .raw("ingresses", &ingresses)
+        .raw("crds", &crds)
+        .raw("custom", &custom)
+        .n("next_custom_uid", s.next_custom_uid)
         .raw("resourcequotas", &crate::quota::quotas_json(s))
         .raw("limitranges", &crate::quota::limitranges_json(s))
         .raw("pod_index", &pod_index)
@@ -543,6 +547,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             crate::netpol::NetworkPolicy::parse(meta, &wrapped, u(x, "created"))?,
         );
     }
+    crate::crd::restore(s, &j)?;
     for x in items(&j, "ingresses") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());

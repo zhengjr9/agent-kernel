@@ -572,6 +572,12 @@ pub fn namespaces(s: &State) -> Vec<String> {
         .chain(s.replicasets.keys().map(|k| k.0.clone()))
         .chain(s.netpols.keys().map(|k| k.0.clone()))
         .chain(s.ingresses.keys().map(|k| k.0.clone()))
+        .chain(
+            s.custom
+                .values()
+                .flat_map(|m| m.keys().map(|k| k.0.clone()))
+                .filter(|n| !n.is_empty()),
+        )
         .chain(s.leases.keys().map(|k| k.0.clone()))
         .chain(
             s.roles
@@ -2021,6 +2027,7 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
             }
         }
     }
+    n += crate::crd::delete_namespace(s, ns);
     s.namespaces.remove(ns);
     crate::netpol::sync_ns_labels(s);
     s.event(
@@ -2875,7 +2882,7 @@ fn resource_list(group_version: &str) -> Option<String> {
     )
 }
 
-fn group_list() -> String {
+fn group_list(s: &State) -> String {
     let groups = [
         "apps",
         "batch",
@@ -2899,10 +2906,27 @@ fn group_list() -> String {
             .raw("preferredVersion", &gv)
             .finish()
     });
+    // apiextensions.k8s.io 和 CRD 的组
+    let custom = crate::crd::groups(s).into_iter().map(|(g, vs)| {
+        let gvs: Vec<String> = vs
+            .iter()
+            .map(|v| {
+                Obj::new()
+                    .s("groupVersion", &format!("{g}/{v}"))
+                    .s("version", v)
+                    .finish()
+            })
+            .collect();
+        Obj::new()
+            .s("name", &g)
+            .raw("preferredVersion", &gvs[0])
+            .raw("versions", &json::arr(gvs))
+            .finish()
+    });
     Obj::new()
         .s("kind", "APIGroupList")
         .s("apiVersion", "v1")
-        .raw("groups", &json::arr(groups))
+        .raw("groups", &json::arr(groups.into_iter().chain(custom)))
         .finish()
 }
 
@@ -3100,7 +3124,7 @@ fn sync_env(old: &Json, new: &mut Json) {
 }
 
 /// RFC 6902 JSON Patch：add / remove / replace / test。
-fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
+pub(crate) fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
     let ops = ops.arr().ok_or("json patch must be an array")?;
     for op in ops {
         let kind = op.get("op").and_then(Json::str).ok_or("op is required")?;
@@ -3205,11 +3229,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[{"clientCIDR":"0.0.0.0/0","serverAddress":""}]}"#.into(),
             )
         }
-        ("GET", ["apis"]) => return Resp::json(200, group_list()),
+        ("GET", ["apis"]) => return Resp::json(200, group_list(&st.lock().unwrap())),
         ("GET", ["version"]) => return Resp::json(200, version_info()),
         ("GET", ["api", "v1"]) => return Resp::json(200, resource_list("v1").unwrap()),
         ("GET", ["apis", g, v]) => {
-            return match resource_list(&format!("{g}/{v}")) {
+            let gv = format!("{g}/{v}");
+            if let Some(l) = crate::crd::resource_list(&st.lock().unwrap(), &gv) {
+                return Resp::json(200, l);
+            }
+            return match resource_list(&gv) {
                 Some(l) => Resp::json(200, l),
                 None => status_err(404, "NotFound", "the server could not find the requested resource"),
             }
@@ -3268,6 +3296,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         return r;
     }
     let Some(t) = parse_path(&req.path) else {
+        if let Some(r) = crate::crd::handle(req, st) {
+            return r;
+        }
         return status_err(
             404,
             "NotFound",
@@ -3793,6 +3824,33 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         });
     }
     let Some(t) = parse_path(&req.path) else {
+        // 自定义资源（CRD）：按路径里的组和资源授权
+        if let Some(c) = crate::crd::parse_path(&req.path) {
+            let watch = req
+                .query
+                .get("watch")
+                .is_some_and(|w| w == "true" || w == "1");
+            let verb = match (req.method.as_str(), c.name.is_some()) {
+                ("GET", false) if watch => "watch",
+                ("GET", false) => "list",
+                ("GET", true) => "get",
+                ("POST", _) => "create",
+                ("PUT", _) => "update",
+                ("PATCH", _) => "patch",
+                ("DELETE", _) => "delete",
+                _ => "unknown",
+            };
+            return Some(crate::auth::Attr {
+                verb: verb.into(),
+                group: c.group,
+                resource: match c.sub {
+                    Some(sub) => format!("{}/{sub}", c.plural),
+                    None => c.plural,
+                },
+                ns: c.ns,
+                name: c.name,
+            });
+        }
         // 未知路径：交给路由返回 404，但仍然要求是集群管理员才能探测
         return Some(crate::auth::Attr {
             verb: "get".into(),
@@ -3842,11 +3900,55 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
 pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Result<()> {
     let t = match parse_path(&req.path) {
         Some(t) if t.name.is_none() => t,
-        _ => {
+        Some(_) => {
             let r = status_err(400, "BadRequest", "watch is only supported on collections");
             return crate::api::write_resp(stream, &r);
         }
+        None => return crate::crd::watch(stream, req, st),
     };
+    let kind = t.kind;
+    let from_rv = req
+        .query
+        .get("resourceVersion")
+        .cloned()
+        .unwrap_or_default();
+    let recall = (!from_rv.is_empty() && from_rv != "0")
+        .then(|| recall_list(kind, &from_rv))
+        .flatten();
+    let table = wants_table(req);
+    watch_loop(
+        stream,
+        req,
+        kind.name(),
+        kind.api(),
+        || {
+            let s = st.lock().unwrap();
+            views(&s, kind, t.ns.as_deref())
+        },
+        |v: &View| {
+            if table {
+                let s = st.lock().unwrap();
+                table_json(&s, kind, std::slice::from_ref(v), &v.rv)
+            } else {
+                v.json.clone()
+            }
+        },
+        recall,
+    )
+}
+
+/// watch 的主循环：定期取快照（`snapshot`，还没按选择器过滤），和上一次比较，发 ADDED / MODIFIED / DELETED。
+/// `render` 把对象变成事件里的 object（kubectl get -w 要的是单行 Table）；`recall` 是客户端带来的
+/// resourceVersion 对应的那次 list（认识的话从那次的状态开始差分）。
+pub(crate) fn watch_loop<W: Write>(
+    stream: &mut W,
+    req: &Req,
+    kind_name: &str,
+    api: &str,
+    snapshot: impl Fn() -> Vec<View>,
+    render: impl Fn(&View) -> String,
+    recall: Option<Vec<View>>,
+) -> std::io::Result<()> {
     let sel = match Selector::parse(
         req.query
             .get("labelSelector")
@@ -3878,9 +3980,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         .unwrap_or_default();
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     stream.flush()?;
-    let snapshot = |st: &Shared| -> Vec<View> {
-        let s = st.lock().unwrap();
-        views(&s, t.kind, t.ns.as_deref())
+    let snapshot = || -> Vec<View> {
+        snapshot()
             .into_iter()
             .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
             .collect()
@@ -3890,27 +3991,13 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         .get("allowWatchBookmarks")
         .map(|v| v == "true")
         .unwrap_or(false);
-    // kubectl get -w 要的是表格：每个事件的对象是只有一行的 Table
-    let table = wants_table(req);
-    let kind = t.kind;
     let emit = |stream: &mut W, ty: &str, v: &View| -> std::io::Result<()> {
-        if table {
-            let j = {
-                let s = st.lock().unwrap();
-                table_json(&s, kind, std::slice::from_ref(v), &v.rv)
-            };
-            send_event(stream, ty, &j)
-        } else {
-            send_event(stream, ty, &v.json)
-        }
+        send_event(stream, ty, &render(v))
     };
     let key = |v: &View| (v.ns.clone(), v.name.clone());
-    let first = snapshot(st);
+    let first = snapshot();
     let mut prev: HashMap<(String, String), View> = HashMap::new();
-    if let Some(seen) = (!from_rv.is_empty() && from_rv != "0")
-        .then(|| recall_list(kind, &from_rv))
-        .flatten()
-    {
+    if let Some(seen) = recall {
         // 客户端拿着某次 list 的版本号来：从那次 list 的状态开始差分
         prev = seen.into_iter().map(|v| (key(&v), v)).collect();
     } else if !from_rv.is_empty() && from_rv != "0" {
@@ -3934,7 +4021,7 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
             Some(i) => i,
             None => {
                 std::thread::sleep(Duration::from_millis(250));
-                snapshot(st)
+                snapshot()
             }
         };
         let now: HashMap<(String, String), View> =
@@ -3972,8 +4059,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
                 stream,
                 "BOOKMARK",
                 &Obj::new()
-                    .s("kind", kind.name())
-                    .s("apiVersion", kind.api())
+                    .s("kind", kind_name)
+                    .s("apiVersion", api)
                     .raw(
                         "metadata",
                         &Obj::new()
@@ -3995,8 +4082,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
                 stream,
                 "BOOKMARK",
                 &Obj::new()
-                    .s("kind", kind.name())
-                    .s("apiVersion", kind.api())
+                    .s("kind", kind_name)
+                    .s("apiVersion", api)
                     .raw("metadata", &Obj::new().s("resourceVersion", &rv).finish())
                     .finish(),
             )?;

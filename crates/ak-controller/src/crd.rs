@@ -1,0 +1,2069 @@
+//! CustomResourceDefinition（apiextensions.k8s.io/v1）和自定义资源。
+//!
+//! 建一个 CRD 之后，`/apis/<group>/<version>/[namespaces/<ns>/]<plural>` 就能用了：发现文档、
+//! list / get / watch / create / PUT / PATCH（merge patch 和 JSON patch，和 k8s 一样不接受
+//! strategic merge patch）/ delete，`kubectl get` 的表格按 `additionalPrinterColumns` 出列，
+//! OpenAPI v3 文档里有它的 schema（`kubectl explain` 能用）。
+//!
+//! 写入时按版本的 `openAPIV3Schema` 处理对象（和 k8s 的结构化 schema 一样）：
+//! - 剪掉 schema 里没有的字段（`x-kubernetes-preserve-unknown-fields: true` 的地方保留）；
+//!   `fieldValidation=Strict`（kubectl 默认）时不剪，直接报 unknown field；
+//! - 补上 `default`；
+//! - 校验 `type`、`required`、`enum`、`minimum` / `maximum`、`minLength` / `maxLength`、
+//!   `minItems` / `maxItems`、`nullable`、`x-kubernetes-int-or-string`（`pattern` 和 `format` 不查）。
+//!
+//! `subresources.status`：主资源的写入不改 `status`，`/status` 只改 `status`；
+//! `subresources.scale`：`/scale` 读写 `specReplicasPath`（kubectl scale 用）。
+//! 多个版本都 served 时按同一份数据提供（相当于 `conversion: None`，只换 apiVersion）。
+//! 删掉 CRD 会删掉它的所有对象；删命名空间会删掉里面的自定义资源。
+use crate::api::{Req, Resp};
+use crate::json::{self, merge_patch, Json, Obj};
+use crate::k8s_api::{status_err, FieldSel, Selector, View};
+use crate::state::{unix_now, State};
+use crate::Shared;
+use std::collections::BTreeMap;
+use std::io::Write;
+
+pub const GROUP: &str = "apiextensions.k8s.io";
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub ty: String,
+    pub path: String,
+    pub description: String,
+    pub priority: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Version {
+    pub name: String,
+    pub served: bool,
+    pub storage: bool,
+    pub schema: Option<Json>,
+    pub status: bool,
+    /// (specReplicasPath, statusReplicasPath)
+    pub scale: Option<(String, String)>,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Crd {
+    pub name: String,
+    pub uid: u64,
+    pub created: u64,
+    pub labels: Vec<(String, String)>,
+    pub group: String,
+    pub kind: String,
+    pub list_kind: String,
+    pub plural: String,
+    pub singular: String,
+    pub short: Vec<String>,
+    pub categories: Vec<String>,
+    pub namespaced: bool,
+    pub versions: Vec<Version>,
+    /// 原样保存的 spec（输出和持久化用）
+    pub spec: String,
+}
+
+/// 一个自定义资源对象：完整的 JSON（`metadata` 里的 resourceVersion 输出时再算）。
+#[derive(Debug, Clone)]
+pub struct CustomObj {
+    pub obj: Json,
+    pub created: u64,
+    pub uid: u64,
+    pub generation: u64,
+}
+
+fn strs(j: Option<&Json>) -> Vec<String> {
+    j.and_then(Json::arr)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.str().map(String::from))
+        .collect()
+}
+
+fn dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+/// 内置的组不能被 CRD 占用。
+fn builtin_group(g: &str) -> bool {
+    g.is_empty()
+        || g == GROUP
+        || crate::k8s_api::Kind::ALL.iter().any(|k| k.group() == g)
+        || g.ends_with(".k8s.io") && g != "ak.agent"
+        || g == "ak.agent"
+}
+
+impl Crd {
+    pub fn parse(j: &Json, uid: u64, created: u64) -> Result<Crd, String> {
+        let name = j
+            .at(&["metadata", "name"])
+            .and_then(Json::str)
+            .ok_or("metadata.name is required")?
+            .to_string();
+        let labels = j
+            .at(&["metadata", "labels"])
+            .and_then(Json::obj)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
+            .collect();
+        let spec = j.get("spec").ok_or("spec is required")?;
+        let group = spec
+            .get("group")
+            .and_then(Json::str)
+            .ok_or("spec.group is required")?
+            .to_string();
+        if !group.contains('.') || !group.split('.').all(dns_label) {
+            return Err(format!(
+                "spec.group: Invalid value: {group:?}: should be a domain with at least one dot"
+            ));
+        }
+        if builtin_group(&group) {
+            return Err(format!(
+                "spec.group: Invalid value: {group:?}: is a built-in API group"
+            ));
+        }
+        let names = spec.get("names").ok_or("spec.names is required")?;
+        let g = |k: &str| names.get(k).and_then(Json::str).map(String::from);
+        let plural = g("plural").ok_or("spec.names.plural is required")?;
+        let kind = g("kind").ok_or("spec.names.kind is required")?;
+        if !dns_label(&plural) {
+            return Err(format!(
+                "spec.names.plural: Invalid value: {plural:?}: must be lowercase"
+            ));
+        }
+        if !kind.starts_with(|c: char| c.is_ascii_uppercase())
+            || !kind.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Err(format!(
+                "spec.names.kind: Invalid value: {kind:?}: must be a CamelCase name"
+            ));
+        }
+        if name != format!("{plural}.{group}") {
+            return Err(format!(
+                "metadata.name: Invalid value: {name:?}: must be spec.names.plural+\".\"+spec.group"
+            ));
+        }
+        let singular = g("singular").unwrap_or_else(|| kind.to_ascii_lowercase());
+        let list_kind = g("listKind").unwrap_or_else(|| format!("{kind}List"));
+        let namespaced = match spec.get("scope").and_then(Json::str) {
+            Some("Namespaced") => true,
+            Some("Cluster") => false,
+            Some(o) => {
+                return Err(format!(
+                    "spec.scope: Unsupported value: {o:?}: supported values: \"Cluster\", \"Namespaced\""
+                ))
+            }
+            None => return Err("spec.scope is required".into()),
+        };
+        let mut versions = Vec::new();
+        for (i, v) in spec
+            .get("versions")
+            .and_then(Json::arr)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let vname = v
+                .get("name")
+                .and_then(Json::str)
+                .ok_or(format!("spec.versions[{i}].name is required"))?
+                .to_string();
+            if !dns_label(&vname) {
+                return Err(format!("spec.versions[{i}].name {vname:?} is not valid"));
+            }
+            let schema = v.at(&["schema", "openAPIV3Schema"]).cloned();
+            let sub = v.get("subresources");
+            let scale = sub.and_then(|s| s.get("scale")).map(|s| {
+                (
+                    s.get("specReplicasPath")
+                        .and_then(Json::str)
+                        .unwrap_or(".spec.replicas")
+                        .to_string(),
+                    s.get("statusReplicasPath")
+                        .and_then(Json::str)
+                        .unwrap_or(".status.replicas")
+                        .to_string(),
+                )
+            });
+            let columns = v
+                .get("additionalPrinterColumns")
+                .and_then(Json::arr)
+                .unwrap_or_default()
+                .iter()
+                .map(|c| {
+                    let g = |k: &str| c.get(k).and_then(Json::str).unwrap_or("").to_string();
+                    Column {
+                        name: g("name"),
+                        ty: g("type"),
+                        path: g("jsonPath"),
+                        description: g("description"),
+                        priority: c.get("priority").and_then(Json::u64).unwrap_or(0),
+                    }
+                })
+                .collect();
+            versions.push(Version {
+                name: vname,
+                served: v.get("served").and_then(Json::bool).unwrap_or(false),
+                storage: v.get("storage").and_then(Json::bool).unwrap_or(false),
+                schema,
+                status: sub.and_then(|s| s.get("status")).is_some(),
+                scale,
+                columns,
+            });
+        }
+        if versions.is_empty() {
+            return Err("spec.versions: Invalid value: must have at least one version".into());
+        }
+        if versions.iter().filter(|v| v.storage).count() != 1 {
+            return Err("spec.versions: Invalid value: must have exactly one version marked as storage version".into());
+        }
+        for v in &versions {
+            if v.schema.is_none() {
+                return Err(format!(
+                    "spec.versions[{}].schema.openAPIV3Schema: Required value: schemas are required",
+                    v.name
+                ));
+            }
+        }
+        Ok(Crd {
+            name,
+            uid,
+            created,
+            labels,
+            group,
+            kind,
+            list_kind,
+            plural,
+            singular,
+            short: strs(names.get("shortNames")),
+            categories: strs(names.get("categories")),
+            namespaced,
+            versions,
+            spec: spec.to_string(),
+        })
+    }
+
+    pub fn version(&self, v: &str) -> Option<&Version> {
+        self.versions.iter().find(|x| x.name == v && x.served)
+    }
+
+    pub fn to_json(&self) -> String {
+        let accepted = Obj::new()
+            .s("kind", &self.kind)
+            .s("listKind", &self.list_kind)
+            .s("plural", &self.plural)
+            .s("singular", &self.singular)
+            .raw("shortNames", &json::str_arr(&self.short))
+            .raw("categories", &json::str_arr(&self.categories))
+            .finish();
+        let ts = crate::k8s::rfc3339(self.created);
+        let cond = |t: &str, reason: &str, msg: &str| {
+            Obj::new()
+                .s("type", t)
+                .s("status", "True")
+                .s("reason", reason)
+                .s("message", msg)
+                .s("lastTransitionTime", &ts)
+                .finish()
+        };
+        let stored: Vec<String> = self
+            .versions
+            .iter()
+            .filter(|v| v.storage)
+            .map(|v| v.name.clone())
+            .collect();
+        let mut labels = Obj::new();
+        for (k, v) in &self.labels {
+            labels = labels.s(k, v);
+        }
+        Obj::new()
+            .s("apiVersion", "apiextensions.k8s.io/v1")
+            .s("kind", "CustomResourceDefinition")
+            .raw(
+                "metadata",
+                &Obj::new()
+                    .s("name", &self.name)
+                    .s("uid", &format!("crd-{}", self.uid))
+                    .s("resourceVersion", "0")
+                    .n("generation", 1)
+                    .s("creationTimestamp", &ts)
+                    .raw("labels", &labels.finish())
+                    .finish(),
+            )
+            .raw("spec", &self.spec)
+            .raw(
+                "status",
+                &Obj::new()
+                    .raw(
+                        "conditions",
+                        &json::arr([
+                            cond("NamesAccepted", "NoConflicts", "no conflicts found"),
+                            cond(
+                                "Established",
+                                "InitialNamesAccepted",
+                                "the initial names have been accepted",
+                            ),
+                        ]),
+                    )
+                    .raw("acceptedNames", &accepted)
+                    .raw("storedVersions", &json::str_arr(&stored))
+                    .finish(),
+            )
+            .finish()
+    }
+}
+
+// ------------------------------------------------------------------ 路径
+
+/// 自定义资源的请求目标。
+#[derive(Debug, PartialEq)]
+pub struct Target {
+    pub group: String,
+    pub version: String,
+    pub ns: Option<String>,
+    pub plural: String,
+    pub name: Option<String>,
+    pub sub: Option<String>,
+}
+
+/// `/apis/<g>/<v>/[namespaces/<ns>/]<plural>[/<name>[/<sub>]]`（不查状态，RBAC 也用它）。
+pub fn parse_path(path: &str) -> Option<Target> {
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ["apis", group, version, rest @ ..] = segs.as_slice() else {
+        return None;
+    };
+    let (ns, rest) = match rest {
+        ["namespaces", ns, plural, more @ ..] => (Some(ns.to_string()), {
+            let mut v = vec![*plural];
+            v.extend_from_slice(more);
+            v
+        }),
+        r => (None, r.to_vec()),
+    };
+    let (plural, name, sub) = match rest.as_slice() {
+        [p] => (p, None, None),
+        [p, n] => (p, Some(n.to_string()), None),
+        [p, n, s] => (p, Some(n.to_string()), Some(s.to_string())),
+        _ => return None,
+    };
+    Some(Target {
+        group: group.to_string(),
+        version: version.to_string(),
+        ns,
+        plural: plural.to_string(),
+        name,
+        sub,
+    })
+}
+
+fn find<'a>(s: &'a State, group: &str, plural: &str) -> Option<&'a Crd> {
+    s.crds.get(&format!("{plural}.{group}"))
+}
+
+// ------------------------------------------------------------------ schema
+
+struct Check<'a> {
+    strict: bool,
+    unknown: &'a mut Vec<String>,
+    errs: &'a mut Vec<String>,
+}
+
+fn type_name(v: &Json) -> &'static str {
+    match v {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Num(n) if n.fract() == 0.0 => "integer",
+        Json::Num(_) => "number",
+        Json::Str(_) => "string",
+        Json::Arr(_) => "array",
+        Json::Obj(_) => "object",
+    }
+}
+
+fn shown(v: &Json) -> String {
+    let s = v.to_string();
+    if s.len() > 60 {
+        format!("{}...", &s[..60])
+    } else {
+        s
+    }
+}
+
+/// 按结构化 schema 剪枝、补默认值、校验。`path` 是给报错看的路径（`spec.replicas`）。
+fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
+    let at = |p: &str| {
+        if p.is_empty() {
+            "<root>".to_string()
+        } else {
+            p.to_string()
+        }
+    };
+    if *v == Json::Null {
+        if sch.get("nullable").and_then(Json::bool) != Some(true) {
+            c.errs.push(format!(
+                "{}: Invalid value: \"null\": {} in body must be of type {}",
+                at(path),
+                at(path),
+                sch.get("type").and_then(Json::str).unwrap_or("object")
+            ));
+        }
+        return;
+    }
+    let int_or_string = sch
+        .get("x-kubernetes-int-or-string")
+        .and_then(Json::bool)
+        .unwrap_or(false);
+    if let Some(want) = sch.get("type").and_then(Json::str) {
+        let have = type_name(v);
+        let ok = have == want
+            || (want == "number" && have == "integer")
+            || (int_or_string && matches!(have, "integer" | "string"));
+        if !ok {
+            c.errs.push(format!(
+                "{}: Invalid value: \"{have}\": {} in body must be of type {want}: {:?}",
+                at(path),
+                at(path),
+                shown(v)
+            ));
+            return;
+        }
+    } else if int_or_string && !matches!(type_name(v), "integer" | "string") {
+        c.errs.push(format!(
+            "{}: Invalid value: {}: must be an integer or a string",
+            at(path),
+            shown(v)
+        ));
+        return;
+    }
+    if let Some(e) = sch.get("enum").and_then(Json::arr) {
+        if !e.contains(v) {
+            let allowed: Vec<String> = e.iter().map(|x| x.to_string()).collect();
+            c.errs.push(format!(
+                "{}: Unsupported value: {}: supported values: {}",
+                at(path),
+                v,
+                allowed.join(", ")
+            ));
+        }
+    }
+    let num = |k: &str| {
+        sch.get(k).and_then(|x| match x {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        })
+    };
+    if let Json::Num(n) = v {
+        let excl_min = sch.get("exclusiveMinimum").and_then(Json::bool) == Some(true);
+        let excl_max = sch.get("exclusiveMaximum").and_then(Json::bool) == Some(true);
+        if let Some(m) = num("minimum") {
+            if *n < m || (excl_min && *n == m) {
+                c.errs.push(format!(
+                    "{}: Invalid value: {n}: {} in body should be greater than or equal to {m}",
+                    at(path),
+                    at(path)
+                ));
+            }
+        }
+        if let Some(m) = num("maximum") {
+            if *n > m || (excl_max && *n == m) {
+                c.errs.push(format!(
+                    "{}: Invalid value: {n}: {} in body should be less than or equal to {m}",
+                    at(path),
+                    at(path)
+                ));
+            }
+        }
+    }
+    if let Json::Str(s) = v {
+        let len = s.chars().count() as f64;
+        if num("minLength").is_some_and(|m| len < m) {
+            c.errs.push(format!(
+                "{}: Invalid value: {:?}: {} in body should be at least {} chars long",
+                at(path),
+                s,
+                at(path),
+                num("minLength").unwrap_or(0.0)
+            ));
+        }
+        if num("maxLength").is_some_and(|m| len > m) {
+            c.errs.push(format!(
+                "{}: Too long: may not be more than {} bytes",
+                at(path),
+                num("maxLength").unwrap_or(0.0)
+            ));
+        }
+    }
+    let preserve = sch
+        .get("x-kubernetes-preserve-unknown-fields")
+        .and_then(Json::bool)
+        .unwrap_or(false);
+    match v {
+        Json::Arr(items) => {
+            let n = items.len() as f64;
+            if num("minItems").is_some_and(|m| n < m) {
+                c.errs.push(format!(
+                    "{}: Invalid value: {} items: should have at least {} items",
+                    at(path),
+                    n,
+                    num("minItems").unwrap_or(0.0)
+                ));
+            }
+            if num("maxItems").is_some_and(|m| n > m) {
+                c.errs.push(format!(
+                    "{}: Too many: {n}: must have at most {} items",
+                    at(path),
+                    num("maxItems").unwrap_or(0.0)
+                ));
+            }
+            if let Some(it) = sch.get("items") {
+                for (i, e) in items.iter_mut().enumerate() {
+                    apply_schema(e, it, &format!("{path}[{i}]"), c);
+                }
+            }
+        }
+        Json::Obj(m) => {
+            let props = sch.get("properties").and_then(Json::obj);
+            let addl = sch.get("additionalProperties");
+            let embedded = sch
+                .get("x-kubernetes-embedded-resource")
+                .and_then(Json::bool)
+                .unwrap_or(false);
+            // 默认值：先补上，再和其他字段一起往下处理
+            if let Some(props) = props {
+                for (k, ps) in props {
+                    if !m.iter().any(|(x, _)| x == k) {
+                        if let Some(d) = ps.get("default") {
+                            m.push((k.clone(), d.clone()));
+                        }
+                    }
+                }
+            }
+            let mut keep = Vec::with_capacity(m.len());
+            for (k, mut val) in std::mem::take(m) {
+                let sub = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                // 对象的 apiVersion / kind / metadata 不按 schema 处理
+                if (path.is_empty() || embedded)
+                    && matches!(k.as_str(), "apiVersion" | "kind" | "metadata")
+                {
+                    keep.push((k, val));
+                    continue;
+                }
+                if let Some(ps) = props
+                    .and_then(|p| p.iter().find(|(x, _)| *x == k))
+                    .map(|(_, s)| s)
+                {
+                    apply_schema(&mut val, ps, &sub, c);
+                    keep.push((k, val));
+                } else if let Some(a) = addl.filter(|a| matches!(a, Json::Obj(_))) {
+                    apply_schema(&mut val, a, &sub, c);
+                    keep.push((k, val));
+                } else if preserve || addl.and_then(Json::bool) == Some(true) {
+                    keep.push((k, val));
+                } else if c.strict {
+                    c.unknown.push(sub);
+                }
+                // 不认识的字段：剪掉
+            }
+            *m = keep;
+            for r in strs(sch.get("required")) {
+                if !m.iter().any(|(k, _)| *k == r) {
+                    let p = if path.is_empty() {
+                        r.clone()
+                    } else {
+                        format!("{path}.{r}")
+                    };
+                    c.errs.push(format!("{p}: Required value"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 简单的 JSONPath（`additionalPrinterColumns` 和 scale 的路径）：`.a.b`、`.a[0]`、`.a[?(@.k=="v")].b`。
+pub fn jsonpath<'a>(j: &'a Json, path: &str) -> Option<&'a Json> {
+    let mut cur = j;
+    let mut rest = path.trim();
+    rest = rest.trim_start_matches('{').trim_end_matches('}');
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            let key = &r[..end];
+            if !key.is_empty() {
+                cur = cur.get(key)?;
+            }
+            rest = &r[end..];
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let end = r.find(']')?;
+            let inner = &r[..end];
+            rest = &r[end + 1..];
+            if let Some(f) = inner.strip_prefix("?(@.").and_then(|f| f.strip_suffix(')')) {
+                let (k, want) = f.split_once("==")?;
+                let want = want.trim().trim_matches('"').trim_matches('\'');
+                cur = cur.arr()?.iter().find(|e| {
+                    e.get(k.trim()).map(|x| match x {
+                        Json::Str(s) => s.clone(),
+                        o => o.to_string(),
+                    }) == Some(want.to_string())
+                })?;
+            } else {
+                let i: usize = inner.parse().ok()?;
+                cur = cur.arr()?.get(i)?;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn set_path(j: &mut Json, path: &str, v: Json) -> bool {
+    let keys: Vec<&str> = path.trim_start_matches('.').split('.').collect();
+    let Some((last, parents)) = keys.split_last() else {
+        return false;
+    };
+    let mut cur = j;
+    for k in parents {
+        if cur.get(k).is_none() {
+            cur.set(k, Json::Obj(vec![]));
+        }
+        let Some(next) = cur.get_mut(k) else {
+            return false;
+        };
+        cur = next;
+    }
+    cur.set(last, v);
+    true
+}
+
+/// RFC 3339 → Unix 秒（`date` 类型的列显示年龄用）。
+fn parse_time(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + se).ok()
+}
+
+// ------------------------------------------------------------------ 输出
+
+fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
+    let mut j = o.obj.clone();
+    j.set("apiVersion", Json::Str(format!("{}/{version}", crd.group)));
+    j.set("kind", Json::Str(crd.kind.clone()));
+    let name = j
+        .at(&["metadata", "name"])
+        .and_then(Json::str)
+        .unwrap_or("")
+        .to_string();
+    let ns = j
+        .at(&["metadata", "namespace"])
+        .and_then(Json::str)
+        .unwrap_or("")
+        .to_string();
+    let labels: Vec<(String, String)> = j
+        .at(&["metadata", "labels"])
+        .and_then(Json::obj)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
+        .collect();
+    if let Some(m) = j.get_mut("metadata") {
+        m.set("uid", Json::Str(format!("cr-{}", o.uid)));
+        m.set(
+            "creationTimestamp",
+            Json::Str(crate::k8s::rfc3339(o.created)),
+        );
+        m.set("generation", Json::Num(o.generation as f64));
+        m.set("resourceVersion", Json::Str("0".into()));
+    }
+    // resourceVersion 是内容的哈希（和内置对象一样）；不同版本的输出内容只差 apiVersion，所以先按
+    // 存储的 apiVersion 算，各版本拿到的版本号一样
+    let mut base = j.clone();
+    base.set("apiVersion", Json::Str(crd.group.clone()));
+    let (_, rv) = crate::k8s::finish_rv(base.to_string());
+    if let Some(m) = j.get_mut("metadata") {
+        m.set("resourceVersion", Json::Str(rv.clone()));
+    }
+    View {
+        ns,
+        name,
+        labels,
+        json: j.to_string(),
+        rv,
+    }
+}
+
+pub fn views(s: &State, crd: &Crd, version: &str, ns: Option<&str>) -> Vec<View> {
+    s.custom
+        .get(&crd.name)
+        .map(|m| {
+            m.iter()
+                .filter(|((n, _), _)| ns.is_none_or(|want| want == n))
+                .map(|(_, o)| obj_view(crd, version, o))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn crd_views(s: &State) -> Vec<View> {
+    s.crds
+        .values()
+        .map(|c| {
+            let (json, rv) = crate::k8s::finish_rv(c.to_json());
+            View {
+                ns: String::new(),
+                name: c.name.clone(),
+                labels: c.labels.clone(),
+                json,
+                rv,
+            }
+        })
+        .collect()
+}
+
+fn cell(j: &Json, col: &Column) -> Json {
+    let v = jsonpath(j, &col.path);
+    match (col.ty.as_str(), v) {
+        (_, None) => Json::Str("<none>".into()),
+        ("date", Some(Json::Str(t))) => Json::Str(
+            parse_time(t)
+                .map(crate::k8s_api::age)
+                .unwrap_or_else(|| t.clone()),
+        ),
+        ("integer" | "number", Some(n @ Json::Num(_))) => n.clone(),
+        ("boolean", Some(b @ Json::Bool(_))) => b.clone(),
+        (_, Some(Json::Str(t))) => Json::Str(t.clone()),
+        (_, Some(o)) => Json::Str(o.to_string()),
+    }
+}
+
+/// meta.k8s.io/v1 Table：NAME，加上 `additionalPrinterColumns`（没写时是 AGE）。
+fn table(crd: Option<&Crd>, version: &str, items: &[View], rv: &str, ns_col: bool) -> String {
+    let cols: Vec<Column> = match crd {
+        Some(c) => {
+            let v = c.version(version);
+            let cols = v.map(|v| v.columns.clone()).unwrap_or_default();
+            if cols.is_empty() {
+                vec![Column {
+                    name: "Age".into(),
+                    ty: "date".into(),
+                    path: ".metadata.creationTimestamp".into(),
+                    description: String::new(),
+                    priority: 0,
+                }]
+            } else {
+                cols
+            }
+        }
+        None => vec![Column {
+            name: "Created At".into(),
+            ty: "date".into(),
+            path: ".metadata.creationTimestamp".into(),
+            description: String::new(),
+            priority: 0,
+        }],
+    };
+    let _ = ns_col;
+    let mut defs = vec![Obj::new()
+        .s("name", "Name")
+        .s("type", "string")
+        .s("format", "name")
+        .s("description", "Name of the object")
+        .n("priority", 0)
+        .finish()];
+    for c in &cols {
+        defs.push(
+            Obj::new()
+                .s("name", &c.name)
+                .s("type", if c.ty == "date" { "string" } else { &c.ty })
+                .s("format", if c.ty == "date" { "date" } else { "" })
+                .s("description", &c.description)
+                .n("priority", c.priority)
+                .finish(),
+        );
+    }
+    let rows = json::arr(items.iter().map(|v| {
+        let j = Json::parse(&v.json).unwrap_or(Json::Null);
+        let mut cells = vec![Json::Str(v.name.clone())];
+        cells.extend(cols.iter().map(|c| cell(&j, c)));
+        let meta = j
+            .get("metadata")
+            .map(Json::to_string)
+            .unwrap_or("{}".into());
+        Obj::new()
+            .raw("cells", &Json::Arr(cells).to_string())
+            .raw(
+                "object",
+                &Obj::new()
+                    .s("kind", "PartialObjectMetadata")
+                    .s("apiVersion", "meta.k8s.io/v1")
+                    .raw("metadata", &meta)
+                    .finish(),
+            )
+            .finish()
+    }));
+    Obj::new()
+        .s("kind", "Table")
+        .s("apiVersion", "meta.k8s.io/v1")
+        .raw("metadata", &Obj::new().s("resourceVersion", rv).finish())
+        .raw("columnDefinitions", &json::arr(defs))
+        .raw("rows", &rows)
+        .finish()
+}
+
+fn list_rv(items: &[View]) -> String {
+    let all: String = items
+        .iter()
+        .map(|v| v.rv.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    (json::fnv(&all) % 1_000_000_000_000).to_string()
+}
+
+fn list_json(api: &str, list_kind: &str, items: Vec<View>) -> String {
+    let rv = list_rv(&items);
+    format!(
+        r#"{{"apiVersion":{},"kind":{},"metadata":{{"resourceVersion":{}}},"items":{}}}"#,
+        json::esc(api),
+        json::esc(list_kind),
+        json::esc(&rv),
+        json::arr(items.into_iter().map(|v| v.json))
+    )
+}
+
+// ------------------------------------------------------------------ 写入
+
+fn invalid(kind: &str, name: &str, errs: &[String]) -> Resp {
+    let msg = if errs.len() == 1 {
+        format!("{kind} {name:?} is invalid: {}", errs[0])
+    } else {
+        format!("{kind} {name:?} is invalid: [{}]", errs.join(", "))
+    };
+    status_err(422, "Invalid", &msg)
+}
+
+/// 准备要存的对象：检查 apiVersion / kind / 名字，按 schema 剪枝、补默认值、校验。
+fn admit(
+    crd: &Crd,
+    version: &str,
+    ns: Option<&str>,
+    mut j: Json,
+    strict: bool,
+) -> Result<(String, Json), Resp> {
+    let what = format!("{}.{}", crd.kind, crd.group);
+    let api = format!("{}/{version}", crd.group);
+    if let Some(a) = j.get("apiVersion").and_then(Json::str) {
+        if a != api
+            && !crd
+                .versions
+                .iter()
+                .any(|v| a == format!("{}/{}", crd.group, v.name))
+        {
+            return Err(status_err(
+                400,
+                "BadRequest",
+                &format!("the API version in the data ({a}) does not match the expected API version ({api})"),
+            ));
+        }
+    }
+    if let Some(k) = j.get("kind").and_then(Json::str) {
+        if k != crd.kind {
+            return Err(status_err(
+                400,
+                "BadRequest",
+                &format!(
+                    "the kind in the data ({k}) does not match the expected kind ({})",
+                    crd.kind
+                ),
+            ));
+        }
+    }
+    let name = j
+        .at(&["metadata", "name"])
+        .and_then(Json::str)
+        .map(String::from)
+        .or_else(|| {
+            let g = j.at(&["metadata", "generateName"]).and_then(Json::str)?;
+            let n = json::fnv(&format!("{g}{}{}", unix_now(), j)) % (36u64.pow(5));
+            let mut suf = String::new();
+            let mut x = n;
+            for _ in 0..5 {
+                suf.push(b"bcdfghjklmnpqrstvwxz2456789"[(x % 27) as usize] as char);
+                x /= 27;
+            }
+            Some(format!("{g}{suf}"))
+        })
+        .ok_or_else(|| {
+            status_err(
+                422,
+                "Invalid",
+                &format!("{what} is invalid: metadata.name: Required value"),
+            )
+        })?;
+    if !name.split('.').all(dns_label) || name.len() > 253 {
+        return Err(invalid(
+            &what,
+            &name,
+            &[format!("metadata.name: Invalid value: {name:?}: a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.'")],
+        ));
+    }
+    if !matches!(j, Json::Obj(_)) {
+        return Err(status_err(
+            400,
+            "BadRequest",
+            "the body must be a JSON object",
+        ));
+    }
+    let mut meta = j.get("metadata").cloned().unwrap_or(Json::Obj(vec![]));
+    // 只留下用户能写的元数据
+    if let Json::Obj(m) = &mut meta {
+        m.retain(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "name" | "labels" | "annotations" | "ownerReferences" | "finalizers"
+            )
+        });
+    }
+    meta.set("name", Json::Str(name.clone()));
+    if let Some(ns) = ns.filter(|_| crd.namespaced) {
+        meta.set("namespace", Json::Str(ns.into()));
+    }
+    j.set("metadata", meta);
+    j.set("apiVersion", Json::Str(api));
+    j.set("kind", Json::Str(crd.kind.clone()));
+    if let Some(sch) = crd.version(version).and_then(|v| v.schema.as_ref()) {
+        let (mut unknown, mut errs) = (Vec::new(), Vec::new());
+        let mut c = Check {
+            strict,
+            unknown: &mut unknown,
+            errs: &mut errs,
+        };
+        apply_schema(&mut j, sch, "", &mut c);
+        if !unknown.is_empty() {
+            let list: Vec<String> = unknown
+                .iter()
+                .map(|u| format!("unknown field \"{u}\""))
+                .collect();
+            return Err(status_err(
+                400,
+                "BadRequest",
+                &format!(
+                    "{} in version \"{version}\" cannot be handled as a {}: strict decoding error: {}",
+                    crd.kind,
+                    crd.kind,
+                    list.join(", ")
+                ),
+            ));
+        }
+        if !errs.is_empty() {
+            return Err(invalid(&what, &name, &errs));
+        }
+    }
+    Ok((name, j))
+}
+
+/// 主资源和 status 以外的部分（变了 generation 才加一）。
+fn spec_part(j: &Json) -> Json {
+    match j {
+        Json::Obj(m) => Json::Obj(
+            m.iter()
+                .filter(|(k, _)| {
+                    !matches!(k.as_str(), "metadata" | "status" | "apiVersion" | "kind")
+                })
+                .cloned()
+                .collect(),
+        ),
+        o => o.clone(),
+    }
+}
+
+fn patch(base: &mut Json, req: &Req, body: &Json) -> Result<(), Resp> {
+    if req.ctype.contains("json-patch") {
+        crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
+    } else if req.ctype.contains("apply-patch") {
+        Err(status_err(
+            415,
+            "UnsupportedMediaType",
+            "server-side apply is not supported; use client-side kubectl apply",
+        ))
+    } else if req.ctype.contains("strategic-merge-patch") {
+        Err(status_err(
+            415,
+            "UnsupportedMediaType",
+            "strategic merge patch is not supported for custom resources; use --type merge or --type json",
+        ))
+    } else {
+        merge_patch(base, body);
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ 路由
+
+/// 处理 CRD 和自定义资源的请求；不归这里管的路径返回 None。
+pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
+    let t = parse_path(&req.path)?;
+    if t.group == GROUP {
+        return (t.version == "v1" && t.plural == "customresourcedefinitions")
+            .then(|| handle_crd(req, st, &t));
+    }
+    let s = st.lock().unwrap();
+    let crd = find(&s, &t.group, &t.plural)?.clone();
+    drop(s);
+    if crd.version(&t.version).is_none() {
+        return None;
+    }
+    if crd.namespaced != t.ns.is_some()
+        && !(crd.namespaced && t.ns.is_none() && t.name.is_none() && req.method == "GET")
+    {
+        return Some(status_err(
+            404,
+            "NotFound",
+            "the server could not find the requested resource",
+        ));
+    }
+    Some(handle_custom(req, st, &crd, &t))
+}
+
+fn selectors(req: &Req) -> Result<(Selector, FieldSel), Resp> {
+    let sel = Selector::parse(
+        req.query
+            .get("labelSelector")
+            .map(String::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|e| status_err(400, "BadRequest", &e))?;
+    let fsel = FieldSel::parse(
+        req.query
+            .get("fieldSelector")
+            .map(String::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|e| status_err(400, "BadRequest", &e))?;
+    Ok((sel, fsel))
+}
+
+fn body_of(req: &Req) -> Result<Json, Resp> {
+    crate::k8s_api::parse_body(&req.body).map_err(|e| status_err(400, "BadRequest", &e))
+}
+
+fn strict(req: &Req) -> bool {
+    req.query.get("fieldValidation").map(String::as_str) == Some("Strict")
+}
+
+fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
+    let version = t.version.as_str();
+    let api = format!("{}/{version}", crd.group);
+    let res = format!("{}.{}", crd.plural, crd.group);
+    let ns = t.ns.clone().unwrap_or_default();
+    let key = (
+        if crd.namespaced {
+            ns.clone()
+        } else {
+            String::new()
+        },
+        t.name.clone().unwrap_or_default(),
+    );
+    let not_found =
+        |name: &str| status_err(404, "NotFound", &format!("{res} \"{name}\" not found"));
+    let vdef = crd.version(version).cloned();
+    let status_sub = vdef.as_ref().is_some_and(|v| v.status);
+    let mut s = st.lock().unwrap();
+    match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
+        ("GET", None, None) => {
+            let (sel, fsel) = match selectors(req) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let items: Vec<View> = views(&s, crd, version, t.ns.as_deref())
+                .into_iter()
+                .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
+                .collect();
+            if req.accept.contains("as=Table") {
+                let rv = list_rv(&items);
+                return Resp::json(200, table(Some(crd), version, &items, &rv, t.ns.is_none()));
+            }
+            Resp::json(200, list_json(&api, &crd.list_kind, items))
+        }
+        ("GET", Some(name), sub) if sub.is_none() || sub == Some("status") => {
+            match s.custom.get(&crd.name).and_then(|m| m.get(&key)) {
+                Some(o) => {
+                    let v = obj_view(crd, version, o);
+                    if req.accept.contains("as=Table") {
+                        let rv = v.rv.clone();
+                        Resp::json(200, table(Some(crd), version, &[v], &rv, false))
+                    } else {
+                        Resp::json(200, v.json)
+                    }
+                }
+                None => not_found(name),
+            }
+        }
+        ("GET", Some(name), Some("scale")) => {
+            let Some((spec_p, status_p)) = vdef.and_then(|v| v.scale) else {
+                return status_err(
+                    404,
+                    "NotFound",
+                    "the server could not find the requested resource",
+                );
+            };
+            match s.custom.get(&crd.name).and_then(|m| m.get(&key)) {
+                Some(o) => Resp::json(200, scale_json(&o.obj, &ns, name, &spec_p, &status_p)),
+                None => not_found(name),
+            }
+        }
+        ("PUT" | "PATCH", Some(name), Some("scale")) => {
+            let Some((spec_p, status_p)) = vdef.and_then(|v| v.scale) else {
+                return status_err(
+                    404,
+                    "NotFound",
+                    "the server could not find the requested resource",
+                );
+            };
+            let body = match body_of(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let Some(o) = s.custom.get_mut(&crd.name).and_then(|m| m.get_mut(&key)) else {
+                return not_found(name);
+            };
+            let mut cur = Json::parse(&scale_json(&o.obj, &ns, name, &spec_p, &status_p))
+                .unwrap_or(Json::Null);
+            if req.method == "PATCH" {
+                if let Err(r) = patch(&mut cur, req, &body) {
+                    return r;
+                }
+            } else {
+                cur = body;
+            }
+            let Some(n) = cur.at(&["spec", "replicas"]).and_then(Json::u64) else {
+                return status_err(422, "Invalid", "spec.replicas: Required value");
+            };
+            set_path(&mut o.obj, &spec_p, Json::Num(n as f64));
+            o.generation += 1;
+            let out = scale_json(&o.obj, &ns, name, &spec_p, &status_p);
+            Resp::json(200, out)
+        }
+        ("POST", None, None) => {
+            if crd.namespaced && t.ns.is_none() {
+                return status_err(400, "BadRequest", "create requires a namespace in the path");
+            }
+            let body = match body_of(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let (name, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req)) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            if status_sub {
+                j.remove("status");
+            }
+            let key = (key.0, name.clone());
+            let objs = s.custom.entry(crd.name.clone()).or_default();
+            if objs.contains_key(&key) {
+                return status_err(
+                    409,
+                    "AlreadyExists",
+                    &format!("{res} \"{name}\" already exists"),
+                );
+            }
+            s.next_custom_uid += 1;
+            let o = CustomObj {
+                obj: j,
+                created: unix_now(),
+                uid: s.next_custom_uid,
+                generation: 1,
+            };
+            let v = obj_view(crd, version, &o);
+            s.custom.entry(crd.name.clone()).or_default().insert(key, o);
+            Resp::json(201, v.json)
+        }
+        ("PUT" | "PATCH", Some(name), sub) if sub.is_none() || sub == Some("status") => {
+            if sub == Some("status") && !status_sub {
+                return status_err(
+                    404,
+                    "NotFound",
+                    "the server could not find the requested resource",
+                );
+            }
+            let Some(cur) = s.custom.get(&crd.name).and_then(|m| m.get(&key)).cloned() else {
+                return not_found(name);
+            };
+            let body = match body_of(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let cur_view = obj_view(crd, version, &cur);
+            if let Some(rv) = body
+                .at(&["metadata", "resourceVersion"])
+                .and_then(Json::str)
+            {
+                if rv != cur_view.rv && !rv.is_empty() {
+                    return status_err(
+                        409,
+                        "Conflict",
+                        &format!("Operation cannot be fulfilled on {res} \"{name}\": the object has been modified; please apply your changes to the latest version and try again"),
+                    );
+                }
+            }
+            let mut new = if req.method == "PATCH" {
+                let mut base = Json::parse(&cur_view.json).unwrap_or(Json::Null);
+                if let Err(r) = patch(&mut base, req, &body) {
+                    return r;
+                }
+                base
+            } else {
+                body
+            };
+            if new
+                .at(&["metadata", "name"])
+                .and_then(Json::str)
+                .is_some_and(|n| n != name)
+            {
+                return status_err(
+                    400,
+                    "BadRequest",
+                    "the name of the object does not match the name in the URL",
+                );
+            }
+            new.set_path_name(name);
+            // status 子资源：主资源不改 status，/status 只改 status
+            if status_sub {
+                match sub {
+                    Some(_) => {
+                        let st = new.get("status").cloned();
+                        new = cur.obj.clone();
+                        match st {
+                            Some(v) => new.set("status", v),
+                            None => {
+                                new.remove("status");
+                            }
+                        }
+                    }
+                    None => match cur.obj.get("status") {
+                        Some(v) => new.set("status", v.clone()),
+                        None => {
+                            new.remove("status");
+                        }
+                    },
+                }
+            }
+            let (_, j) = match admit(crd, version, t.ns.as_deref(), new, strict(req)) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let generation = if spec_part(&j) != spec_part(&cur.obj) {
+                cur.generation + 1
+            } else {
+                cur.generation
+            };
+            let o = CustomObj {
+                obj: j,
+                created: cur.created,
+                uid: cur.uid,
+                generation,
+            };
+            let v = obj_view(crd, version, &o);
+            s.custom.entry(crd.name.clone()).or_default().insert(key, o);
+            Resp::json(200, v.json)
+        }
+        ("DELETE", Some(name), None) => {
+            match s.custom.get_mut(&crd.name).and_then(|m| m.remove(&key)) {
+                Some(o) => Resp::json(200, obj_view(crd, version, &o).json),
+                None => not_found(name),
+            }
+        }
+        _ => status_err(
+            405,
+            "MethodNotAllowed",
+            "method not allowed on this resource",
+        ),
+    }
+}
+
+trait SetName {
+    fn set_path_name(&mut self, name: &str);
+}
+
+impl SetName for Json {
+    fn set_path_name(&mut self, name: &str) {
+        if self.get("metadata").is_none() {
+            self.set("metadata", Json::Obj(vec![]));
+        }
+        if let Some(m) = self.get_mut("metadata") {
+            m.set("name", Json::Str(name.into()));
+        }
+    }
+}
+
+fn scale_json(obj: &Json, ns: &str, name: &str, spec_p: &str, status_p: &str) -> String {
+    let n = |p: &str| jsonpath(obj, p).and_then(Json::u64).unwrap_or(0);
+    let mut meta = Obj::new().s("name", name);
+    if !ns.is_empty() {
+        meta = meta.s("namespace", ns);
+    }
+    Obj::new()
+        .s("apiVersion", "autoscaling/v1")
+        .s("kind", "Scale")
+        .raw("metadata", &meta.finish())
+        .raw("spec", &Obj::new().n("replicas", n(spec_p)).finish())
+        .raw("status", &Obj::new().n("replicas", n(status_p)).finish())
+        .finish()
+}
+
+fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
+    let mut s = st.lock().unwrap();
+    let not_found = |name: &str| {
+        status_err(
+            404,
+            "NotFound",
+            &format!("customresourcedefinitions.apiextensions.k8s.io \"{name}\" not found"),
+        )
+    };
+    let view_of = |c: &Crd| crate::k8s::finish_rv(c.to_json());
+    match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
+        ("GET", None, None) => {
+            let (sel, fsel) = match selectors(req) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let items: Vec<View> = crd_views(&s)
+                .into_iter()
+                .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
+                .collect();
+            if req.accept.contains("as=Table") {
+                let rv = list_rv(&items);
+                return Resp::json(200, table(None, "v1", &items, &rv, false));
+            }
+            Resp::json(
+                200,
+                list_json(
+                    "apiextensions.k8s.io/v1",
+                    "CustomResourceDefinitionList",
+                    items,
+                ),
+            )
+        }
+        ("GET", Some(name), _) => match s.crds.get(name) {
+            Some(c) => {
+                if req.accept.contains("as=Table") {
+                    let (json, rv) = view_of(c);
+                    let v = View {
+                        ns: String::new(),
+                        name: c.name.clone(),
+                        labels: c.labels.clone(),
+                        json,
+                        rv: rv.clone(),
+                    };
+                    return Resp::json(200, table(None, "v1", &[v], &rv, false));
+                }
+                Resp::json(200, view_of(c).0)
+            }
+            None => not_found(name),
+        },
+        ("POST", None, None) => {
+            let body = match body_of(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            s.next_custom_uid += 1;
+            let uid = s.next_custom_uid;
+            let c = match Crd::parse(&body, uid, unix_now()) {
+                Ok(c) => c,
+                Err(e) => {
+                    let name = body
+                        .at(&["metadata", "name"])
+                        .and_then(Json::str)
+                        .unwrap_or("");
+                    return status_err(
+                        422,
+                        "Invalid",
+                        &format!("CustomResourceDefinition.apiextensions.k8s.io {name:?} is invalid: {e}"),
+                    );
+                }
+            };
+            if s.crds.contains_key(&c.name) {
+                return status_err(
+                    409,
+                    "AlreadyExists",
+                    &format!(
+                        "customresourcedefinitions.apiextensions.k8s.io \"{}\" already exists",
+                        c.name
+                    ),
+                );
+            }
+            if let Some(o) = s.crds.values().find(|o| {
+                o.group == c.group
+                    && (o.kind == c.kind || c.short.iter().any(|x| o.short.contains(x)))
+            }) {
+                return status_err(
+                    422,
+                    "Invalid",
+                    &format!("CustomResourceDefinition.apiextensions.k8s.io {:?} is invalid: spec.names: kind or short names conflict with {}", c.name, o.name),
+                );
+            }
+            let out = view_of(&c).0;
+            s.crds.insert(c.name.clone(), c);
+            Resp::json(201, out)
+        }
+        ("PUT" | "PATCH", Some(name), None | Some("status")) => {
+            let Some(cur) = s.crds.get(name).cloned() else {
+                return not_found(name);
+            };
+            let body = match body_of(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let new = if req.method == "PATCH" {
+                let mut base = Json::parse(&view_of(&cur).0).unwrap_or(Json::Null);
+                if req.ctype.contains("json-patch") {
+                    if let Err(e) = crate::k8s_api::json_patch(&mut base, &body) {
+                        return status_err(422, "Invalid", &e);
+                    }
+                } else if req.ctype.contains("strategic-merge-patch") {
+                    if let Err(e) = crate::smp::apply(&mut base, &body) {
+                        return status_err(422, "Invalid", &e);
+                    }
+                } else {
+                    merge_patch(&mut base, &body);
+                }
+                base
+            } else {
+                body
+            };
+            let c = match Crd::parse(&new, cur.uid, cur.created) {
+                Ok(c) => c,
+                Err(e) => return status_err(
+                    422,
+                    "Invalid",
+                    &format!(
+                        "CustomResourceDefinition.apiextensions.k8s.io {name:?} is invalid: {e}"
+                    ),
+                ),
+            };
+            if c.name != cur.name {
+                return status_err(
+                    400,
+                    "BadRequest",
+                    "the name of the object does not match the name in the URL",
+                );
+            }
+            if c.group != cur.group || c.plural != cur.plural || c.namespaced != cur.namespaced {
+                return status_err(
+                    422,
+                    "Invalid",
+                    &format!("CustomResourceDefinition.apiextensions.k8s.io {name:?} is invalid: spec: group, names.plural and scope are immutable"),
+                );
+            }
+            let out = view_of(&c).0;
+            s.crds.insert(c.name.clone(), c);
+            Resp::json(200, out)
+        }
+        ("DELETE", Some(name), None) => match s.crds.remove(name) {
+            Some(c) => {
+                // 和 k8s 一样：删掉 CRD 会删掉它的所有对象
+                s.custom.remove(&c.name);
+                Resp::json(200, view_of(&c).0)
+            }
+            None => not_found(name),
+        },
+        _ => status_err(
+            405,
+            "MethodNotAllowed",
+            "method not allowed on this resource",
+        ),
+    }
+}
+
+/// `?watch=true` 的自定义资源和 CRD。
+pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Result<()> {
+    let bad = |stream: &mut W| {
+        crate::api::write_resp(
+            stream,
+            &status_err(
+                404,
+                "NotFound",
+                "the server could not find the requested resource",
+            ),
+        )
+    };
+    let Some(t) = parse_path(&req.path).filter(|t| t.name.is_none()) else {
+        return bad(stream);
+    };
+    let table_wanted = req.accept.contains("as=Table");
+    if t.group == GROUP && t.plural == "customresourcedefinitions" {
+        return crate::k8s_api::watch_loop(
+            stream,
+            req,
+            "CustomResourceDefinition",
+            "apiextensions.k8s.io/v1",
+            || crd_views(&st.lock().unwrap()),
+            |v: &View| {
+                if table_wanted {
+                    table(None, "v1", std::slice::from_ref(v), &v.rv, false)
+                } else {
+                    v.json.clone()
+                }
+            },
+            None,
+        );
+    }
+    let Some(crd) = find(&st.lock().unwrap(), &t.group, &t.plural).cloned() else {
+        return bad(stream);
+    };
+    if crd.version(&t.version).is_none() {
+        return bad(stream);
+    }
+    let version = t.version.clone();
+    let api = format!("{}/{version}", crd.group);
+    let ns = t.ns.clone();
+    crate::k8s_api::watch_loop(
+        stream,
+        req,
+        &crd.kind,
+        &api,
+        || {
+            let s = st.lock().unwrap();
+            // CRD 被删掉了：对象都没了（watch 看到 DELETED）
+            match s.crds.get(&crd.name) {
+                Some(c) => views(&s, c, &version, ns.as_deref()),
+                None => vec![],
+            }
+        },
+        |v: &View| {
+            if table_wanted {
+                table(Some(&crd), &version, std::slice::from_ref(v), &v.rv, false)
+            } else {
+                v.json.clone()
+            }
+        },
+        None,
+    )
+}
+
+// ------------------------------------------------------------------ 发现文档
+
+fn resource_entry(
+    name: &str,
+    singular: &str,
+    kind: &str,
+    namespaced: bool,
+    verbs: &str,
+    short: &[String],
+    cats: &[String],
+) -> String {
+    Obj::new()
+        .s("name", name)
+        .s("singularName", singular)
+        .b("namespaced", namespaced)
+        .s("kind", kind)
+        .raw("verbs", verbs)
+        .raw("shortNames", &json::str_arr(short))
+        .raw("categories", &json::str_arr(cats))
+        .finish()
+}
+
+/// `/apis/<g>/<v>` 的 APIResourceList；不是自定义的组版本返回 None。
+pub fn resource_list(s: &State, gv: &str) -> Option<String> {
+    let all = r#"["create","delete","get","list","patch","update","watch"]"#;
+    let mut items = Vec::new();
+    if gv == "apiextensions.k8s.io/v1" {
+        items.push(resource_entry(
+            "customresourcedefinitions",
+            "customresourcedefinition",
+            "CustomResourceDefinition",
+            false,
+            all,
+            &["crd".into(), "crds".into()],
+            &["api-extensions".into()],
+        ));
+        items.push(resource_entry(
+            "customresourcedefinitions/status",
+            "",
+            "CustomResourceDefinition",
+            false,
+            r#"["get","patch","update"]"#,
+            &[],
+            &[],
+        ));
+    } else {
+        let (g, v) = gv.split_once('/')?;
+        for c in s.crds.values().filter(|c| c.group == g) {
+            let Some(ver) = c.version(v) else { continue };
+            items.push(resource_entry(
+                &c.plural,
+                &c.singular,
+                &c.kind,
+                c.namespaced,
+                all,
+                &c.short,
+                &c.categories,
+            ));
+            if ver.status {
+                items.push(resource_entry(
+                    &format!("{}/status", c.plural),
+                    "",
+                    &c.kind,
+                    c.namespaced,
+                    r#"["get","patch","update"]"#,
+                    &[],
+                    &[],
+                ));
+            }
+            if ver.scale.is_some() {
+                items.push(resource_entry(
+                    &format!("{}/scale", c.plural),
+                    "",
+                    "Scale",
+                    c.namespaced,
+                    r#"["get","patch","update"]"#,
+                    &[],
+                    &[],
+                ));
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+    }
+    Some(
+        Obj::new()
+            .s("kind", "APIResourceList")
+            .s("apiVersion", "v1")
+            .s("groupVersion", gv)
+            .raw("resources", &json::arr(items))
+            .finish(),
+    )
+}
+
+/// `/apis` 里要加上的组：apiextensions.k8s.io 和每个 CRD 的组（版本按 CRD 里的顺序，第一个是首选）。
+pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    out.insert(GROUP.into(), vec!["v1".into()]);
+    for c in s.crds.values() {
+        let e = out.entry(c.group.clone()).or_default();
+        for v in c.versions.iter().filter(|v| v.served) {
+            if !e.contains(&v.name) {
+                e.push(v.name.clone());
+            }
+        }
+    }
+    out.into_iter().filter(|(_, v)| !v.is_empty()).collect()
+}
+
+/// OpenAPI v3：自定义组版本的文档（`kubectl explain` 用），以及在索引里加上它们。
+pub fn openapi(s: &State, path: &str) -> Option<String> {
+    let p = path.trim_end_matches('/');
+    if p == "/openapi/v3" {
+        let mut idx = Json::parse(&crate::openapi::index()).ok()?;
+        let mut extra = Vec::new();
+        for (g, vs) in groups(s) {
+            for v in vs {
+                let gv = format!("{g}/{v}");
+                let hash = doc(s, &gv).map(|d| json::fnv(&d)).unwrap_or(0);
+                extra.push((
+                    format!("apis/{gv}"),
+                    Json::Obj(vec![(
+                        "serverRelativeURL".into(),
+                        Json::Str(format!("/openapi/v3/apis/{gv}?hash={hash:016X}")),
+                    )]),
+                ));
+            }
+        }
+        if let Some(Json::Obj(paths)) = idx.get_mut("paths") {
+            paths.extend(extra);
+        }
+        return Some(idx.to_string());
+    }
+    let gv = p.strip_prefix("/openapi/v3/apis/")?;
+    doc(s, gv)
+}
+
+fn doc(s: &State, gv: &str) -> Option<String> {
+    let (g, v) = gv.split_once('/')?;
+    const META: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta";
+    let meta_ref = || {
+        Json::parse(&format!(
+            r##"{{"allOf":[{{"$ref":"#/components/schemas/{META}"}}]}}"##
+        ))
+        .unwrap_or(Json::Null)
+    };
+    let mut paths = Obj::new();
+    let mut schemas = Obj::new().raw(META, &crate::openapi::object_meta());
+    let mut any = false;
+    let crds: Vec<&Crd> = if g == GROUP && v == "v1" {
+        vec![]
+    } else {
+        s.crds.values().filter(|c| c.group == g).collect()
+    };
+    if g == GROUP && v == "v1" {
+        any = true;
+        schemas = schemas.raw(
+            "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.CustomResourceDefinition",
+            &Obj::new()
+                .s("type", "object")
+                .raw(
+                    "x-kubernetes-group-version-kind",
+                    r#"[{"group":"apiextensions.k8s.io","version":"v1","kind":"CustomResourceDefinition"}]"#,
+                )
+                .s("description", "CustomResourceDefinition: a new resource type served by akd.")
+                .raw("properties", &format!(r##"{{"apiVersion":{{"type":"string"}},"kind":{{"type":"string"}},"metadata":{{"allOf":[{{"$ref":"#/components/schemas/{META}"}}]}},"spec":{{"type":"object","x-kubernetes-preserve-unknown-fields":true}},"status":{{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}}"##))
+                .finish(),
+        );
+        let (c, one) = ops(
+            "CustomResourceDefinition",
+            GROUP,
+            "v1",
+            "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.CustomResourceDefinition",
+        );
+        paths = paths
+            .raw(
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &c,
+            )
+            .raw(
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{name}",
+                &one,
+            );
+    }
+    for c in crds {
+        let Some(ver) = c.version(v) else { continue };
+        any = true;
+        let rev: String = c.group.split('.').rev().collect::<Vec<_>>().join(".");
+        let sname = format!("{rev}.{v}.{}", c.kind);
+        let mut sch = ver.schema.clone().unwrap_or(Json::Obj(vec![]));
+        // apiVersion / kind / metadata 总是有（kubectl explain 要）
+        if let Json::Obj(_) = sch {
+            if sch.get("properties").is_none() {
+                sch.set("properties", Json::Obj(vec![]));
+            }
+            if let Some(Json::Obj(p)) = sch.get_mut("properties") {
+                for (k, d) in [
+                    ("apiVersion", "APIVersion defines the versioned schema of this representation of an object."),
+                    ("kind", "Kind is a string value representing the REST resource this object represents."),
+                ] {
+                    if !p.iter().any(|(x, _)| x == k) {
+                        p.push((k.into(), Json::Obj(vec![("type".into(), Json::Str("string".into())), ("description".into(), Json::Str(d.into()))])));
+                    }
+                }
+                p.retain(|(x, _)| x != "metadata");
+                p.push(("metadata".into(), meta_ref()));
+            }
+            sch.set(
+                "x-kubernetes-group-version-kind",
+                Json::parse(&format!(
+                    r#"[{{"group":"{}","version":"{v}","kind":"{}"}}]"#,
+                    c.group, c.kind
+                ))
+                .unwrap_or(Json::Null),
+            );
+        }
+        schemas = schemas.raw(&sname, &sch.to_string());
+        let coll = if c.namespaced {
+            format!("/apis/{gv}/namespaces/{{namespace}}/{}", c.plural)
+        } else {
+            format!("/apis/{gv}/{}", c.plural)
+        };
+        let (cl, one) = ops(&c.kind, &c.group, v, &sname);
+        paths = paths.raw(&coll, &cl).raw(&format!("{coll}/{{name}}"), &one);
+    }
+    if !any {
+        return None;
+    }
+    Some(
+        Obj::new()
+            .s("openapi", "3.0.0")
+            .raw(
+                "info",
+                r#"{"title":"agent-kernel","version":"v1.30.0-agent-kernel"}"#,
+            )
+            .raw("paths", &paths.finish())
+            .raw(
+                "components",
+                &Obj::new().raw("schemas", &schemas.finish()).finish(),
+            )
+            .finish(),
+    )
+}
+
+/// 集合路径和单个对象路径的操作。PATCH 声明了 `fieldValidation` 参数，kubectl 才会把字段校验交给服务端
+/// （不然它要下载 OpenAPI v2 自己校验）。
+fn ops(kind: &str, group: &str, version: &str, schema: &str) -> (String, String) {
+    let op = |action: &str| {
+        let mut o = Obj::new()
+            .s("operationId", &format!("{action}{kind}"))
+            .s("x-kubernetes-action", action)
+            .raw(
+                "x-kubernetes-group-version-kind",
+                &Obj::new().s("group", group).s("version", version).s("kind", kind).finish(),
+            )
+            .raw(
+                "responses",
+                &format!(r##"{{"200":{{"description":"OK","content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/{schema}"}}}}}}}}}}"##),
+            );
+        if action == "patch" {
+            let body = r#"{"schema":{"type":"object"}}"#;
+            o = o.raw(
+                "requestBody",
+                &format!(r#"{{"required":true,"content":{{"application/json-patch+json":{body},"application/merge-patch+json":{body}}}}}"#),
+            );
+        }
+        if matches!(action, "post" | "put" | "patch") {
+            o = o.raw(
+                "parameters",
+                r#"[{"name":"fieldValidation","in":"query","schema":{"type":"string","uniqueItems":true},"description":"Ignore, Warn or Strict: what to do with unknown fields."},{"name":"fieldManager","in":"query","schema":{"type":"string","uniqueItems":true}},{"name":"dryRun","in":"query","schema":{"type":"string","uniqueItems":true}}]"#,
+            );
+        }
+        o.finish()
+    };
+    (
+        Obj::new()
+            .raw("get", &op("list"))
+            .raw("post", &op("post"))
+            .finish(),
+        Obj::new()
+            .raw("get", &op("get"))
+            .raw("put", &op("put"))
+            .raw("patch", &op("patch"))
+            .raw("delete", &op("delete"))
+            .finish(),
+    )
+}
+
+/// 删命名空间时删掉里面的自定义资源，返回删了几个。
+pub fn delete_namespace(s: &mut State, ns: &str) -> usize {
+    let mut n = 0;
+    for m in s.custom.values_mut() {
+        let before = m.len();
+        m.retain(|(o, _), _| o != ns);
+        n += before - m.len();
+    }
+    n
+}
+
+// ------------------------------------------------------------------ 持久化
+
+pub fn persist_json(s: &State) -> (String, String) {
+    let crds = json::arr(s.crds.values().map(|c| {
+        Obj::new()
+            .s("name", &c.name)
+            .n("uid", c.uid)
+            .n("created", c.created)
+            .raw("labels", &{
+                let mut o = Obj::new();
+                for (k, v) in &c.labels {
+                    o = o.s(k, v);
+                }
+                o.finish()
+            })
+            .raw("spec", &c.spec)
+            .finish()
+    }));
+    let custom = json::arr(s.custom.iter().map(|(crd, m)| {
+        Obj::new()
+            .s("name", crd)
+            .raw(
+                "items",
+                &json::arr(m.values().map(|o| {
+                    Obj::new()
+                        .raw("obj", &o.obj.to_string())
+                        .n("created", o.created)
+                        .n("uid", o.uid)
+                        .n("generation", o.generation)
+                        .finish()
+                })),
+            )
+            .finish()
+    }));
+    (crds, custom)
+}
+
+pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
+    for x in j.get("crds").and_then(Json::arr).unwrap_or_default() {
+        let name = x.get("name").and_then(Json::str).unwrap_or("");
+        let wrapped = Json::Obj(vec![
+            (
+                "metadata".into(),
+                Json::Obj(vec![
+                    ("name".into(), Json::Str(name.into())),
+                    (
+                        "labels".into(),
+                        x.get("labels").cloned().unwrap_or(Json::Obj(vec![])),
+                    ),
+                ]),
+            ),
+            ("spec".into(), x.get("spec").cloned().unwrap_or(Json::Null)),
+        ]);
+        let c = Crd::parse(
+            &wrapped,
+            x.get("uid").and_then(Json::u64).unwrap_or(0),
+            x.get("created").and_then(Json::u64).unwrap_or(0),
+        )?;
+        s.crds.insert(c.name.clone(), c);
+    }
+    for x in j.get("custom").and_then(Json::arr).unwrap_or_default() {
+        let crd = x.get("name").and_then(Json::str).unwrap_or("").to_string();
+        let m = s.custom.entry(crd).or_default();
+        for o in x.get("items").and_then(Json::arr).unwrap_or_default() {
+            let obj = o.get("obj").cloned().unwrap_or(Json::Null);
+            let ns = obj
+                .at(&["metadata", "namespace"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            let name = obj
+                .at(&["metadata", "name"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            m.insert(
+                (ns, name),
+                CustomObj {
+                    obj,
+                    created: o.get("created").and_then(Json::u64).unwrap_or(0),
+                    uid: o.get("uid").and_then(Json::u64).unwrap_or(0),
+                    generation: o.get("generation").and_then(Json::u64).unwrap_or(1),
+                },
+            );
+        }
+    }
+    s.next_custom_uid = j.get("next_custom_uid").and_then(Json::u64).unwrap_or(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRD: &str = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+      "metadata":{"name":"widgets.example.com"},
+      "spec":{"group":"example.com","scope":"Namespaced",
+        "names":{"plural":"widgets","singular":"widget","kind":"Widget","shortNames":["wg"]},
+        "versions":[{"name":"v1","served":true,"storage":true,
+          "subresources":{"status":{},"scale":{"specReplicasPath":".spec.replicas","statusReplicasPath":".status.replicas"}},
+          "additionalPrinterColumns":[{"name":"Size","type":"integer","jsonPath":".spec.size"},{"name":"Ready","type":"string","jsonPath":".status.conditions[?(@.type==\"Ready\")].status"}],
+          "schema":{"openAPIV3Schema":{"type":"object","properties":{
+            "spec":{"type":"object","required":["size"],"properties":{
+              "size":{"type":"integer","minimum":1,"maximum":10},
+              "color":{"type":"string","enum":["red","blue"],"default":"red"},
+              "replicas":{"type":"integer"},
+              "extra":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}},
+            "status":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}}}]}}"#;
+
+    fn crd() -> Crd {
+        Crd::parse(&Json::parse(CRD).unwrap(), 1, 0).unwrap()
+    }
+
+    #[test]
+    fn schema_prunes_defaults_and_validates() {
+        let c = crd();
+        let j = Json::parse(r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w"},"spec":{"size":3,"bogus":1,"extra":{"any":"thing"}}}"#).unwrap();
+        let (name, out) = admit(&c, "v1", Some("default"), j.clone(), false).unwrap();
+        assert_eq!(name, "w");
+        assert_eq!(out.at(&["spec", "color"]).and_then(Json::str), Some("red"));
+        assert!(out.at(&["spec", "bogus"]).is_none());
+        assert_eq!(
+            out.at(&["spec", "extra", "any"]).and_then(Json::str),
+            Some("thing")
+        );
+        assert_eq!(
+            out.at(&["metadata", "namespace"]).and_then(Json::str),
+            Some("default")
+        );
+        // Strict：不剪，报 unknown field
+        let r = admit(&c, "v1", Some("default"), j, true).unwrap_err();
+        assert!(
+            r.body.contains(r#"unknown field \"spec.bogus\""#),
+            "{}",
+            r.body
+        );
+        for (bad, want) in [
+            (r#"{"spec":{"size":"x"}}"#, "must be of type integer"),
+            (r#"{"spec":{"size":20}}"#, "less than or equal to 10"),
+            (r#"{"spec":{}}"#, "spec.size: Required value"),
+            (
+                r#"{"spec":{"size":2,"color":"green"}}"#,
+                "Unsupported value",
+            ),
+        ] {
+            let mut j = Json::parse(bad).unwrap();
+            j.set("metadata", Json::parse(r#"{"name":"w"}"#).unwrap());
+            let r = admit(&c, "v1", Some("default"), j, false).unwrap_err();
+            assert_eq!(r.code, 422, "{bad}");
+            assert!(r.body.contains(want), "{bad}: {}", r.body);
+        }
+    }
+
+    #[test]
+    fn crd_validation_and_paths() {
+        assert!(Crd::parse(
+            &Json::parse(&CRD.replace("widgets.example.com", "w.example.com")).unwrap(),
+            1,
+            0
+        )
+        .is_err());
+        assert!(Crd::parse(
+            &Json::parse(
+                &CRD.replace("\"example.com\"", "\"apps\"")
+                    .replace("widgets.example.com", "widgets.apps")
+            )
+            .unwrap(),
+            1,
+            0
+        )
+        .is_err());
+        assert_eq!(
+            parse_path("/apis/example.com/v1/namespaces/ns/widgets/w/status"),
+            Some(Target {
+                group: "example.com".into(),
+                version: "v1".into(),
+                ns: Some("ns".into()),
+                plural: "widgets".into(),
+                name: Some("w".into()),
+                sub: Some("status".into()),
+            })
+        );
+        let j = Json::parse(r#"{"status":{"conditions":[{"type":"A","status":"x"},{"type":"Ready","status":"True"}]},"spec":{"items":[5,6]}}"#).unwrap();
+        assert_eq!(
+            jsonpath(&j, r#".status.conditions[?(@.type=="Ready")].status"#).and_then(Json::str),
+            Some("True")
+        );
+        assert_eq!(jsonpath(&j, ".spec.items[1]").and_then(Json::u64), Some(6));
+        assert_eq!(parse_time("2026-12-25T00:00:00Z"), Some(1798156800));
+    }
+}

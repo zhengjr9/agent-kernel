@@ -263,6 +263,35 @@ kubectl set env deployment/kubectl-smp X=9 >/dev/null && kubectl set env deploym
 has '^B=22$' kubectl set env deployment/kubectl-smp --list && has '^X=9$' kubectl set env deployment/kubectl-smp --list && ! kubectl set env deployment/kubectl-smp --list | grep -q '^Z=' \
   && pass "kubectl set env adds and removes variables" || fail "set env: $(kubectl set env deployment/kubectl-smp --list)"
 kubectl delete deployment kubectl-smp >/dev/null
+echo "== CustomResourceDefinition"
+has "customresourcedefinition.apiextensions.k8s.io/agenttasks.ak.example.com created" kubectl apply -f examples/manifests/crd.yaml \
+  && pass "kubectl apply a CRD" || fail "crd apply: $(kubectl apply -f examples/manifests/crd.yaml 2>&1)"
+wait_for "the new resource shows up in discovery (kubectl api-resources)" 10 has "^agenttasks +at +ak.example.com/v1 +true +AgentTask" kubectl api-resources --api-group=ak.example.com
+has "agenttask.ak.example.com/nightly created" kubectl apply -f examples/manifests/crd-object.yaml && pass "kubectl apply a custom resource" || fail "cr apply: $(kubectl apply -f examples/manifests/crd-object.yaml 2>&1)"
+has "^nightly +summarize the logs +1 +<none> +[0-9]+s" kubectl get at && pass "kubectl get by short name shows the printer columns" || fail "get at: $(kubectl get at 2>&1)"
+has "^small 1$" kubectl get agenttask nightly -o jsonpath='{.spec.model} {.spec.replicas}' && pass "schema defaults are filled in" || fail "defaults: $(kubectl get agenttask nightly -o yaml 2>&1)"
+has 'unknown field "spec.bogus"' bash -c "printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: bad}\nspec: {goal: x, bogus: 1}\n' | kubectl apply -f - 2>&1" \
+  && pass "unknown fields are rejected (fieldValidation=Strict)" || fail "strict cr"
+has "spec.replicas: Invalid value: 99.*less than or equal to 10" bash -c "printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: bad}\nspec: {goal: x, replicas: 99}\n' | kubectl apply -f - 2>&1" \
+  && pass "the openAPIV3Schema is enforced (maximum)" || fail "schema max"
+has "spec.goal: Required value" bash -c "printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: bad}\nspec: {replicas: 2}\n' | kubectl apply -f - 2>&1" \
+  && pass "required fields are enforced" || fail "schema required"
+has "scaled" kubectl scale agenttask nightly --replicas=3 && has "^3$" kubectl get at nightly -o jsonpath='{.spec.replicas}' \
+  && pass "kubectl scale uses the scale subresource" || fail "scale cr"
+kubectl patch at nightly --subresource=status --type=merge -p '{"status":{"phase":"Running"}}' >/dev/null
+kubectl patch at nightly --type=merge -p '{"status":{"phase":"Hacked"},"spec":{"goal":"new goal"}}' >/dev/null
+has "^new goal Running$" kubectl get at nightly -o jsonpath='{.spec.goal} {.status.phase}' \
+  && pass "status is only written through the status subresource" || fail "status sub: $(kubectl get at nightly -o jsonpath='{.spec.goal} {.status.phase}')"
+has "FIELD: goal <string>" kubectl explain agenttask.spec.goal && pass "kubectl explain reads the CRD schema" || fail "explain cr: $(kubectl explain agenttask.spec.goal 2>&1)"
+( kubectl get at --watch-only -o name --request-timeout=6s > target/kubectl-crwatch.txt 2>&1 & )
+sleep 1.5; kubectl patch at nightly --type=merge -p '{"spec":{"goal":"watched"}}' >/dev/null
+wait_for "kubectl get -w sees changes to custom resources" 8 grep -q "agenttask.ak.example.com/nightly" target/kubectl-crwatch.txt
+kubectl create namespace crd-ns >/dev/null && kubectl apply -n crd-ns -f examples/manifests/crd-object.yaml >/dev/null
+kubectl delete namespace crd-ns >/dev/null
+has "^default +nightly " kubectl get at -A && ! kubectl get at -A | grep -q crd-ns \
+  && pass "deleting a namespace deletes its custom resources" || fail "ns delete crs: $(kubectl get at -A 2>&1)"
+has 'deleted' kubectl delete crd agenttasks.ak.example.com && has "the server doesn't have a resource type|could not find the requested resource" kubectl get at \
+  && pass "deleting the CRD removes the resource and its objects" || fail "crd delete: $(kubectl get at 2>&1)"
 echo "== event aggregation"
 kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1
