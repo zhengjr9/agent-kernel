@@ -319,6 +319,27 @@ rc=0; kubectl exec kubectl-web -- 'nosuchword' >/dev/null 2>&1 || rc=$?; [[ $rc 
 TOKF=$(kubectl exec kubectl-web -- '"/var/run/secrets/kubernetes.io/serviceaccount/token" file@ emit' 2>&1)
 has "kubectl-web" kubectl --token="$TOKF" get pods && pass "the pod reads its own ServiceAccount token from the automounted path" || fail "automount: ${TOKF:0:80}"
 has "Forbidden|forbidden" kubectl exec kubectl-web --as dana -- '1 .' && pass "kubectl exec needs pods/exec permission" || fail "exec rbac"
+kubectl create configmap web-cfg --from-literal=mode=fast >/dev/null
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-box}
+spec:
+  containers:
+  - name: agent
+    ports: [{containerPort: 8091}]
+    volumeMounts: [{name: scratch, mountPath: /data}, {name: cfg, mountPath: /etc/cfg}]
+  volumes: [{name: scratch, emptyDir: {}}, {name: cfg, configMap: {name: web-cfg}}]
+  program: '"up" emit'
+POD
+wait_for "the pod for kubectl cp is Running" 20 has "kubectl-box +Running" kubectl get pod kubectl-box
+rm -rf target/kubectl-cp && mkdir -p target/kubectl-cp && echo "from my laptop" > target/kubectl-cp/note.txt
+kubectl cp target/kubectl-cp/note.txt kubectl-box:/data/note.txt && has "^from my laptop" kubectl exec kubectl-box -- '"/data/note.txt" file@ emit' \
+  && pass "kubectl cp into a pod's emptyDir, and exec sees the same emptyDir" || fail "cp in: $(kubectl cp target/kubectl-cp/note.txt kubectl-box:/data/note.txt 2>&1)"
+kubectl cp kubectl-box:/etc/cfg target/kubectl-cp/cfg >/dev/null 2>&1; [[ $(cat target/kubectl-cp/cfg/mode 2>/dev/null) == fast ]] \
+  && pass "kubectl cp a ConfigMap volume directory out of a pod" || fail "cp out: $(ls -R target/kubectl-cp 2>&1)"
+has "read-only file system" kubectl cp target/kubectl-cp/note.txt kubectl-box:/etc/cfg/x && pass "kubectl cp into a ConfigMap volume is refused" || fail "cp ro"
+kubectl delete pod kubectl-box >/dev/null
 has "^kubectl-web " kubectl get pods && ! has "exec-" kubectl get pods && pass "exec leaves no extra pods behind" || fail "exec leftovers: $(kubectl get pods 2>&1)"
 kubectl delete pod kubectl-web >/dev/null
 has "Unauthorized|logged in" kubectl --token="$TOKF" get pods && pass "the pod-bound token stops working when the pod is deleted" || fail "bound token"

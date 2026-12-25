@@ -1260,7 +1260,16 @@ pub fn file_op(
                     }
                     &mut pv.files
                 }
-                _ => s.empty_dirs.entry((task, vol.name.clone())).or_default(),
+                _ => {
+                    // exec 的伴随 Pod 和目标 Pod 共用 emptyDir
+                    let owner = s.tasks.get(&task).and_then(|t| match &t.meta.owner {
+                        Some((k, n)) if k == "Pod" => s.find_pod(&t.meta.namespace, n),
+                        _ => None,
+                    });
+                    s.empty_dirs
+                        .entry((owner.unwrap_or(task), vol.name.clone()))
+                        .or_default()
+                }
             };
             match op {
                 "write" => {

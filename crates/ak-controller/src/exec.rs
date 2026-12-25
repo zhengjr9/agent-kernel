@@ -19,7 +19,7 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// 命令最长跑多久
 const EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 /// stdin 最多读多少
-const MAX_STDIN: usize = 64 * 1024;
+const MAX_STDIN: usize = 4 << 20;
 
 /// `/api/v1/namespaces/{ns}/pods/{name}/exec` → (ns, name)
 pub fn parse(path: &str) -> Option<(String, String)> {
@@ -115,7 +115,12 @@ fn read_frame<S: Read>(s: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
 }
 
 /// 读 stdin：通道 0 的数据，直到 v5 的关闭流消息（通道 255，内容 0）或客户端关闭连接。
+#[cfg(test)]
 fn read_stdin<S: Read + Write>(s: &mut S) -> std::io::Result<String> {
+    read_stdin_bytes(s).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn read_stdin_bytes<S: Read + Write>(s: &mut S) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
         let (op, p) = read_frame(s)?;
@@ -137,7 +142,7 @@ fn read_stdin<S: Read + Write>(s: &mut S) -> std::io::Result<String> {
             _ => {}
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 fn status_ok() -> String {
@@ -312,25 +317,35 @@ pub fn serve<S: Read + Write>(
         .get("stdin")
         .is_some_and(|v| v == "true" || v == "1");
     let stdin = if want_stdin {
-        Some(read_stdin(stream)?)
+        Some(read_stdin_bytes(stream)?)
     } else {
         None
     };
-    let src = command.join(" ");
-    let (ok, out, why) = match start(st, ns, name, &src, stdin.as_deref()) {
-        Ok(id) => {
-            let r = wait(st, id);
-            st.lock().unwrap().delete_pod(id);
-            r
+    let (ok, out, why) = if command.first().map(String::as_str) == Some("tar") {
+        // kubectl cp：在 Pod 的卷上打包 / 解包
+        match tar_cmd(st, ns, name, &command, stdin.as_deref()) {
+            Ok(out) => (true, out, String::new()),
+            Err(e) => (false, Vec::new(), e),
         }
-        Err(e) => (false, String::new(), e),
+    } else {
+        let src = command.join(" ");
+        let input = stdin.map(|b| String::from_utf8_lossy(&b).into_owned());
+        let (ok, out, why) = match start(st, ns, name, &src, input.as_deref()) {
+            Ok(id) => {
+                let r = wait(st, id);
+                st.lock().unwrap().delete_pod(id);
+                r
+            }
+            Err(e) => (false, String::new(), e),
+        };
+        let mut o = out.into_bytes();
+        if !o.is_empty() && !o.ends_with(b"\n") {
+            o.push(b'\n');
+        }
+        (ok, o, why)
     };
-    if !out.is_empty() {
-        let mut o = out;
-        if !o.ends_with('\n') {
-            o.push('\n');
-        }
-        stream.write_all(&chan(1, o.as_bytes()))?;
+    for chunk in out.chunks(32 * 1024) {
+        stream.write_all(&chan(1, chunk))?;
     }
     if !ok {
         stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
@@ -347,6 +362,179 @@ pub fn serve<S: Read + Write>(
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ kubectl cp（tar）
+
+/// `tar cf - 路径…`（kubectl cp 从 Pod 往外拷）和 `tar xmf - -C 目录`（往 Pod 里拷）。
+/// 文件在 Pod 的卷上（ConfigMap / Secret / emptyDir / PVC，经控制面的文件工具），
+/// 节点本地的卷（hostPath、local PV）不在控制面上，拷不了。
+fn tar_cmd(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    cmd: &[String],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut create = false;
+    let mut extract = false;
+    let mut dir: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut it = cmd.iter().skip(1).peekable();
+    let mut first = true;
+    while let Some(a) = it.next() {
+        if a == "-C" {
+            dir = it.next().cloned();
+        } else if a.starts_with("--") {
+            // --no-same-permissions、--no-same-owner 之类：忽略
+        } else if a.starts_with('-') && a.len() > 1
+            || first && !a.starts_with('/') && a.chars().all(|c| "cxvmfzop".contains(c))
+        {
+            create |= a.contains('c');
+            extract |= a.contains('x');
+        } else if a != "-" {
+            paths.push(a.clone());
+        }
+        first = false;
+    }
+    let mut s = st.lock().unwrap();
+    let task = s.find_pod(ns, name).ok_or("pod is gone")?;
+    if create {
+        let mut out = Vec::new();
+        for p in &paths {
+            let mut files = Vec::new();
+            walk(&mut s, task, p, &mut files)?;
+            for (path, data) in files {
+                tar_entry(&mut out, path.trim_start_matches('/'), data.as_bytes())?;
+            }
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        Ok(out)
+    } else if extract {
+        let dir = dir.unwrap_or_else(|| "/".into());
+        let data =
+            stdin.ok_or("tar: no input (use kubectl cp, which sends the archive on stdin)")?;
+        let mut n = 0;
+        for (path, body) in untar(data)? {
+            let full = format!(
+                "{}/{}",
+                dir.trim_end_matches('/'),
+                path.trim_start_matches("./")
+            );
+            let text = String::from_utf8(body)
+                .map_err(|_| format!("{path}: only text files can be copied into a pod"))?;
+            crate::storage::file_op(&mut s, task, "write", &full, &text)?;
+            n += 1;
+        }
+        let _ = n;
+        Ok(Vec::new())
+    } else {
+        Err("tar: only `tar cf -` and `tar xf -` (what kubectl cp runs) are supported".into())
+    }
+}
+
+/// 递归列出路径下的文件：(完整路径, 内容)
+fn walk(
+    s: &mut crate::state::State,
+    task: u64,
+    path: &str,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    match crate::storage::file_op(s, task, "list", path, "") {
+        Ok(list) => {
+            for n in list.lines().filter(|l| !l.is_empty()) {
+                let child = format!("{}/{}", path.trim_end_matches('/'), n.trim_end_matches('/'));
+                walk(s, task, &child, out)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.contains("not a directory") => {
+            let data = crate::storage::file_op(s, task, "read", path, "")?;
+            out.push((path.to_string(), data));
+            Ok(())
+        }
+        Err(e) => Err(format!("tar: {e}")),
+    }
+}
+
+fn octal(field: &mut [u8], v: u64) {
+    let s = format!("{:0width$o}\0", v, width = field.len() - 1);
+    field.copy_from_slice(s.as_bytes());
+}
+
+/// 一个 ustar 文件项
+fn tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8]) -> Result<(), String> {
+    let mut h = [0u8; 512];
+    let (prefix, base) = if name.len() <= 100 {
+        ("", name)
+    } else {
+        let cut = name[..name.len().min(155)]
+            .rfind('/')
+            .ok_or("tar: path too long")?;
+        (&name[..cut], &name[cut + 1..])
+    };
+    if base.len() > 100 || prefix.len() > 155 {
+        return Err(format!("tar: path too long: {name}"));
+    }
+    h[..base.len()].copy_from_slice(base.as_bytes());
+    octal(&mut h[100..108], 0o644);
+    octal(&mut h[108..116], 0);
+    octal(&mut h[116..124], 0);
+    octal(&mut h[124..136], data.len() as u64);
+    octal(&mut h[136..148], crate::state::unix_now());
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    h[148..156].fill(b' ');
+    let sum: u64 = h.iter().map(|&b| b as u64).sum();
+    let c = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(c.as_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(data);
+    let pad = (512 - data.len() % 512) % 512;
+    out.extend(std::iter::repeat_n(0u8, pad));
+    Ok(())
+}
+
+fn cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// 读 tar：普通文件的 (路径, 内容)
+fn untar(mut b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut long_name: Option<String> = None;
+    while b.len() >= 512 {
+        let h = &b[..512];
+        if h.iter().all(|&c| c == 0) {
+            break;
+        }
+        let size = u64::from_str_radix(cstr(&h[124..136]).trim(), 8).map_err(|_| "tar: bad size")?
+            as usize;
+        let kind = h[156];
+        let mut name = cstr(&h[..100]);
+        let prefix = cstr(&h[345..500]);
+        if &h[257..262] == b"ustar" && !prefix.is_empty() {
+            name = format!("{prefix}/{name}");
+        }
+        let body_end = 512 + size;
+        let padded = 512 + size.div_ceil(512) * 512;
+        let body = b.get(512..body_end).ok_or("tar: truncated archive")?;
+        match kind {
+            b'L' => long_name = Some(cstr(body)),
+            b'0' | 0 => {
+                let n = long_name.take().unwrap_or(name);
+                out.push((n, body.to_vec()));
+            }
+            _ => {
+                long_name = None;
+            }
+        }
+        b = b.get(padded..).unwrap_or(&[]);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -372,6 +560,19 @@ mod tests {
             query_all("/x?command=1%20emit&stdout=true&command=b+c", "command"),
             vec!["1 emit", "b c"]
         );
+    }
+
+    #[test]
+    fn tar_round_trip() {
+        let mut t = Vec::new();
+        tar_entry(&mut t, "data/a.txt", b"hello").unwrap();
+        let long = format!("{}/b.txt", "d".repeat(120));
+        tar_entry(&mut t, &long, b"world").unwrap();
+        t.extend_from_slice(&[0u8; 1024]);
+        let files = untar(&t).unwrap();
+        assert_eq!(files[0], ("data/a.txt".into(), b"hello".to_vec()));
+        assert_eq!(files[1].0, long);
+        assert_eq!(t.len() % 512, 0);
     }
 
     #[test]
