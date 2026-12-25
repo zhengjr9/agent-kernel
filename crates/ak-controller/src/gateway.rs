@@ -122,7 +122,7 @@ fn handle(stream: TcpStream, st: Shared) {
                 node.connected = false;
                 node.tx = None;
             }
-            s.node_lost(&n, "disconnected");
+            s.node_disconnected(&n);
             s.event_for(
                 Some(crate::state::ObjRef::node(&n)),
                 &n,
@@ -224,8 +224,10 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         .get(name)
         .map(|n| n.connected && n.conn == conn)
         .unwrap_or(false);
-    if fresh {
-        // 同名节点重新注册（比如内核重启）：它之前跑的任务要重排
+    // 新的 agent 在 HELLO 里报告手上的任务（busy= 正在跑的、serving= 服务型 Pod），控制面据此接着用；
+    // 老的 agent 不报告，同名节点重新注册（比如内核重启）时它之前跑的任务要重排
+    let reports = m.get("serving").is_some();
+    if fresh && !reports {
         s.node_lost(name, "re-registered");
     }
     let node = Node {
@@ -280,6 +282,22 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         node.send(h.line());
     }
     s.nodes.insert(name.into(), node);
+    if fresh && reports {
+        let busy = m.get_u64("busy");
+        let serving: Vec<u64> = m
+            .get("serving")
+            .map(|v| split_list(v).filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default();
+        let finished: Vec<u64> = m
+            .get("finished")
+            .map(|v| split_list(v).filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default();
+        for id in s.adopt_on_register(name, busy, &serving, &finished) {
+            if let Some(n) = s.nodes.get(name) {
+                n.send(Line::new("UNSERVE").num("task", id).finish());
+            }
+        }
+    }
     if fresh {
         let msg = format!(
             "node joined (vmx={} virt={} l2={})",
@@ -311,6 +329,13 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             let ok = m.get("status") == Some("ok");
             let out = m.get_text("out").unwrap_or_default();
             let fuel = m.get_u64("fuel").unwrap_or(0);
+            // 结果属于哪一次运行（RUN 的 run=）：重排过的 Pod 收到旧一次运行的结果时不算
+            if let (Some(run), Some(t)) = (m.get_u64("run"), s.tasks.get(&id)) {
+                if u64::from(t.attempts) != run {
+                    eprintln!("[gateway] task {id} on {node}: ignoring result of run {run} (now on run {})", t.attempts);
+                    return;
+                }
+            }
             eprintln!(
                 "[gateway] task {id} on {node}: {}",
                 if ok { "ok" } else { "err" }

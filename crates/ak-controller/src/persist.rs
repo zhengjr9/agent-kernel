@@ -5,7 +5,7 @@
 //! 保存的内容：Pod（规格、状态、输出）、Job、Deployment（含 revision 和上一个模板）、ConfigMap、
 //! Secret、Service、Role/ClusterRole、RoleBinding/ClusterRoleBinding、AI Agent Hook，以及 id 计数器。
 //! 不保存：节点（重启后内核节点会自动重连注册）、事件流、进行中的 Service 调用。
-//! 重启时处于 Running 的 Pod 回到 Pending，由调度器重新放置（等价于节点失联后的重排）。
+//! 重启时处于 Running 的 Pod 先保持 Running：节点重新注册时报告还在跑就接着用，没报告或宽限期内没回来才重排。
 use crate::auth::{Binding, Role};
 use crate::json::{self, Json, Obj};
 use crate::k8s::{self, ConfigMap, Deployment, Job, PodTemplate, Secret, Service};
@@ -364,7 +364,9 @@ fn phase(s: &str) -> Phase {
     match s {
         "Succeeded" => Phase::Succeeded,
         "Failed" => Phase::Failed,
-        // Running 的 Pod 在重启后没有节点在跑它了，回到 Pending 重新调度
+        // Running 的 Pod 先保持 Running：节点重新注册时报告它还在跑就接着用，没报告或者宽限期内
+        // 节点没回来才重排（见 State::adopt_running），免得同一个 Pod 两处在跑
+        "Running" => Phase::Running,
         _ => Phase::Pending,
     }
 }
@@ -387,7 +389,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 meta: meta_from(p.get("meta"))?,
                 spec: k8s::parse_pod_spec(p.get("spec").ok_or("pod spec")?)?,
                 phase: ph,
-                node: if ph.finished() {
+                node: if ph.finished() || ph == Phase::Running {
                     p.get("node").and_then(Json::str).map(String::from)
                 } else {
                     None
@@ -405,6 +407,8 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 serve_errors: u(p, "serve_errors"),
                 denied: u(p, "denied"),
                 policy_sent: None,
+                adopt_by: (ph == Phase::Running)
+                    .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE),
             },
         );
         s.next_task = s.next_task.max(id);

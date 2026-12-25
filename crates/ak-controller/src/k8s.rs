@@ -1244,6 +1244,8 @@ pub fn start_call_with(
         sv.seq
     };
     let mut spec = tmpl.spec.clone();
+    // 按请求起的一次性 Pod 不是服务型 Pod：处理完这个请求就结束，不占端口
+    spec.ports.clear();
     spec.env.push(EnvVar::Value {
         name: "REQUEST".into(),
         value: request.into(),

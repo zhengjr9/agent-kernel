@@ -4,31 +4,78 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+/// 到控制面的 TCP 链路。断了就自己重连（有多个地址时轮流试，不是主副本的会拒绝），agent 不用重建：
+/// 服务型 Pod、kv 记忆、最近的结果都留着，重新注册时报告给新的控制面。
 struct TcpLink {
-    s: TcpStream,
+    servers: Vec<String>,
+    idx: usize,
+    s: Option<TcpStream>,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<String>,
+    name: String,
     buf: [u8; 4096],
     pending: std::collections::VecDeque<u8>,
-    closed: bool,
+    retry_at: Instant,
+}
+
+impl TcpLink {
+    fn ensure(&mut self) {
+        if self.s.is_some() || Instant::now() < self.retry_at {
+            return;
+        }
+        let server = self.servers[self.idx % self.servers.len()].clone();
+        self.idx += 1;
+        match TcpStream::connect(&server) {
+            Ok(s) => {
+                s.set_nonblocking(true).unwrap();
+                eprintln!("[sim] {} connected to {server}", self.name);
+                self.peer = s.peer_addr().ok();
+                self.local = s.local_addr().ok().map(|a| a.ip().to_string());
+                self.s = Some(s);
+            }
+            Err(_) => {
+                self.retry_at = Instant::now()
+                    + Duration::from_millis(if self.servers.len() > 1 { 200 } else { 1000 });
+            }
+        }
+    }
+    fn lost(&mut self) {
+        if self.s.take().is_some() {
+            eprintln!(
+                "[sim] {}: connection to the control plane lost, reconnecting",
+                self.name
+            );
+        }
+        self.pending.clear();
+        self.retry_at =
+            Instant::now() + Duration::from_millis(if self.servers.len() > 1 { 100 } else { 500 });
+    }
 }
 
 impl Link for TcpLink {
     fn read_byte(&mut self) -> Option<u8> {
-        if self.pending.is_empty() && !self.closed {
-            match self.s.read(&mut self.buf) {
-                Ok(0) => self.closed = true,
-                Ok(n) => self.pending.extend(&self.buf[..n]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => self.closed = true,
+        self.ensure();
+        if self.pending.is_empty() {
+            if let Some(s) = self.s.as_mut() {
+                match s.read(&mut self.buf) {
+                    Ok(0) => self.lost(),
+                    Ok(n) => self.pending.extend(&self.buf[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => self.lost(),
+                }
             }
         }
         self.pending.pop_front()
     }
-    fn write_str(&mut self, s: &str) {
-        let _ = self.s.set_nonblocking(false);
-        if self.s.write_all(s.as_bytes()).is_err() {
-            self.closed = true;
+    fn write_str(&mut self, line: &str) {
+        self.ensure();
+        let Some(s) = self.s.as_mut() else { return };
+        let _ = s.set_nonblocking(false);
+        let ok = s.write_all(line.as_bytes()).is_ok();
+        let _ = s.set_nonblocking(true);
+        if !ok {
+            self.lost();
         }
-        let _ = self.s.set_nonblocking(true);
     }
 }
 
@@ -339,58 +386,53 @@ fn main() {
     }
     // 多个控制面地址（高可用）：连不上或被拒绝（不是主副本）就换下一个
     let servers: Vec<String> = server.split(',').map(|s| s.trim().to_string()).collect();
-    let mut idx = 0usize;
-    loop {
-        let server = servers[idx % servers.len()].clone();
-        idx += 1;
-        match TcpStream::connect(&server) {
-            Ok(s) => {
-                s.set_nonblocking(true).unwrap();
-                eprintln!("[sim] {name} connected to {server}");
-                let mut link = TcpLink {
-                    s,
-                    buf: [0; 4096],
-                    pending: Default::default(),
-                    closed: false,
-                };
-                let ip = link.s.local_addr().ok().map(|a| a.ip().to_string());
-                let peer = link.s.peer_addr().expect("connected socket");
-                let mut plat = Host(Instant::now(), ip, peer, None, PodNet::default());
-                let info = NodeInfo {
-                    name: name.clone(),
-                    cpus: 1,
-                    mem_mb: 256,
-                    vmx: vmx.clone(),
-                    nested: false,
-                    virt: virt.clone().unwrap_or_else(|| {
-                        if vmx == "on" {
-                            "vmx".into()
-                        } else {
-                            "none".into()
-                        }
-                    }),
-                    l2: "skip".into(),
-                    arch: "x86_64",
-                    token: token.clone(),
-                    ip: plat.1.clone(),
-                    podnet: Some("host"),
-                };
-                let mut agent = Agent::new(info);
-                while !link.closed {
-                    agent.poll(&mut link, &mut plat);
-                }
-                eprintln!("[sim] connection to {server} lost, reconnecting");
-                if servers.len() == 1 {
-                    std::thread::sleep(Duration::from_millis(500));
-                } else {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(if servers.len() > 1 {
-                200
+    let mut link = TcpLink {
+        servers,
+        idx: 0,
+        s: None,
+        peer: None,
+        local: None,
+        name: name.clone(),
+        buf: [0; 4096],
+        pending: Default::default(),
+        retry_at: Instant::now(),
+    };
+    while link.s.is_none() {
+        link.ensure();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let peer = link.peer.expect("connected socket");
+    let mut plat = Host(
+        Instant::now(),
+        link.local.clone(),
+        peer,
+        None,
+        PodNet::default(),
+    );
+    let info = NodeInfo {
+        name: name.clone(),
+        cpus: 1,
+        mem_mb: 256,
+        vmx: vmx.clone(),
+        nested: false,
+        virt: virt.clone().unwrap_or_else(|| {
+            if vmx == "on" {
+                "vmx".into()
             } else {
-                1000
-            })),
+                "none".into()
+            }
+        }),
+        l2: "skip".into(),
+        arch: "x86_64",
+        token: token.clone(),
+        ip: plat.1.clone(),
+        podnet: Some("host"),
+    };
+    let mut agent = Agent::new(info);
+    loop {
+        agent.poll(&mut link, &mut plat);
+        if let Some(p) = link.peer {
+            plat.2 = p;
         }
     }
 }

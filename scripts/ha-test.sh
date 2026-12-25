@@ -107,6 +107,80 @@ done
 wait_for "followers applied the replicated state" 10 bash -c \
   "grep -q '\"mode\"' $D/r$F/state.json"
 
+echo "== pods in flight during the failover"
+# 一个慢的 Web 服务（8 秒才回）：Pod 等它的时候杀主副本
+python3 - <<'PY' >/dev/null 2>&1 &
+import http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(8)
+        b = b"slow reply"
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 48099), H).serve_forever()
+PY
+PIDS+=($!)
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/48099) 2>/dev/null && break; sleep 0.1; done
+cat > "$D/inflight.yaml" <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: inflight-sim}
+spec:
+  nodeSelector: {kubernetes.io/hostname: sim-a}
+  caps: [kv, http]
+  program: |
+    "starts" kv@ dup len 0 = if drop "0" then num 1 + dup "starts" swap kv!
+    "GET" "http://127.0.0.1:48099/" "" http emit " (starts=" emit . ")" emit
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: inflight-kernel}
+spec:
+  nodeSelector: {kubernetes.io/hostname: ha-kernel}
+  caps: [kv, http]
+  program: |
+    "starts" kv@ dup len 0 = if drop "0" then num 1 + dup "starts" swap kv!
+    "GET" "http://10.0.2.2:48099/" "" http emit " (starts=" emit . ")" emit
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: counter}
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels: {app: counter}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: sim-b}
+      caps: [kv]
+      containers:
+      - name: agent
+        ports:
+        - {containerPort: 8080}
+      program: |
+        "hits" kv@ dup len 0 = if drop "0" then num 1 + dup "hits" swap kv!
+        "hit " emit . "on " emit node emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: counter}
+spec:
+  selector: {app: counter}
+  ports:
+  - {port: 80, targetPort: 8080}
+EOF
+$A apply -f "$D/inflight.yaml" >/dev/null
+proxy() { curl -s -m 5 -H "Authorization: Bearer $TOKEN" "http://$1/api/v1/namespaces/default/services/counter/proxy/"; }
+ok=""
+for _ in $(seq 1 100); do
+  [[ $($A get pods | grep -E '^default +inflight-' | grep -c Running) -eq 2 ]] && { ok=1; break; }
+  sleep 0.2
+done
+[[ -n "$ok" ]] && pass "both in-flight pods are waiting on the slow server" \
+  || fail "in-flight pods: $($A get pods) $($A logs inflight-sim) $($A logs inflight-kernel)"
+wait_for "the serving pod is up before the failover" 3 has "hit 1 on sim-b" proxy "${API[$L]}"
+sleep 1
+
 echo "== kill the leader"
 kill -9 "${RPID[$L]}"
 unset "RPID[$L]"
@@ -118,6 +192,18 @@ has "ran before the failover on ha-kernel" $A logs before && pass "pod output su
 wait_for "all three nodes reconnect to the new leader" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -eq 3 ]]"
 grep -qE "connection lost|connected to control plane 10.0.2.2:4700" "$D/ha-kernel.log" \
   && pass "kernel node moved to another control-plane address" || fail "kernel reconnect: $(tail -5 "$D/ha-kernel.log")"
+for _ in $(seq 1 60); do [[ $($A get pods | grep -E '^default +inflight-' | grep -cE 'Succeeded|Failed') -eq 2 ]] && break; sleep 0.5; done
+echo "  inflight-sim: $($A logs inflight-sim)"; echo "  inflight-kernel: $($A logs inflight-kernel)"
+wait_for "the pod in flight on a sim node finishes once, without being run again" 40 \
+  has "^slow reply \(starts=1 \)$" $A logs inflight-sim
+wait_for "the pod in flight on the kernel node finishes once, without being run again" 40 \
+  has "^slow reply \(starts=1 \)$" $A logs inflight-kernel
+for p in inflight-sim inflight-kernel; do
+  has '"attempts":1,' $A get pod $p -o json && pass "$p kept its first attempt (attempts=1)" || fail "$p attempts: $($A get pod $p -o json | grep -oE '"attempts":[0-9]+')"
+done
+has "pod.adopted" $A events && pass "the new leader adopted pods that were still running (pod.adopted events)" || fail "no pod.adopted event: $($A events | tail -20)"
+wait_for "the serving pod keeps serving on the same node, with its state" 20 has "hit [2-9] on sim-b" proxy "${API[$NL]}"
+has '"attempts":1,' $A get pods -l app=counter -o json && pass "the serving pod was not restarted" || fail "serving pod restarted: $($A get pods -l app=counter)"
 sed -e 's/before/after/g' -e 's/ran before the failover/ran after the failover/' "$D/pod1.yaml" > "$D/pod2.yaml"
 $A apply -f "$D/pod2.yaml" >/dev/null
 wait_for "new pods are scheduled by the new leader" 60 has "ran after the failover on ha-kernel" $A logs after

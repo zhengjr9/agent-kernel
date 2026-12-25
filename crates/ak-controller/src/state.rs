@@ -6,6 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NODE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_ATTEMPTS: u32 = 3;
+/// 控制面重启或切换主副本后，等节点重新注册、报告手上 Pod 的宽限期
+pub const ADOPT_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+/// 节点连接断了以后等它重连的宽限期（重连时报告了的 Pod 不重跑）
+pub const RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_EVENTS: usize = 2000;
 
 pub fn unix_now() -> u64 {
@@ -194,6 +198,8 @@ pub struct Task {
     pub denied: u64,
     /// 上次下发给节点的 NetworkPolicy 来源白名单（变了才重发）
     pub policy_sent: Option<String>,
+    /// 控制面重启或切换主副本后接手的 Running Pod：等节点重新注册时确认它还在跑，到这个时间还没确认就重排
+    pub adopt_by: Option<std::time::Instant>,
 }
 
 impl Task {
@@ -392,6 +398,8 @@ pub struct State {
     /// 控制面转给服务型 Pod 的请求（`INVOKE`）：编号 → 等结果的一方
     pub invokes: BTreeMap<u64, Invoke>,
     pub next_invoke: u64,
+    /// 高可用时调度结果先复制给多数副本再下发（写前复制）：等着发的 RUN（节点名, 消息）
+    pub held_runs: Vec<(String, String)>,
     pub auth: crate::auth::AuthConfig,
     /// 多副本高可用（`akd --peers` 时）
     pub ha: Option<crate::ha::HaState>,
@@ -490,6 +498,7 @@ impl State {
                 serve_errors: 0,
                 denied: 0,
                 policy_sent: None,
+                adopt_by: None,
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);
@@ -575,6 +584,7 @@ impl State {
         if t.phase.finished() {
             return;
         }
+        t.adopt_by = None;
         if t.attempts >= MAX_ATTEMPTS {
             t.phase = Phase::Failed;
             t.reason = format!("{why}; gave up after {} attempts", t.attempts);
@@ -603,6 +613,7 @@ impl State {
         if t.phase != Phase::Running || t.node.as_deref() != Some(node) {
             return;
         }
+        t.adopt_by = None;
         t.phase = if ok { Phase::Succeeded } else { Phase::Failed };
         t.output = out;
         t.fuel_used = fuel;
@@ -667,6 +678,106 @@ impl State {
     }
 
     /// 节点断开或失联：释放它上面的任务。
+    /// 节点（重新）注册时报告了它手上的任务（HELLO 的 `busy=` 正在跑的、`serving=` 服务型 Pod）：
+    /// 控制面记成在这个节点上 Running 的就接着用（不重跑），没报告的重排；节点报告了但控制面已经
+    /// 不认的服务型 Pod 返回出来，由调用方让节点停掉。
+    pub fn adopt_on_register(
+        &mut self,
+        name: &str,
+        busy: Option<u64>,
+        serving: &[u64],
+        finished: &[u64],
+    ) -> Vec<u64> {
+        let mine: Vec<u64> = self
+            .tasks
+            .values()
+            .filter(|t| t.phase == Phase::Running && t.node.as_deref() == Some(name))
+            .map(|t| t.id)
+            .collect();
+        let pod_ip = self.nodes.get(name).and_then(|n| n.pod_ip.clone());
+        for id in &mine {
+            let reported = busy == Some(*id) || serving.contains(id);
+            if !reported && finished.contains(id) {
+                // 节点说已经跑完了，结果马上重发过来：等结果，别重跑
+                if let Some(t) = self.tasks.get_mut(id) {
+                    t.adopt_by = Some(std::time::Instant::now() + RECONNECT_GRACE);
+                }
+                continue;
+            }
+            if !reported {
+                self.requeue(*id, &format!("node {name} re-registered without it"));
+                continue;
+            }
+            let was_adopting = self.tasks.get(id).is_some_and(|t| t.adopt_by.is_some());
+            if let Some(t) = self.tasks.get_mut(id) {
+                t.adopt_by = None;
+                if t.pod_ip.is_none() {
+                    t.pod_ip = pod_ip.clone();
+                }
+            }
+            let is_server = self.tasks.get(id).is_some_and(|t| !t.spec.ports.is_empty());
+            if !is_server {
+                if let Some(n) = self.nodes.get_mut(name) {
+                    n.running = Some(*id);
+                }
+            }
+            if was_adopting {
+                let obj = self.tasks.get(id).map(ObjRef::pod);
+                self.event_for(
+                    obj,
+                    name,
+                    "gateway",
+                    "pod.adopted",
+                    &format!("task {id} is still running on {name}; kept without restarting it"),
+                );
+            }
+        }
+        serving
+            .iter()
+            .copied()
+            .filter(|id| !mine.contains(id))
+            .collect()
+    }
+
+    /// 节点连接断了：它手上的 Pod 先等一会儿（[`RECONNECT_GRACE`]），节点重连并报告还在跑就接着用。
+    pub fn node_disconnected(&mut self, name: &str) {
+        if let Some(n) = self.nodes.get_mut(name) {
+            n.running = None;
+        }
+        let deadline = std::time::Instant::now() + RECONNECT_GRACE;
+        for t in self.tasks.values_mut() {
+            if t.phase == Phase::Running && t.node.as_deref() == Some(name) && t.adopt_by.is_none()
+            {
+                t.adopt_by = Some(deadline);
+            }
+        }
+    }
+
+    /// 接手的 Running Pod 过了宽限期节点还没回来报告：重排。
+    pub fn expire_adoptions(&mut self) {
+        let now = std::time::Instant::now();
+        let late: Vec<u64> = self
+            .tasks
+            .values()
+            .filter(|t| {
+                t.phase == Phase::Running
+                    && (t.node.is_none() || t.adopt_by.is_some_and(|d| now >= d))
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in late {
+            let node = self
+                .tasks
+                .get(&id)
+                .and_then(|t| t.node.clone())
+                .unwrap_or_default();
+            self.requeue(
+                id,
+                &format!("node {node} did not come back after the control plane restarted"),
+            );
+        }
+    }
+
     pub fn node_lost(&mut self, name: &str, why: &str) {
         let running = self.nodes.get_mut(name).and_then(|n| n.running.take());
         if let Some(id) = running {

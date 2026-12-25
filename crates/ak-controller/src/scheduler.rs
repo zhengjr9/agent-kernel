@@ -59,6 +59,7 @@ pub fn tick(s: &mut State) -> usize {
     for n in stale {
         s.node_lost(&n, "not ready (heartbeat timeout)");
     }
+    s.expire_adoptions();
 
     let pending: Vec<u64> = s
         .tasks
@@ -208,11 +209,23 @@ pub fn tick(s: &mut State) -> usize {
             }
             allow_sent = Some(allow.map(|a| a.join(",")).unwrap_or_else(|| "-".into()));
         }
-        let line = line.text("prog", &t.spec.src).finish();
+        let line = line
+            .num("run", u64::from(t.attempts + 1))
+            .text("prog", &t.spec.src)
+            .finish();
+        // 高可用：绑定结果先复制给多数副本再发 RUN（ha::run 里发），主副本这时挂了，新主副本
+        // 知道这个 Pod 绑在哪个节点上，节点重新注册时没报告它就重排，不会两处都跑
+        let ha = s.ha.is_some();
         let node = s.nodes.get_mut(&name).unwrap();
-        if !node.send(line) {
+        if !node.connected || node.tx.is_none() {
             continue;
         }
+        if ha {
+            s.held_runs.push((name.clone(), line));
+        } else if !node.send(line) {
+            continue;
+        }
+        let node = s.nodes.get_mut(&name).unwrap();
         if serving.is_none() {
             node.running = Some(id);
         }
@@ -373,6 +386,40 @@ mod tests {
         tick(&mut s);
         assert_eq!(s.tasks[&t].node.as_deref(), Some("b"));
         assert!(rb.try_recv().unwrap().contains(" iso=l2 "));
+    }
+
+    #[test]
+    fn adopts_reported_pods_after_restart() {
+        let mut s = State::default();
+        let (a, ra) = node("a", "off", 10);
+        s.nodes.insert("a".into(), a);
+        let t1 = s.submit(spec("1 ."));
+        tick(&mut s);
+        let t2 = s.submit(spec("2 ."));
+        // 控制面"重启"：两个任务都记成在 a 上 Running、等节点报告
+        for id in [t1, t2] {
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.phase = Phase::Running;
+            t.node = Some("a".into());
+            t.attempts = 1;
+            t.adopt_by = Some(Instant::now() + crate::state::ADOPT_GRACE);
+        }
+        s.nodes.get_mut("a").unwrap().running = None;
+        // 节点回来，报告 t1 还在跑：t1 接着用，t2 重排
+        assert!(s.adopt_on_register("a", Some(t1), &[], &[]).is_empty());
+        assert_eq!(s.tasks[&t1].phase, Phase::Running);
+        assert!(s.tasks[&t1].adopt_by.is_none());
+        assert_eq!(s.nodes["a"].running, Some(t1));
+        assert_eq!(s.tasks[&t2].phase, Phase::Pending);
+        // 节点报告了控制面不认的服务型 Pod：要停掉
+        assert_eq!(s.adopt_on_register("a", Some(t1), &[99], &[]), vec![99]);
+        // 断线后过了宽限期没回来：重排
+        s.node_disconnected("a");
+        assert!(s.tasks[&t1].adopt_by.is_some());
+        s.tasks.get_mut(&t1).unwrap().adopt_by = Some(Instant::now());
+        s.expire_adoptions();
+        assert_eq!(s.tasks[&t1].phase, Phase::Pending);
+        drop(ra);
     }
 
     #[test]

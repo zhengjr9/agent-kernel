@@ -251,6 +251,11 @@ pub struct Agent {
     task_egress: Option<String>,
     /// 控制面分配的 Pod IP
     pod_ip: Option<String>,
+    /// 当前任务是这个 Pod 的第几次运行（RUN 的 `run=`，RESULT 原样带回）
+    task_run: u64,
+    /// 最近发出的 RESULT：重新注册后再发一遍（控制面换了主副本时，旧主副本可能没来得及复制），
+    /// 控制面按 Pod 当前的运行次数去重
+    recent: VecDeque<String>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -298,6 +303,8 @@ impl Agent {
             servers: Vec::new(),
             task_egress: None,
             pod_ip: None,
+            task_run: 0,
+            recent: VecDeque::new(),
         }
     }
 
@@ -306,6 +313,20 @@ impl Agent {
     }
 
     fn hello(&self) -> String {
+        self.hello_busy(None)
+    }
+
+    /// HELLO 带上手上的任务（`busy=` 正在跑的、`serving=` 服务型 Pod），控制面重启或换了主副本后据此接着用，不重跑。
+    pub fn hello_busy(&self, busy: Option<u64>) -> String {
+        let serving = if self.servers.is_empty() {
+            String::from("-")
+        } else {
+            self.servers
+                .iter()
+                .map(|s| format!("{}", s.id))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let l = Line::new("HELLO")
             .kv("node", &self.info.name)
             .num("cpus", self.info.cpus as u64)
@@ -326,7 +347,24 @@ impl Agent {
                     .collect::<Vec<_>>()
                     .join(","),
             )
-            .kv("ver", ak_proto::VERSION);
+            .kv("ver", ak_proto::VERSION)
+            .kv("serving", &serving);
+        // 最近跑完的任务：结果在 WELCOME 之后重发，控制面先别把它们当成丢了
+        let finished: Vec<String> = self
+            .recent
+            .iter()
+            .filter_map(|r| Msg::parse(r).and_then(|m| m.get_u64("task")))
+            .map(|id| format!("{id}"))
+            .collect();
+        let l = if finished.is_empty() {
+            l
+        } else {
+            l.kv("finished", &finished.join(","))
+        };
+        let l = match busy {
+            Some(b) => l.num("busy", b),
+            None => l,
+        };
         let l = match &self.info.ip {
             Some(ip) => l.kv("ip", ip),
             None => l,
@@ -448,9 +486,10 @@ impl Agent {
                     self.pod_ip = Some(ip.to_string());
                     plat.set_pod_ip(ip);
                 }
-                // 控制面换了（重启或切换主副本）：服务型 Pod 由控制面重新下发
-                for s in core::mem::take(&mut self.servers) {
-                    plat.unlisten(s.port);
+                // 控制面换了（重启或切换主副本）：HELLO 里报告过服务型 Pod，控制面认的接着跑、
+                // 不认的会发 UNSERVE。之前的结果再发一遍，控制面没收到的这次补上。
+                for r in self.recent.clone() {
+                    link.write_str(&r);
                 }
                 if !self.registered {
                     self.registered = true;
@@ -485,6 +524,7 @@ impl Agent {
                 let env = parse_env(&m.get_text("env").unwrap_or_default());
                 let iso = m.get("iso").filter(|s| !s.is_empty()).map(String::from);
                 self.task_mem = m.get_u64("mem").unwrap_or(0) as usize;
+                self.task_run = m.get_u64("run").unwrap_or(0);
                 self.task_egress = m.get_text("egress");
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
@@ -756,7 +796,9 @@ impl Agent {
                     };
                     let nhooks = self.hooks.len() as u64;
                     let egress = self.task_egress.take();
+                    let hello = self.hello_busy(Some(id));
                     let mut host = TaskHost {
+                        hello: &hello,
                         task: id,
                         local: &self.servers,
                         pod_ip: self.pod_ip.as_deref(),
@@ -806,14 +848,19 @@ impl Agent {
             "[agent] task {id}: {status} (fuel used {})\n",
             exec.fuel_used
         ));
-        link.write_str(
-            &Line::new("RESULT")
-                .num("task", id)
-                .kv("status", status)
-                .num("fuel", exec.fuel_used)
-                .text("out", &out)
-                .finish(),
-        );
+        let mut l = Line::new("RESULT")
+            .num("task", id)
+            .kv("status", status)
+            .num("fuel", exec.fuel_used);
+        if self.task_run > 0 {
+            l = l.num("run", core::mem::take(&mut self.task_run));
+        }
+        let line = l.text("out", &out).finish();
+        link.write_str(&line);
+        self.recent.push_back(line);
+        while self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
         self.fire(
             HookPoint::TaskExit,
             vec![
@@ -948,6 +995,8 @@ impl Host for HookHost<'_> {
 }
 
 struct TaskHost<'a> {
+    /// 任务运行中控制面要求重新注册（RESYNC）时发的 HELLO（带 `busy=` 这个任务）
+    hello: &'a str,
     /// 本节点的服务型 Pod：请求发给自己节点上的 Pod 时就地运行（单核轮询的 agent 不能自己连自己）
     local: &'a [Server],
     pod_ip: Option<&'a str>,
@@ -1206,7 +1255,11 @@ impl TaskHost<'_> {
         if let Some(line) = line {
             let mut handled = false;
             if let Some(m) = Msg::parse(&line) {
-                if m.verb == "INVOKE" && self.depth < 4 {
+                if m.verb == "RESYNC" {
+                    // 控制面重启或换了主副本：马上重新注册并报告这个任务还在跑，免得被当成丢了重排
+                    self.link.write_str(self.hello);
+                    handled = true;
+                } else if m.verb == "INVOKE" && self.depth < 4 {
                     if let (Some(id), Some(call)) = (m.get_u64("task"), m.get_u64("call")) {
                         if let Some(idx) = self.local.iter().position(|s| s.id == id) {
                             let (code, out) = self.serve_local(
@@ -1305,6 +1358,7 @@ impl TaskHost<'_> {
                     ..Limits::default()
                 };
                 let mut host = TaskHost {
+                    hello: self.hello,
                     local: self.local,
                     pod_ip: self.pod_ip,
                     depth: self.depth + 1,
@@ -1413,10 +1467,12 @@ impl TaskHost<'_> {
                         }
                         return m.get_text("text").ok_or_else(|| "bad answer".into());
                     }
-                    // 控制面重启或换了副本：新的控制面不知道这个请求，不会回答。留给主循环重新注册。
+                    // 控制面重启或换了副本：新的控制面不知道这个请求。重新注册（报告这个任务还在跑），
+                    // 再把请求发一遍
                     if m.verb == "RESYNC" {
-                        self.io.backlog.push_back(line);
-                        return Err("control plane restarted while waiting for an answer".into());
+                        self.link.write_str(self.hello);
+                        self.link.write_str(&request);
+                        continue;
                     }
                 }
                 self.serve_while_waiting(Some(line));
@@ -1876,6 +1932,42 @@ mod tests {
         );
         a.poll(&mut p, &mut c);
         assert_eq!(result_of(&p.take(), 5), ("ok".into(), "hi world".into()));
+    }
+
+    #[test]
+    fn survives_control_plane_failover_mid_task() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 7)
+                .num("run", 2)
+                .kv("caps", "ask")
+                .text("prog", "\"q?\" ask .")
+                .finish(),
+        );
+        // 任务等回答时控制面换了：重新注册时报告 busy=7，并把 ASK 再发一遍
+        p.feed("RESYNC\n");
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 7)
+                .text("text", "late")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(
+            tx.lines()
+                .any(|l| l.starts_with("HELLO") && l.contains("busy=7") && l.contains("serving=-")),
+            "{tx}"
+        );
+        assert_eq!(tx.matches("ASK task=7").count(), 2, "{tx}");
+        assert!(tx.contains("RESULT task=7 status=ok fuel="), "{tx}");
+        assert!(tx.contains(" run=2 out="), "{tx}");
+        // 重新注册后把最近的结果再发一遍（新的控制面可能没收到）
+        p.feed("WELCOME node=n1\n");
+        a.poll(&mut p, &mut c);
+        assert!(p.take().contains("RESULT task=7 status=ok"));
     }
 
     #[test]

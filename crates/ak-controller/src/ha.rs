@@ -11,9 +11,12 @@
 //! - 只有主副本运行调度器和控制器、接受节点连接。跟随者收到的 API 请求原样转发给主副本
 //!   （包括 watch）；节点连到跟随者时被拒绝（`REJECT reason=not-leader`），节点换下一个地址。
 //!
+//! - 写前复制：调度器绑好的 Pod 先复制给多数副本，再把 RUN 发给节点（`State::held_runs`）。
+//!   新主副本接手 Running 的 Pod，节点重新注册时报告还在跑的就接着用（见 `State::adopt_on_register`），
+//!   所以切换主副本时 Pod 不会两处都跑。
+//!
 //! 这不是完整的 Raft：复制的是整份快照而不是操作日志，每次变化都发全量（状态大时开销大）；
-//! 控制器在两次心跳之间做的改动（比如调度结果）还没复制时主副本挂了，新主副本会从上一份快照
-//! 接着跑（Running 的 Pod 会被重新调度）。
+//! 调度绑定以外的控制器改动在两次心跳之间还没复制时主副本挂了会丢，新主副本重新算出来。
 use crate::json::{Json, Obj};
 use crate::state::State;
 use crate::Shared;
@@ -501,10 +504,34 @@ pub fn run(st: Shared) {
         };
         match role {
             Role::Leader => {
-                replicate(&st, false);
-                thread::sleep(HEARTBEAT);
+                // 写前复制：调度器绑好的 Pod 先让多数副本知道，再把 RUN 发给节点
+                let runs = std::mem::take(&mut st.lock().unwrap().held_runs);
+                if runs.is_empty() {
+                    replicate(&st, false);
+                    thread::sleep(HEARTBEAT);
+                    continue;
+                }
+                let ok = replicate(&st, true);
+                let mut s = st.lock().unwrap();
+                let leader = s.ha.as_ref().is_some_and(|h| h.role == Role::Leader);
+                if ok {
+                    for (node, line) in runs {
+                        if let Some(n) = s.nodes.get(&node) {
+                            n.send(line);
+                        }
+                    }
+                } else if leader {
+                    // 没等到多数确认：下一轮再试（不发 RUN，节点不会先跑起来）
+                    let later = std::mem::take(&mut s.held_runs);
+                    s.held_runs = runs;
+                    s.held_runs.extend(later);
+                }
+                // 不再是主副本：丢掉，新的主副本按复制过去的状态接手
             }
-            _ if expired => election(&st),
+            _ if expired => {
+                st.lock().unwrap().held_runs.clear();
+                election(&st)
+            }
             _ => thread::sleep(Duration::from_millis(50)),
         }
     }
