@@ -170,7 +170,9 @@ wait_for "deleting the DaemonSet and StatefulSet removes their pods" 20 bash -c 
   "! $A get pods | grep -qE 'node-probe-|counter-'"
 
 echo "== persistence: restart the control plane"
-sleep 1.5  # 等快照写盘
+# 等快照写盘：最后一个改动（暂停 CronJob）出现在 state.json 里，再多等一拍
+wait_for "state snapshot written to disk" 20 grep -q '"suspend":true' "$DATA/state.json"
+sleep 1.2
 kill $AKD; wait $AKD 2>/dev/null || true
 start_akd
 wait_for "kernel nodes reconnect after restart" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"

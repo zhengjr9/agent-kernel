@@ -33,12 +33,12 @@ jobs:
         run: cd kernel && cargo build --release --locked
       - name: nested virtualization (QEMU TCG, emulated AMD-V)
         run: ./scripts/nested-test.sh
+      - name: kubectl compatibility (official kubectl against akd)
+        run: ./scripts/kubectl-test.sh
       - name: smoke test (k8s API on QEMU kernel nodes)
         run: ./scripts/smoke.sh
       - name: e2e test (hooks, ask, failover)
         run: ./scripts/e2e.sh
-      - name: kubectl compatibility (official kubectl against akd)
-        run: ./scripts/kubectl-test.sh
       - name: upload kernel image
         uses: actions/upload-artifact@v4
         with:

@@ -655,6 +655,16 @@ mod tests {
             s.add_hook("task.exit", "audit", vec![], "drop drop drop".into());
             k8s::reconcile(&mut s);
         }
+        let r = crate::k8s_api::route(
+            &Req {
+                method: "PATCH".into(),
+                path: "/apis/batch/v1/namespaces/default/cronjobs/cj".into(),
+                body: r#"{"spec":{"suspend":true}}"#.into(),
+                ..Default::default()
+            },
+            &st,
+        );
+        assert_eq!(r.code, 200, "{}", r.body);
         let snap = snapshot(&st.lock().unwrap());
         let st2 = crate::new_state();
         restore(&mut st2.lock().unwrap(), &snap).unwrap();
@@ -675,6 +685,7 @@ mod tests {
         let cj = &s2.cronjobs[&("default".into(), "cj".into())];
         assert_eq!(cj.schedule_src, "*/5 * * * *");
         assert_eq!(cj.concurrency, crate::workloads::Concurrency::Forbid);
+        assert!(cj.suspend);
         // 2 个 Deployment Pod + 1 个 Job Pod + StatefulSet 的 ss-0（没有节点，ss-1 要等 ss-0 跑起来）
         assert_eq!(s2.tasks.len(), 4);
     }
