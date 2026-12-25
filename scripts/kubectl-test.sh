@@ -63,7 +63,7 @@ contexts:
 current-context: ak
 KC
 chmod 600 "$KUBECONFIG"
-kubectl version --client 2>/dev/null | head -1
+kubectl version --client 2>/dev/null | sed -n 1p
 
 echo "== discovery"
 has "Server Version: v1.30.0-agent-kernel" kubectl version && pass "kubectl version reads /version" || fail "version: $(kubectl version 2>&1)"
@@ -237,7 +237,7 @@ has '"maxSurge":1,"maxUnavailable":0' kubectl get deployment kubectl-roll -o jso
 sed -i 's/value: one/value: two/' target/kubectl-roll.yaml
 kubectl apply -f target/kubectl-roll.yaml >/dev/null
 has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && pass "changing the template rolls the serving pods" || fail "rollout status 2"
-P=$(kubectl get pods -l app=kubectl-roll -o name | head -1)
+P=$(kubectl get pods -l app=kubectl-roll -o name | sed -n 1p)
 [[ $(kubectl get pods -l app=kubectl-roll -o name | wc -l) -eq 2 ]] && has "^two" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
   && pass "after the rollout both pods run the new template and the old ones are gone" || fail "rolled pods: $(kubectl get pods -l app=kubectl-roll 2>&1)"
 kubectl patch deployment kubectl-roll -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' >/dev/null
@@ -249,11 +249,11 @@ kubectl rollout pause deployment/kubectl-roll >/dev/null
 sed -i 's/value: three/value: four/' target/kubectl-roll.yaml
 kubectl apply -f target/kubectl-roll.yaml >/dev/null
 sleep 2
-P=$(kubectl get pods -l app=kubectl-roll -o name | head -1)
+P=$(kubectl get pods -l app=kubectl-roll -o name | sed -n 1p)
 has "^three" kubectl exec "${P#pod/}" -- '"V" env@ emit' && has "^true four$" kubectl get deployment kubectl-roll -o jsonpath='{.spec.paused} {.spec.template.spec.env[0].value}' \
   && pass "kubectl rollout pause holds a template change" || fail "pause: $(kubectl get deployment kubectl-roll -o jsonpath='{.spec}')"
 kubectl rollout resume deployment/kubectl-roll >/dev/null
-has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && P=$(kubectl get pods -l app=kubectl-roll -o name | head -1) && has "^four" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
+has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && P=$(kubectl get pods -l app=kubectl-roll -o name | sed -n 1p) && has "^four" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
   && pass "kubectl rollout resume rolls it out" || fail "resume"
 kubectl delete deployment kubectl-roll >/dev/null
 cat > target/kubectl-pd.yaml <<'DEP'

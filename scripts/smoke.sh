@@ -272,7 +272,7 @@ s.sendto(q, ("127.0.0.1", 27053)); r = s.recv(512)
 print(".".join(str(b) for b in r[-4:]))
 PY
 )
-CIP=$($A get svc greeter -o json | sed -nE 's/.*"clusterIP":"([0-9.]+)".*/\1/p' | head -1)
+CIP=$($A get svc greeter -o json | sed -nE 's/.*"clusterIP":"([0-9.]+)".*/\1/p' | sed -n 1p)
 [[ -n "$CIP" && "$dig_out" == "$CIP" ]] && pass "cluster DNS answers greeter.default.svc.cluster.local with the ClusterIP ($CIP)" || fail "dns: got $dig_out, want $CIP"
 printf '"GET" "http://no-such-svc/" "" http emit' | $A run - --caps http --wait > target/smoke-nxdomain.out 2>&1 || true
 grep -q "no such host" target/smoke-nxdomain.out && pass "unknown service names fail with no such host" || fail "nxdomain: $(cat target/smoke-nxdomain.out)"
@@ -328,7 +328,7 @@ wait_for "an allowed client reaches the Service twice (counter keeps state betwe
   has "hit [0-9]+ on kernel-[12] from default/allowed-client \| hit [0-9]+ on kernel-[12] from default/allowed-client" $A logs allowed-client
 wait_for "a client without role=client is denied by the NetworkPolicy" 30 has "denied by NetworkPolicy" $A logs blocked-client
 has "direct over the pod network" $A events && pass "requests between kernel nodes go node to node over the pod network" || fail "no direct route: $($A events | grep service.route)"
-IP2=$($A get node kernel-2 -o json | sed -nE 's/.*"podCIDR":"([0-9.]+)\/32".*/\1/p' | head -1)
+IP2=$($A get node kernel-2 -o json | sed -nE 's/.*"podCIDR":"([0-9.]+)\/32".*/\1/p' | sed -n 1p)
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true
 grep -q "denied by NetworkPolicy" target/smoke-podip.out && pass "the receiving node enforces ingress rules on direct pod IP traffic" || fail "pod ip with policy: $(cat target/smoke-podip.out)"
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
@@ -389,7 +389,7 @@ has "L2-verified node: kernel-" $A logs needs-l2 && pass "pod ran on a kernel no
 $A apply -f examples/manifests/l2-pod.yaml
 wait_for "runtimeClassName: l2 pod runs inside the L2 sandbox" 60 has '"phase":"Succeeded"' $A get pod sandboxed
 has "in L2 on kernel-[12], answer 42" $A logs sandboxed && pass "L2 task's tool calls (kv, node) are served by the L1 agent" || fail "sandboxed output: $($A logs sandboxed)"
-L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | grep -oE 'kernel-[12]' | head -1)
+L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | grep -oE 'kernel-[12]' | sed -n 1p)
 grep -q "runtime=l2" "target/smoke-nodes/$L2NODE.log" && pass "node log shows the task started with runtime=l2" || fail "runtime=l2 log"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -X POST "http://$API/api/v1/namespaces/default/pods" -d '{"metadata":{"name":"bad-rt"},"spec":{"program":"1 .","runtimeClassName":"gvisor"}}')

@@ -69,7 +69,7 @@ for _ in $(seq 1 40); do
 done
 echo "  task $id running on $node; killing $node"
 pkill -f "append node=$node"
-out=$($A get "$id" | head -1); echo "  after kill: $out"
+out=$($A get "$id" | sed -n 1p); echo "  after kill: $out"
 res=$(curl -s "http://$API/tasks/$id?format=text&wait=60" 2>/dev/null || $A get "$id")
 expect "task rescheduled and finished" "Succeeded" "$res"
 expect "task needed a second attempt" "attempts=2" "$res"

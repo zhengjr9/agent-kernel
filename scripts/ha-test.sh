@@ -225,7 +225,7 @@ wait_for "it catches up with the new state" 15 bash -c \
 echo "== without a majority there is no leader"
 NL=$(leader)
 others() { for i in 1 2 3; do [[ " $* " == *" $i "* ]] || echo "$i"; done; }
-OTHER=$(others "$NL" | head -1)
+OTHER=$(others "$NL" | sed -n 1p)
 kill -9 "${RPID[$NL]}" "${RPID[$OTHER]}"
 unset "RPID[$NL]" "RPID[$OTHER]"
 LAST=$(others "$NL" "$OTHER")
