@@ -215,6 +215,7 @@ pub fn snapshot(s: &State) -> String {
         Obj::new()
             .raw("meta", &meta_obj(&d.meta))
             .raw("template", &k8s::template_json(&d.template))
+            .raw("claims", &json::arr(d.claims.iter().map(|c| c.to_string())))
             .n("replicas", d.replicas)
             .n("created", d.created)
             .raw("sticky", &map(&d.sticky))
@@ -240,6 +241,50 @@ pub fn snapshot(s: &State) -> String {
             .n("uid", a.uid)
             .finish()
     }));
+    let classes = json::arr(s.storage_classes.values().map(|c| {
+        Obj::new()
+            .s("name", &c.name)
+            .raw("labels", &kv_obj(&c.labels))
+            .s("provisioner", &c.provisioner)
+            .s("reclaim", &c.reclaim)
+            .b("default", c.default)
+            .n("created", c.created)
+            .finish()
+    }));
+    let pvs = json::arr(s.pvs.values().map(|p| {
+        let files = json::arr(p.files.iter().map(|(k, v)| {
+            Obj::new()
+                .s("path", k)
+                .s("data", &json::b64_encode(v))
+                .finish()
+        }));
+        let mut o = Obj::new()
+            .s("name", &p.name)
+            .raw("labels", &kv_obj(&p.labels))
+            .n("capacity", p.capacity)
+            .raw("modes", &json::str_arr(&p.access_modes))
+            .s("reclaim", &p.reclaim)
+            .s("class", &p.class)
+            .s("phase", &p.phase)
+            .n("created", p.created)
+            .raw("files", &files);
+        if let Some((ns, n)) = &p.claim {
+            o = o.s("claim_ns", ns).s("claim", n);
+        }
+        o.finish()
+    }));
+    let pvcs = json::arr(s.pvcs.values().map(|c| {
+        Obj::new()
+            .raw("meta", &meta_obj(&c.meta))
+            .n("request", c.request)
+            .raw("modes", &json::str_arr(&c.access_modes))
+            .opt_s("class", c.class.as_deref())
+            .opt_s("volume", c.volume.as_deref())
+            .n("created", c.created)
+            .n("uid", c.uid)
+            .b("deleting", c.deleting)
+            .finish()
+    }));
     let anns = json::arr(s.annotations.iter().map(|((k, ns, n), a)| {
         Obj::new()
             .s("kind", k)
@@ -260,6 +305,10 @@ pub fn snapshot(s: &State) -> String {
         .raw("cronjobs", &cjs)
         .raw("annotations", &anns)
         .raw("serviceaccounts", &sas)
+        .raw("storageclasses", &classes)
+        .raw("persistentvolumes", &pvs)
+        .raw("persistentvolumeclaims", &pvcs)
+        .n("next_pvc_uid", s.next_pvc_uid)
         .n("next_sa_uid", s.next_sa_uid)
         .s("sa_key", &ak_proto::hex_encode(&s.sa_key))
         .raw("configmaps", &cms)
@@ -427,6 +476,10 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                     x.get("template").cloned().ok_or("missing template")?,
                 ),
                 ("replicas".into(), Json::Num(u(x, "replicas") as f64)),
+                (
+                    "volumeClaimTemplates".into(),
+                    x.get("claims").cloned().unwrap_or(Json::Arr(vec![])),
+                ),
             ]),
         )]);
         let mut d = crate::workloads::StatefulSet::parse(meta, &manifest, u(x, "created"))?;
@@ -461,6 +514,70 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         c.skipped = u(x, "skipped");
         s.cronjobs.insert(key, c);
     }
+    let strs = |x: &Json, k: &str| -> Vec<String> {
+        x.get(k)
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|v| v.str().map(String::from))
+            .collect()
+    };
+    let st = |x: &Json, k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
+    for x in items(&j, "storageclasses") {
+        let c = crate::storage::StorageClass {
+            name: st(x, "name"),
+            labels: kv_from(x.get("labels")),
+            provisioner: st(x, "provisioner"),
+            reclaim: st(x, "reclaim"),
+            default: x.get("default").and_then(Json::bool).unwrap_or(false),
+            created: u(x, "created"),
+        };
+        s.storage_classes.insert(c.name.clone(), c);
+    }
+    for x in items(&j, "persistentvolumes") {
+        let mut files = std::collections::BTreeMap::new();
+        for f in items(x, "files") {
+            files.insert(
+                st(f, "path"),
+                json::b64_decode(&st(f, "data")).ok_or("bad volume data")?,
+            );
+        }
+        let claim = x
+            .get("claim")
+            .and_then(Json::str)
+            .map(|c| (st(x, "claim_ns"), c.to_string()));
+        let p = crate::storage::Pv {
+            name: st(x, "name"),
+            labels: kv_from(x.get("labels")),
+            capacity: u(x, "capacity"),
+            access_modes: strs(x, "modes"),
+            reclaim: st(x, "reclaim"),
+            class: st(x, "class"),
+            claim,
+            phase: st(x, "phase"),
+            created: u(x, "created"),
+            files,
+        };
+        s.pvs.insert(p.name.clone(), p);
+    }
+    for x in items(&j, "persistentvolumeclaims") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        s.pvcs.insert(
+            key,
+            crate::storage::Pvc {
+                meta,
+                request: u(x, "request"),
+                access_modes: strs(x, "modes"),
+                class: x.get("class").and_then(Json::str).map(String::from),
+                volume: x.get("volume").and_then(Json::str).map(String::from),
+                created: u(x, "created"),
+                uid: u(x, "uid"),
+                deleting: x.get("deleting").and_then(Json::bool).unwrap_or(false),
+            },
+        );
+    }
+    s.next_pvc_uid = u(&j, "next_pvc_uid");
     for x in items(&j, "serviceaccounts") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());
@@ -664,7 +781,7 @@ mod tests {
         post(
             &st,
             "/apis/apps/v1/namespaces/default/statefulsets",
-            r#"{"metadata":{"name":"ss"},"spec":{"replicas":2,"template":{"spec":{"program":"3 ."}}}}"#,
+            r#"{"metadata":{"name":"ss"},"spec":{"replicas":2,"template":{"spec":{"program":"3 .","volumeMounts":[{"name":"data","mountPath":"/data"}]}},"volumeClaimTemplates":[{"metadata":{"name":"data"},"spec":{"resources":{"requests":{"storage":"1Mi"}}}}]}}"#,
         );
         post(
             &st,
@@ -697,6 +814,12 @@ mod tests {
             &st,
         );
         assert_eq!(r.code, 200, "{}", r.body);
+        {
+            // 卷里的文件要跟着状态一起保存
+            let mut s = st.lock().unwrap();
+            let id = s.find_pod("default", "ss-0").unwrap();
+            crate::storage::file_op(&mut s, id, "write", "/data/x", "kept").unwrap();
+        }
         let snap = snapshot(&st.lock().unwrap());
         let st2 = crate::new_state();
         restore(&mut st2.lock().unwrap(), &snap).unwrap();
@@ -720,5 +843,9 @@ mod tests {
         assert!(cj.suspend);
         // 2 个 Deployment Pod + 1 个 Job Pod + StatefulSet 的 ss-0（没有节点，ss-1 要等 ss-0 跑起来）
         assert_eq!(s2.tasks.len(), 4);
+        let c = &s2.pvcs[&("default".into(), "data-ss-0".into())];
+        let pv = &s2.pvs[c.volume.as_ref().unwrap()];
+        assert_eq!(pv.files["x"], b"kept");
+        assert!(s2.storage_classes.contains_key("standard"));
     }
 }

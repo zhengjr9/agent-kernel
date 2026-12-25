@@ -114,6 +114,14 @@ kill $WATCH 2>/dev/null || true
 head -1 target/kubectl-watch.out | grep -q "^NAME\|^NAMESPACE" && pass "watch output starts with the table header" || fail "watch: $(head -3 target/kubectl-watch.out)"
 [[ $(grep -c "kubectl-hello" target/kubectl-watch.out) -eq 1 ]] && pass "watch does not replay objects the list already showed" || fail "watch replay: $(cat target/kubectl-watch.out)"
 
+echo "== volumes"
+has "persistentvolumeclaim/kubectl-claim created" kubectl apply --validate=false -f examples/kubectl/pvc.yaml && pass "kubectl apply creates a PVC" || fail "pvc apply"
+wait_for "kubectl get pvc shows it Bound" 10 has "kubectl-claim +Bound +pvc-default-" kubectl get pvc
+has "standard\(default\) +ak.agent/akd" kubectl get storageclass && pass "kubectl get storageclass" || fail "sc: $(kubectl get sc 2>&1)"
+has "default/kubectl-claim" kubectl get pv && pass "kubectl get pv shows the claim" || fail "pv: $(kubectl get pv 2>&1)"
+has "Status: +Bound" kubectl describe pvc kubectl-claim && pass "kubectl describe pvc" || fail "describe pvc: $(kubectl describe pvc kubectl-claim 2>&1)"
+has 'persistentvolumeclaim "kubectl-claim" deleted' kubectl delete pvc kubectl-claim && pass "kubectl delete pvc" || fail "delete pvc: $(kubectl delete pvc kubectl-claim 2>&1)"
+
 echo "== ServiceAccount"
 has "serviceaccount/ci-bot created" kubectl create serviceaccount ci-bot && pass "kubectl create serviceaccount" || fail "create sa: $(kubectl create serviceaccount ci-bot 2>&1)"
 has "^ci-bot " kubectl get sa && has "^default " kubectl get sa && pass "kubectl get sa lists ci-bot and the implicit default" || fail "get sa: $(kubectl get sa 2>&1)"

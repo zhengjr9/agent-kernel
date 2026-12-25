@@ -259,13 +259,79 @@ pub struct StatefulSet {
     pub current: u64,
     pub gc_succeeded: u64,
     pub gc_failed: u64,
+    /// `volumeClaimTemplates`：每个序号一份 PVC（`<模板名>-<名>-<序号>`），删掉 StatefulSet 后保留
+    pub claims: Vec<Json>,
+}
+
+fn claim_templates(j: &Json) -> Result<Vec<Json>, String> {
+    let t = j
+        .at(&["spec", "volumeClaimTemplates"])
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .to_vec();
+    for c in &t {
+        let name = c
+            .at(&["metadata", "name"])
+            .and_then(Json::str)
+            .ok_or("volumeClaimTemplates[].metadata.name is required")?;
+        let meta = Meta {
+            name: name.into(),
+            namespace: "default".into(),
+            labels: vec![],
+            owner: None,
+        };
+        crate::storage::parse_pvc(meta, c, 0, 0)
+            .map_err(|e| format!("volumeClaimTemplates[{name}]: {e}"))?;
+    }
+    Ok(t)
+}
+
+/// StatefulSet 的 Pod 模板：volumeMounts 可以引用 volumeClaimTemplates 里的名字
+/// （解析时先当作占位卷，解析完再去掉，起 Pod 时换成这个序号自己的 PVC）。
+fn sts_template(j: &Json, claims: &[Json]) -> Result<PodTemplate, String> {
+    let names: Vec<String> = claims
+        .iter()
+        .filter_map(|c| {
+            c.at(&["metadata", "name"])
+                .and_then(Json::str)
+                .map(String::from)
+        })
+        .collect();
+    let mut t = j
+        .at(&["spec", "template"])
+        .cloned()
+        .ok_or("spec.template is required")?;
+    if !names.is_empty() {
+        if let Some(Json::Obj(spec)) = match &mut t {
+            Json::Obj(m) => m.iter_mut().find(|(k, _)| k == "spec").map(|(_, v)| v),
+            _ => None,
+        } {
+            let mut vols = match spec.iter().find(|(k, _)| k == "volumes") {
+                Some((_, Json::Arr(a))) => a.clone(),
+                _ => vec![],
+            };
+            for n in &names {
+                vols.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(n.clone())),
+                    ("emptyDir".into(), Json::Obj(vec![])),
+                ]));
+            }
+            spec.retain(|(k, _)| k != "volumes");
+            spec.push(("volumes".into(), Json::Arr(vols)));
+        }
+    }
+    let mut tmpl = crate::k8s::template_from(&t)?;
+    tmpl.spec.volumes.retain(|v| !names.contains(&v.name));
+    Ok(tmpl)
 }
 
 impl StatefulSet {
     pub fn parse(meta: Meta, j: &Json, now: u64) -> Result<StatefulSet, String> {
+        let claims = claim_templates(j)?;
         Ok(StatefulSet {
+            template: sts_template(j, &claims)?,
+            claims,
             meta,
-            template: template_of(j)?,
             replicas: replicas_of(j).unwrap_or(1),
             created: now,
             sticky: BTreeMap::new(),
@@ -281,7 +347,13 @@ impl StatefulSet {
             self.replicas = r;
         }
         if j.at(&["spec", "template"]).is_some() {
-            self.template = template_of(j)?;
+            self.template = sts_template(j, &self.claims)?;
+        }
+        if j.at(&["spec", "volumeClaimTemplates"]).is_some() {
+            let c = claim_templates(j)?;
+            if c != self.claims {
+                return Err("spec.volumeClaimTemplates is immutable".into());
+            }
         }
         Ok(())
     }
@@ -310,6 +382,10 @@ impl StatefulSet {
                     .n("replicas", self.replicas)
                     .s("podManagementPolicy", "OrderedReady")
                     .raw("template", &template_json(&self.template))
+                    .raw(
+                        "volumeClaimTemplates",
+                        &json::arr(self.claims.iter().map(|c| c.to_string())),
+                    )
                     .finish(),
             )
             .raw(
@@ -422,12 +498,50 @@ fn reconcile_statefulsets(s: &mut State) {
                     ("POD_NAME".to_string(), name_of(i)),
                     ("POD_ORDINAL".to_string(), i.to_string()),
                 ];
+                // 每个序号自己的 PVC：没有就建，然后作为同名卷挂进 Pod
+                let mut tmpl_i = tmpl.clone();
+                for c in s.statefulsets[&key].claims.clone() {
+                    let cname = c
+                        .at(&["metadata", "name"])
+                        .and_then(Json::str)
+                        .unwrap_or("data");
+                    let claim = format!("{cname}-{}", name_of(i));
+                    let ckey = (key.0.clone(), claim.clone());
+                    if !s.pvcs.contains_key(&ckey) {
+                        s.next_pvc_uid += 1;
+                        let uid = s.next_pvc_uid;
+                        let mut labels = crate::k8s::labels_of(c.at(&["metadata", "labels"]));
+                        labels.extend(tmpl.labels.iter().cloned());
+                        let pmeta = Meta {
+                            name: claim.clone(),
+                            namespace: key.0.clone(),
+                            labels,
+                            owner: None,
+                        };
+                        if let Ok(p) =
+                            crate::storage::parse_pvc(pmeta, &c, crate::state::unix_now(), uid)
+                        {
+                            s.pvcs.insert(ckey, p);
+                        }
+                    }
+                    tmpl_i.spec.volumes.retain(|v| v.name != cname);
+                    tmpl_i.spec.volumes.push(crate::storage::Volume {
+                        name: cname.to_string(),
+                        source: crate::storage::VolSource::Pvc {
+                            claim,
+                            read_only: false,
+                        },
+                    });
+                }
+                if !s.statefulsets[&key].claims.is_empty() {
+                    crate::storage::reconcile(s);
+                }
                 spawn(
                     s,
                     "StatefulSet",
                     &meta,
                     name_of(i),
-                    &tmpl,
+                    &tmpl_i,
                     node,
                     &extra,
                     &env,

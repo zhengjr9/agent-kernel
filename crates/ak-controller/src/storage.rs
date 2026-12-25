@@ -1,0 +1,1123 @@
+//! 存储卷：StorageClass、PersistentVolume、PersistentVolumeClaim，以及 Pod 的 volumes / volumeMounts。
+//!
+//! 内核节点没有磁盘，卷的数据放在控制面（随状态持久化到 `state.json`），节点上的 Agent 用
+//! `file@` / `file!` / `files` 工具按挂载路径读写，请求经节点链路送到这里（`FILE` 行，结果用
+//! `ANSWER` 返回）。所以卷跟着 Pod 走：Pod 换到哪个节点，数据都在。相当于一个由控制面提供的
+//! 网络存储（CSI 驱动 `ak.agent/akd`）。
+//!
+//! - StorageClass `standard` 是内置的默认类（`provisioner: ak.agent/akd`，`reclaimPolicy: Delete`）；
+//! - PVC 没有指定 `volumeName` 时先找能用的静态 PV，找不到就按存储类动态创建一个（`pvc-<uid>`）；
+//! - 删除 PVC：还有没结束的 Pod 在用时先标记为 Terminating，等不用了再删；PV 按回收策略删除
+//!   （Delete）或保留数据变成 Released（Retain）；
+//! - ReadWriteOnce：同一时间只能在一个节点上被使用；ReadWriteOncePod：只能被一个运行中的 Pod 使用；
+//! - 写入时检查容量（PV 的 `capacity.storage`）。
+//!
+//! Pod 里还支持 `emptyDir`（跟着 Pod 的临时卷，Pod 删除时清掉）、`configMap`、`secret`（只读，键就是文件名）。
+use crate::json::{self, Json, Obj};
+use crate::k8s::{labels_json, labels_of, meta_json, rfc3339};
+use crate::state::{unix_now, Meta, Phase, State, Task};
+use std::collections::BTreeMap;
+
+pub const PROVISIONER: &str = "ak.agent/akd";
+pub const DEFAULT_CLASS: &str = "standard";
+/// 控制面把卷数据放在状态文件里，所以每个卷不能太大
+pub const MAX_VOLUME_BYTES: u64 = 1 << 30;
+/// 一次读写的上限（节点链路一行最多 256 KiB 十六进制）
+pub const MAX_FILE_BYTES: usize = 96 * 1024;
+
+// ------------------------------------------------------------------ 类型
+
+#[derive(Debug, Clone)]
+pub struct StorageClass {
+    pub name: String,
+    pub labels: Vec<(String, String)>,
+    pub provisioner: String,
+    pub reclaim: String,
+    pub default: bool,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pv {
+    pub name: String,
+    pub labels: Vec<(String, String)>,
+    pub capacity: u64,
+    pub access_modes: Vec<String>,
+    pub reclaim: String,
+    pub class: String,
+    /// 绑定的 PVC（命名空间, 名字）
+    pub claim: Option<(String, String)>,
+    /// Available / Bound / Released
+    pub phase: String,
+    pub created: u64,
+    /// 卷里的文件：路径（不带开头的 /）→ 内容
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Pv {
+    pub fn used(&self) -> u64 {
+        self.files.values().map(|f| f.len() as u64).sum()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Pvc {
+    pub meta: Meta,
+    pub request: u64,
+    pub access_modes: Vec<String>,
+    pub class: Option<String>,
+    /// 绑定的 PV
+    pub volume: Option<String>,
+    pub created: u64,
+    pub uid: u64,
+    /// 删除请求已收到，还有 Pod 在用
+    pub deleting: bool,
+}
+
+/// Pod 的一个卷。
+#[derive(Debug, Clone, PartialEq)]
+pub enum VolSource {
+    Pvc { claim: String, read_only: bool },
+    ConfigMap { name: String, optional: bool },
+    Secret { name: String, optional: bool },
+    EmptyDir,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Volume {
+    pub name: String,
+    pub source: VolSource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mount {
+    pub volume: String,
+    pub path: String,
+    pub read_only: bool,
+}
+
+// ------------------------------------------------------------------ 数量
+
+/// `1Gi`、`500Mi`、`10Ki`、`2G`、`100M`、`1000` 这类数量，换成字节。
+pub fn parse_quantity(q: &str) -> Result<u64, String> {
+    let q = q.trim();
+    let split = q
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(q.len());
+    let (num, unit) = q.split_at(split);
+    let n: f64 = num.parse().map_err(|_| format!("invalid quantity {q:?}"))?;
+    let mul: f64 = match unit {
+        "" => 1.0,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024f64.powi(4),
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        _ => return Err(format!("invalid quantity unit in {q:?}")),
+    };
+    Ok((n * mul) as u64)
+}
+
+pub fn format_quantity(b: u64) -> String {
+    for (u, m) in [("Gi", 1u64 << 30), ("Mi", 1 << 20), ("Ki", 1 << 10)] {
+        if b >= m && b.is_multiple_of(m) {
+            return format!("{}{u}", b / m);
+        }
+    }
+    b.to_string()
+}
+
+fn modes(j: Option<&Json>) -> Result<Vec<String>, String> {
+    let m: Vec<String> = j
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|x| x.str().map(String::from))
+        .collect();
+    for x in &m {
+        if !matches!(
+            x.as_str(),
+            "ReadWriteOnce" | "ReadOnlyMany" | "ReadWriteMany" | "ReadWriteOncePod"
+        ) {
+            return Err(format!("unsupported access mode {x:?}"));
+        }
+    }
+    Ok(if m.is_empty() {
+        vec!["ReadWriteOnce".into()]
+    } else {
+        m
+    })
+}
+
+fn short_modes(m: &[String]) -> String {
+    m.iter()
+        .map(|x| match x.as_str() {
+            "ReadWriteOnce" => "RWO",
+            "ReadOnlyMany" => "ROX",
+            "ReadWriteMany" => "RWX",
+            "ReadWriteOncePod" => "RWOP",
+            o => o,
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ------------------------------------------------------------------ 解析
+
+pub fn parse_class(name: &str, j: &Json, now: u64) -> Result<StorageClass, String> {
+    let provisioner = j
+        .get("provisioner")
+        .and_then(Json::str)
+        .ok_or("provisioner is required")?;
+    let reclaim = j
+        .get("reclaimPolicy")
+        .and_then(Json::str)
+        .unwrap_or("Delete");
+    if reclaim != "Delete" && reclaim != "Retain" {
+        return Err(format!(
+            "reclaimPolicy {reclaim:?} not supported (Delete or Retain)"
+        ));
+    }
+    let default = j
+        .at(&[
+            "metadata",
+            "annotations",
+            "storageclass.kubernetes.io/is-default-class",
+        ])
+        .and_then(Json::str)
+        == Some("true");
+    Ok(StorageClass {
+        name: name.into(),
+        labels: labels_of(j.at(&["metadata", "labels"])),
+        provisioner: provisioner.into(),
+        reclaim: reclaim.into(),
+        default,
+        created: now,
+    })
+}
+
+pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
+    let cap = j
+        .at(&["spec", "capacity", "storage"])
+        .and_then(Json::str)
+        .ok_or("spec.capacity.storage is required")?;
+    let capacity = parse_quantity(cap)?;
+    if capacity > MAX_VOLUME_BYTES {
+        return Err(format!(
+            "capacity {cap} is larger than this control plane allows ({})",
+            format_quantity(MAX_VOLUME_BYTES)
+        ));
+    }
+    Ok(Pv {
+        name: name.into(),
+        labels: labels_of(j.at(&["metadata", "labels"])),
+        capacity,
+        access_modes: modes(j.at(&["spec", "accessModes"]))?,
+        reclaim: j
+            .at(&["spec", "persistentVolumeReclaimPolicy"])
+            .and_then(Json::str)
+            .unwrap_or("Retain")
+            .into(),
+        class: j
+            .at(&["spec", "storageClassName"])
+            .and_then(Json::str)
+            .unwrap_or("")
+            .into(),
+        claim: None,
+        phase: "Available".into(),
+        created: now,
+        files: BTreeMap::new(),
+    })
+}
+
+pub fn parse_pvc(meta: Meta, j: &Json, now: u64, uid: u64) -> Result<Pvc, String> {
+    let req = j
+        .at(&["spec", "resources", "requests", "storage"])
+        .and_then(Json::str)
+        .ok_or("spec.resources.requests.storage is required")?;
+    let request = parse_quantity(req)?;
+    if request > MAX_VOLUME_BYTES {
+        return Err(format!(
+            "requested {req} is larger than this control plane allows ({})",
+            format_quantity(MAX_VOLUME_BYTES)
+        ));
+    }
+    Ok(Pvc {
+        meta,
+        request,
+        access_modes: modes(j.at(&["spec", "accessModes"]))?,
+        class: j
+            .at(&["spec", "storageClassName"])
+            .and_then(Json::str)
+            .map(String::from),
+        volume: j
+            .at(&["spec", "volumeName"])
+            .and_then(Json::str)
+            .filter(|v| !v.is_empty())
+            .map(String::from),
+        created: now,
+        uid,
+        deleting: false,
+    })
+}
+
+/// Pod 规格里的 `volumes` 和 `volumeMounts`（写在 spec 下，或者写在 `containers[0]` 下）。
+pub fn parse_pod_volumes(spec: &Json) -> Result<(Vec<Volume>, Vec<Mount>), String> {
+    let mut vols = Vec::new();
+    for v in spec.get("volumes").and_then(Json::arr).unwrap_or(&[]) {
+        let name = v
+            .get("name")
+            .and_then(Json::str)
+            .ok_or("volumes[].name is required")?
+            .to_string();
+        let source = if let Some(p) = v.get("persistentVolumeClaim") {
+            VolSource::Pvc {
+                claim: p
+                    .get("claimName")
+                    .and_then(Json::str)
+                    .ok_or("persistentVolumeClaim.claimName is required")?
+                    .into(),
+                read_only: p.get("readOnly").and_then(Json::bool).unwrap_or(false),
+            }
+        } else if let Some(c) = v.get("configMap") {
+            VolSource::ConfigMap {
+                name: c
+                    .get("name")
+                    .and_then(Json::str)
+                    .ok_or("configMap.name is required")?
+                    .into(),
+                optional: c.get("optional").and_then(Json::bool).unwrap_or(false),
+            }
+        } else if let Some(c) = v.get("secret") {
+            VolSource::Secret {
+                name: c
+                    .get("secretName")
+                    .and_then(Json::str)
+                    .ok_or("secret.secretName is required")?
+                    .into(),
+                optional: c.get("optional").and_then(Json::bool).unwrap_or(false),
+            }
+        } else if v.get("emptyDir").is_some() {
+            VolSource::EmptyDir
+        } else {
+            return Err(format!(
+                "volume {name}: only persistentVolumeClaim, emptyDir, configMap and secret are supported"
+            ));
+        };
+        if vols.iter().any(|x: &Volume| x.name == name) {
+            return Err(format!("duplicate volume name {name}"));
+        }
+        vols.push(Volume { name, source });
+    }
+    let mounts_json = spec
+        .get("volumeMounts")
+        .and_then(Json::arr)
+        .or_else(|| {
+            spec.get("containers")
+                .and_then(Json::arr)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("volumeMounts"))
+                .and_then(Json::arr)
+        })
+        .unwrap_or(&[]);
+    let mut mounts = Vec::new();
+    for m in mounts_json {
+        let volume = m
+            .get("name")
+            .and_then(Json::str)
+            .ok_or("volumeMounts[].name is required")?
+            .to_string();
+        let path = clean_path(
+            m.get("mountPath")
+                .and_then(Json::str)
+                .ok_or("volumeMounts[].mountPath is required")?,
+        )?;
+        if !vols.iter().any(|v| v.name == volume) {
+            return Err(format!("volumeMount {volume} refers to no volume"));
+        }
+        if path == "/" {
+            return Err("mountPath / is not allowed".into());
+        }
+        mounts.push(Mount {
+            volume,
+            path,
+            read_only: m.get("readOnly").and_then(Json::bool).unwrap_or(false),
+        });
+    }
+    Ok((vols, mounts))
+}
+
+/// 规范化绝对路径：去掉多余的 `/`，不许 `.` 和 `..`。
+pub fn clean_path(p: &str) -> Result<String, String> {
+    if !p.starts_with('/') {
+        return Err(format!("path {p:?} must be absolute"));
+    }
+    let parts: Vec<&str> = p.split('/').filter(|x| !x.is_empty()).collect();
+    if parts.iter().any(|x| *x == "." || *x == "..") {
+        return Err(format!("path {p:?} must not contain . or .."));
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+// ------------------------------------------------------------------ JSON
+
+pub fn volumes_json(vols: &[Volume]) -> String {
+    json::arr(vols.iter().map(|v| {
+        let src = match &v.source {
+            VolSource::Pvc { claim, read_only } => (
+                "persistentVolumeClaim",
+                Obj::new()
+                    .s("claimName", claim)
+                    .b("readOnly", *read_only)
+                    .finish(),
+            ),
+            VolSource::ConfigMap { name, optional } => (
+                "configMap",
+                Obj::new().s("name", name).b("optional", *optional).finish(),
+            ),
+            VolSource::Secret { name, optional } => (
+                "secret",
+                Obj::new()
+                    .s("secretName", name)
+                    .b("optional", *optional)
+                    .finish(),
+            ),
+            VolSource::EmptyDir => ("emptyDir", "{}".to_string()),
+        };
+        Obj::new().s("name", &v.name).raw(src.0, &src.1).finish()
+    }))
+}
+
+pub fn mounts_json(m: &[Mount]) -> String {
+    json::arr(m.iter().map(|m| {
+        Obj::new()
+            .s("name", &m.volume)
+            .s("mountPath", &m.path)
+            .b("readOnly", m.read_only)
+            .finish()
+    }))
+}
+
+fn cluster_meta(name: &str, labels: &[(String, String)], uid: &str, created: u64) -> String {
+    Obj::new()
+        .s("name", name)
+        .s("uid", uid)
+        .s("resourceVersion", "0")
+        .raw("labels", &labels_json(labels))
+        .s("creationTimestamp", &rfc3339(created))
+        .finish()
+}
+
+pub fn class_json(c: &StorageClass) -> String {
+    let mut meta = Obj::new()
+        .s("name", &c.name)
+        .s("uid", &format!("sc-{}", c.name))
+        .s("resourceVersion", "0")
+        .raw("labels", &labels_json(&c.labels))
+        .s("creationTimestamp", &rfc3339(c.created));
+    if c.default {
+        meta = meta.raw(
+            "annotations",
+            r#"{"storageclass.kubernetes.io/is-default-class":"true"}"#,
+        );
+    }
+    Obj::new()
+        .s("apiVersion", "storage.k8s.io/v1")
+        .s("kind", "StorageClass")
+        .raw("metadata", &meta.finish())
+        .s("provisioner", &c.provisioner)
+        .s("reclaimPolicy", &c.reclaim)
+        .s("volumeBindingMode", "Immediate")
+        .b("allowVolumeExpansion", true)
+        .finish()
+}
+
+pub fn pv_json(p: &Pv) -> String {
+    let mut spec = Obj::new()
+        .raw(
+            "capacity",
+            &Obj::new()
+                .s("storage", &format_quantity(p.capacity))
+                .finish(),
+        )
+        .raw("accessModes", &json::str_arr(&p.access_modes))
+        .s("persistentVolumeReclaimPolicy", &p.reclaim)
+        .s("storageClassName", &p.class)
+        .s("volumeMode", "Filesystem")
+        .raw(
+            "csi",
+            &Obj::new()
+                .s("driver", PROVISIONER)
+                .s("volumeHandle", &p.name)
+                .finish(),
+        );
+    if let Some((ns, n)) = &p.claim {
+        spec = spec.raw(
+            "claimRef",
+            &Obj::new()
+                .s("kind", "PersistentVolumeClaim")
+                .s("namespace", ns)
+                .s("name", n)
+                .finish(),
+        );
+    }
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "PersistentVolume")
+        .raw(
+            "metadata",
+            &cluster_meta(&p.name, &p.labels, &format!("pv-{}", p.name), p.created),
+        )
+        .raw("spec", &spec.finish())
+        .raw(
+            "status",
+            &Obj::new()
+                .s("phase", &p.phase)
+                .s("used", &format_quantity(p.used()))
+                .n("files", p.files.len() as u64)
+                .finish(),
+        )
+        .finish()
+}
+
+pub fn pvc_json(c: &Pvc, s: &State) -> String {
+    let pv = c.volume.as_ref().and_then(|v| s.pvs.get(v));
+    let phase = match pv {
+        Some(_) => "Bound",
+        None if c.volume.is_some() => "Lost",
+        None => "Pending",
+    };
+    let mut meta = Json::parse(&meta_json(&c.meta, &format!("pvc-{}", c.uid), c.created))
+        .unwrap_or(Json::Null);
+    if c.deleting {
+        if let Json::Obj(m) = &mut meta {
+            m.push(("deletionTimestamp".into(), Json::Str(rfc3339(unix_now()))));
+        }
+    }
+    let mut status = Obj::new().s("phase", phase);
+    if let Some(pv) = pv {
+        status = status
+            .raw("accessModes", &json::str_arr(&pv.access_modes))
+            .raw(
+                "capacity",
+                &Obj::new()
+                    .s("storage", &format_quantity(pv.capacity))
+                    .finish(),
+            )
+            .s("used", &format_quantity(pv.used()));
+    }
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "PersistentVolumeClaim")
+        .raw("metadata", &meta.to_string())
+        .raw(
+            "spec",
+            &Obj::new()
+                .raw("accessModes", &json::str_arr(&c.access_modes))
+                .raw(
+                    "resources",
+                    &Obj::new()
+                        .raw(
+                            "requests",
+                            &Obj::new()
+                                .s("storage", &format_quantity(c.request))
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .opt_s("storageClassName", c.class.as_deref())
+                .opt_s("volumeName", c.volume.as_deref())
+                .s("volumeMode", "Filesystem")
+                .finish(),
+        )
+        .raw("status", &status.finish())
+        .finish()
+}
+
+/// `kubectl get pvc|pv|sc` 的表格行（第一行是表头）。
+pub fn table(s: &State, kind: &str, names: &[(String, String)]) -> Vec<String> {
+    let age = crate::k8s_api::age;
+    let mut out = Vec::new();
+    match kind {
+        "PersistentVolumeClaim" => {
+            out.push(format!(
+                "{:<24} {:<9} {:<28} {:<9} {:<13} {:<14} {:>5}",
+                "NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS-MODES", "STORAGECLASS", "AGE"
+            ));
+            for (ns, n) in names {
+                let Some(c) = s.pvcs.get(&(ns.clone(), n.clone())) else {
+                    continue;
+                };
+                let pv = c.volume.as_ref().and_then(|v| s.pvs.get(v));
+                out.push(format!(
+                    "{:<24} {:<9} {:<28} {:<9} {:<13} {:<14} {:>5}",
+                    n,
+                    if c.deleting {
+                        "Terminating"
+                    } else if pv.is_some() {
+                        "Bound"
+                    } else {
+                        "Pending"
+                    },
+                    c.volume.as_deref().unwrap_or("-"),
+                    pv.map(|p| format_quantity(p.capacity))
+                        .unwrap_or_else(|| "-".into()),
+                    short_modes(&c.access_modes),
+                    c.class.as_deref().unwrap_or("-"),
+                    age(c.created)
+                ));
+            }
+        }
+        "PersistentVolume" => {
+            out.push(format!(
+                "{:<28} {:<9} {:<13} {:<15} {:<10} {:<28} {:<14} {:>5}",
+                "NAME",
+                "CAPACITY",
+                "ACCESS-MODES",
+                "RECLAIM-POLICY",
+                "STATUS",
+                "CLAIM",
+                "STORAGECLASS",
+                "AGE"
+            ));
+            for (_, n) in names {
+                let Some(p) = s.pvs.get(n) else { continue };
+                out.push(format!(
+                    "{:<28} {:<9} {:<13} {:<15} {:<10} {:<28} {:<14} {:>5}",
+                    n,
+                    format_quantity(p.capacity),
+                    short_modes(&p.access_modes),
+                    p.reclaim,
+                    p.phase,
+                    p.claim
+                        .as_ref()
+                        .map(|(a, b)| format!("{a}/{b}"))
+                        .unwrap_or_else(|| "-".into()),
+                    if p.class.is_empty() { "-" } else { &p.class },
+                    age(p.created)
+                ));
+            }
+        }
+        _ => {
+            out.push(format!(
+                "{:<20} {:<16} {:<14} {:<18} {:>5}",
+                "NAME", "PROVISIONER", "RECLAIMPOLICY", "VOLUMEBINDINGMODE", "AGE"
+            ));
+            for (_, n) in names {
+                let Some(c) = s.storage_classes.get(n) else {
+                    continue;
+                };
+                out.push(format!(
+                    "{:<20} {:<16} {:<14} {:<18} {:>5}",
+                    if c.default {
+                        format!("{n}(default)")
+                    } else {
+                        n.clone()
+                    },
+                    c.provisioner,
+                    c.reclaim,
+                    "Immediate",
+                    age(c.created)
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ 控制器
+
+/// 内置的默认存储类。
+pub fn bootstrap(s: &mut State) {
+    if s.storage_classes.is_empty() {
+        s.storage_classes.insert(
+            DEFAULT_CLASS.into(),
+            StorageClass {
+                name: DEFAULT_CLASS.into(),
+                labels: vec![],
+                provisioner: PROVISIONER.into(),
+                reclaim: "Delete".into(),
+                default: true,
+                created: unix_now(),
+            },
+        );
+    }
+}
+
+fn default_class(s: &State) -> Option<String> {
+    s.storage_classes
+        .values()
+        .find(|c| c.default)
+        .map(|c| c.name.clone())
+}
+
+/// 正在使用某个 PVC 的活跃 Pod（还没结束的）。
+fn users_of<'a>(s: &'a State, ns: &str, claim: &str) -> impl Iterator<Item = &'a Task> + 'a {
+    let (ns, claim) = (ns.to_string(), claim.to_string());
+    s.tasks.values().filter(move |t| {
+        !t.phase.finished()
+            && t.meta.namespace == ns
+            && t.spec
+                .volumes
+                .iter()
+                .any(|v| matches!(&v.source, VolSource::Pvc { claim: c, .. } if *c == claim))
+    })
+}
+
+/// 绑定 PVC、动态创建 PV、处理删除。
+pub fn reconcile(s: &mut State) {
+    bootstrap(s);
+    let keys: Vec<(String, String)> = s.pvcs.keys().cloned().collect();
+    for key in keys {
+        let c = s.pvcs[&key].clone();
+        if c.deleting {
+            if users_of(s, &key.0, &key.1).next().is_none() {
+                s.pvcs.remove(&key);
+                release(s, &key, c.volume.as_deref());
+            }
+            continue;
+        }
+        if c.volume.as_ref().is_some_and(|v| s.pvs.contains_key(v)) {
+            continue;
+        }
+        let class = c.class.clone().or_else(|| default_class(s));
+        // 先找静态 PV：指定了 volumeName 就用它，否则找同类、够大、模式兼容、没被占用的
+        let candidate = match &c.volume {
+            Some(v) => s
+                .pvs
+                .get(v)
+                .filter(|p| p.claim.is_none() && p.phase == "Available")
+                .map(|p| p.name.clone()),
+            None => s
+                .pvs
+                .values()
+                .filter(|p| {
+                    p.claim.is_none()
+                        && p.phase == "Available"
+                        && p.capacity >= c.request
+                        && class.as_deref().unwrap_or("") == p.class
+                        && c.access_modes.iter().all(|m| p.access_modes.contains(m))
+                })
+                .min_by_key(|p| p.capacity)
+                .map(|p| p.name.clone()),
+        };
+        let pv_name = match candidate {
+            Some(n) => n,
+            None if c.volume.is_some() => continue,
+            None => {
+                // 动态创建：只有 provisioner 是 akd 的存储类才能自动建
+                let Some(sc) = class.as_ref().and_then(|n| s.storage_classes.get(n)) else {
+                    continue;
+                };
+                if sc.provisioner != PROVISIONER {
+                    continue;
+                }
+                let name = format!("pvc-{}-{}", c.meta.namespace, c.uid);
+                let pv = Pv {
+                    name: name.clone(),
+                    labels: vec![],
+                    capacity: c.request,
+                    access_modes: c.access_modes.clone(),
+                    reclaim: sc.reclaim.clone(),
+                    class: sc.name.clone(),
+                    claim: None,
+                    phase: "Available".into(),
+                    created: unix_now(),
+                    files: BTreeMap::new(),
+                };
+                s.pvs.insert(name.clone(), pv);
+                let msg = format!("Successfully provisioned volume {name}");
+                let obj = Some(crate::state::ObjRef {
+                    kind: "PersistentVolumeClaim".into(),
+                    ns: key.0.clone(),
+                    name: key.1.clone(),
+                    uid: format!("pvc-{}", c.uid),
+                });
+                s.event_for(obj, "control-plane", PROVISIONER, "pvc.provision", &msg);
+                name
+            }
+        };
+        if let Some(p) = s.pvs.get_mut(&pv_name) {
+            p.claim = Some(key.clone());
+            p.phase = "Bound".into();
+        }
+        if let Some(c) = s.pvcs.get_mut(&key) {
+            c.volume = Some(pv_name);
+            if c.class.is_none() {
+                c.class = class;
+            }
+        }
+    }
+}
+
+/// PVC 删掉后按回收策略处理它的 PV。
+fn release(s: &mut State, claim: &(String, String), volume: Option<&str>) {
+    let Some(v) = volume else { return };
+    let Some(p) = s.pvs.get_mut(v) else { return };
+    if p.claim.as_ref() != Some(claim) {
+        return;
+    }
+    if p.reclaim == "Delete" {
+        s.pvs.remove(v);
+    } else {
+        p.phase = "Released".into();
+    }
+}
+
+/// 删除 PVC：没人用就立刻删，否则先标记 Terminating。
+pub fn delete_pvc(s: &mut State, ns: &str, name: &str) -> bool {
+    let key = (ns.to_string(), name.to_string());
+    let Some(c) = s.pvcs.get_mut(&key) else {
+        return false;
+    };
+    c.deleting = true;
+    reconcile(s);
+    true
+}
+
+/// 调度前检查 Pod 的卷：返回 Err(原因) 表示现在不能调度；Ok(Some(节点)) 表示只能去那个节点
+/// （ReadWriteOnce 的卷已经在那个节点上被用着）。
+pub fn schedule_check(s: &State, t: &Task) -> Result<Option<String>, String> {
+    let mut pin: Option<String> = None;
+    for v in &t.spec.volumes {
+        match &v.source {
+            VolSource::Pvc { claim, .. } => {
+                let c = s
+                    .pvcs
+                    .get(&(t.meta.namespace.clone(), claim.clone()))
+                    .ok_or_else(|| format!("persistentvolumeclaim \"{claim}\" not found"))?;
+                if c.deleting {
+                    return Err(format!(
+                        "persistentvolumeclaim \"{claim}\" is being deleted"
+                    ));
+                }
+                if !c.volume.as_ref().is_some_and(|v| s.pvs.contains_key(v)) {
+                    return Err(format!("persistentvolumeclaim \"{claim}\" is not bound"));
+                }
+                let others: Vec<&Task> = users_of(s, &t.meta.namespace, claim)
+                    .filter(|o| o.id != t.id && o.phase == Phase::Running)
+                    .collect();
+                let modes = &c.access_modes;
+                if modes.iter().any(|m| m == "ReadWriteOncePod") && !others.is_empty() {
+                    return Err(format!(
+                        "persistentvolumeclaim \"{claim}\" (ReadWriteOncePod) is in use by pod {}",
+                        others[0].meta.name
+                    ));
+                }
+                let rwo_only = modes.iter().all(|m| m == "ReadWriteOnce");
+                if rwo_only {
+                    if let Some(n) = others.iter().find_map(|o| o.node.clone()) {
+                        if pin.as_ref().is_some_and(|p| *p != n) {
+                            return Err(
+                                "ReadWriteOnce volumes are attached to different nodes".into()
+                            );
+                        }
+                        pin = Some(n);
+                    }
+                }
+            }
+            VolSource::ConfigMap { name, optional } => {
+                if !optional
+                    && !s
+                        .configmaps
+                        .contains_key(&(t.meta.namespace.clone(), name.clone()))
+                {
+                    return Err(format!("configmap \"{name}\" not found"));
+                }
+            }
+            VolSource::Secret { name, optional } => {
+                if !optional
+                    && !s
+                        .secrets
+                        .contains_key(&(t.meta.namespace.clone(), name.clone()))
+                {
+                    return Err(format!("secret \"{name}\" not found"));
+                }
+            }
+            VolSource::EmptyDir => {}
+        }
+    }
+    Ok(pin)
+}
+
+// ------------------------------------------------------------------ 文件操作
+
+/// Agent 的 `file@` / `file!` / `files`：按 Pod 的挂载表找到卷，在卷里读写。
+pub fn file_op(
+    s: &mut State,
+    task: u64,
+    op: &str,
+    path: &str,
+    data: &str,
+) -> Result<String, String> {
+    let t = s.tasks.get(&task).ok_or("task not found")?;
+    let path = clean_path(path)?;
+    // 最长前缀匹配的挂载点
+    let m = t
+        .spec
+        .mounts
+        .iter()
+        .filter(|m| path == m.path || path.starts_with(&format!("{}/", m.path)))
+        .max_by_key(|m| m.path.len())
+        .cloned()
+        .ok_or_else(|| format!("no volume is mounted at {path}"))?;
+    let rel = path[m.path.len()..].trim_start_matches('/').to_string();
+    let vol = t
+        .spec
+        .volumes
+        .iter()
+        .find(|v| v.name == m.volume)
+        .cloned()
+        .ok_or("mount refers to a missing volume")?;
+    let ns = t.meta.namespace.clone();
+    let writing = op == "write" || op == "delete";
+    let ro = m.read_only
+        || matches!(
+            vol.source,
+            VolSource::Pvc {
+                read_only: true,
+                ..
+            }
+        )
+        || matches!(
+            vol.source,
+            VolSource::ConfigMap { .. } | VolSource::Secret { .. }
+        );
+    if writing && ro {
+        return Err(format!("{path}: read-only file system"));
+    }
+    match &vol.source {
+        VolSource::ConfigMap { name, .. } | VolSource::Secret { name, .. } => {
+            let secret = matches!(vol.source, VolSource::Secret { .. });
+            let data: BTreeMap<String, String> = if secret {
+                s.secrets
+                    .get(&(ns, name.clone()))
+                    .map(|x| x.data.iter().cloned().collect())
+            } else {
+                s.configmaps
+                    .get(&(ns, name.clone()))
+                    .map(|x| x.data.iter().cloned().collect())
+            }
+            .unwrap_or_default();
+            files_read(
+                op,
+                &rel,
+                &path,
+                |f| data.get(f).map(|v| v.as_bytes().to_vec()),
+                || data.keys().cloned().collect(),
+            )
+        }
+        VolSource::EmptyDir | VolSource::Pvc { .. } => {
+            let files: &mut BTreeMap<String, Vec<u8>> = match &vol.source {
+                VolSource::Pvc { claim, .. } => {
+                    let pv = s
+                        .pvcs
+                        .get(&(ns, claim.clone()))
+                        .and_then(|c| c.volume.clone())
+                        .ok_or_else(|| format!("persistentvolumeclaim \"{claim}\" is not bound"))?;
+                    let pv = s.pvs.get_mut(&pv).ok_or("persistent volume is gone")?;
+                    if writing && op == "write" {
+                        let old = pv.files.get(&rel).map(|f| f.len() as u64).unwrap_or(0);
+                        let new_used = pv.used() - old + data.len() as u64;
+                        if new_used > pv.capacity {
+                            return Err(format!(
+                                "{path}: no space left on device (volume capacity {})",
+                                format_quantity(pv.capacity)
+                            ));
+                        }
+                    }
+                    &mut pv.files
+                }
+                _ => s.empty_dirs.entry((task, vol.name.clone())).or_default(),
+            };
+            match op {
+                "write" => {
+                    if rel.is_empty() {
+                        return Err(format!("{path} is a directory"));
+                    }
+                    if data.len() > MAX_FILE_BYTES {
+                        return Err(format!(
+                            "{path}: file is larger than {MAX_FILE_BYTES} bytes"
+                        ));
+                    }
+                    files.insert(rel, data.as_bytes().to_vec());
+                    Ok(String::new())
+                }
+                "delete" => {
+                    files.remove(&rel);
+                    Ok(String::new())
+                }
+                _ => {
+                    let snapshot = files.clone();
+                    files_read(
+                        op,
+                        &rel,
+                        &path,
+                        |f| snapshot.get(f).cloned(),
+                        || snapshot.keys().cloned().collect(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn files_read(
+    op: &str,
+    rel: &str,
+    path: &str,
+    get: impl Fn(&str) -> Option<Vec<u8>>,
+    all: impl Fn() -> Vec<String>,
+) -> Result<String, String> {
+    match op {
+        "read" => {
+            let b = get(rel).ok_or_else(|| format!("{path}: no such file"))?;
+            Ok(String::from_utf8_lossy(&b).into_owned())
+        }
+        "list" => {
+            // 只列一层：目录下的文件名和子目录名（子目录带 /）
+            let prefix = if rel.is_empty() {
+                String::new()
+            } else {
+                format!("{rel}/")
+            };
+            let mut names: Vec<String> = all()
+                .into_iter()
+                .filter_map(|f| {
+                    let r = f.strip_prefix(&prefix)?;
+                    Some(match r.split_once('/') {
+                        Some((d, _)) => format!("{d}/"),
+                        None => r.to_string(),
+                    })
+                })
+                .collect();
+            names.dedup();
+            if names.is_empty() && get(rel).is_some() {
+                return Err(format!("{path}: not a directory"));
+            }
+            Ok(names.join("\n"))
+        }
+        o => Err(format!("unknown file operation {o}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantities_and_paths() {
+        assert_eq!(parse_quantity("1Mi").unwrap(), 1 << 20);
+        assert_eq!(parse_quantity("1.5Ki").unwrap(), 1536);
+        assert_eq!(parse_quantity("2G").unwrap(), 2_000_000_000);
+        assert_eq!(parse_quantity("100").unwrap(), 100);
+        assert!(parse_quantity("1Xi").is_err());
+        assert_eq!(format_quantity(64 << 20), "64Mi");
+        assert_eq!(clean_path("/data//a/").unwrap(), "/data/a");
+        assert!(clean_path("/data/../etc").is_err());
+        assert!(clean_path("data").is_err());
+    }
+
+    fn req(method: &str, path: &str, body: &str) -> crate::api::Req {
+        crate::api::Req {
+            method: method.into(),
+            path: path.into(),
+            body: body.into(),
+            raw: body.as_bytes().to_vec(),
+            ctype: "application/json".into(),
+            user: Some(crate::auth::User::admin()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn claims_bind_mount_and_hold_files() {
+        use crate::api::route;
+        let st = crate::new_state();
+        let post = |path: &str, body: &str| {
+            let r = route(&req("POST", path, body), &st);
+            assert_eq!(r.code, 201, "{path}: {}", r.body);
+        };
+        post(
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            r#"{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"16"}}}}"#,
+        );
+        post(
+            "/api/v1/namespaces/default/configmaps",
+            r#"{"metadata":{"name":"cfg"},"data":{"greeting":"hi"}}"#,
+        );
+        post(
+            "/api/v1/namespaces/default/pods",
+            r#"{"metadata":{"name":"w"},"spec":{"program":"1 .","volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data"}},{"name":"c","configMap":{"name":"cfg"}},{"name":"tmp","emptyDir":{}}],"containers":[{"name":"agent","volumeMounts":[{"name":"d","mountPath":"/data"},{"name":"c","mountPath":"/etc/cfg"},{"name":"tmp","mountPath":"/tmp"}]}]}}"#,
+        );
+        let mut s = st.lock().unwrap();
+        // 默认存储类动态创建了 PV 并绑定
+        let c = &s.pvcs[&("default".to_string(), "data".to_string())];
+        let pv = c.volume.clone().expect("bound");
+        assert_eq!(s.pvs[&pv].capacity, 16);
+        assert_eq!(s.pvs[&pv].phase, "Bound");
+        let id = s.find_pod("default", "w").unwrap();
+        assert_eq!(schedule_check(&s, &s.tasks[&id]), Ok(None));
+        // 读写
+        file_op(&mut s, id, "write", "/data/notes/a.txt", "hello").unwrap();
+        assert_eq!(
+            file_op(&mut s, id, "read", "/data/notes/a.txt", "").unwrap(),
+            "hello"
+        );
+        assert_eq!(file_op(&mut s, id, "list", "/data", "").unwrap(), "notes/");
+        assert_eq!(
+            file_op(&mut s, id, "list", "/data/notes", "").unwrap(),
+            "a.txt"
+        );
+        // 容量 16 字节
+        let e = file_op(&mut s, id, "write", "/data/b", "0123456789ab").unwrap_err();
+        assert!(e.contains("no space left"), "{e}");
+        // configMap 只读，键就是文件
+        assert_eq!(
+            file_op(&mut s, id, "read", "/etc/cfg/greeting", "").unwrap(),
+            "hi"
+        );
+        assert!(file_op(&mut s, id, "write", "/etc/cfg/x", "1")
+            .unwrap_err()
+            .contains("read-only"));
+        // 没挂载的路径、越界路径
+        assert!(file_op(&mut s, id, "read", "/etc/passwd", "")
+            .unwrap_err()
+            .contains("no volume"));
+        assert!(file_op(&mut s, id, "read", "/data/../etc", "").is_err());
+        // emptyDir 跟着 Pod
+        file_op(&mut s, id, "write", "/tmp/x", "1").unwrap();
+        assert_eq!(s.empty_dirs.len(), 1);
+        // RWO：Pod 在 a 节点上跑着时，另一个用同一个 PVC 的 Pod 只能去 a
+        s.tasks.get_mut(&id).unwrap().phase = Phase::Running;
+        s.tasks.get_mut(&id).unwrap().node = Some("a".into());
+        drop(s);
+        post(
+            "/api/v1/namespaces/default/pods",
+            r#"{"metadata":{"name":"w2"},"spec":{"program":"1 .","volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data"}}]}}"#,
+        );
+        let mut s = st.lock().unwrap();
+        let id2 = s.find_pod("default", "w2").unwrap();
+        assert_eq!(schedule_check(&s, &s.tasks[&id2]), Ok(Some("a".into())));
+        // 删除 PVC：还有 Pod 在用，先 Terminating；不用了再删，PV 按 Delete 策略一起删
+        assert!(delete_pvc(&mut s, "default", "data"));
+        assert!(s
+            .pvcs
+            .contains_key(&("default".to_string(), "data".to_string())));
+        assert!(schedule_check(&s, &s.tasks[&id2])
+            .unwrap_err()
+            .contains("being deleted"));
+        s.tasks.get_mut(&id).unwrap().phase = Phase::Succeeded;
+        s.tasks.get_mut(&id2).unwrap().phase = Phase::Failed;
+        reconcile(&mut s);
+        assert!(!s
+            .pvcs
+            .contains_key(&("default".to_string(), "data".to_string())));
+        assert!(!s.pvs.contains_key(&pv));
+        s.delete_pod(id);
+        assert!(s.empty_dirs.is_empty());
+    }
+}

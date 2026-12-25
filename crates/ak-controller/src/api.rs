@@ -445,6 +445,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 runtime: req.query.get("runtime").filter(|r| *r == "l2").cloned(),
                 service_account: None,
                 env: Vec::new(),
+                volumes: Vec::new(),
+                mounts: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);
             Resp::json(201, Obj::new().n("id", id).finish())

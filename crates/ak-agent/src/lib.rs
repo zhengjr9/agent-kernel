@@ -710,6 +710,27 @@ impl Host for TaskHost<'_> {
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
+            Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => {
+                // 卷在控制面：请求经链路送过去，按 Pod 的 volumeMounts 找到卷
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let op = match t {
+                    Tool::FileGet => "read",
+                    Tool::FilePut => "write",
+                    Tool::FileDel => "delete",
+                    _ => "list",
+                };
+                let line = Line::new("FILE")
+                    .num("task", self.task)
+                    .kv("op", op)
+                    .text("path", &get(0))
+                    .text("data", &get(1))
+                    .finish();
+                let r = self.wait_answer(line)?;
+                Ok(match t {
+                    Tool::FilePut | Tool::FileDel => None,
+                    _ => Some(Value::Str(r)),
+                })
+            }
             Tool::Http => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
                 let (code, body) = self.plat.http(&get(0).to_uppercase(), &get(1), &get(2))?;

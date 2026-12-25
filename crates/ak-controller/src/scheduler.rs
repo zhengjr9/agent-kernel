@@ -57,10 +57,19 @@ pub fn tick(s: &mut State) -> usize {
     let mut bound = 0;
     for id in pending {
         let t = &s.tasks[&id];
+        // 卷：PVC 要已绑定；ReadWriteOnce 的卷正在某个节点上用着时只能去那个节点
+        let pin = match crate::storage::schedule_check(s, t) {
+            Ok(p) => p,
+            Err(why) => {
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!("Unschedulable: {why}");
+                continue;
+            }
+        };
         let best = s
             .nodes
             .values()
-            .filter(|n| feasible(n, t))
+            .filter(|n| feasible(n, t) && pin.as_ref().is_none_or(|p| *p == n.name))
             .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
             .map(|n| n.name.clone());
         let Some(name) = best else { continue };

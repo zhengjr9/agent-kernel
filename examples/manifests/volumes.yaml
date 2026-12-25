@@ -1,0 +1,57 @@
+# 存储卷：卷的数据在控制面，Agent 用 file@ / file! / file- / files 按挂载路径读写。
+#   notes：一个 1Mi 的 PVC，默认存储类 standard 自动创建 PV 并绑定
+#   writer：把一行字写进 /data/hello.txt；reader（volumes-reader.yaml）在别的 Pod 里读出来
+#   journal：StatefulSet，每个副本有自己的 PVC（data-journal-0 ……），每跑一次计数加一，
+#            控制面重启、Pod 换节点、删了 StatefulSet 再建，计数都还在
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: notes
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+spec:
+  volumes:
+    - name: notes
+      persistentVolumeClaim: {claimName: notes}
+  containers:
+    - name: agent
+      volumeMounts:
+        - {name: notes, mountPath: /data}
+  program: |
+    "/data/hello.txt" "hello from " node cat file!
+    "wrote " emit "/data" files emit
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: journal
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels: {app: journal}
+    spec:
+      containers:
+        - name: agent
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      program: |
+        : count "/data" files len 0 = if 0 else "/data/count" file@ num then ;
+        count 1 + dup "/data/count" swap file!
+        "POD_NAME" env@ emit " run " emit . "on " emit node emit
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 64Ki

@@ -6,7 +6,7 @@
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
 - **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）、`call`（调用另一个 Agent）、`api`（以 Pod 的 ServiceAccount 身份在 RBAC 允许的范围内操作集群）、`http`（经节点网卡发 HTTP 请求）。
 - **网络**：内核带 virtio-net 网卡驱动和 TCP/IP 协议栈（smoltcp），用 DHCP 拿地址，控制面链路可以走 TCP 代替串口（`AK_NET=1 scripts/run-node.sh …`），节点和 Pod 有 IP。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / ServiceAccount / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、ServiceAccount 和签名令牌（TokenRequest）、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 HTTPS 用的 rustls 外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / DaemonSet / StatefulSet / Service / ServiceAccount / PersistentVolumeClaim / PersistentVolume / StorageClass / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、令牌认证 + RBAC、ServiceAccount 和签名令牌（TokenRequest）、节点引导令牌、状态持久化，带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS），除 HTTPS 用的 rustls 外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
 - **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 用 VMCB + 嵌套页表、Intel 用 VMCS + EPT，跑起一个内存被隔离的 L2 guest 并处理退出（CI 在真实 KVM 上验证）。Pod 写 `runtimeClassName: l2` 时，节点内核把自己 fork 一份放进 L2 里执行这个 Agent，工具调用经 hypercall 回到 L1 的 Hook。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -50,6 +50,7 @@ akctl apply -f examples/manifests/agent-config.yaml # ConfigMap + Secret 注入�
 akctl apply -f examples/manifests/rolling.yaml      # Deployment，改模板后滚动更新
 akctl apply -f examples/manifests/workloads.yaml    # DaemonSet + StatefulSet + CronJob
 akctl apply -f examples/manifests/l2-pod.yaml       # 在节点内核的 L2 沙箱里运行的 Agent
+akctl apply -f examples/manifests/volumes.yaml      # PVC + 写文件的 Pod + 每个副本有自己卷的 StatefulSet
 akctl apply -f examples/manifests/http-pod.yaml     # Agent 用 http 工具经节点网卡访问 Web 服务（节点用 AK_NET=1 启动）
 akctl patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
 akctl rollout status deployment greeter
@@ -93,6 +94,8 @@ curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
 "TOKEN" env@                 \ 读 Pod 环境变量（来自 env / ConfigMap / Secret）
 "echo" "ping" call           \ 调用 Service echo 背后的 Agent（--caps call）
 "GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调用集群 API（--caps api）
+"/data/a.txt" "hi" file!                         \ 写 Pod 挂载的卷（volumes + volumeMounts）
+"/data/a.txt" file@ emit                         \ 读
 "GET" "http://10.0.2.2:8000/" "" http             \ 经节点网卡发 HTTP 请求（--caps http，节点要有网卡）
 ```
 

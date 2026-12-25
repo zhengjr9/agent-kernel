@@ -125,6 +125,10 @@ pub struct TaskSpec {
     pub service_account: Option<String>,
     /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
     pub env: Vec<EnvVar>,
+    /// `volumes`
+    pub volumes: Vec<crate::storage::Volume>,
+    /// `volumeMounts`（写在 spec 下或 containers[0] 下）
+    pub mounts: Vec<crate::storage::Mount>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -328,6 +332,12 @@ pub struct State {
     /// metadata.annotations：(kind, 命名空间, 名字) → 键值（kubectl apply 的 last-applied-configuration 存在这里）
     pub annotations: BTreeMap<(String, String, String), Vec<(String, String)>>,
     pub serviceaccounts: BTreeMap<(String, String), crate::serviceaccount::ServiceAccount>,
+    pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
+    pub pvs: BTreeMap<String, crate::storage::Pv>,
+    pub pvcs: BTreeMap<(String, String), crate::storage::Pvc>,
+    pub next_pvc_uid: u64,
+    /// emptyDir 卷的内容：(任务 id, 卷名) → 文件
+    pub empty_dirs: BTreeMap<(u64, String), BTreeMap<String, Vec<u8>>>,
     /// ServiceAccount 令牌的签名密钥（随状态持久化）
     pub sa_key: Vec<u8>,
     pub next_sa_uid: u64,
@@ -373,6 +383,8 @@ impl State {
         let Some(t) = self.tasks.remove(&id) else {
             return false;
         };
+        // emptyDir 跟着 Pod 走
+        self.empty_dirs.retain(|(task, _), _| *task != id);
         let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);
         self.event_for(
             Some(ObjRef::pod(&t)),

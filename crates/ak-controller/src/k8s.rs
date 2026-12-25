@@ -279,7 +279,10 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         .and_then(Json::str)
         .filter(|n| !n.is_empty() && *n != crate::serviceaccount::DEFAULT)
         .map(String::from);
+    let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
     Ok(TaskSpec {
+        volumes,
+        mounts,
         src: program.into(),
         fuel,
         caps,
@@ -380,8 +383,15 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw("env", &env)
         .raw("envFrom", &env_from)
         .s("restartPolicy", "Never")
+        .raw("volumes", &crate::storage::volumes_json(&s.volumes))
         // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
-        .raw("containers", r#"[{"name":"agent","image":"agentscript"}]"#)
+        .raw(
+            "containers",
+            &format!(
+                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{}}}]"#,
+                crate::storage::mounts_json(&s.mounts)
+            ),
+        )
         .finish()
 }
 
@@ -1119,6 +1129,8 @@ fn spawn_pod(
 
 /// 一轮调和（reconcile）：让 Job / Deployment 的实际状态向期望状态收敛。
 pub fn reconcile(s: &mut State) {
+    // 先绑定卷，Pod 才能调度
+    crate::storage::reconcile(s);
     // CronJob 先建 Job，再由 Job 控制器在同一轮里起 Pod
     crate::workloads::reconcile(s);
     reconcile_jobs(s);

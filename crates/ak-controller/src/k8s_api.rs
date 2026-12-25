@@ -37,6 +37,9 @@ pub enum Kind {
     Service,
     ServiceAccount,
     Event,
+    PersistentVolumeClaim,
+    PersistentVolume,
+    StorageClass,
     Role,
     ClusterRole,
     RoleBinding,
@@ -44,7 +47,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
@@ -53,6 +56,9 @@ impl Kind {
         Kind::Service,
         Kind::ServiceAccount,
         Kind::Event,
+        Kind::PersistentVolumeClaim,
+        Kind::PersistentVolume,
+        Kind::StorageClass,
         Kind::Job,
         Kind::CronJob,
         Kind::Deployment,
@@ -72,6 +78,9 @@ impl Kind {
             Kind::Service => &["svc"],
             Kind::ServiceAccount => &["sa"],
             Kind::Event => &["ev"],
+            Kind::PersistentVolumeClaim => &["pvc"],
+            Kind::PersistentVolume => &["pv"],
+            Kind::StorageClass => &["sc"],
             Kind::CronJob => &["cj"],
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
@@ -89,6 +98,9 @@ impl Kind {
             ("", "services") => Kind::Service,
             ("", "serviceaccounts") => Kind::ServiceAccount,
             ("", "events") => Kind::Event,
+            ("", "persistentvolumeclaims") => Kind::PersistentVolumeClaim,
+            ("", "persistentvolumes") => Kind::PersistentVolume,
+            ("storage.k8s.io", "storageclasses") => Kind::StorageClass,
             ("rbac.authorization.k8s.io", "roles") => Kind::Role,
             ("rbac.authorization.k8s.io", "clusterroles") => Kind::ClusterRole,
             ("rbac.authorization.k8s.io", "rolebindings") => Kind::RoleBinding,
@@ -116,6 +128,9 @@ impl Kind {
             Kind::Service => "Service",
             Kind::ServiceAccount => "ServiceAccount",
             Kind::Event => "Event",
+            Kind::PersistentVolumeClaim => "PersistentVolumeClaim",
+            Kind::PersistentVolume => "PersistentVolume",
+            Kind::StorageClass => "StorageClass",
             Kind::Role => "Role",
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
@@ -137,6 +152,9 @@ impl Kind {
             Kind::Service => "services",
             Kind::ServiceAccount => "serviceaccounts",
             Kind::Event => "events",
+            Kind::PersistentVolumeClaim => "persistentvolumeclaims",
+            Kind::PersistentVolume => "persistentvolumes",
+            Kind::StorageClass => "storageclasses",
             Kind::Role => "roles",
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
@@ -150,6 +168,7 @@ impl Kind {
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
+            Kind::StorageClass => "storage.k8s.io",
             _ => "",
         }
     }
@@ -163,13 +182,19 @@ impl Kind {
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
+            Kind::StorageClass => "storage.k8s.io/v1",
             _ => "v1",
         }
     }
     fn namespaced(self) -> bool {
         !matches!(
             self,
-            Kind::Node | Kind::Namespace | Kind::ClusterRole | Kind::ClusterRoleBinding
+            Kind::Node
+                | Kind::Namespace
+                | Kind::ClusterRole
+                | Kind::ClusterRoleBinding
+                | Kind::PersistentVolume
+                | Kind::StorageClass
         )
     }
 }
@@ -401,6 +426,29 @@ fn set_annotations(s: &mut State, kind: Kind, ns: &str, j: &Json) {
 fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
     let in_ns = |x: &str| ns.map_or(true, |n| n == x);
     match kind {
+        Kind::PersistentVolumeClaim => s
+            .pvcs
+            .values()
+            .filter(|c| in_ns(&c.meta.namespace))
+            .map(|c| {
+                view(
+                    &c.meta.namespace,
+                    &c.meta.name,
+                    c.meta.labels.clone(),
+                    crate::storage::pvc_json(c, s),
+                )
+            })
+            .collect(),
+        Kind::PersistentVolume => s
+            .pvs
+            .values()
+            .map(|p| view("", &p.name, p.labels.clone(), crate::storage::pv_json(p)))
+            .collect(),
+        Kind::StorageClass => s
+            .storage_classes
+            .values()
+            .map(|c| view("", &c.name, c.labels.clone(), crate::storage::class_json(c)))
+            .collect(),
         Kind::Pod => s
             .tasks
             .values()
@@ -856,7 +904,7 @@ pub fn parse_body(body: &str) -> Result<Json, String> {
     }
 }
 
-fn age(ts: u64) -> String {
+pub(crate) fn age(ts: u64) -> String {
     let d = unix_now().saturating_sub(ts);
     if d < 120 {
         format!("{d}s")
@@ -874,6 +922,15 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
         .collect();
     let mut o = String::new();
     match kind {
+        Kind::PersistentVolumeClaim | Kind::PersistentVolume | Kind::StorageClass => {
+            let names: Vec<(String, String)> = items
+                .iter()
+                .map(|v| (v.ns.clone(), v.name.clone()))
+                .collect();
+            for l in crate::storage::table(s, kind.name(), &names) {
+                let _ = writeln!(o, "{l}");
+            }
+        }
         Kind::Pod => {
             let _ = writeln!(
                 o,
@@ -1221,6 +1278,9 @@ fn fail(code: u16, reason: &'static str, msg: impl Into<String>) -> Fail {
 fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
     let k = (ns.to_string(), name.to_string());
     match kind {
+        Kind::PersistentVolumeClaim => s.pvcs.contains_key(&k),
+        Kind::PersistentVolume => s.pvs.contains_key(name),
+        Kind::StorageClass => s.storage_classes.contains_key(name),
         Kind::Pod => s.find_pod(ns, name).is_some(),
         Kind::Job => s.jobs.contains_key(&k),
         Kind::Deployment => s.deployments.contains_key(&k),
@@ -1251,6 +1311,22 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
     let now = unix_now();
     let e400 = |e: String| fail(400, "BadRequest", e);
     match kind {
+        Kind::PersistentVolumeClaim => {
+            s.next_pvc_uid += 1;
+            let uid = s.next_pvc_uid;
+            let c = crate::storage::parse_pvc(meta, j, now, uid).map_err(e400)?;
+            s.pvcs.insert(key, c);
+            crate::storage::reconcile(s);
+        }
+        Kind::PersistentVolume => {
+            let p = crate::storage::parse_pv(&meta.name, j, now).map_err(e400)?;
+            s.pvs.insert(meta.name.clone(), p);
+            crate::storage::reconcile(s);
+        }
+        Kind::StorageClass => {
+            let c = crate::storage::parse_class(&meta.name, j, now).map_err(e400)?;
+            s.storage_classes.insert(meta.name.clone(), c);
+        }
         Kind::Pod => {
             let spec = parse_pod_spec(
                 j.get("spec")
@@ -1441,6 +1517,48 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
     let key = (ns.to_string(), name.to_string());
     let e400 = |e: String| fail(400, "BadRequest", e);
     match kind {
+        Kind::PersistentVolumeClaim => {
+            let c = s
+                .pvcs
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "persistentvolumeclaim not found"))?;
+            c.meta.labels = labels;
+            // 扩容：requests.storage 只能变大，绑定的 PV 跟着变大
+            if let Some(q) = j
+                .at(&["spec", "resources", "requests", "storage"])
+                .and_then(Json::str)
+            {
+                let want = crate::storage::parse_quantity(q).map_err(e400)?;
+                if want < c.request {
+                    return Err(fail(422, "Invalid", "spec.resources.requests.storage: field can not be less than previous value"));
+                }
+                if want > crate::storage::MAX_VOLUME_BYTES {
+                    return Err(fail(
+                        422,
+                        "Invalid",
+                        "requested size is larger than this control plane allows",
+                    ));
+                }
+                c.request = want;
+                if let Some(pv) = c.volume.clone().and_then(|v| s.pvs.get_mut(&v)) {
+                    pv.capacity = pv.capacity.max(want);
+                }
+            }
+        }
+        Kind::PersistentVolume => {
+            let p = s
+                .pvs
+                .get_mut(name)
+                .ok_or_else(|| fail(404, "NotFound", "persistentvolume not found"))?;
+            p.labels = labels;
+        }
+        Kind::StorageClass => {
+            let c = s
+                .storage_classes
+                .get_mut(name)
+                .ok_or_else(|| fail(404, "NotFound", "storageclass not found"))?;
+            c.labels = labels;
+        }
         Kind::Pod => {
             let id = s
                 .find_pod(ns, name)
@@ -1613,6 +1731,9 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
 fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
     let key = (ns.to_string(), name.to_string());
     let ok = match kind {
+        Kind::PersistentVolumeClaim => crate::storage::delete_pvc(s, ns, name),
+        Kind::PersistentVolume => s.pvs.remove(name).is_some(),
+        Kind::StorageClass => s.storage_classes.remove(name).is_some(),
         Kind::Pod => s
             .find_pod(ns, name)
             .map(|id| s.delete_pod(id))
@@ -1765,6 +1886,7 @@ fn group_list() -> String {
         "apps",
         "batch",
         "rbac.authorization.k8s.io",
+        "storage.k8s.io",
         "authorization.k8s.io",
     ]
     .map(|g| {

@@ -310,6 +310,29 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 );
             });
         }
+        "FILE" => {
+            // Agent 的 file@ / file! / file- / files：按 Pod 的挂载表读写卷（卷的数据在控制面）
+            let Some(id) = m.get_u64("task") else { return };
+            let running_here = s.tasks.get(&id).is_some_and(|t| {
+                t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running
+            });
+            let r = if running_here {
+                crate::storage::file_op(
+                    s,
+                    id,
+                    m.get("op").unwrap_or("read"),
+                    &m.get_text("path").unwrap_or_default(),
+                    &m.get_text("data").unwrap_or_default(),
+                )
+            } else {
+                Err("task is not running on this node".into())
+            };
+            let l = Line::new("ANSWER").num("task", id);
+            let _ = tx.send(match r {
+                Ok(t) => l.text("text", &t).finish(),
+                Err(e) => l.text("error", &e).finish(),
+            });
+        }
         "EVENT" => {
             let text = m.get_text("text").unwrap_or_default();
             let source = m.get("source").unwrap_or("?").to_string();

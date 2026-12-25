@@ -22,7 +22,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   create token <ServiceAccount> [--duration 秒]
                                       给 ServiceAccount 签发令牌
   auth can-i <verb> <资源[/子资源]>     检查当前令牌有没有权限
-  资源还包括：services serviceaccounts roles clusterroles rolebindings clusterrolebindings
+  资源还包括：services serviceaccounts events pvc pv storageclasses roles clusterroles rolebindings clusterrolebindings
   全局选项：--server 地址、--token 令牌（或环境变量 AK_SERVER、AK_TOKEN）
 
   原生命令：
@@ -140,6 +140,15 @@ fn res(word: &str) -> Option<Res> {
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
         "service" | "services" | "svc" | "Service" => r("Service", "services", "", true),
         "event" | "events" | "ev" | "Event" => r("Event", "events", "", true),
+        "persistentvolumeclaim" | "persistentvolumeclaims" | "pvc" | "PersistentVolumeClaim" => {
+            r("PersistentVolumeClaim", "persistentvolumeclaims", "", true)
+        }
+        "persistentvolume" | "persistentvolumes" | "pv" | "PersistentVolume" => {
+            r("PersistentVolume", "persistentvolumes", "", false)
+        }
+        "storageclass" | "storageclasses" | "sc" | "StorageClass" => {
+            r("StorageClass", "storageclasses", "storage.k8s.io", false)
+        }
         "serviceaccount" | "serviceaccounts" | "sa" | "ServiceAccount" => {
             r("ServiceAccount", "serviceaccounts", "", true)
         }

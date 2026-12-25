@@ -67,6 +67,14 @@ pub enum Tool {
     Api,
     /// `http` ( method url body -- response ) 经节点的网卡发 HTTP 请求，需要 caps=http
     Http,
+    /// `file@` ( path -- content ) 读 Pod 挂载的卷里的文件，无需授权（只能访问挂载了卷的路径）
+    FileGet,
+    /// `file!` ( path content -- ) 写文件
+    FilePut,
+    /// `file-` ( path -- ) 删文件
+    FileDel,
+    /// `files` ( dir -- names ) 列目录，每行一个名字，子目录带 `/`
+    Files,
 }
 
 impl Tool {
@@ -82,6 +90,10 @@ impl Tool {
             Tool::Call => "call",
             Tool::Api => "api",
             Tool::Http => "http",
+            Tool::FileGet => "file@",
+            Tool::FilePut => "file!",
+            Tool::FileDel => "file-",
+            Tool::Files => "files",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -94,6 +106,7 @@ impl Tool {
             Tool::Call => Some("call"),
             Tool::Api => Some("api"),
             Tool::Http => Some("http"),
+            Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => None,
         }
     }
     fn arity(self) -> usize {
@@ -102,6 +115,8 @@ impl Tool {
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call => 2,
             Tool::Api | Tool::Http => 3,
+            Tool::FileGet | Tool::FileDel | Tool::Files => 1,
+            Tool::FilePut => 2,
         }
     }
     pub fn from_word(w: &str) -> Option<Tool> {
@@ -116,6 +131,10 @@ impl Tool {
             "call" => Tool::Call,
             "api" => Tool::Api,
             "http" => Tool::Http,
+            "file@" => Tool::FileGet,
+            "file!" => Tool::FilePut,
+            "file-" => Tool::FileDel,
+            "files" => Tool::Files,
             _ => return None,
         })
     }

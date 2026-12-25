@@ -193,6 +193,18 @@ $A delete statefulset counter >/dev/null
 wait_for "deleting the DaemonSet and StatefulSet removes their pods" 20 bash -c \
   "! $A get pods | grep -qE 'node-probe-|counter-'"
 
+echo "== volumes: PVC / PV / StorageClass, file tools, StatefulSet claims"
+$A apply -f examples/manifests/volumes.yaml
+wait_for "PVC notes is Bound to a dynamically provisioned PV" 20 has "^notes +Bound +pvc-default-" $A get pvc
+has "standard\(default\) +ak.agent/akd" $A get storageclasses && pass "default StorageClass standard exists" || fail "sc: $($A get sc)"
+wait_for "writer pod writes a file into the volume" 40 has "wrote hello.txt" $A logs writer
+$A apply -f examples/manifests/volumes-reader.yaml
+wait_for "another pod reads the same file (read-only mount)" 40 has "read: hello from kernel-[12]" $A logs reader
+wait_for "StatefulSet replica gets its own PVC data-journal-0" 20 has "^data-journal-0 +Bound" $A get pvc
+wait_for "journal-0 counts its runs in its own volume" 60 has "journal-0 run [3-9]" $A logs journal-0
+JRUN=$($A logs journal-0 | grep -oE 'run [0-9]+' | grep -oE '[0-9]+')
+has '"used":"[1-9]' $A get pv -o json && pass "PV status reports the bytes in use" || fail "pv used"
+
 echo "== persistence: restart the control plane"
 # 等快照写盘：最后一个改动（暂停 CronJob）出现在 state.json 里，再多等一拍
 wait_for "state snapshot written to disk" 20 grep -q '"suspend":true' "$DATA/state.json"
@@ -204,6 +216,13 @@ has '"MODEL":"real"' $A get configmap agent-settings && pass "configmap survived
 has "echo: ping" $A logs caller && pass "pod output survived restart" || fail "pod persisted"
 has 'bob-view' $A get clusterrolebindings -o json && pass "RBAC bindings survived restart" || fail "rbac persisted"
 has '"suspend":true' $A get cronjob tick -o json && pass "suspended CronJob survived restart" || fail "cronjob persisted"
+wait_for "journal-0 keeps counting from its volume after the restart (was run $JRUN)" 60 bash -c \
+  "n=\$($A logs journal-0 | grep -oE 'run [0-9]+' | grep -oE '[0-9]+'); [[ -n \$n && \$n -gt $JRUN ]]"
+$A delete statefulset journal >/dev/null
+wait_for "deleting the StatefulSet keeps its PVC (retain policy)" 20 bash -c \
+  "! $A get pods | grep -q journal- && $A get pvc | grep -qE '^data-journal-0 +Bound'"
+$A delete pvc notes >/dev/null
+wait_for "deleting a PVC deletes its dynamically provisioned PV" 20 bash -c "! $A get pv | grep -q default/notes"
 [[ $(AK_TOKEN=$VIEW $A auth can-i delete pods) == no ]] && pass "RBAC still enforced after restart" || fail "rbac after restart"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SATOK" "http://$API/api/v1/namespaces/default/pods")
 [[ "$code" == 200 ]] && pass "ServiceAccount token still valid after restart (signing key persisted)" || fail "sa token after restart: $code"

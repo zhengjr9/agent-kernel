@@ -7,6 +7,7 @@
 //! - `HELLO node=<名> cpus=<n> mem_mb=<n> vmx=<on|off|unsupported|locked> nested=<0|1> virt=<vmx|svm|none> l2=<pass|fail|skip> arch=x86_64 caps=<a,b> ver=<v> [ip=<IPv4，有网卡时>] [token=<引导令牌>]`
 //! - `CALL task=<id> svc=<Service 名> req=<hex>`（任务调用另一个 Agent 服务，结果用 ANSWER 返回）
 //! - `API task=<id> method=<GET|POST|…> path=<hex> body=<hex>`（任务用 api 工具以 Pod 的 ServiceAccount 身份调集群 API，结果用 ANSWER 返回）
+//! - `FILE task=<id> op=<read|write|delete|list> path=<hex> data=<hex>`（任务读写挂载的卷，结果用 ANSWER 返回）
 //! - `HB node=<名> busy=<0|1> free_mb=<n> done=<n>`
 //! - `ASK task=<id> prompt=<hex>`            （任务调用 ask 工具，由控制面回答）
 //! - `RESULT task=<id> status=<ok|err> fuel=<n> out=<hex>`
