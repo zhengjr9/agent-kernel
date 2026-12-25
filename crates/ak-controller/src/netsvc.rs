@@ -318,6 +318,72 @@ pub fn endpoints_json(s: &State, svc: &crate::k8s::Service) -> String {
         .finish()
 }
 
+/// discovery.k8s.io/v1 EndpointSlice：每个 Service 一个（名字 `<svc>-ak`），内容和 Endpoints 一样。
+pub fn endpointslice_name(svc: &str) -> String {
+    format!("{svc}-ak")
+}
+
+pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
+    use crate::json::Obj;
+    let ns = &svc.meta.namespace;
+    let eps = endpoints(s, ns, svc);
+    let items = crate::json::arr(eps.iter().map(|(id, node, ip, _)| {
+        let name = s
+            .tasks
+            .get(id)
+            .map(|t| t.meta.name.clone())
+            .unwrap_or_default();
+        Obj::new()
+            .raw("addresses", &crate::json::str_arr(&[ip.clone()]))
+            .raw(
+                "conditions",
+                r#"{"ready":true,"serving":true,"terminating":false}"#,
+            )
+            .s("nodeName", node)
+            .raw(
+                "targetRef",
+                &Obj::new()
+                    .s("kind", "Pod")
+                    .s("namespace", ns)
+                    .s("name", &name)
+                    .s("uid", &format!("pod-{id}"))
+                    .finish(),
+            )
+            .finish()
+    }));
+    let ports = match (eps.first(), svc.ports.first()) {
+        (Some(e), Some(p)) => {
+            let mut o = Obj::new();
+            if !p.name.is_empty() {
+                o = o.s("name", &p.name);
+            }
+            format!("[{}]", o.n("port", e.3).s("protocol", "TCP").finish())
+        }
+        _ => "[]".into(),
+    };
+    let mut meta = svc.meta.clone();
+    meta.name = endpointslice_name(&svc.meta.name);
+    meta.labels = vec![
+        ("kubernetes.io/service-name".into(), svc.meta.name.clone()),
+        (
+            "endpointslice.kubernetes.io/managed-by".into(),
+            "endpointslice-controller.k8s.io".into(),
+        ),
+    ];
+    meta.owner = Some(("Service".into(), svc.meta.name.clone()));
+    Obj::new()
+        .s("apiVersion", "discovery.k8s.io/v1")
+        .s("kind", "EndpointSlice")
+        .raw(
+            "metadata",
+            &crate::k8s::meta_json(&meta, &format!("eps-{}", svc.meta.name), svc.created),
+        )
+        .s("addressType", "IPv4")
+        .raw("endpoints", &items)
+        .raw("ports", &ports)
+        .finish()
+}
+
 /// 选一个端点（轮流）。
 pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String, String, u16)> {
     let svc = s.services.get(&(ns.to_string(), name.to_string()))?.clone();

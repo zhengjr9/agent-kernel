@@ -252,7 +252,9 @@ fn start(st: &Shared, ns: &str, name: &str, src: &str, stdin: Option<&str>) -> R
         labels: vec![("ak.agent/exec-of".into(), name.into())],
         owner: Some(("Pod".into(), name.into())),
     };
-    let eid = s.create_pod(meta, spec)?;
+    let eid = s
+        .create_pod(meta, spec)
+        .map_err(|e| e.trim_start_matches("FORBIDDEN:").to_string())?;
     let who = s.tasks[&id].node.clone().unwrap_or_default();
     s.event(
         &who,

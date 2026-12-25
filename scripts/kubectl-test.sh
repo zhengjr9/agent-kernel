@@ -130,6 +130,8 @@ echo "== serving pods, Endpoints, NetworkPolicy"
 has "networkpolicy.networking.k8s.io/counter-clients created" kubectl apply -f examples/manifests/pod-net.yaml \
   && pass "kubectl apply a Deployment with containerPort, a Service and a NetworkPolicy" || fail "pod-net apply: $(kubectl apply -f examples/manifests/pod-net.yaml 2>&1)"
 wait_for "kubectl get endpoints lists the serving pod on the sim's pod network" 30 has "counter +127\.10\.[0-9.]+:8080" kubectl get endpoints
+has "^counter-ak +IPv4 +8080 +127\.10\." kubectl get endpointslices -l kubernetes.io/service-name=counter \
+  && pass "kubectl get endpointslices (discovery.k8s.io/v1) mirrors the Endpoints" || fail "endpointslices: $(kubectl get endpointslices 2>&1)"
 has "counter-clients +app=counter" kubectl get netpol && pass "kubectl get netpol" || fail "get netpol: $(kubectl get netpol 2>&1)"
 has '^Ingress counter client$' kubectl get networkpolicy counter-clients -o jsonpath='{.spec.policyTypes[0]} {.spec.podSelector.matchLabels.app} {.spec.ingress[0].from[0].podSelector.matchLabels.role}' \
   && pass "kubectl get networkpolicy -o jsonpath reads the spec back" || fail "netpol jsonpath: $(kubectl get networkpolicy counter-clients -o json 2>&1)"
@@ -176,6 +178,33 @@ has "No resources found" kubectl get pods,configmaps -n dev-ns && ! has "^dev-ns
   && pass "deleting a namespace deletes everything in it" || fail "ns leftovers: $(kubectl get pods,configmaps -n dev-ns 2>&1)"
 has "may not be deleted" kubectl delete namespace default && pass "the default namespace cannot be deleted" || fail "delete default"
 kubectl delete netpol from-prod >/dev/null; kubectl delete namespace prod-ns >/dev/null
+echo "== ResourceQuota and LimitRange"
+kubectl create namespace quota-ns >/dev/null
+has "resourcequota/small created" kubectl create quota small -n quota-ns --hard=pods=2,requests.cpu=1,configmaps=1 \
+  && pass "kubectl create quota" || fail "create quota: $(kubectl create quota small -n quota-ns --hard=pods=2 2>&1)"
+qpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  containers: [{name: agent, ports: [{containerPort: %s}]}]\n  program: %s\n' "$1" "$2" "'\"q\" emit'" | kubectl apply -n quota-ns -f - 2>&1; }
+has "must specify requests.cpu" qpod q0 8100 && pass "a quota on requests.cpu rejects pods without cpu requests" || fail "quota requests"
+kubectl apply -n quota-ns -f - >/dev/null <<'LR'
+apiVersion: v1
+kind: LimitRange
+metadata: {name: defaults}
+spec:
+  limits:
+  - type: Container
+    default: {cpu: 500m, memory: 64Mi}
+    defaultRequest: {cpu: 400m, memory: 32Mi}
+    max: {cpu: "1"}
+LR
+has "pod/q1 created" qpod q1 8101 && has '"requests":\{"cpu":"400m","memory":"32Mi"\}' kubectl get pod q1 -n quota-ns -o jsonpath='{.spec.containers[0].resources}' \
+  && pass "LimitRange fills in default requests and limits" || fail "limitrange defaults: $(kubectl get pod q1 -n quota-ns -o jsonpath='{.spec.containers[0].resources}' 2>&1)"
+has "pod/q2 created" qpod q2 8102 && pass "a second pod fits the quota (800m of 1 cpu)" || fail "q2"
+has "exceeded quota: small" qpod q3 8103 && pass "a third pod is rejected: exceeded quota" || fail "q3: $(qpod q3 8103)"
+has "^2$" kubectl get quota small -n quota-ns -o jsonpath='{.status.used.pods}' \
+  && has "requests.cpu +800m +1" kubectl describe quota small -n quota-ns && pass "kubectl describe quota shows used against hard" || fail "describe quota: $(kubectl describe quota small -n quota-ns 2>&1)"
+kubectl create configmap one -n quota-ns --from-literal=a=b >/dev/null
+has "exceeded quota: small, requested: configmaps=1" kubectl create configmap two -n quota-ns --from-literal=a=b && pass "object-count quota (configmaps)" || fail "cm quota"
+has "Container +cpu +- +1 +400m +500m" kubectl describe limits defaults -n quota-ns && pass "kubectl describe limitrange" || fail "describe limits: $(kubectl describe limits -n quota-ns 2>&1)"
+kubectl delete namespace quota-ns >/dev/null
 kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
 
 echo "== node-local volumes (hostPath, local-path)"

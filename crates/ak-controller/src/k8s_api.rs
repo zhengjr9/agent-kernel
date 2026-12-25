@@ -48,10 +48,16 @@ pub enum Kind {
     Lease,
     NetworkPolicy,
     Endpoints,
+    ResourceQuota,
+    LimitRange,
+    EndpointSlice,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 24] = [
+    pub const ALL: [Kind; 27] = [
+        Kind::EndpointSlice,
+        Kind::ResourceQuota,
+        Kind::LimitRange,
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
@@ -96,6 +102,8 @@ impl Kind {
             Kind::ReplicaSet => &["rs"],
             Kind::NetworkPolicy => &["netpol"],
             Kind::Endpoints => &["ep"],
+            Kind::ResourceQuota => &["quota"],
+            Kind::LimitRange => &["limits"],
             _ => &[],
         }
     }
@@ -125,6 +133,9 @@ impl Kind {
             ("coordination.k8s.io", "leases") => Kind::Lease,
             ("networking.k8s.io", "networkpolicies") => Kind::NetworkPolicy,
             ("", "endpoints") => Kind::Endpoints,
+            ("", "resourcequotas") => Kind::ResourceQuota,
+            ("", "limitranges") => Kind::LimitRange,
+            ("discovery.k8s.io", "endpointslices") => Kind::EndpointSlice,
             _ => return None,
         })
     }
@@ -153,6 +164,9 @@ impl Kind {
             Kind::ReplicaSet => "ReplicaSet",
             Kind::Lease => "Lease",
             Kind::NetworkPolicy => "NetworkPolicy",
+            Kind::ResourceQuota => "ResourceQuota",
+            Kind::LimitRange => "LimitRange",
+            Kind::EndpointSlice => "EndpointSlice",
             Kind::Endpoints => "Endpoints",
         }
     }
@@ -182,6 +196,9 @@ impl Kind {
             Kind::Lease => "leases",
             Kind::NetworkPolicy => "networkpolicies",
             Kind::Endpoints => "endpoints",
+            Kind::ResourceQuota => "resourcequotas",
+            Kind::LimitRange => "limitranges",
+            Kind::EndpointSlice => "endpointslices",
         }
     }
     pub fn group(self) -> &'static str {
@@ -190,6 +207,7 @@ impl Kind {
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps",
             Kind::Lease => "coordination.k8s.io",
             Kind::NetworkPolicy => "networking.k8s.io",
+            Kind::EndpointSlice => "discovery.k8s.io",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
@@ -198,7 +216,10 @@ impl Kind {
         }
     }
     pub(crate) fn writable(self) -> bool {
-        !matches!(self, Kind::Node | Kind::Event | Kind::Endpoints)
+        !matches!(
+            self,
+            Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice
+        )
     }
     pub(crate) fn api(self) -> &'static str {
         match self {
@@ -206,6 +227,7 @@ impl Kind {
             Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps/v1",
             Kind::Lease => "coordination.k8s.io/v1",
             Kind::NetworkPolicy => "networking.k8s.io/v1",
+            Kind::EndpointSlice => "discovery.k8s.io/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
@@ -630,6 +652,32 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
             .into_iter()
             .map(|r| view(&r.ns, &r.name, r.labels, r.json))
             .collect(),
+        Kind::ResourceQuota => s
+            .quotas
+            .values()
+            .filter(|q| in_ns(&q.meta.namespace))
+            .map(|q| {
+                view(
+                    &q.meta.namespace,
+                    &q.meta.name,
+                    q.meta.labels.clone(),
+                    q.to_json(s),
+                )
+            })
+            .collect(),
+        Kind::LimitRange => s
+            .limitranges
+            .values()
+            .filter(|l| in_ns(&l.meta.namespace))
+            .map(|l| {
+                view(
+                    &l.meta.namespace,
+                    &l.meta.name,
+                    l.meta.labels.clone(),
+                    l.to_json(),
+                )
+            })
+            .collect(),
         Kind::NetworkPolicy => s
             .netpols
             .values()
@@ -640,6 +688,19 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                     &p.meta.name,
                     p.meta.labels.clone(),
                     p.to_json(),
+                )
+            })
+            .collect(),
+        Kind::EndpointSlice => s
+            .services
+            .values()
+            .filter(|v| in_ns(&v.meta.namespace))
+            .map(|v| {
+                view(
+                    &v.meta.namespace,
+                    &crate::netsvc::endpointslice_name(&v.meta.name),
+                    vec![("kubernetes.io/service-name".into(), v.meta.name.clone())],
+                    crate::netsvc::endpointslice_json(s, v),
                 )
             })
             .collect(),
@@ -1164,6 +1225,49 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 );
             }
         }
+        Kind::ResourceQuota => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<20} {:>5}   {:<40} LIMIT",
+                "NAMESPACE", "NAME", "AGE", "REQUEST"
+            );
+            for v in items {
+                if let Some(q) = s.quotas.get(&(v.ns.clone(), v.name.clone())) {
+                    let (req, lim) = q.columns(s);
+                    let _ = writeln!(
+                        o,
+                        "{:<10} {:<20} {:>5}   {:<40} {}",
+                        v.ns,
+                        v.name,
+                        age(q.created),
+                        if req.is_empty() {
+                            "-".into()
+                        } else {
+                            req.replace(' ', "")
+                        },
+                        if lim.is_empty() {
+                            "-".into()
+                        } else {
+                            lim.replace(' ', "")
+                        }
+                    );
+                }
+            }
+        }
+        Kind::LimitRange => {
+            let _ = writeln!(o, "{:<10} {:<20} CREATED-AT", "NAMESPACE", "NAME");
+            for v in items {
+                if let Some(l) = s.limitranges.get(&(v.ns.clone(), v.name.clone())) {
+                    let _ = writeln!(
+                        o,
+                        "{:<10} {:<20} {}",
+                        v.ns,
+                        v.name,
+                        crate::k8s::rfc3339(l.created)
+                    );
+                }
+            }
+        }
         Kind::NetworkPolicy => {
             let _ = writeln!(
                 o,
@@ -1184,6 +1288,42 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     sel,
                     types,
                     age(p.created)
+                );
+            }
+        }
+        Kind::EndpointSlice => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<24} {:<12} {:<8} {:<40} {:>5}",
+                "NAMESPACE", "NAME", "ADDRESSTYPE", "PORTS", "ENDPOINTS", "AGE"
+            );
+            for v in items {
+                let Some(svc) = v
+                    .name
+                    .strip_suffix("-ak")
+                    .and_then(|n| s.services.get(&(v.ns.clone(), n.to_string())))
+                else {
+                    continue;
+                };
+                let eps = crate::netsvc::endpoints(s, &v.ns, svc);
+                let ips: Vec<String> = eps.iter().map(|e| e.2.clone()).collect();
+                let port = eps
+                    .first()
+                    .map(|e| e.3.to_string())
+                    .unwrap_or("<unset>".into());
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<24} {:<12} {:<8} {:<40} {:>5}",
+                    v.ns,
+                    v.name,
+                    "IPv4",
+                    port,
+                    if ips.is_empty() {
+                        "<unset>".into()
+                    } else {
+                        ips.join(",")
+                    },
+                    age(svc.created)
                 );
             }
         }
@@ -1621,7 +1761,12 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Deployment => s.deployments.contains_key(&k),
         Kind::ReplicaSet => s.replicasets.contains_key(&k),
         Kind::NetworkPolicy => s.netpols.contains_key(&k),
+        Kind::ResourceQuota => s.quotas.contains_key(&k),
+        Kind::LimitRange => s.limitranges.contains_key(&k),
         Kind::Endpoints => s.services.contains_key(&k),
+        Kind::EndpointSlice => name
+            .strip_suffix("-ak")
+            .is_some_and(|n| s.services.contains_key(&(ns.to_string(), n.to_string()))),
         Kind::Lease => {
             s.leases.contains_key(&k)
                 || (ns == crate::lease::NODE_LEASE_NS && s.nodes.contains_key(name))
@@ -1685,6 +1830,8 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
         Kind::RoleBinding,
         Kind::Role,
         Kind::ServiceAccount,
+        Kind::ResourceQuota,
+        Kind::LimitRange,
     ];
     let mut n = 0;
     for kind in order {
@@ -1722,7 +1869,43 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
     let key = (ns.to_string(), meta.name.clone());
     let now = unix_now();
     let e400 = |e: String| fail(400, "BadRequest", e);
+    // ResourceQuota 的对象个数（和 PVC 的存储总量）
+    let counted = match kind {
+        Kind::ConfigMap
+        | Kind::Secret
+        | Kind::Service
+        | Kind::ServiceAccount
+        | Kind::PersistentVolumeClaim => kind.plural(),
+        _ => "",
+    };
+    if !counted.is_empty() {
+        let storage = if kind == Kind::PersistentVolumeClaim {
+            j.at(&["spec", "resources", "requests", "storage"])
+                .and_then(Json::str)
+                .and_then(|q| crate::storage::parse_quantity(q).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        crate::quota::check(s, ns, &[(counted, 1), ("requests.storage", storage)]).map_err(
+            |e| {
+                fail(
+                    403,
+                    "Forbidden",
+                    format!("{} \"{}\" is forbidden: {e}", kind.plural(), meta.name),
+                )
+            },
+        )?;
+    }
     match kind {
+        Kind::ResourceQuota => {
+            let q = crate::quota::ResourceQuota::parse(meta, j, now).map_err(e400)?;
+            s.quotas.insert(key, q);
+        }
+        Kind::LimitRange => {
+            let l = crate::quota::LimitRange::parse(meta, j, now).map_err(e400)?;
+            s.limitranges.insert(key, l);
+        }
         Kind::PersistentVolumeClaim => {
             s.next_pvc_uid += 1;
             let uid = s.next_pvc_uid;
@@ -1746,8 +1929,16 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     .map_err(|e| e400(e.into()))?,
             )
             .map_err(e400)?;
+            let name = meta.name.clone();
             s.create_pod(meta, spec)
-                .map_err(|e| fail(409, "AlreadyExists", e))?;
+                .map_err(|e| match e.strip_prefix("FORBIDDEN:") {
+                    Some(m) => fail(
+                        403,
+                        "Forbidden",
+                        format!("pods \"{name}\" is forbidden: {m}"),
+                    ),
+                    None => fail(409, "AlreadyExists", e),
+                })?;
         }
         Kind::Job => {
             let template = template_of(j).map_err(e400)?;
@@ -1932,7 +2123,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             );
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::Endpoints => {
+        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2052,6 +2243,28 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 job.backoff_limit = b;
             }
             job.meta.labels = labels;
+        }
+        Kind::ResourceQuota => {
+            let old = s
+                .quotas
+                .get(&key)
+                .ok_or_else(|| fail(404, "NotFound", "resourcequota not found"))?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let created = old.created;
+            let q = crate::quota::ResourceQuota::parse(meta, j, created).map_err(e400)?;
+            s.quotas.insert(key, q);
+        }
+        Kind::LimitRange => {
+            let old = s
+                .limitranges
+                .get(&key)
+                .ok_or_else(|| fail(404, "NotFound", "limitrange not found"))?;
+            let mut meta = old.meta.clone();
+            meta.labels = labels;
+            let created = old.created;
+            let l = crate::quota::LimitRange::parse(meta, j, created).map_err(e400)?;
+            s.limitranges.insert(key, l);
         }
         Kind::NetworkPolicy => {
             let old = s
@@ -2240,7 +2453,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .labels = labels;
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node | Kind::Event | Kind::Endpoints => {
+        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => {
             return Err(fail(
                 405,
                 "MethodNotAllowed",
@@ -2284,6 +2497,8 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         }
         Kind::Lease => s.leases.remove(&key).is_some(),
         Kind::NetworkPolicy => s.netpols.remove(&key).is_some(),
+        Kind::ResourceQuota => s.quotas.remove(&key).is_some(),
+        Kind::LimitRange => s.limitranges.remove(&key).is_some(),
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
         Kind::Service => s.services.remove(&key).is_some(),
@@ -2312,7 +2527,7 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Role | Kind::ClusterRole => s.roles.remove(&key).is_some(),
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Namespace => delete_namespace(s, name).is_ok(),
-        Kind::Node | Kind::Event | Kind::Endpoints => false,
+        Kind::Node | Kind::Event | Kind::Endpoints | Kind::EndpointSlice => false,
     };
     if ok {
         s.annotations
@@ -2433,6 +2648,7 @@ fn group_list() -> String {
         "storage.k8s.io",
         "coordination.k8s.io",
         "networking.k8s.io",
+        "discovery.k8s.io",
         "authentication.k8s.io",
         "authorization.k8s.io",
     ]

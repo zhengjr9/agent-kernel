@@ -54,6 +54,8 @@ enum F {
     MapStr,
     /// map<string, bytes>，值转成 base64（Secret.data）
     MapB64,
+    /// map<string, Quantity>（Quantity 是只有一个 string 字段的消息），值转成字符串（ResourceQuota.spec.hard）
+    MapQty,
     Msg(&'static [(u64, &'static str, F)]),
     RepMsg(&'static [(u64, &'static str, F)]),
 }
@@ -119,6 +121,10 @@ const SERVICE_SPEC: Schema = &[
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
         "ServiceAccount" | "Namespace" => &[(1, "metadata", F::Msg(META))],
+        "ResourceQuota" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "spec", F::Msg(&[(1, "hard", F::MapQty)])),
+        ],
         "TokenRequest" => &[
             (1, "metadata", F::Msg(META)),
             (2, "spec", F::Msg(TOKEN_SPEC)),
@@ -220,6 +226,22 @@ fn decode(b: &[u8], s: Schema) -> Result<Json, String> {
                     .map(|v| {
                         let (k, val) = map_entry(v)?;
                         Ok((k, Json::Str(json::b64_encode(val))))
+                    })
+                    .collect::<Result<_, String>>()?,
+            ),
+            F::MapQty => Json::Obj(
+                vals.into_iter()
+                    .map(|v| {
+                        let (k, val) = map_entry(v)?;
+                        let q = fields(val)?
+                            .into_iter()
+                            .find(|(n, _)| *n == 1)
+                            .and_then(|(_, v)| match v {
+                                V::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        Ok((k, Json::Str(q)))
                     })
                     .collect::<Result<_, String>>()?,
             ),

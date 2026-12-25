@@ -638,8 +638,11 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 resources: Default::default(),
                 ports: Vec::new(),
             };
-            let id = st.lock().unwrap().submit(spec);
-            Resp::json(201, Obj::new().n("id", id).finish())
+            let r = st.lock().unwrap().try_submit(spec);
+            match r {
+                Ok(id) => Resp::json(201, Obj::new().n("id", id).finish()),
+                Err(e) => Resp::err(403, &e),
+            }
         }
         ("GET", ["tasks", id]) => {
             let Ok(id) = id.parse::<u64>() else {

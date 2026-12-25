@@ -26,6 +26,7 @@ pub mod netsvc;
 pub mod openapi;
 pub mod pb;
 pub mod persist;
+pub mod quota;
 pub mod replicaset;
 pub mod resources;
 pub mod scheduler;

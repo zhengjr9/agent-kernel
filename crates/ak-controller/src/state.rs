@@ -379,6 +379,8 @@ pub struct State {
     pub replicasets: BTreeMap<(String, String), crate::k8s::Deployment>,
     pub leases: BTreeMap<(String, String), crate::lease::Lease>,
     pub netpols: BTreeMap<(String, String), crate::netpol::NetworkPolicy>,
+    pub quotas: BTreeMap<(String, String), crate::quota::ResourceQuota>,
+    pub limitranges: BTreeMap<(String, String), crate::quota::LimitRange>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
     pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
     pub services: BTreeMap<(String, String), crate::k8s::Service>,
@@ -450,13 +452,19 @@ impl State {
 
     /// 旧式提交接口（/tasks）：放在 default 命名空间，名字自动生成。
     pub fn submit(&mut self, spec: TaskSpec) -> u64 {
+        self.try_submit(spec)
+            .expect("generated name is unique and no quota applies")
+    }
+
+    /// 同上，配额或 LimitRange 不允许时返回错误。
+    pub fn try_submit(&mut self, spec: TaskSpec) -> Result<u64, String> {
         let meta = Meta {
             name: format!("task-{}", self.next_task + 1),
             namespace: "default".into(),
             ..Meta::default()
         };
         self.create_pod(meta, spec)
-            .expect("generated name is unique")
+            .map_err(|e| e.trim_start_matches("FORBIDDEN:").to_string())
     }
 
     pub fn find_pod(&self, ns: &str, name: &str) -> Option<u64> {
@@ -493,6 +501,22 @@ impl State {
     pub fn create_pod(&mut self, meta: Meta, spec: TaskSpec) -> Result<u64, String> {
         if self.find_pod(&meta.namespace, &meta.name).is_some() {
             return Err(format!("pods \"{}\" already exists", meta.name));
+        }
+        // LimitRange 的默认值和范围、ResourceQuota（API 和控制器建的 Pod 都要过这一关）
+        let mut spec = spec;
+        if let Err(e) = crate::quota::admit_pod(self, &meta.namespace, &mut spec) {
+            let msg = format!("{}/{}: {e}", meta.namespace, meta.name);
+            let owner = meta.owner.clone();
+            if let Some((k, n)) = owner {
+                let uid = crate::k8s::owner_uid(&k, &n);
+                let prefix = uid
+                    .strip_suffix(&format!("-{n}"))
+                    .unwrap_or("obj")
+                    .to_string();
+                let obj = Some(ObjRef::of(&k, &meta.namespace, &n, &prefix));
+                self.event_for(obj, "control-plane", "admission", "pod.forbidden", &msg);
+            }
+            return Err(format!("FORBIDDEN:{e}"));
         }
         self.next_task += 1;
         let id = self.next_task;

@@ -17,6 +17,10 @@ use std::time::Duration;
 
 const VERSION: u64 = 1;
 
+pub fn meta_obj_pub(m: &Meta) -> String {
+    meta_obj(m)
+}
+
 fn meta_obj(m: &Meta) -> String {
     let owner = match &m.owner {
         Some((k, n)) => json::str_arr(&[k.clone(), n.clone()]),
@@ -349,6 +353,8 @@ pub fn snapshot(s: &State) -> String {
             })),
         )
         .raw("networkpolicies", &netpols)
+        .raw("resourcequotas", &crate::quota::quotas_json(s))
+        .raw("limitranges", &crate::quota::limitranges_json(s))
         .raw("pod_index", &pod_index)
         .raw("daemonsets", &dss)
         .raw("statefulsets", &stss)
@@ -505,6 +511,35 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 s.pod_index.insert(k.clone(), n as u32);
             }
         }
+    }
+    for x in items(&j, "resourcequotas") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let body = Obj::new()
+            .raw(
+                "spec",
+                &Obj::new()
+                    .raw(
+                        "hard",
+                        &x.get("hard").map(|h| h.to_string()).unwrap_or("{}".into()),
+                    )
+                    .finish(),
+            )
+            .finish();
+        let q = crate::quota::ResourceQuota::parse(meta, &Json::parse(&body)?, u(x, "created"))?;
+        s.quotas.insert(key, q);
+    }
+    for x in items(&j, "limitranges") {
+        let meta = meta_from(x.get("meta"))?;
+        let key = (meta.namespace.clone(), meta.name.clone());
+        let body = Obj::new()
+            .raw(
+                "spec",
+                &x.get("spec").map(|h| h.to_string()).unwrap_or("{}".into()),
+            )
+            .finish();
+        let l = crate::quota::LimitRange::parse(meta, &Json::parse(&body)?, u(x, "created"))?;
+        s.limitranges.insert(key, l);
     }
     for x in items(&j, "namespaces") {
         if let Some(n) = x.get("name").and_then(Json::str) {

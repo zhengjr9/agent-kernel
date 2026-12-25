@@ -1277,7 +1277,9 @@ pub fn start_call_with(
         labels,
         owner: Some(("Service".into(), svc_name.into())),
     };
-    let id = s.create_pod(meta, spec)?;
+    let id = s
+        .create_pod(meta, spec)
+        .map_err(|e| e.trim_start_matches("FORBIDDEN:").to_string())?;
     s.calls.insert(
         id,
         crate::state::Call {
