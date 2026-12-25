@@ -479,6 +479,11 @@ has "serverside-applied" kubectl apply --server-side -f target/kubectl-ssa-cr.ya
   && has "serverside-applied" kubectl apply --server-side --force-conflicts -f target/kubectl-ssa-cr.yaml \
   && has "^2$" kubectl get at ssa-cr -o jsonpath='{.spec.replicas}' \
   && pass "server-side apply on a custom resource: conflict with the scale subresource, --force-conflicts takes it" || fail "ssa cr: $(kubectl get at ssa-cr -o yaml --show-managed-fields 2>&1 | head -30)"
+printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: ssa-cr}\nspec: {tools: [http]}\n' | kubectl apply --server-side --field-manager=other -f - >/dev/null
+has "^\[\"kv\",\"http\"\]$" kubectl get at ssa-cr -o jsonpath='{.spec.tools}' \
+  && printf 'apiVersion: ak.example.com/v1\nkind: AgentTask\nmetadata: {name: ssa-cr}\nspec: {goal: one, replicas: 2}\n' | kubectl apply --server-side --force-conflicts -f - >/dev/null \
+  && has "^\[\"http\"\]$" kubectl get at ssa-cr -o jsonpath='{.spec.tools}' \
+  && pass "server-side apply merges a list-type set from two managers and drops only this manager's value" || fail "ssa set: $(kubectl get at ssa-cr -o jsonpath='{.spec.tools}' 2>&1)"
 kubectl delete at ssa-cr >/dev/null
 has "FIELD: goal <string>" kubectl explain agenttask.spec.goal && pass "kubectl explain reads the CRD schema" || fail "explain cr: $(kubectl explain agenttask.spec.goal 2>&1)"
 ( kubectl get at --watch-only -o name --request-timeout=6s > target/kubectl-crwatch.txt 2>&1 & )

@@ -755,7 +755,15 @@ fn record_fields(s: &mut State, req: &Req, kind: Kind, ns: &str, old: Option<&Js
     let key = (kind.name().to_string(), nsk.to_string(), name.to_string());
     let manager = crate::ssa::manager_of(req);
     let e = s.managed.entry(key.clone()).or_default();
-    crate::ssa::record_update(e, old, new, &manager, true, kind.api(), unix_now());
+    crate::ssa::record_update(
+        e,
+        old,
+        new,
+        &manager,
+        crate::ssa::Keys::Builtin,
+        kind.api(),
+        unix_now(),
+    );
     if e.is_empty() {
         s.managed.remove(&key);
     }
@@ -810,7 +818,7 @@ fn server_side_apply(s: &mut State, req: &Req, kind: Kind, ns: &str, name: &str)
         &body,
         manager,
         force,
-        true,
+        crate::ssa::Keys::Builtin,
         kind.api(),
         unix_now(),
     ) {

@@ -1091,6 +1091,11 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
     }
 }
 
+/// 这个版本的 openAPIV3Schema（server-side apply 按它的 x-kubernetes-list-type 合并列表）。
+fn schema_of<'a>(crd: &'a Crd, version: &str) -> Option<&'a Json> {
+    crd.version(version).and_then(|v| v.schema.as_ref())
+}
+
 /// 变更日志里一个 CRD 的一个版本（每个版本单独一份，版本号各自单调）。
 fn cr_key(crd: &str, version: &str) -> String {
     format!("cr:{crd}/{version}")
@@ -1613,7 +1618,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 None,
                 &j,
                 &crate::ssa::manager_of(req),
-                false,
+                crate::ssa::Keys::Schema(schema_of(crd, version)),
                 &api,
                 unix_now(),
             );
@@ -1680,7 +1685,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &body,
                     &manager,
                     force,
-                    false,
+                    crate::ssa::Keys::Schema(schema_of(crd, version)),
                     &api,
                     unix_now(),
                 )
@@ -1738,7 +1743,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &body,
                     &manager,
                     force,
-                    false,
+                    crate::ssa::Keys::Schema(schema_of(crd, version)),
                     &api,
                     unix_now(),
                 ) {
@@ -1760,7 +1765,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     Some(&old_json),
                     &new,
                     &manager,
-                    false,
+                    crate::ssa::Keys::Schema(schema_of(crd, version)),
                     &api,
                     unix_now(),
                 );
