@@ -6,7 +6,10 @@ use std::thread;
 
 const HELP: &str = "akd [选项]
   --nodes ADDR        节点网关监听地址（默认 127.0.0.1:7000）
-  --api ADDR          HTTP API 监听地址（默认 127.0.0.1:8080）
+  --api ADDR          HTTP API 监听地址（默认 127.0.0.1:8080；明文，适合本机）
+  --https ADDR        HTTPS API 监听地址（比如 0.0.0.0:6443；kubectl 只在 HTTPS 上发送令牌）
+  --tls-cert FILE     HTTPS 证书链（PEM）
+  --tls-key FILE      HTTPS 私钥（PEM，PKCS#8 / RSA / EC）
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
@@ -18,6 +21,9 @@ fn main() {
     let mut api_addr = String::from("127.0.0.1:8080");
     let mut data_dir: Option<PathBuf> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut https: Option<String> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
     let mut node_token = std::env::var("AK_NODE_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
@@ -33,6 +39,9 @@ fn main() {
             "--data-dir" => data_dir = Some(val("--data-dir").into()),
             "--token-file" => token_file = Some(val("--token-file").into()),
             "--node-token" => node_token = Some(val("--node-token")),
+            "--https" => https = Some(val("--https")),
+            "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
+            "--tls-key" => tls_key = Some(val("--tls-key").into()),
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;
@@ -90,6 +99,16 @@ fn main() {
     if let Some(dir) = data_dir {
         let st = st.clone();
         thread::spawn(move || persist::run(st, dir));
+    }
+    if let Some(addr) = https {
+        let (Some(cert), Some(key)) = (&tls_cert, &tls_key) else {
+            die("--https needs --tls-cert and --tls-key");
+        };
+        let cfg = api::tls_config(cert, key).unwrap_or_else(|e| die(&e));
+        let l = TcpListener::bind(&addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+        eprintln!("[akd] API on https://{addr}");
+        let st = st.clone();
+        thread::spawn(move || api::serve_tls(l, cfg, st));
     }
     api::serve(http, st);
 }

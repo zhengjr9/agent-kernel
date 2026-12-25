@@ -1,12 +1,14 @@
 [package]
 name = "ak-controller"
-description = "精简控制面：API server + 调度器 + 节点网关 + akctl（纯 std，无第三方依赖）"
+description = "精简控制面：API server + 调度器 + 节点网关 + akctl（除 HTTPS 用的 rustls 外只用 std）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 ak-proto = { path = "../ak-proto" }
+# HTTPS（kubectl 不会在明文 HTTP 上发送令牌）；用 ring 做密码学后端，不需要 cmake
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [[bin]]
 name = "akd"

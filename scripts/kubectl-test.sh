@@ -8,7 +8,7 @@ if ! command -v kubectl >/dev/null; then
   echo "SKIP: kubectl not installed"
   exit 0
 fi
-API=127.0.0.1:38080
+API=127.0.0.1:38443
 GW=127.0.0.1:37000
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
@@ -34,7 +34,11 @@ cargo build --release -q
 mkdir -p target
 TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n' "$TOKEN" > target/kubectl-tokens.csv
-./target/release/akd --api $API --nodes $GW --token-file target/kubectl-tokens.csv 2>target/kubectl-akd.log &
+# kubectl 只在 HTTPS 上发送令牌：生成自签名 CA + 证书，akd 同时开 HTTPS
+scripts/gen-cert.sh target/kubectl-tls 127.0.0.1 >/dev/null
+./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv \
+  --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key \
+  2>target/kubectl-akd.log &
 PIDS+=($!)
 sleep 0.5
 for n in sim-a sim-b; do
@@ -47,7 +51,7 @@ apiVersion: v1
 kind: Config
 clusters:
 - name: ak
-  cluster: {server: "http://$API"}
+  cluster: {server: "https://$API", certificate-authority: "$ROOT/target/kubectl-tls/ca.crt"}
 users:
 - name: alice
   user: {token: "$TOKEN"}

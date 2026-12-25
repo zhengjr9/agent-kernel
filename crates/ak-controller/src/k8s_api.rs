@@ -20,7 +20,6 @@ use crate::{yaml, Shared};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2078,12 +2077,12 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
 // ------------------------------------------------------------------ watch
 
 /// `?watch=true`：分块传输，每行一个事件。通过定期对比对象快照产生 ADDED / MODIFIED / DELETED。
-pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<()> {
+pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Result<()> {
     let t = match parse_path(&req.path) {
         Some(t) if t.name.is_none() => t,
         _ => {
             let r = status_err(400, "BadRequest", "watch is only supported on collections");
-            return crate::api::write_resp(&mut stream, &r);
+            return crate::api::write_resp(stream, &r);
         }
     };
     let sel = match Selector::parse(
@@ -2093,7 +2092,7 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
             .unwrap_or(""),
     ) {
         Ok(s) => s,
-        Err(e) => return crate::api::write_resp(&mut stream, &bad(&e)),
+        Err(e) => return crate::api::write_resp(stream, &bad(&e)),
     };
     let fsel = match FieldSel::parse(
         req.query
@@ -2102,7 +2101,7 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
             .unwrap_or(""),
     ) {
         Ok(f) => f,
-        Err(e) => return crate::api::write_resp(&mut stream, &bad(&e)),
+        Err(e) => return crate::api::write_resp(stream, &bad(&e)),
     };
     let timeout: u64 = req
         .query
@@ -2130,7 +2129,7 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
     let skip_initial = !from_rv.is_empty() && from_rv != "0" && from_rv == list_rv(&first);
     for v in first {
         if !skip_initial {
-            send_event(&mut stream, "ADDED", &v.json)?;
+            send_event(stream, "ADDED", &v.json)?;
         }
         prev.insert((v.ns, v.name), (v.rv, v.json));
     }
@@ -2146,11 +2145,11 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
         for (k, (rv, j)) in &now {
             match prev.get(k) {
                 None => {
-                    send_event(&mut stream, "ADDED", j)?;
+                    send_event(stream, "ADDED", j)?;
                     sent = true;
                 }
                 Some((old, _)) if old != rv => {
-                    send_event(&mut stream, "MODIFIED", j)?;
+                    send_event(stream, "MODIFIED", j)?;
                     sent = true;
                 }
                 _ => {}
@@ -2158,14 +2157,14 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
         }
         for (k, (_, j)) in &prev {
             if !now.contains_key(k) {
-                send_event(&mut stream, "DELETED", j)?;
+                send_event(stream, "DELETED", j)?;
                 sent = true;
             }
         }
         prev = now;
         // 长时间没事件时发一个空块探测连接是否还在
         if !sent && idle.elapsed() > Duration::from_secs(15) {
-            send_event(&mut stream, "BOOKMARK", "{}")?;
+            send_event(stream, "BOOKMARK", "{}")?;
         }
         if sent {
             idle = Instant::now();
@@ -2175,7 +2174,7 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
     stream.flush()
 }
 
-fn send_event(stream: &mut TcpStream, kind: &str, obj: &str) -> std::io::Result<()> {
+fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Result<()> {
     let line = format!("{{\"type\":\"{kind}\",\"object\":{obj}}}\n");
     write!(stream, "{:x}\r\n{}\r\n", line.len(), line)?;
     stream.flush()

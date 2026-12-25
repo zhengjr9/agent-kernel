@@ -20,7 +20,7 @@ use ak_proto::split_list;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,56 @@ pub fn serve(listener: TcpListener, st: Shared) {
         let Ok(s) = conn else { continue };
         let st = st.clone();
         thread::spawn(move || {
-            let _ = handle(s, st);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut s = s;
+            let _ = handle(&mut s, st);
+        });
+    }
+}
+
+/// 读 PEM 证书链和私钥，建 TLS 服务端配置。
+pub fn tls_config(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| format!("read {}: {e}", cert.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("parse {}: {e}", cert.display()))?;
+    if certs.is_empty() {
+        return Err(format!("no certificate in {}", cert.display()));
+    }
+    let key =
+        PrivateKeyDer::from_pem_file(key).map_err(|e| format!("read {}: {e}", key.display()))?;
+    // ring 后端没有后量子密钥交换（所以被标成 deprecated），但不需要 cmake / C++ 工具链
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("certificate/key: {e}"))?;
+    Ok(std::sync::Arc::new(cfg))
+}
+
+/// HTTPS 监听：每个连接先做 TLS 握手，之后和明文 HTTP 走同一套处理。
+pub fn serve_tls(listener: TcpListener, cfg: std::sync::Arc<rustls::ServerConfig>, st: Shared) {
+    for conn in listener.incoming() {
+        let Ok(tcp) = conn else { continue };
+        let st = st.clone();
+        let cfg = cfg.clone();
+        thread::spawn(move || {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                return;
+            };
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let _ = handle(&mut tls, st);
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
         });
     }
 }
@@ -103,7 +152,7 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
+fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> {
     let mut r = BufReader::new(stream);
     let mut first = String::new();
     if r.read_line(&mut first)? == 0 {
@@ -167,9 +216,8 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
     }))
 }
 
-fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let Some(mut req) = read_req(&stream)? else {
+fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
+    let Some(mut req) = read_req(stream)? else {
         return Ok(());
     };
     // 认证 + RBAC 授权（/healthz 除外）
@@ -188,9 +236,8 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
                 req.path,
                 scheme.as_deref().unwrap_or("none")
             );
-            let mut w = stream;
             return write_resp(
-                &mut w,
+                stream,
                 &crate::k8s_api::status_err(401, "Unauthorized", "missing or invalid bearer token"),
             );
         };
@@ -198,8 +245,7 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
             if !crate::auth::authorize(&s, &user, &a) {
                 let msg = crate::auth::deny_message(&user, &a);
                 drop(s);
-                let mut w = stream;
-                return write_resp(&mut w, &crate::k8s_api::status_err(403, "Forbidden", &msg));
+                return write_resp(stream, &crate::k8s_api::status_err(403, "Forbidden", &msg));
             }
         }
         req.user = Some(user);
@@ -214,8 +260,7 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let resp = route(&req, &st);
-    let mut w = stream;
-    write_resp(&mut w, &resp)
+    write_resp(stream, &resp)
 }
 
 /// 原生接口也映射到 RBAC（API 组 ak.agent）。
@@ -258,7 +303,7 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
     })
 }
 
-pub fn write_resp(w: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
+pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<()> {
     let reason = match resp.code {
         200 => "OK",
         201 => "Created",

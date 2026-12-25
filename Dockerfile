@@ -11,7 +11,7 @@ RUN rustup target add x86_64-unknown-none \
 
 FROM debian:bookworm-slim AS controller
 COPY --from=build /src/target/release/akd /src/target/release/akctl /usr/local/bin/
-EXPOSE 7000 8080
+EXPOSE 7000 8080 6443
 ENTRYPOINT ["akd", "--nodes", "0.0.0.0:7000", "--api", "0.0.0.0:8080"]
 
 FROM debian:bookworm-slim AS node
