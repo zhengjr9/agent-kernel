@@ -31,6 +31,7 @@ pub mod replicaset;
 pub mod resources;
 pub mod scheduler;
 pub mod serviceaccount;
+pub mod smp;
 pub mod state;
 pub mod storage;
 pub mod tz;

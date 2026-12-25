@@ -218,6 +218,31 @@ kubectl rollout resume deployment/kubectl-roll >/dev/null
 has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && P=$(kubectl get pods -l app=kubectl-roll -o name | head -1) && has "^four" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
   && pass "kubectl rollout resume rolls it out" || fail "resume"
 kubectl delete deployment kubectl-roll >/dev/null
+echo "== strategic merge patch"
+cat > target/kubectl-smp.yaml <<'DEP'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kubectl-smp}
+spec:
+  replicas: 1
+  template:
+    metadata: {labels: {app: kubectl-smp}}
+    spec:
+      env: [{name: A, value: "1"}, {name: B, value: "2"}]
+      program: '"B" env@ emit'
+DEP
+kubectl apply -f target/kubectl-smp.yaml >/dev/null
+kubectl patch deployment kubectl-smp --type strategic -p '{"spec":{"template":{"spec":{"env":[{"name":"Z","value":"zz"}]}}}}' >/dev/null
+has '^\[{"name":"A","value":"1"},{"name":"B","value":"2"},{"name":"Z","value":"zz"}\]$' kubectl get deployment kubectl-smp -o jsonpath='{.spec.template.spec.env}' \
+  && pass "kubectl patch --type strategic merges env by name" || fail "smp patch: $(kubectl get deployment kubectl-smp -o jsonpath='{.spec.template.spec.env}')"
+sed -i 's/{name: A, value: "1"}, //;s/value: "2"}]/value: "22"}, {name: C, value: "3"}]/' target/kubectl-smp.yaml
+kubectl apply -f target/kubectl-smp.yaml >/dev/null
+has '^\[{"name":"B","value":"22"},{"name":"C","value":"3"},{"name":"Z","value":"zz"}\]$' kubectl get deployment kubectl-smp -o jsonpath='{.spec.template.spec.env}' \
+  && pass "kubectl apply removes, changes and adds env entries and keeps ones set elsewhere" || fail "smp apply: $(kubectl get deployment kubectl-smp -o jsonpath='{.spec.template.spec.env}')"
+kubectl set env deployment/kubectl-smp X=9 >/dev/null && kubectl set env deployment/kubectl-smp Z- >/dev/null
+has '^B=22$' kubectl set env deployment/kubectl-smp --list && has '^X=9$' kubectl set env deployment/kubectl-smp --list && ! kubectl set env deployment/kubectl-smp --list | grep -q '^Z=' \
+  && pass "kubectl set env adds and removes variables" || fail "set env: $(kubectl set env deployment/kubectl-smp --list)"
+kubectl delete deployment kubectl-smp >/dev/null
 echo "== cancelling running pods"
 python3 - <<'PY' >/dev/null 2>&1 &
 import http.server, time

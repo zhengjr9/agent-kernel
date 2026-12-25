@@ -394,8 +394,28 @@ fn ref_of(j: &Json, field: &str) -> Option<(String, bool)> {
 }
 
 fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
-    let mut out = Vec::new();
-    for e in spec.get("env").and_then(Json::arr).unwrap_or(&[]) {
+    let mut out: Vec<EnvVar> = Vec::new();
+    // Pod 级别的 env 加上 agent 容器里的（`kubectl set env` 改的是容器的），同名的以后者为准
+    let agent = spec
+        .get("containers")
+        .and_then(Json::arr)
+        .and_then(|c| c.first());
+    let pod_env = spec.get("env").and_then(Json::arr).unwrap_or(&[]);
+    let ctr_env = agent
+        .and_then(|c| c.get("env"))
+        .and_then(Json::arr)
+        .unwrap_or(&[]);
+    let named = |e: &Json| e.get("name").and_then(Json::str).map(str::to_string);
+    let env: Vec<&Json> = pod_env
+        .iter()
+        .filter(|e| {
+            !ctr_env
+                .iter()
+                .any(|c| named(c).is_some() && named(c) == named(e))
+        })
+        .chain(ctr_env.iter())
+        .collect();
+    for e in env {
         let name = e
             .get("name")
             .and_then(Json::str)
@@ -439,7 +459,16 @@ fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
             });
         }
     }
-    for e in spec.get("envFrom").and_then(Json::arr).unwrap_or(&[]) {
+    let ctr_from = agent
+        .and_then(|c| c.get("envFrom"))
+        .and_then(Json::arr)
+        .unwrap_or(&[]);
+    let pod_from = spec.get("envFrom").and_then(Json::arr).unwrap_or(&[]);
+    let from: Vec<&Json> = pod_from
+        .iter()
+        .chain(ctr_from.iter().filter(|c| !pod_from.contains(c)))
+        .collect();
+    for e in from {
         let prefix = e
             .get("prefix")
             .and_then(Json::str)
@@ -677,7 +706,9 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "containers",
             &format!(
-                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                r#"[{{"name":"agent","image":"agentscript","env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                env,
+                env_from,
                 crate::storage::mounts_json(&s.mounts),
                 crate::resources::json(&s.resources),
                 json::arr(s.ports.iter().map(|p| format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#)))

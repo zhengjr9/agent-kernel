@@ -2837,17 +2837,55 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
         .finish()
 }
 
-/// strategic merge patch 当 merge patch 处理：去掉 `$setElementOrder/…`、`$patch` 这类指令键。
-fn strip_directives(j: &mut Json) {
-    match j {
-        Json::Obj(m) => {
-            m.retain(|(k, _)| !k.starts_with('$'));
-            for (_, v) in m.iter_mut() {
-                strip_directives(v);
+/// Pod 规格的 `env` / `envFrom` 在两个地方都显示：Pod 级别（AgentScript 的写法）和 agent 容器里
+/// （k8s 的写法，`kubectl set env` 改这里）。PATCH / PUT 之后看哪边变了，就把那边的值抄到另一边，
+/// 这样两种写法的增删改都生效。
+fn sync_env(old: &Json, new: &mut Json) {
+    const PATHS: [&[&str]; 3] = [
+        &["spec"],
+        &["spec", "template", "spec"],
+        &["spec", "jobTemplate", "spec", "template", "spec"],
+    ];
+    fn at_mut<'a>(j: &'a mut Json, path: &[&str]) -> Option<&'a mut Json> {
+        let mut cur = j;
+        for p in path {
+            cur = cur.get_mut(p)?;
+        }
+        Some(cur)
+    }
+    fn ctr(spec: &Json) -> Option<&Json> {
+        spec.get("containers")
+            .and_then(Json::arr)
+            .and_then(|c| c.first())
+    }
+    for path in PATHS {
+        let Some(old_spec) = old.at(path) else {
+            continue;
+        };
+        let Some(spec) = at_mut(new, path) else {
+            continue;
+        };
+        for field in ["env", "envFrom"] {
+            let old_pod = old_spec.get(field);
+            let old_ctr = ctr(old_spec).and_then(|c| c.get(field));
+            let new_pod = spec.get(field).cloned();
+            let new_ctr = ctr(spec).and_then(|c| c.get(field)).cloned();
+            let ctr_changed = new_ctr.as_ref() != old_ctr;
+            if ctr_changed && (new_pod.is_none() || new_pod.as_ref() == old_pod) {
+                match new_ctr {
+                    Some(v) => spec.set(field, v),
+                    None => {
+                        spec.remove(field);
+                    }
+                }
+            } else if let Some(v) = new_pod {
+                if let Some(Json::Arr(cs)) = spec.get_mut("containers") {
+                    if let Some(c) = cs.first_mut() {
+                        c.set(field, v);
+                    }
+                }
             }
         }
-        Json::Arr(a) => a.iter_mut().for_each(strip_directives),
-        _ => {}
     }
 }
 
@@ -3173,8 +3211,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     );
                 }
             }
-            let new = if req.method == "PATCH" {
-                let mut base = Json::parse(&cur.json).unwrap_or(Json::Null);
+            let old = Json::parse(&cur.json).unwrap_or(Json::Null);
+            let mut new = if req.method == "PATCH" {
+                let mut base = old.clone();
                 if req.ctype.contains("json-patch") {
                     if let Err(e) = json_patch(&mut base, &body) {
                         return invalid(&e);
@@ -3185,17 +3224,18 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                         "UnsupportedMediaType",
                         "server-side apply is not supported; use client-side kubectl apply",
                     );
-                } else {
-                    let mut body = body;
-                    if req.ctype.contains("strategic-merge-patch") {
-                        strip_directives(&mut body);
+                } else if req.ctype.contains("strategic-merge-patch") {
+                    if let Err(e) = crate::smp::apply(&mut base, &body) {
+                        return invalid(&e);
                     }
+                } else {
                     merge_patch(&mut base, &body);
                 }
                 base
             } else {
                 body
             };
+            sync_env(&old, &mut new);
             match update(&mut s, t.kind, &ns, name, &new) {
                 Ok(()) => {
                     set_annotations(&mut s, t.kind, &ns, &new);

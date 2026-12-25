@@ -3,8 +3,8 @@
 //! kubectl 用它做三件事：
 //! - `kubectl apply/create` 默认的字段校验：文档里每个资源的 PATCH 操作声明了 `fieldValidation`
 //!   查询参数，kubectl 就把校验交给服务端（akd 按 `fieldValidation=Strict` 检查未知的顶层字段）；
-//! - 第二次 `kubectl apply` 算 strategic merge patch：这里的列表都声明成 atomic（服务端整体替换列表），
-//!   所以 kubectl 发完整的新列表；
+//! - 第二次 `kubectl apply` 算 strategic merge patch：`env`、`volumes`、`volumeMounts`、`containers`
+//!   声明了合并键（服务端在 `smp.rs` 里按键合并），其他列表声明成 atomic，kubectl 发完整的新列表；
 //! - `kubectl explain`：字段说明。
 //!
 //! Pod 规格（也是各种工作负载的模板）的 schema 是完整写出来的，因为它和 k8s 的不一样
@@ -64,13 +64,21 @@ fn obj(desc: &str, props: &[(&str, String)]) -> String {
         .raw("properties", &p.finish())
         .finish()
 }
-/// 对象列表。服务端把 strategic merge patch 当 merge patch 处理（列表整体替换），所以这里声明成
-/// atomic，kubectl 算补丁时就会发完整的列表，不会只发改动的元素。`key` 只写进说明。
+/// 按键合并的对象列表：kubectl 算 strategic merge patch 时只发改动的元素
+/// （删掉的元素发 `$patch: delete`，顺序用 `$setElementOrder`），服务端在 `smp.rs` 里按同样的键合并。
 fn merge_list(desc: &str, key: &str, item: String) -> String {
-    atomic_list(
-        &format!("{desc} (Items are identified by {key}; the list is replaced as a whole.)"),
-        item,
-    )
+    Obj::new()
+        .s("type", "array")
+        .raw("items", &item)
+        .s(
+            "description",
+            &format!("{desc} (Items are identified by {key}.)"),
+        )
+        .s("x-kubernetes-list-type", "map")
+        .raw("x-kubernetes-list-map-keys", &format!(r#"["{key}"]"#))
+        .s("x-kubernetes-patch-strategy", "merge")
+        .s("x-kubernetes-patch-merge-key", key)
+        .finish()
 }
 
 fn atomic_list(desc: &str, item: String) -> String {
@@ -190,8 +198,32 @@ fn pod_spec() -> String {
                         &[
                             ("name", s("Always agent.")),
                             ("image", s("Always agentscript.")),
+                            ("env", merge_list("Same as the pod's env (kubectl set env edits this one).", "name", env_var())),
+                            ("envFrom", atomic_list("Same as the pod's envFrom.", free("configMapRef or secretRef, with an optional prefix."))),
+                            (
+                                "ports",
+                                merge_list(
+                                    "Ports the agent serves (see Services).",
+                                    "containerPort",
+                                    obj(
+                                        "A port.",
+                                        &[
+                                            ("containerPort", int("Port number.")),
+                                            ("name", s("Port name.")),
+                                            ("protocol", s("Always TCP.")),
+                                        ],
+                                    ),
+                                ),
+                            ),
                             ("volumeMounts", merge_list("Where volumes appear for the file tools.", "mountPath", mount())),
                             ("resources", resources()),
+                            ("command", atomic_list("Not used (the workload is the pod's program).", s("An argument."))),
+                            ("args", atomic_list("Not used.", s("An argument."))),
+                            ("workingDir", s("Not used.")),
+                            ("imagePullPolicy", s("Not used.")),
+                            ("securityContext", free("Not used.")),
+                            ("livenessProbe", free("Not used.")),
+                            ("readinessProbe", free("Not used.")),
                         ],
                     ),
                 ),
