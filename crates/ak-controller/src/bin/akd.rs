@@ -198,6 +198,19 @@ fn main() {
         let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
         st.lock().unwrap().dns_port = Some(port);
         eprintln!("[akd] cluster DNS on udp://{addr} (cluster.local)");
+        // TCP 用同一个端口（UDP 绑的是 :0 时取实际端口）
+        let tcp_addr = sock
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| addr.clone());
+        match TcpListener::bind(&tcp_addr) {
+            Ok(l) => {
+                eprintln!("[akd] cluster DNS on tcp://{tcp_addr}");
+                let st = st.clone();
+                thread::spawn(move || netsvc::serve_dns_tcp(st, l, dns_upstream));
+            }
+            Err(e) => eprintln!("[akd] cluster DNS over TCP disabled: bind {tcp_addr}: {e}"),
+        }
         let st = st.clone();
         thread::spawn(move || netsvc::serve_dns(st, sock, dns_upstream));
     }

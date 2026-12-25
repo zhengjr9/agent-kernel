@@ -1,6 +1,8 @@
 //! 集群网络服务：集群 DNS、发往 ClusterIP 的 HTTP（相当于 kube-proxy）、HTTPS 出站。
 //!
-//! **集群 DNS**（`akd --dns 0.0.0.0:5353`，相当于 CoreDNS）：UDP。
+//! **集群 DNS**（`akd --dns 0.0.0.0:5353`，相当于 CoreDNS）：UDP 和 TCP（同一个端口；TCP 按 RFC 1035 每条消息前面
+//! 带两字节长度，一条连接上可以连着问）。UDP 回答超过 512 字节（查询里带 EDNS 时按它声明的大小，最多 4096）时
+//! 只回问题段并置 TC 位，客户端改用 TCP 拿完整的回答；上游的 UDP 回答被截断时也改用 TCP 去问上游。
 //! - A：`<svc>.<ns>.svc.cluster.local` → Service 的 ClusterIP；无头服务（`clusterIP: None`）→ 后端里
 //!   正在运行的 Pod 的 IP；`<pod>.<svc>.<ns>.svc.cluster.local` → 那个 Pod 的 IP（StatefulSet 的固定名字）；
 //!   `a-b-c-d.<ns>.pod.cluster.local` → a.b.c.d（这个命名空间里有 Pod 用这个地址时）；
@@ -24,7 +26,8 @@
 //! 证书按 Mozilla 根证书（webpki-roots）校验，`--egress-ca` 可以再加信任的 CA。
 use crate::state::State;
 use crate::Shared;
-use std::net::{SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -443,7 +446,112 @@ fn forward(q: &[u8], up: SocketAddr) -> Option<Vec<u8>> {
     let mut buf = [0u8; 1500];
     let (n, _) = s.recv_from(&mut buf).ok()?;
     // id 对得上才转回去
-    (buf.get(..2) == q.get(..2)).then(|| buf[..n].to_vec())
+    let r = (buf.get(..2) == q.get(..2)).then(|| buf[..n].to_vec())?;
+    // 上游的 UDP 回答被截断（TC 位）：改用 TCP 再问一次
+    if r.get(2).is_some_and(|b| b & 0x02 != 0) {
+        if let Some(full) = forward_tcp(q, up) {
+            return Some(full);
+        }
+    }
+    Some(r)
+}
+
+fn forward_tcp(q: &[u8], up: SocketAddr) -> Option<Vec<u8>> {
+    let mut c = TcpStream::connect_timeout(&up, Duration::from_secs(2)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    write_msg(&mut c, q).ok()?;
+    let r = read_msg(&mut c).ok()??;
+    (r.get(..2) == q.get(..2)).then_some(r)
+}
+
+fn write_msg(w: &mut impl Write, m: &[u8]) -> std::io::Result<()> {
+    let mut out = (m.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(m);
+    w.write_all(&out)
+}
+
+/// 读一条带两字节长度的 DNS 消息；对方关了连接时返回 None。
+fn read_msg(r: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 2];
+    match r.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut m = vec![0u8; u16::from_be_bytes(len) as usize];
+    r.read_exact(&mut m)?;
+    Ok(Some(m))
+}
+
+/// 问题段结束的位置（从第 12 字节起跳过名字，再加类型和类）。
+fn question_end(m: &[u8]) -> Option<usize> {
+    let mut i = 12;
+    loop {
+        let n = *m.get(i)? as usize;
+        if n == 0 {
+            return Some(i + 1 + 4).filter(|e| *e <= m.len());
+        }
+        if n & 0xC0 == 0xC0 {
+            return Some(i + 2 + 4).filter(|e| *e <= m.len());
+        }
+        i += 1 + n;
+    }
+}
+
+/// UDP 能回多大：查询带 EDNS（附加段里的 OPT 记录）时按它的“UDP 载荷大小”，否则 512。
+fn udp_limit(q: &[u8]) -> usize {
+    let ar = q
+        .get(10..12)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .unwrap_or(0);
+    if ar == 0 {
+        return 512;
+    }
+    let Some(i) = question_end(q) else {
+        return 512;
+    };
+    // OPT：根名字（0）、类型 41、类 = UDP 载荷大小
+    match q.get(i..i + 5) {
+        Some([0, 0, 41, a, b]) => (u16::from_be_bytes([*a, *b]) as usize).clamp(512, 4096),
+        _ => 512,
+    }
+}
+
+/// UDP 放不下：只留头部和问题段，置 TC 位，让客户端用 TCP 重问。
+pub fn truncate_for_udp(q: &[u8], r: Vec<u8>) -> Vec<u8> {
+    if r.len() <= udp_limit(q) {
+        return r;
+    }
+    let Some(end) = question_end(&r) else {
+        return r;
+    };
+    let mut t = r[..end].to_vec();
+    t[2] |= 0x02;
+    for b in &mut t[6..12] {
+        *b = 0;
+    }
+    t
+}
+
+/// 集群 DNS 的 TCP 端（和 UDP 同一个端口）。
+pub fn serve_dns_tcp(st: Shared, l: TcpListener, upstream: Option<SocketAddr>) {
+    let upstream = upstream.or_else(upstream_from_resolv_conf);
+    for c in l.incoming() {
+        let Ok(mut c) = c else { continue };
+        let st = st.clone();
+        std::thread::spawn(move || {
+            c.set_read_timeout(Some(Duration::from_secs(10))).ok();
+            // 一条连接上可以连着问，空闲 10 秒或对方关掉为止
+            while let Ok(Some(q)) = read_msg(&mut c) {
+                let Some(r) = answer(&st, &q, upstream) else {
+                    break;
+                };
+                if write_msg(&mut c, &r).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// 集群 DNS 服务线程。
@@ -460,7 +568,7 @@ pub fn serve_dns(st: Shared, sock: UdpSocket, upstream: Option<SocketAddr>) {
         // 转发上游可能要等，每个查询一个线程，别堵住集群名字的查询
         std::thread::spawn(move || {
             if let Some(r) = answer(&st, &q, upstream) {
-                let _ = sock.send_to(&r, from);
+                let _ = sock.send_to(&truncate_for_udp(&q, r), from);
             }
         });
     }
@@ -971,6 +1079,51 @@ fn dechunk(mut s: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    fn dnsq(edns: Option<u16>) -> Vec<u8> {
+        let mut q = vec![
+            0x42,
+            0x42,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u8::from(edns.is_some()),
+        ];
+        q.extend_from_slice(b"\x03web\x03svc\x00\x00\x01\x00\x01");
+        if let Some(sz) = edns {
+            q.extend_from_slice(&[0, 0, 41]);
+            q.extend_from_slice(&sz.to_be_bytes());
+            q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
+        q
+    }
+
+    #[test]
+    fn udp_truncation_sets_tc_and_keeps_the_question() {
+        let q = dnsq(None);
+        let qend = question_end(&q).unwrap();
+        let mut r = q[..qend].to_vec();
+        r[2] |= 0x80;
+        r[7] = 40;
+        r.extend(std::iter::repeat_n(7u8, 600));
+        let t = truncate_for_udp(&q, r.clone());
+        assert_eq!(t.len(), qend);
+        assert!(t[2] & 0x02 != 0 && t[7] == 0);
+        // EDNS 声明 1232 字节：600 多字节的回答原样回
+        assert_eq!(truncate_for_udp(&dnsq(Some(1232)), r.clone()), r);
+        assert_eq!(udp_limit(&dnsq(Some(100))), 512);
+        // TCP 帧
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &q).unwrap();
+        assert_eq!(read_msg(&mut buf.as_slice()).unwrap().unwrap(), q);
+        assert!(read_msg(&mut (&[] as &[u8])).unwrap().is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -127,6 +127,8 @@ has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/defaul
   && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
 has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
 GIP=$(kubectl get svc greeter -o jsonpath='{.spec.clusterIP}')
+has "^A $GIP$" python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local A tcp \
+  && pass "cluster DNS answers over TCP on the same port" || fail "dns tcp: $(python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local A tcp 2>&1)"
 has "^SRV 0 100 80 greeter\.default\.svc\.cluster\.local$" python3 scripts/dnsq.py 127.0.0.1:38053 _http._tcp.greeter.default.svc.cluster.local SRV \
   && pass "cluster DNS answers SRV for a named Service port" || fail "srv: $(python3 scripts/dnsq.py 127.0.0.1:38053 _http._tcp.greeter.default.svc.cluster.local SRV 2>&1)"
 REV=$(awk -F. '{print $4"."$3"."$2"."$1}' <<<"$GIP")

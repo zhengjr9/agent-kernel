@@ -240,7 +240,7 @@ impl Net {
             self.dns_id = self.dns_id.wrapping_add(1);
             let id = self.dns_id;
             let q = match ak_proto::dns::query(id, name) {
-                Ok(q) => q,
+                Ok(q) => ak_proto::dns::with_edns(q, 1232),
                 Err(e) => {
                     result = Err(e.into());
                     break;

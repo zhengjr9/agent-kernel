@@ -51,6 +51,19 @@ pub fn query(id: u16, name: &str) -> Result<Vec<u8>, &'static str> {
     Ok(q)
 }
 
+/// 给查询加上 EDNS（附加段里的 OPT 记录，声明能收 `size` 字节的 UDP 回答）。
+/// 内核和模拟节点的解析器都用 1500 字节的缓冲区，声明 1232（DNS 的通行值），
+/// 这样集群 DNS 不会把它们的回答截断成要改用 TCP 的 TC 回答。
+pub fn with_edns(mut q: Vec<u8>, size: u16) -> Vec<u8> {
+    if q.len() >= 12 {
+        q[11] = 1; // ARCOUNT=1
+        q.extend_from_slice(&[0, 0, 41]); // 根名字、类型 OPT
+        q.extend_from_slice(&size.to_be_bytes());
+        q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // 扩展 RCODE / 版本 / 标志、RDLEN=0
+    }
+    q
+}
+
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
 }

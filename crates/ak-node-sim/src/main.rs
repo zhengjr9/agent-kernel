@@ -259,7 +259,7 @@ impl Platform for Host {
         let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
         sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
         let id = (self.0.elapsed().as_nanos() & 0xffff) as u16;
-        let q = ak_proto::dns::query(id, name)?;
+        let q = ak_proto::dns::with_edns(ak_proto::dns::query(id, name)?, 1232);
         for _ in 0..2 {
             sock.send_to(&q, dns).map_err(|e| e.to_string())?;
             let mut buf = [0u8; 1500];

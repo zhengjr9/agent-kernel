@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiny DNS client for the tests: dnsq.py SERVER:PORT NAME TYPE  (TYPE = A, CNAME, SRV, PTR, AAAA).
+"""Tiny DNS client for the tests: dnsq.py SERVER:PORT NAME TYPE [tcp]  (TYPE = A, CNAME, SRV, PTR, AAAA).
 Prints one line per answer record: "SRV 0 100 80 target", "PTR name", "A 1.2.3.4", or the rcode."""
 import socket, struct, sys
 
@@ -24,10 +24,25 @@ def main():
     name, ty = sys.argv[2], TYPES[sys.argv[3]]
     q = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0)
     q += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack(">HH", ty, 1)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(3)
-    s.sendto(q, (host, int(port)))
-    b, _ = s.recvfrom(4096)
+    if len(sys.argv) > 4 and sys.argv[4] == "tcp":
+        s = socket.create_connection((host, int(port)), timeout=3)
+        s.sendall(struct.pack(">H", len(q)) + q)
+        def rd(n):
+            out = b""
+            while len(out) < n:
+                c = s.recv(n - len(out))
+                if not c:
+                    raise SystemExit("connection closed")
+                out += c
+            return out
+        b = rd(struct.unpack(">H", rd(2))[0])
+    else:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(3)
+        s.sendto(q, (host, int(port)))
+        b, _ = s.recvfrom(4096)
+        if b[2] & 2:
+            print("TRUNCATED")
     rcode, an = b[3] & 15, struct.unpack(">H", b[6:8])[0]
     if rcode:
         print({3: "NXDOMAIN", 2: "SERVFAIL"}.get(rcode, f"RCODE{rcode}"))
