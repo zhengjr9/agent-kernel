@@ -43,6 +43,37 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 15] = [
+        Kind::Pod,
+        Kind::Node,
+        Kind::Namespace,
+        Kind::ConfigMap,
+        Kind::Secret,
+        Kind::Service,
+        Kind::Job,
+        Kind::CronJob,
+        Kind::Deployment,
+        Kind::DaemonSet,
+        Kind::StatefulSet,
+        Kind::Role,
+        Kind::ClusterRole,
+        Kind::RoleBinding,
+        Kind::ClusterRoleBinding,
+    ];
+    fn short_names(self) -> &'static [&'static str] {
+        match self {
+            Kind::Pod => &["po"],
+            Kind::Node => &["no"],
+            Kind::Namespace => &["ns"],
+            Kind::ConfigMap => &["cm"],
+            Kind::Service => &["svc"],
+            Kind::CronJob => &["cj"],
+            Kind::Deployment => &["deploy"],
+            Kind::DaemonSet => &["ds"],
+            Kind::StatefulSet => &["sts"],
+            _ => &[],
+        }
+    }
     fn from_path(group: &str, res: &str) -> Option<Kind> {
         Some(match (group, res) {
             ("", "pods") => Kind::Pod,
@@ -306,8 +337,56 @@ fn namespaces(s: &State) -> Vec<String> {
     v
 }
 
-/// 某类资源的全部对象（可按命名空间过滤）。
+/// 某类资源的全部对象（可按命名空间过滤），带上 metadata.annotations。
 pub fn views(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
+    let mut v = views_raw(s, kind, ns);
+    if s.annotations.is_empty() {
+        return v;
+    }
+    for x in v.iter_mut() {
+        let key = (kind.name().to_string(), x.ns.clone(), x.name.clone());
+        let Some(ann) = s.annotations.get(&key) else {
+            continue;
+        };
+        let Ok(mut j) = Json::parse(&x.json) else {
+            continue;
+        };
+        if let Json::Obj(top) = &mut j {
+            if let Some((_, Json::Obj(m))) = top.iter_mut().find(|(k, _)| k == "metadata") {
+                let a = Json::Obj(
+                    ann.iter()
+                        .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
+                        .collect(),
+                );
+                m.retain(|(k, _)| k != "annotations");
+                m.push(("annotations".into(), a));
+                for (k, val) in m.iter_mut() {
+                    if k == "resourceVersion" {
+                        *val = Json::Str("0".into());
+                    }
+                }
+            }
+        }
+        *x = view(&x.ns, &x.name, x.labels.clone(), j.to_string());
+    }
+    v
+}
+
+/// 记下（或清掉）对象的 metadata.annotations。
+fn set_annotations(s: &mut State, kind: Kind, ns: &str, j: &Json) {
+    let Some(name) = j.at(&["metadata", "name"]).and_then(Json::str) else {
+        return;
+    };
+    let key = (kind.name().to_string(), ns.to_string(), name.to_string());
+    let ann = labels_of(j.at(&["metadata", "annotations"]));
+    if ann.is_empty() {
+        s.annotations.remove(&key);
+    } else {
+        s.annotations.insert(key, ann);
+    }
+}
+
+fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
     let in_ns = |x: &str| ns.map_or(true, |n| n == x);
     match kind {
         Kind::Pod => s
@@ -1266,6 +1345,10 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::RoleBinding | Kind::ClusterRoleBinding => s.bindings.remove(&key).is_some(),
         Kind::Node | Kind::Namespace => false,
     };
+    if ok {
+        s.annotations
+            .remove(&(kind.name().to_string(), ns.to_string(), name.to_string()));
+    }
     if ok && kind != Kind::Pod {
         s.event(
             "control-plane",
@@ -1283,6 +1366,326 @@ fn fail_resp(f: Fail) -> Resp {
 
 // ------------------------------------------------------------------ 路由
 
+// ------------------------------------------------------------------ kubectl 兼容：发现文档、版本、表格
+
+const RW_VERBS: &str = r#"["create","delete","get","list","patch","update","watch"]"#;
+const RO_VERBS: &str = r#"["get","list","watch"]"#;
+
+fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: &[&str]) -> String {
+    let singular = if name.contains('/') {
+        String::new()
+    } else {
+        kind.to_lowercase()
+    };
+    Obj::new()
+        .s("name", name)
+        .s("singularName", &singular)
+        .b("namespaced", namespaced)
+        .s("kind", kind)
+        .raw("verbs", verbs)
+        .raw(
+            "shortNames",
+            &json::str_arr(&short.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
+        )
+        .finish()
+}
+
+/// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
+fn resource_list(group_version: &str) -> Option<String> {
+    let mut items = Vec::new();
+    for k in Kind::ALL {
+        if k.api() != group_version {
+            continue;
+        }
+        let verbs = if k.writable() { RW_VERBS } else { RO_VERBS };
+        items.push(resource_entry(
+            k.plural(),
+            k.name(),
+            k.namespaced(),
+            verbs,
+            k.short_names(),
+        ));
+        let subs: &[(&str, &str, &str)] = match k {
+            Kind::Pod => &[("log", "Pod", r#"["get"]"#)],
+            Kind::Deployment | Kind::StatefulSet => {
+                &[("scale", "Scale", r#"["get","patch","update"]"#)]
+            }
+            _ => &[],
+        };
+        for (sub, kind, verbs) in subs {
+            items.push(resource_entry(
+                &format!("{}/{sub}", k.plural()),
+                kind,
+                k.namespaced(),
+                verbs,
+                &[],
+            ));
+        }
+    }
+    if group_version == "authorization.k8s.io/v1" {
+        items.push(resource_entry(
+            "selfsubjectaccessreviews",
+            "SelfSubjectAccessReview",
+            false,
+            r#"["create"]"#,
+            &[],
+        ));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        Obj::new()
+            .s("kind", "APIResourceList")
+            .s("apiVersion", "v1")
+            .s("groupVersion", group_version)
+            .raw("resources", &json::arr(items))
+            .finish(),
+    )
+}
+
+fn group_list() -> String {
+    let groups = [
+        "apps",
+        "batch",
+        "rbac.authorization.k8s.io",
+        "authorization.k8s.io",
+    ]
+    .map(|g| {
+        let gv = Obj::new()
+            .s("groupVersion", &format!("{g}/v1"))
+            .s("version", "v1")
+            .finish();
+        Obj::new()
+            .s("name", g)
+            .raw("versions", &format!("[{gv}]"))
+            .raw("preferredVersion", &gv)
+            .finish()
+    });
+    Obj::new()
+        .s("kind", "APIGroupList")
+        .s("apiVersion", "v1")
+        .raw("groups", &json::arr(groups))
+        .finish()
+}
+
+fn version_info() -> String {
+    Obj::new()
+        .s("major", "1")
+        .s("minor", "30")
+        .s(
+            "gitVersion",
+            &format!("v1.30.0-agent-kernel.{}", env!("CARGO_PKG_VERSION")),
+        )
+        .s("platform", "linux/amd64")
+        .s("goVersion", "rust")
+        .finish()
+}
+
+/// `fieldSelector`：只支持 metadata.name 和 metadata.namespace 的 = / == / !=（kubectl delete --wait 用它）
+pub struct FieldSel(Vec<(String, String, bool)>);
+
+impl FieldSel {
+    pub fn parse(s: &str) -> Result<FieldSel, String> {
+        let mut v = Vec::new();
+        for term in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let (k, val, eq) = if let Some((k, v)) = term.split_once("!=") {
+                (k, v, false)
+            } else if let Some((k, v)) = term.split_once("==") {
+                (k, v, true)
+            } else if let Some((k, v)) = term.split_once('=') {
+                (k, v, true)
+            } else {
+                return Err(format!("invalid field selector {term:?}"));
+            };
+            let k = k.trim();
+            if k != "metadata.name" && k != "metadata.namespace" {
+                return Err(format!("field label not supported: {k}"));
+            }
+            v.push((k.to_string(), val.trim().to_string(), eq));
+        }
+        Ok(FieldSel(v))
+    }
+    pub fn matches(&self, v: &View) -> bool {
+        self.0.iter().all(|(k, want, eq)| {
+            let have = if k == "metadata.name" { &v.name } else { &v.ns };
+            (have == want) == *eq
+        })
+    }
+}
+
+fn wants_table(req: &Req) -> bool {
+    req.accept.contains("as=Table")
+}
+
+/// 把 `table()` 的文本表格转成 meta.k8s.io/v1 Table（kubectl get 默认要这个）。
+fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
+    let text = table(s, kind, items);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: Vec<&str> = lines
+        .next()
+        .map(|h| h.split_whitespace().collect())
+        .unwrap_or_default();
+    let cols = header.len().max(1);
+    let name_col = header.iter().position(|h| *h == "NAME").unwrap_or(0);
+    let ns_col = header.iter().position(|h| *h == "NAMESPACE");
+    let defs = json::arr(header.iter().enumerate().map(|(i, h)| {
+        let mut name = h.to_lowercase().replace('-', " ");
+        if let Some(c) = name.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
+        Obj::new()
+            .s("name", &name)
+            .s("type", "string")
+            .s("format", if i == name_col { "name" } else { "" })
+            .s("description", "")
+            .n("priority", 0)
+            .finish()
+    }));
+    let rows = json::arr(lines.map(|l| {
+        let mut cells: Vec<String> = l.split_whitespace().map(String::from).collect();
+        if cells.len() > cols {
+            let rest = cells.split_off(cols - 1).join(" ");
+            cells.push(rest);
+        }
+        while cells.len() < cols {
+            cells.push(String::new());
+        }
+        let name = cells.get(name_col).cloned().unwrap_or_default();
+        let ns = ns_col.and_then(|i| cells.get(i).cloned());
+        let obj = items
+            .iter()
+            .find(|v| v.name == name && ns.as_ref().map_or(true, |n| *n == v.ns))
+            .and_then(|v| Json::parse(&v.json).ok())
+            .and_then(|j| j.get("metadata").cloned())
+            .map(|m| {
+                Obj::new()
+                    .s("kind", "PartialObjectMetadata")
+                    .s("apiVersion", "meta.k8s.io/v1")
+                    .raw("metadata", &m.to_string())
+                    .finish()
+            })
+            .unwrap_or_else(|| "null".into());
+        Obj::new()
+            .raw("cells", &json::str_arr(&cells))
+            .raw("object", &obj)
+            .finish()
+    }));
+    Obj::new()
+        .s("kind", "Table")
+        .s("apiVersion", "meta.k8s.io/v1")
+        .raw("metadata", &Obj::new().s("resourceVersion", rv).finish())
+        .raw("columnDefinitions", &defs)
+        .raw("rows", &rows)
+        .finish()
+}
+
+/// strategic merge patch 当 merge patch 处理：去掉 `$setElementOrder/…`、`$patch` 这类指令键。
+fn strip_directives(j: &mut Json) {
+    match j {
+        Json::Obj(m) => {
+            m.retain(|(k, _)| !k.starts_with('$'));
+            for (_, v) in m.iter_mut() {
+                strip_directives(v);
+            }
+        }
+        Json::Arr(a) => a.iter_mut().for_each(strip_directives),
+        _ => {}
+    }
+}
+
+/// RFC 6902 JSON Patch：add / remove / replace / test。
+fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
+    let ops = ops.arr().ok_or("json patch must be an array")?;
+    for op in ops {
+        let kind = op.get("op").and_then(Json::str).ok_or("op is required")?;
+        let path = op
+            .get("path")
+            .and_then(Json::str)
+            .ok_or("path is required")?;
+        let toks: Vec<String> = path
+            .split('/')
+            .skip(1)
+            .map(|t| t.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let Some((last, parents)) = toks.split_last() else {
+            return Err("cannot patch the document root".into());
+        };
+        let mut cur = &mut *doc;
+        for t in parents {
+            cur = match cur {
+                Json::Obj(m) => m
+                    .iter_mut()
+                    .find(|(k, _)| k == t)
+                    .map(|(_, v)| v)
+                    .ok_or(format!("path {path} not found"))?,
+                Json::Arr(a) => {
+                    let i: usize = t.parse().map_err(|_| format!("bad index in {path}"))?;
+                    a.get_mut(i).ok_or(format!("path {path} not found"))?
+                }
+                _ => return Err(format!("path {path} not found")),
+            };
+        }
+        let value = || {
+            op.get("value")
+                .cloned()
+                .ok_or("value is required".to_string())
+        };
+        match (kind, cur) {
+            ("add" | "replace", Json::Obj(m)) => {
+                let v = value()?;
+                match m.iter_mut().find(|(k, _)| k == last) {
+                    Some((_, slot)) => *slot = v,
+                    None if kind == "add" => m.push((last.clone(), v)),
+                    None => return Err(format!("path {path} not found")),
+                }
+            }
+            ("add", Json::Arr(a)) => {
+                let v = value()?;
+                if last == "-" {
+                    a.push(v);
+                } else {
+                    let i: usize = last.parse().map_err(|_| format!("bad index in {path}"))?;
+                    if i > a.len() {
+                        return Err(format!("index out of range in {path}"));
+                    }
+                    a.insert(i, v);
+                }
+            }
+            ("replace", Json::Arr(a)) => {
+                let i: usize = last.parse().map_err(|_| format!("bad index in {path}"))?;
+                *a.get_mut(i).ok_or(format!("path {path} not found"))? = value()?;
+            }
+            ("remove", Json::Obj(m)) => {
+                let n = m.len();
+                m.retain(|(k, _)| k != last);
+                if m.len() == n {
+                    return Err(format!("path {path} not found"));
+                }
+            }
+            ("remove", Json::Arr(a)) => {
+                let i: usize = last.parse().map_err(|_| format!("bad index in {path}"))?;
+                if i >= a.len() {
+                    return Err(format!("path {path} not found"));
+                }
+                a.remove(i);
+            }
+            ("test", c) => {
+                let have = match c {
+                    Json::Obj(m) => m.iter().find(|(k, _)| k == last).map(|(_, v)| v.clone()),
+                    Json::Arr(a) => last.parse::<usize>().ok().and_then(|i| a.get(i).cloned()),
+                    _ => None,
+                };
+                if have != Some(value()?) {
+                    return Err(format!("test failed at {path}"));
+                }
+            }
+            (k, _) => return Err(format!("unsupported json patch op {k:?}")),
+        }
+    }
+    Ok(())
+}
+
 pub fn route(req: &Req, st: &Shared) -> Resp {
     let segs: Vec<&str> = req
         .path
@@ -1291,12 +1694,20 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .filter(|s| !s.is_empty())
         .collect();
     match (req.method.as_str(), segs.as_slice()) {
-        ("GET", ["api"]) => return Resp::json(200, r#"{"kind":"APIVersions","versions":["v1"]}"#.into()),
-        ("GET", ["apis"]) => {
+        ("GET", ["api"]) => {
             return Resp::json(
                 200,
-                r#"{"kind":"APIGroupList","groups":[{"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}]},{"name":"batch","versions":[{"groupVersion":"batch/v1","version":"v1"}]}]}"#.into(),
+                r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[{"clientCIDR":"0.0.0.0/0","serverAddress":""}]}"#.into(),
             )
+        }
+        ("GET", ["apis"]) => return Resp::json(200, group_list()),
+        ("GET", ["version"]) => return Resp::json(200, version_info()),
+        ("GET", ["api", "v1"]) => return Resp::json(200, resource_list("v1").unwrap()),
+        ("GET", ["apis", g, v]) => {
+            return match resource_list(&format!("{g}/{v}")) {
+                Some(l) => Resp::json(200, l),
+                None => status_err(404, "NotFound", "the server could not find the requested resource"),
+            }
         }
         _ => {}
     }
@@ -1327,18 +1738,30 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         Ok(s) => s,
         Err(e) => return bad(&e),
     };
+    let fsel = match FieldSel::parse(
+        req.query
+            .get("fieldSelector")
+            .map(String::as_str)
+            .unwrap_or(""),
+    ) {
+        Ok(f) => f,
+        Err(e) => return bad(&e),
+    };
     let ns = t.ns.clone().unwrap_or_default();
     let mut s = st.lock().unwrap();
     match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
         ("GET", None, None) => {
             let items: Vec<View> = views(&s, t.kind, t.ns.as_deref())
                 .into_iter()
-                .filter(|v| sel.matches(&v.labels))
+                .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
                 .collect();
             if text {
                 return Resp::text(table(&s, t.kind, &items));
             }
             let rv = list_rv(&items);
+            if wants_table(req) {
+                return Resp::json(200, table_json(&s, t.kind, &items, &rv));
+            }
             Resp::json(
                 200,
                 format!(
@@ -1360,6 +1783,12 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             };
             match create(&mut s, t.kind, &ns, &j) {
                 Ok(()) => {
+                    set_annotations(
+                        &mut s,
+                        t.kind,
+                        if t.kind.namespaced() { &ns } else { "" },
+                        &j,
+                    );
                     let name = j
                         .at(&["metadata", "name"])
                         .and_then(Json::str)
@@ -1379,6 +1808,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 None
             };
             match find_view(&s, t.kind, nsq, name) {
+                Some(v) if wants_table(req) => {
+                    let rv = v.rv.clone();
+                    Resp::json(200, table_json(&s, t.kind, &[v], &rv))
+                }
                 Some(v) => Resp::json(200, v.json),
                 None => not_found(t.kind, name),
             }
@@ -1419,18 +1852,37 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
             let new = if req.method == "PATCH" {
                 let mut base = Json::parse(&cur.json).unwrap_or(Json::Null);
-                merge_patch(&mut base, &body);
+                if req.ctype.contains("json-patch") {
+                    if let Err(e) = json_patch(&mut base, &body) {
+                        return invalid(&e);
+                    }
+                } else if req.ctype.contains("apply-patch") {
+                    return status_err(
+                        415,
+                        "UnsupportedMediaType",
+                        "server-side apply is not supported; use client-side kubectl apply",
+                    );
+                } else {
+                    let mut body = body;
+                    if req.ctype.contains("strategic-merge-patch") {
+                        strip_directives(&mut body);
+                    }
+                    merge_patch(&mut base, &body);
+                }
                 base
             } else {
                 body
             };
             match update(&mut s, t.kind, &ns, name, &new) {
-                Ok(()) => Resp::json(
-                    200,
-                    find_view(&s, t.kind, Some(&ns), name)
-                        .map(|v| v.json)
-                        .unwrap_or_default(),
-                ),
+                Ok(()) => {
+                    set_annotations(&mut s, t.kind, &ns, &new);
+                    Resp::json(
+                        200,
+                        find_view(&s, t.kind, Some(&ns), name)
+                            .map(|v| v.json)
+                            .unwrap_or_default(),
+                    )
+                }
                 Err(f) => fail_resp(f),
             }
         }
@@ -1577,8 +2029,12 @@ fn self_review(req: &Req, st: &Shared) -> Resp {
 /// 把 k8s 风格请求翻译成 RBAC 的 (verb, apiGroup, resource, namespace, name)；None 表示任何已认证用户都可以。
 pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
     let p = req.path.trim_end_matches('/');
-    if p == "/api" || p == "/apis" || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
-    {
+    let discovery = p == "/api"
+        || p == "/apis"
+        || p == "/version"
+        || p == "/api/v1"
+        || (p.starts_with("/apis/") && p.matches('/').count() == 3);
+    if discovery || p == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
         return None;
     }
     let Some(t) = parse_path(&req.path) else {
@@ -1639,6 +2095,15 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
         Ok(s) => s,
         Err(e) => return crate::api::write_resp(&mut stream, &bad(&e)),
     };
+    let fsel = match FieldSel::parse(
+        req.query
+            .get("fieldSelector")
+            .map(String::as_str)
+            .unwrap_or(""),
+    ) {
+        Ok(f) => f,
+        Err(e) => return crate::api::write_resp(&mut stream, &bad(&e)),
+    };
     let timeout: u64 = req
         .query
         .get("timeoutSeconds")
@@ -1656,7 +2121,7 @@ pub fn watch(mut stream: TcpStream, req: &Req, st: &Shared) -> std::io::Result<(
         let s = st.lock().unwrap();
         views(&s, t.kind, t.ns.as_deref())
             .into_iter()
-            .filter(|v| sel.matches(&v.labels))
+            .filter(|v| sel.matches(&v.labels) && fsel.matches(v))
             .collect()
     };
     let mut prev: HashMap<(String, String), (String, String)> = HashMap::new();
@@ -1732,6 +2197,7 @@ mod tests {
             body: body.into(),
             auth: None,
             user: None,
+            ..Default::default()
         }
     }
 
@@ -1746,6 +2212,7 @@ mod tests {
             body: String::new(),
             auth: None,
             user: None,
+            ..Default::default()
         }
     }
 
@@ -2328,5 +2795,91 @@ mod tests {
             200
         );
         assert!(st.lock().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn kubectl_discovery_table_patches_and_annotations() {
+        let st = crate::new_state();
+        let r = route(&req("GET", "/api/v1", ""), &st);
+        assert!(r.body.contains(r#""name":"pods""#) && r.body.contains(r#""name":"pods/log""#));
+        let r = route(&req("GET", "/apis/apps/v1", ""), &st);
+        assert!(
+            r.body.contains(r#""name":"statefulsets/scale""#),
+            "{}",
+            r.body
+        );
+        assert!(route(&req("GET", "/apis", ""), &st)
+            .body
+            .contains("preferredVersion"));
+        assert_eq!(route(&req("GET", "/apis/nope/v1", ""), &st).code, 404);
+        // kubectl apply 带着 last-applied 注解来创建
+        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"k","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}"}},"spec":{"program":"1 ."}}"#;
+        let r = route(&req("POST", "/api/v1/namespaces/default/pods", pod), &st);
+        assert_eq!(r.code, 201);
+        assert!(r.body.contains("last-applied-configuration"), "{}", r.body);
+        assert!(r.body.contains(r#""creationTimestamp":"20"#), "{}", r.body);
+        assert!(r.body.contains(r#""containers":[{"name":"agent""#));
+        // 表格输出
+        let mut q = req("GET", "/api/v1/namespaces/default/pods", "");
+        q.accept = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json".into();
+        let r = route(&q, &st);
+        let t = Json::parse(&r.body).unwrap();
+        assert_eq!(t.get("kind").and_then(Json::str), Some("Table"));
+        let row = &t.get("rows").and_then(Json::arr).unwrap()[0];
+        assert!(row.get("cells").unwrap().to_string().contains(r#""k""#));
+        assert_eq!(
+            row.at(&["object", "metadata", "name"]).and_then(Json::str),
+            Some("k")
+        );
+        // fieldSelector
+        let r = route(
+            &reqq(
+                "GET",
+                "/api/v1/namespaces/default/pods",
+                &[("fieldSelector", "metadata.name=zzz")],
+            ),
+            &st,
+        );
+        assert!(r.body.contains(r#""items":[]"#), "{}", r.body);
+        let r = route(
+            &reqq(
+                "GET",
+                "/api/v1/pods",
+                &[("fieldSelector", "spec.nodeName=a")],
+            ),
+            &st,
+        );
+        assert_eq!(r.code, 400);
+        // strategic merge patch（去掉指令键）和 JSON patch
+        let mut p = req(
+            "PATCH",
+            "/api/v1/namespaces/default/pods/k",
+            r#"{"metadata":{"labels":{"tier":"x"},"$setElementOrder/foo":[]}}"#,
+        );
+        p.ctype = "application/strategic-merge-patch+json".into();
+        let r = route(&p, &st);
+        assert_eq!(r.code, 200, "{}", r.body);
+        assert!(r.body.contains(r#""tier":"x""#));
+        let mut p = req(
+            "PATCH",
+            "/api/v1/namespaces/default/pods/k",
+            r#"[{"op":"test","path":"/metadata/labels/tier","value":"x"},{"op":"replace","path":"/metadata/labels/tier","value":"y"},{"op":"add","path":"/metadata/annotations/note","value":"hi"}]"#,
+        );
+        p.ctype = "application/json-patch+json".into();
+        let r = route(&p, &st);
+        assert_eq!(r.code, 200, "{}", r.body);
+        assert!(
+            r.body.contains(r#""tier":"y""#) && r.body.contains(r#""note":"hi""#),
+            "{}",
+            r.body
+        );
+        let mut p = req("PATCH", "/api/v1/namespaces/default/pods/k", r#"{}"#);
+        p.ctype = "application/apply-patch+yaml".into();
+        assert_eq!(route(&p, &st).code, 415);
+        assert_eq!(
+            route(&req("DELETE", "/api/v1/namespaces/default/pods/k", ""), &st).code,
+            200
+        );
+        assert!(st.lock().unwrap().annotations.is_empty());
     }
 }

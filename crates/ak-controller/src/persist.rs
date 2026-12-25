@@ -231,6 +231,14 @@ pub fn snapshot(s: &State) -> String {
             .n("skipped", c.skipped)
             .finish()
     }));
+    let anns = json::arr(s.annotations.iter().map(|((k, ns, n), a)| {
+        Obj::new()
+            .s("kind", k)
+            .s("namespace", ns)
+            .s("name", n)
+            .raw("annotations", &kv_obj(a))
+            .finish()
+    }));
     Obj::new()
         .n("version", VERSION)
         .n("next_task", s.next_task)
@@ -241,6 +249,7 @@ pub fn snapshot(s: &State) -> String {
         .raw("daemonsets", &dss)
         .raw("statefulsets", &stss)
         .raw("cronjobs", &cjs)
+        .raw("annotations", &anns)
         .raw("configmaps", &cms)
         .raw("secrets", &secrets)
         .raw("services", &svcs)
@@ -438,6 +447,13 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         c.skipped = u(x, "skipped");
         s.cronjobs.insert(key, c);
     }
+    for x in items(&j, "annotations") {
+        let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
+        s.annotations.insert(
+            (g("kind"), g("namespace"), g("name")),
+            kv_from(x.get("annotations")),
+        );
+    }
     for x in items(&j, "services") {
         let meta = meta_from(x.get("meta"))?;
         let key = (meta.namespace.clone(), meta.name.clone());
@@ -578,6 +594,7 @@ mod tests {
                 body: body.into(),
                 auth: None,
                 user: None,
+                ..Default::default()
             },
             st,
         );

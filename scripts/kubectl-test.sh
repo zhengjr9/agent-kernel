@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# kubectl 兼容性测试：用官方 kubectl 直接操作 akd（发现文档、表格输出、apply/get/logs/label/scale/delete、auth can-i）。
+# 没有 kubectl 时跳过（GitHub Actions 的 ubuntu 镜像自带 kubectl）。
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+if ! command -v kubectl >/dev/null; then
+  echo "SKIP: kubectl not installed"
+  exit 0
+fi
+API=127.0.0.1:38080
+GW=127.0.0.1:37000
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+pass() { printf '  PASS %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1"; echo "--- akd log"; tail -30 target/kubectl-akd.log || true; exit 1; }
+wait_for() {
+  local what=$1 t=$2; shift 2
+  for _ in $(seq 1 $((t * 5))); do
+    if "$@" >/dev/null 2>&1; then pass "$what"; return; fi
+    sleep 0.2
+  done
+  fail "$what"
+}
+has() { local pat=$1 out; shift; out=$("$@" 2>&1) || true; grep -qE -- "$pat" <<<"$out"; }
+
+cargo build --release -q
+mkdir -p target
+TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n' "$TOKEN" > target/kubectl-tokens.csv
+./target/release/akd --api $API --nodes $GW --token-file target/kubectl-tokens.csv 2>target/kubectl-akd.log &
+PIDS+=($!)
+sleep 0.5
+for n in sim-a sim-b; do
+  ./target/release/ak-node-sim --name $n --server $GW 2>/dev/null &
+  PIDS+=($!)
+done
+export KUBECONFIG=$ROOT/target/kubeconfig
+cat > "$KUBECONFIG" <<KC
+apiVersion: v1
+kind: Config
+clusters:
+- name: ak
+  cluster: {server: "http://$API"}
+users:
+- name: alice
+  user: {token: "$TOKEN"}
+contexts:
+- name: ak
+  context: {cluster: ak, user: alice, namespace: default}
+current-context: ak
+KC
+chmod 600 "$KUBECONFIG"
+kubectl version --client 2>/dev/null | head -1
+
+echo "== discovery"
+has "Server Version: v1.30.0-agent-kernel" kubectl version && pass "kubectl version reads /version" || fail "version: $(kubectl version 2>&1)"
+has "statefulsets +sts +apps/v1 +true +StatefulSet" kubectl api-resources && pass "api-resources lists the apps group" || fail "api-resources: $(kubectl api-resources 2>&1)"
+has "cronjobs +cj +batch/v1" kubectl api-resources && pass "api-resources lists cronjobs" || fail "cronjobs missing"
+
+echo "== get / apply / logs"
+wait_for "kubectl get nodes shows both nodes Ready" 20 bash -c "[[ \$(kubectl get nodes | grep -c ' Ready') -eq 2 ]]"
+kubectl get nodes
+out=$(kubectl apply --validate=false -f examples/kubectl/pod.yaml 2>&1) || fail "apply: $out"
+grep -q "pod/kubectl-hello created" <<<"$out" && pass "kubectl apply creates the pod" || fail "apply output: $out"
+wait_for "pod reaches Succeeded" 20 has "^Succeeded$" kubectl get pod kubectl-hello -o jsonpath='{.status.phase}'
+has "hello from sim-" kubectl logs kubectl-hello && pass "kubectl logs returns the agent output" || fail "logs: $(kubectl logs kubectl-hello 2>&1)"
+has "pod/kubectl-hello unchanged" kubectl apply --validate=false -f examples/kubectl/pod.yaml && pass "re-apply is unchanged (last-applied annotation kept)" || fail "re-apply: $(kubectl apply --validate=false -f examples/kubectl/pod.yaml 2>&1)"
+has "kubectl-hello +Succeeded" kubectl get pods && pass "kubectl get pods renders the server-side table" || fail "table: $(kubectl get pods 2>&1)"
+has "pod/kubectl-hello labeled" kubectl label pod kubectl-hello tier=demo && pass "kubectl label (strategic merge patch)" || fail "label"
+has "kubectl-hello" kubectl get pods -l tier=demo && pass "label selector through kubectl" || fail "label selector"
+has '"name": "kubectl-hello"' kubectl get pod kubectl-hello -o json && pass "kubectl get -o json" || fail "-o json"
+
+echo "== workloads"
+has "deployment.apps/kubectl-loop created" kubectl apply --validate=false -f examples/kubectl/deployment.yaml && pass "kubectl apply creates a deployment" || fail "deploy apply"
+wait_for "deployment pods run" 20 bash -c "kubectl get pods -l app=kubectl-loop | grep -q Succeeded"
+has "deployment.apps/kubectl-loop scaled" kubectl scale deployment kubectl-loop --replicas=1 && pass "kubectl scale uses the scale subresource" || fail "scale: $(kubectl scale deployment kubectl-loop --replicas=1 2>&1)"
+has '"replicas": 1' kubectl get deployment kubectl-loop -o json && pass "scaled replicas visible" || fail "replicas"
+has "No resources found|NAME" kubectl get statefulsets && pass "kubectl get statefulsets" || fail "sts"
+has "No resources found|NAME" kubectl get cronjobs && pass "kubectl get cronjobs" || fail "cj"
+
+echo "== auth / delete"
+has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
+has 'pod "kubectl-hello" deleted' kubectl delete pod kubectl-hello && pass "kubectl delete (waits via fieldSelector watch)" || fail "delete: $(kubectl delete pod kubectl-hello 2>&1)"
+has 'deployment.apps "kubectl-loop" deleted' kubectl delete deployment kubectl-loop && pass "kubectl delete deployment" || fail "delete deploy"
+has "NotFound|not found" kubectl get pod kubectl-hello && pass "deleted pod is gone" || fail "still there"
+echo "kubectl compatibility test passed"

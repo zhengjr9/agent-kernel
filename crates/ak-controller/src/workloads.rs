@@ -748,7 +748,7 @@ impl CronJob {
                         "lastScheduleTime",
                         &self
                             .last_schedule
-                            .map(|t| t.to_string())
+                            .map(|t| json::esc(&crate::k8s::rfc3339(t)))
                             .unwrap_or("null".into()),
                     )
                     .n("skippedRuns", self.skipped)

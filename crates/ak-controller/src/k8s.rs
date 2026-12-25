@@ -362,6 +362,8 @@ pub fn spec_json(s: &TaskSpec) -> String {
         .raw("env", &env)
         .raw("envFrom", &env_from)
         .s("restartPolicy", "Never")
+        // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
+        .raw("containers", r#"[{"name":"agent","image":"agentscript"}]"#)
         .finish()
 }
 
@@ -491,7 +493,13 @@ pub fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
             ),
         );
     }
-    o.n("creationTimestamp", created).finish()
+    o.s("creationTimestamp", &rfc3339(created)).finish()
+}
+
+/// unix 秒 → `2026-12-25T06:00:00Z`
+pub fn rfc3339(t: u64) -> String {
+    let (y, mo, d, h, mi, _) = crate::workloads::civil(t);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{:02}Z", t % 60)
 }
 
 /// 用对象内容的哈希做 resourceVersion：内容不变版本就不变，PUT 时可做乐观并发检查。
@@ -517,7 +525,9 @@ pub fn pod_json(t: &Task) -> String {
         .s("output", &t.output)
         .raw(
             "completionTime",
-            &t.finished.map(|x| x.to_string()).unwrap_or("null".into()),
+            &t.finished
+                .map(|x| esc(&rfc3339(x)))
+                .unwrap_or("null".into()),
         )
         .finish();
     Obj::new()
@@ -626,7 +636,7 @@ pub fn job_json(j: &Job) -> String {
                 .raw(
                     "completionTime",
                     &j.completion_time
-                        .map(|x| x.to_string())
+                        .map(|x| esc(&rfc3339(x)))
                         .unwrap_or("null".into()),
                 )
                 .finish(),

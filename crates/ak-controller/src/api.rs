@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 const MAX_BODY: usize = 256 * 1024;
 const MAX_WAIT: u64 = 300;
 
+#[derive(Default)]
 pub struct Req {
     pub method: String,
     pub path: String,
@@ -36,6 +37,10 @@ pub struct Req {
     pub auth: Option<String>,
     /// 认证后的用户（handle 填写）
     pub user: Option<crate::auth::User>,
+    /// Accept 请求头（kubectl 用它要服务端表格：`as=Table`）
+    pub accept: String,
+    /// Content-Type 请求头（PATCH 的种类：merge / strategic-merge / json-patch）
+    pub ctype: String,
 }
 
 pub struct Resp {
@@ -109,6 +114,8 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
     let target = parts.next().unwrap_or("/").to_string();
     let mut len = 0usize;
     let mut auth = None;
+    let mut accept = String::new();
+    let mut ctype = String::new();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -119,6 +126,10 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
                 len = v.trim().parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("accept") {
+                accept = v.trim().to_string();
+            } else if k.eq_ignore_ascii_case("content-type") {
+                ctype = v.trim().to_string();
             }
         }
     }
@@ -130,6 +141,7 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
             body: String::new(),
             auth: None,
             user: None,
+            ..Default::default()
         }));
     }
     let mut body = vec![0u8; len];
@@ -150,6 +162,8 @@ fn read_req(stream: &TcpStream) -> std::io::Result<Option<Req>> {
         body: String::from_utf8_lossy(&body).into_owned(),
         auth,
         user: None,
+        accept,
+        ctype,
     }))
 }
 
@@ -198,7 +212,8 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
     let is_k8s = req.path.starts_with("/api/")
         || req.path.starts_with("/apis/")
         || req.path == "/api"
-        || req.path == "/apis";
+        || req.path == "/apis"
+        || req.path == "/version";
     if is_k8s {
         return crate::k8s_api::attr_of(req);
     }
@@ -283,7 +298,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if matches!(segs.first(), Some(&"api") | Some(&"apis")) && req.method != "TOOBIG" {
+    if (matches!(segs.first(), Some(&"api") | Some(&"apis")) || segs == ["version"])
+        && req.method != "TOOBIG"
+    {
         return crate::k8s_api::route(req, st);
     }
     match (req.method.as_str(), segs.as_slice()) {

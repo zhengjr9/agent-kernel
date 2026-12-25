@@ -1,0 +1,11 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubectl-loop
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels: {app: kubectl-loop}
+    spec:
+      program: '"loop on " node cat emit'

@@ -1,0 +1,8 @@
+# 给 kubectl 用的清单：程序直接写在 spec.program 里（akctl 才认识 programFile）。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kubectl-hello
+  labels: {app: kubectl-hello}
+spec:
+  program: '"hello from " node cat emit'
