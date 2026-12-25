@@ -205,9 +205,21 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - **调度器**：等价于 kube-scheduler 的 filter/score；`nodeName`、`nodeSelector`（任意节点标签精确匹配，如 `{virt: svm, l2: pass}`）、`runtimeClassName: l2`（只选装了 L2 沙箱的节点）、`kubernetes.io/hostname` 都支持；绑定前解析 env。
 - **kubelet**：就是内核里的节点 agent。
 
+**kubectl 直接对接**：官方 kubectl 可以直接连 akd（CI 里用 kubectl 1.37 跑 `scripts/kubectl-test.sh`）。kubectl 不在明文 HTTP 上发送令牌，所以要用 HTTPS：`akd --https 0.0.0.0:6443 --tls-cert server.crt --tls-key server.key`（TLS 用 rustls + ring；`scripts/gen-cert.sh DIR [主机…]` 用 openssl 生成自签名 CA 和证书），kubeconfig 里 `server: https://…:6443`、`certificate-authority: ca.crt`、`token: …`。为此实现了：
+
+- 发现文档 `/version`、`/api`、`/api/v1`、`/apis`、`/apis/{group}/{version}`（APIResourceList，含 `pods/log`、`*/scale` 子资源和短名），`kubectl api-resources` 能列出全部资源；
+- 服务端表格：请求头 `Accept` 带 `as=Table` 时返回 `meta.k8s.io/v1` Table，`kubectl get` 显示的列和 `akctl get` 一样；
+- `metadata.annotations`（保存 kubectl apply 的 `last-applied-configuration`，所以重复 apply 显示 unchanged），时间字段是 RFC 3339；
+- `fieldSelector`（`metadata.name`、`metadata.namespace`，list 和 watch 都支持，`kubectl delete` 等删除完成时用它）；
+- PATCH 的三种格式：merge patch、strategic merge patch（按 merge patch 处理，忽略 `$setElementOrder` 这类指令，列表整体替换）、RFC 6902 JSON patch；server-side apply 返回 415；
+- `kubectl auth can-i` 发的 protobuf SelfSubjectAccessReview（只解析这一种 protobuf；其他 protobuf 请求体返回 415）；
+- Pod 规格里带一个名为 `agent` 的“容器”，`kubectl logs` 需要容器名。
+
+已验证的命令：`version`、`api-resources`、`get`（表格、`-o json`、`-o jsonpath`、`-l`）、`apply`（创建、unchanged）、`logs`、`label`、`scale`、`auth can-i`、`delete`。限制：`kubectl apply` 要加 `--validate=false`（akd 没有 OpenAPI 文档）；Pod 规格里 k8s 没有的列表字段（`caps`、`env`）在第二次 `kubectl apply` 时会让 kubectl 的 strategic merge 报错，这类对象请用 `akctl apply` 或 `kubectl replace`；`kubectl get -w`、`describe`、`exec`、`port-forward` 没有做。
+
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`logs`、`delete`、`patch -p`、`scale deployment|statefulset`、`rollout status|undo`、`create configmap|secret --from-literal`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、ServiceAccount 和 OIDC/证书认证（只有静态令牌）、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、ReplicaSet 和 ControllerRevision 对象（Deployment 直接管 Pod）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `volumeClaimTemplates`、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、kubectl 直接对接（缺 OpenAPI 发现文档等）。
+**还没有覆盖的部分**：Endpoints / Ingress 和真正的网络（Service 只做 Agent 间请求/响应）、卷和持久存储、ServiceAccount 和 OIDC/证书认证（只有静态令牌）、准入 webhook（由内核 Hook 替代）、控制面高可用（单实例 + 本地快照，不是 etcd/raft）、ReplicaSet 和 ControllerRevision 对象（Deployment 直接管 Pod）、CronJob 的 `timeZone` 和 `startingDeadlineSeconds`、StatefulSet 的 `Parallel` 策略和 `volumeClaimTemplates`、strategic merge patch 和 JSON patch、server-side apply、字段选择器、单调递增的 resourceVersion 和从历史版本回放的 watch、资源 requests/limits（每个内核节点一个任务槽，用 fuel 限制计算量）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD、OpenAPI 文档（所以 `kubectl apply` 需要 `--validate=false`，也没有 `kubectl explain`）、protobuf 和 CBOR 编码（只认 JSON / YAML，例外是 `auth can-i`）、聚合发现文档（kubectl 会自动退回旧格式）。
 
 ## 7. 线协议
 
@@ -227,6 +239,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
 - `scripts/smoke.sh`（冒烟测试，60 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；
+- `scripts/kubectl-test.sh`：akd 开 HTTPS + 两个模拟节点，用官方 kubectl（CI 里是 1.37）跑 version、api-resources、get nodes/pods/statefulsets/cronjobs、apply（创建和 unchanged）、logs、label、label 选择器、`-o json`、Deployment 的 apply 和 scale、auth can-i、delete，全部通过；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
