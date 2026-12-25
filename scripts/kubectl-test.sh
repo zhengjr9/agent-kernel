@@ -36,8 +36,22 @@ TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n' "$TOKEN" > target/kubectl-tokens.csv
 # kubectl 只在 HTTPS 上发送令牌：生成自签名 CA + 证书，akd 同时开 HTTPS
 scripts/gen-cert.sh target/kubectl-tls 127.0.0.1 >/dev/null
+# 客户端证书用的另一个 CA（akd --client-ca），和一个不受信任的 CA
+CC=target/kubectl-tls/client
+mkdir -p $CC
+for ca in ca rogue; do
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=ak-$ca" -keyout $CC/$ca.key -out $CC/$ca.crt 2>/dev/null
+done
+mkcert() { # 名字 subject 签发的CA
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "$2" -keyout $CC/$1.key -out $CC/$1.csr 2>/dev/null
+  printf 'extendedKeyUsage=clientAuth\n' > $CC/ext.cnf
+  openssl x509 -req -in $CC/$1.csr -CA $CC/$3.crt -CAkey $CC/$3.key -CAcreateserial -days 30 -extfile $CC/ext.cnf -out $CC/$1.crt 2>/dev/null
+}
+mkcert jane "/O=devs/O=qa/CN=jane" ca
+mkcert mallory "/O=system:masters/CN=mallory" rogue
 ./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 \
-  --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key \
+  --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key --client-ca $CC/ca.crt \
   --ingress 127.0.0.1:38081 --ingress-https 127.0.0.1:38444 \
   2>target/kubectl-akd.log &
 PIDS+=($!)
@@ -504,6 +518,18 @@ wait_for "the slow pod is running on sim-a" 10 has "^sim-a .* kubectl-slow|^sim-
 kubectl delete pod kubectl-slow --wait=false >/dev/null
 wait_for "deleting a running pod cancels it on the node right away" 5 has "^sim-a .* - *$" kubectl get nodes
 grep -q "cancelled by the control plane\|task [0-9]* on sim-a: err" target/kubectl-akd.log && pass "the node reports the task as cancelled" || fail "cancel log: $(tail -5 target/kubectl-akd.log)"
+echo "== client certificates"
+kubectl config set-credentials jane --client-certificate=$ROOT/$CC/jane.crt --client-key=$ROOT/$CC/jane.key >/dev/null
+kubectl config set-credentials mallory --client-certificate=$ROOT/$CC/mallory.crt --client-key=$ROOT/$CC/mallory.key >/dev/null
+out=$(kubectl --user=jane auth whoami 2>&1)
+[[ $out == *jane* && $out == *devs* && $out == *qa* ]] && pass "a client certificate signed by --client-ca authenticates as its CN with O as groups" || fail "whoami cert: $out"
+has 'User "jane" cannot list resource "pods"' kubectl --user=jane get pods && pass "the certificate user has no rights until bound" || fail "cert forbidden: $(kubectl --user=jane get pods 2>&1)"
+kubectl create rolebinding devs-view --clusterrole=view --group=devs >/dev/null
+wait_for "a rolebinding to the certificate's O group lets jane list pods" 5 has "^NAME" kubectl --user=jane get pods
+has "certificate|tls|bad certificate|unknown authority" kubectl --user=mallory get pods \
+  && pass "a certificate from another CA is refused in the handshake" || fail "rogue cert: $(kubectl --user=mallory get pods 2>&1)"
+kubectl delete rolebinding devs-view >/dev/null
+
 echo "== kubectl attach"
 python3 - <<'PY' >/dev/null 2>&1 &
 import http.server, time

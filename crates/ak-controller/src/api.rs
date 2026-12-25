@@ -110,6 +110,7 @@ pub fn serve(listener: TcpListener, st: Shared) {
 pub fn tls_config(
     cert: &std::path::Path,
     key: &std::path::Path,
+    client_ca: Option<&std::path::Path>,
 ) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -125,10 +126,34 @@ pub fn tls_config(
     // ring 后端没有后量子密钥交换（所以被标成 deprecated），但不需要 cmake / C++ 工具链
     #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let b = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
+        .map_err(|e| e.to_string())?;
+    let b = match client_ca {
+        None => b.with_no_client_auth(),
+        Some(ca) => {
+            // 客户端证书可选：不带证书的连接照常用令牌（见 x509.rs）
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_file_iter(ca)
+                .map_err(|e| format!("read {}: {e}", ca.display()))?
+            {
+                let c = c.map_err(|e| format!("parse {}: {e}", ca.display()))?;
+                roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("no certificate in {}", ca.display()));
+            }
+            let v = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                std::sync::Arc::new(roots),
+                provider,
+            )
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| format!("client CA: {e}"))?;
+            b.with_client_cert_verifier(v)
+        }
+    };
+    let cfg = b
         .with_single_cert(certs, key)
         .map_err(|e| format!("certificate/key: {e}"))?;
     Ok(std::sync::Arc::new(cfg))
@@ -146,6 +171,18 @@ pub fn serve_tls(listener: TcpListener, cfg: std::sync::Arc<rustls::ServerConfig
                 return;
             };
             let mut tls = rustls::StreamOwned::new(conn, tcp);
+            // 先握手，拿到（已校验的）客户端证书
+            while tls.conn.is_handshaking() {
+                if tls.conn.complete_io(&mut tls.sock).is_err() {
+                    return;
+                }
+            }
+            let who = tls
+                .conn
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(|c| crate::x509::user(c.as_ref()));
+            crate::x509::CLIENT.with(|c| *c.borrow_mut() = who);
             let _ = handle(&mut tls, st);
             tls.conn.send_close_notify();
             let _ = tls.flush();
@@ -373,13 +410,17 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
         let s = st.lock().unwrap();
-        // 先认静态令牌，再认 ServiceAccount 令牌
-        let user = s.auth.authenticate(req.auth.as_deref()).or_else(|| {
-            req.auth
-                .as_deref()
-                .and_then(|h| h.strip_prefix("Bearer "))
-                .and_then(|t| crate::serviceaccount::verify(&s, t.trim()))
-        });
+        // 先认静态令牌，再认 ServiceAccount 令牌，都没有时认客户端证书
+        let user = s
+            .auth
+            .authenticate(req.auth.as_deref())
+            .or_else(|| {
+                req.auth
+                    .as_deref()
+                    .and_then(|h| h.strip_prefix("Bearer "))
+                    .and_then(|t| crate::serviceaccount::verify(&s, t.trim()))
+            })
+            .or_else(|| req.auth.is_none().then(crate::x509::current).flatten());
         let Some(user) = user else {
             drop(s);
             // 只记录有没有带、是什么方案，不记录令牌本身

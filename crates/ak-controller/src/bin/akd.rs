@@ -10,6 +10,7 @@ const HELP: &str = "akd [选项]
   --https ADDR        HTTPS API 监听地址（比如 0.0.0.0:6443；kubectl 只在 HTTPS 上发送令牌）
   --tls-cert FILE     HTTPS 证书链（PEM）
   --tls-key FILE      HTTPS 私钥（PEM，PKCS#8 / RSA / EC）
+  --client-ca FILE    HTTPS 上认客户端证书：这个 CA（PEM）签的证书，CN 是用户名，O 是组
   --cluster-ca FILE   签发 HTTPS 证书的 CA（PEM）：Pod 在 /var/run/secrets/kubernetes.io/serviceaccount/ca.crt 读到它
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
@@ -35,6 +36,7 @@ fn main() {
     let mut https: Option<String> = None;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut client_ca: Option<PathBuf> = None;
     let mut cluster_ca: Option<String> = None;
     let mut node_token = std::env::var("AK_NODE_TOKEN")
         .ok()
@@ -62,6 +64,7 @@ fn main() {
             "--https" => https = Some(val("--https")),
             "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
             "--tls-key" => tls_key = Some(val("--tls-key").into()),
+            "--client-ca" => client_ca = Some(val("--client-ca").into()),
             "--cluster-ca" => {
                 let f = val("--cluster-ca");
                 cluster_ca =
@@ -240,7 +243,7 @@ fn main() {
         let (Some(cert), Some(key)) = (&tls_cert, &tls_key) else {
             die("--https needs --tls-cert and --tls-key");
         };
-        let cfg = api::tls_config(cert, key).unwrap_or_else(|e| die(&e));
+        let cfg = api::tls_config(cert, key, client_ca.as_deref()).unwrap_or_else(|e| die(&e));
         let l = TcpListener::bind(&addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
         eprintln!("[akd] API on https://{addr}");
         let st = st.clone();

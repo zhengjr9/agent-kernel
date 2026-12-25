@@ -49,6 +49,7 @@ pub mod storage;
 pub mod topology;
 pub mod tz;
 pub mod workloads;
+pub mod x509;
 pub mod yaml;
 
 use std::sync::{Arc, Mutex};
