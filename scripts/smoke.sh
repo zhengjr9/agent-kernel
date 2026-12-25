@@ -23,7 +23,9 @@ wait_for() {
   done
   fail "$what"
 }
-has() { local pat=$1; shift; "$@" 2>/dev/null | grep -qE -- "$pat"; }
+# has <正则> <命令...>：命令输出匹配即成功。先把输出收进变量再 grep，
+# 免得 grep -q 提前退出时上游命令因为 SIGPIPE 失败（pipefail 下会被当成整条失败）。
+has() { local pat=$1 out; shift; out=$("$@" 2>/dev/null) || true; grep -qE -- "$pat" <<<"$out"; }
 
 echo "== build"
 cargo build --release -q
@@ -71,7 +73,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "http://$API/api/v1/pods")
 INTRUDER=$!
 PIDS+=($INTRUDER)
 sleep 2
-! $A get nodes | grep -q intruder && $A events | grep -q "node.rejected" && pass "node with bad bootstrap token cannot join" || fail "bootstrap token"
+! has intruder $A get nodes && has "node.rejected" $A events && pass "node with bad bootstrap token cannot join" || fail "bootstrap token"
 kill $INTRUDER
 $A apply -f examples/manifests/rbac.yaml
 AK_TOKEN=$VIEW $A get pods >/dev/null && pass "viewer can list pods" || fail "viewer list"
@@ -112,7 +114,7 @@ echo "== ConfigMap / Secret / env injection (YAML manifests)"
 $A apply -f examples/manifests/agent-config.yaml
 wait_for "pod/config-demo Succeeded" 30 has '"phase":"Succeeded"' $A get pod config-demo
 has "greeting=hello from configmap token-len=12" $A logs config-demo && pass "pod reads ConfigMap and Secret via env@" || fail "env injection"
-$A get secret agent-creds | grep -q '"token":"czNjcjN0LXRva2Vu"' && pass "secret data is base64 in the API" || fail "secret encoding"
+has '"token":"czNjcjN0LXRva2Vu"' $A get secret agent-creds && pass "secret data is base64 in the API" || fail "secret encoding"
 out=$($A apply -f examples/manifests/agent-config.yaml)
 grep -q "configmap/agent-settings unchanged" <<<"$out" && pass "re-apply reports unchanged" || fail "re-apply: $out"
 
