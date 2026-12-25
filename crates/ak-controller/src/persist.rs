@@ -130,7 +130,12 @@ pub fn snapshot(s: &State) -> String {
             .n("gc_failed", d.gc_failed)
             .raw(
                 "spec_strategy",
-                &format!(r#"{{"strategy":{}}}"#, d.strategy.json()),
+                &format!(
+                    r#"{{"strategy":{},"minReadySeconds":{},"progressDeadlineSeconds":{}}}"#,
+                    d.strategy.json(),
+                    d.strategy.min_ready,
+                    d.strategy.progress_deadline
+                ),
             )
             .b("paused", d.paused)
             .raw(
@@ -203,6 +208,13 @@ pub fn snapshot(s: &State) -> String {
             .raw("meta", &meta_obj(&v.meta))
             .raw("selector", &kv_obj(&v.selector))
             .s("cluster_ip", v.cluster_ip.as_deref().unwrap_or("None"))
+            .raw(
+                "external_name",
+                &v.external_name
+                    .as_deref()
+                    .map(json::esc)
+                    .unwrap_or("null".into()),
+            )
             .raw("ports", &crate::k8s::service_ports_json(&v.ports))
             .n("created", v.created)
             .n("seq", v.seq)
@@ -544,6 +556,8 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                         Some(Json::Null) | None => None,
                         p => Some(template_from(p)?),
                     },
+                    progress: (0, 0, 0, 0),
+                    deadline_exceeded: false,
                 },
             );
         }
@@ -865,8 +879,10 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             Service {
                 meta,
                 selector: kv_from(x.get("selector")),
+                external_name: x.get("external_name").and_then(Json::str).map(String::from),
                 cluster_ip: match x.get("cluster_ip").and_then(Json::str) {
                     Some("None") => None,
+                    _ if x.get("external_name").and_then(Json::str).is_some() => None,
                     Some(ip) => Some(ip.to_string()),
                     // 早期的快照没有 ClusterIP：读进来时补分配
                     None => Some(crate::k8s::allocate_cluster_ip(&s, None)?),

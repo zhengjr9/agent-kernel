@@ -14,6 +14,7 @@ pub fn is_pod_ip(ip: [u8; 4]) -> bool {
 }
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_PTR: u16 = 12;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
@@ -118,6 +119,10 @@ pub fn response(q: &[u8], rcode: u8, answers: &[[u8; 4]], ttl: u32) -> Option<Ve
 pub enum Record {
     A([u8; 4]),
     Ptr(String),
+    /// 问题里的名字是这个名字的别名（ExternalName Service）
+    Cname(String),
+    /// 挂在别的名字下面的 A 记录（CNAME 链的目标）
+    NamedA(String, [u8; 4]),
     Srv {
         priority: u16,
         weight: u16,
@@ -153,9 +158,21 @@ pub fn response_records(
         r.extend_from_slice(data);
     };
     for a in answers {
-        r.extend_from_slice(&[0xc0, 12]);
+        if let Record::NamedA(owner, _) = a {
+            push_name(&mut r, owner).ok()?;
+        } else {
+            r.extend_from_slice(&[0xc0, 12]);
+        }
         let mut data = Vec::new();
         let ty = match a {
+            Record::Cname(target) => {
+                push_name(&mut data, target).ok()?;
+                TYPE_CNAME
+            }
+            Record::NamedA(_, ip) => {
+                data.extend_from_slice(ip);
+                TYPE_A
+            }
             Record::A(ip) => {
                 data.extend_from_slice(ip);
                 TYPE_A

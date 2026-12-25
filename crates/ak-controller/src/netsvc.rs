@@ -73,6 +73,8 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
         ["kubernetes", "default"] => Ok(vec![API_CLUSTER_IP]),
         [svc, ns] => match s.services.get(&(ns.to_string(), svc.to_string())) {
             None => Err(()),
+            // ExternalName：名字存在、只有 CNAME（见 external_target）
+            Some(sv) if sv.external_name.is_some() => Ok(vec![]),
             Some(sv) => match &sv.cluster_ip {
                 Some(c) => Ok(ip(c).into_iter().collect()),
                 None => {
@@ -109,6 +111,55 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
     })
 }
 
+/// `<svc>.<ns>.svc.cluster.local` 是 ExternalName Service 时返回它指向的名字。
+pub fn external_target(s: &State, name: &str) -> Option<String> {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    let rest = n.strip_suffix(".svc.cluster.local")?;
+    let (svc, ns) = rest.split_once('.')?;
+    if ns.contains('.') {
+        return None;
+    }
+    s.services
+        .get(&(ns.to_string(), svc.to_string()))?
+        .external_name
+        .clone()
+}
+
+/// 解析 CNAME 的目标（最多跟 4 层，防止 ExternalName 互相指向）：集群名字查集群状态，别的名字用本机解析器。
+fn resolve_target(st: &Shared, target: &str, depth: u8) -> Vec<(String, [u8; 4])> {
+    if depth > 4 {
+        return Vec::new();
+    }
+    let (next, local) = {
+        let s = st.lock().unwrap();
+        (external_target(&s, target), cluster_lookup(&s, target))
+    };
+    if let Some(n) = next {
+        return resolve_target(st, &n, depth + 1);
+    }
+    match local {
+        Some(Ok(ips)) => ips.into_iter().map(|ip| (target.to_string(), ip)).collect(),
+        Some(Err(())) => Vec::new(),
+        None => {
+            use std::net::ToSocketAddrs;
+            (target, 0)
+                .to_socket_addrs()
+                .map(|it| {
+                    let mut v: Vec<(String, [u8; 4])> = Vec::new();
+                    for a in it {
+                        if let std::net::IpAddr::V4(ip) = a.ip() {
+                            if !v.iter().any(|(_, x)| *x == ip.octets()) {
+                                v.push((target.to_string(), ip.octets()));
+                            }
+                        }
+                    }
+                    v
+                })
+                .unwrap_or_default()
+        }
+    }
+}
+
 /// 节点自己没有上联网卡（只有 Pod 网卡、链路走串口）时，agent 经控制面解析名字（RESOLVE）。
 /// 集群里的名字按 Pod 的命名空间补全；别的名字用控制面所在机器的解析器。
 pub fn resolve_for_node(s: &State, name: &str, ns: &str) -> Result<[u8; 4], String> {
@@ -116,6 +167,15 @@ pub fn resolve_for_node(s: &State, name: &str, ns: &str) -> Result<[u8; 4], Stri
         return Ok(ip);
     }
     for c in ak_proto::dns::candidates(name, ns) {
+        if let Some(t) = external_target(s, &c) {
+            // ExternalName：再解析一次目标（目标是集群名字时查集群状态）
+            if let Some(Ok(ips)) = cluster_lookup(s, &t) {
+                if let Some(ip) = ips.first() {
+                    return Ok(*ip);
+                }
+            }
+            return resolve_for_node(s, &t, ns);
+        }
         if let Some(Ok(ips)) = cluster_lookup(s, &c) {
             if let Some(ip) = ips.first() {
                 return Ok(*ip);
@@ -318,6 +378,22 @@ use ak_proto::dns::Record;
 pub fn answer(st: &Shared, q: &[u8], upstream: Option<SocketAddr>) -> Option<Vec<u8>> {
     use ak_proto::dns::{response_records, NOERROR, NXDOMAIN, TYPE_PTR, TYPE_SRV};
     let (_, name, ty) = ak_proto::dns::parse_query(q)?;
+    let ext = {
+        let s = st.lock().unwrap();
+        external_target(&s, &name)
+    };
+    if let Some(target) = ext {
+        // ExternalName：CNAME，A 查询再附上目标的地址（和 CoreDNS 一样）
+        let mut recs = vec![ak_proto::dns::Record::Cname(target.clone())];
+        if ty == ak_proto::dns::TYPE_A {
+            recs.extend(
+                resolve_target(st, &target, 0)
+                    .into_iter()
+                    .map(|(n, ip)| ak_proto::dns::Record::NamedA(n, ip)),
+            );
+        }
+        return response_records(q, NOERROR, &recs, &[], TTL);
+    }
     if ty == TYPE_SRV {
         let s = st.lock().unwrap();
         if let Some(r) = srv_lookup(&s, &name) {

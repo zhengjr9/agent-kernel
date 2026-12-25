@@ -118,6 +118,7 @@ const SERVICE_SPEC: Schema = &[
     (2, "selector", F::MapStr),
     (3, "clusterIP", F::Str),
     (4, "type", F::Str),
+    (10, "externalName", F::Str),
 ];
 
 const SERVICE_BACKEND_PORT: Schema = &[(1, "name", F::Str), (2, "number", F::Int)];

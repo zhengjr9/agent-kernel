@@ -87,6 +87,9 @@ pub struct Deployment {
     /// `spec.paused`（kubectl rollout pause）：暂停期间改的模板先存在 `pending`，恢复时再滚动
     pub paused: bool,
     pub pending: Option<PodTemplate>,
+    /// 上一次有进展时的 (revision, updated, available) 和时间（progressDeadlineSeconds 用）
+    pub progress: (u64, u64, u64, u64),
+    pub deadline_exceeded: bool,
 }
 
 /// Deployment 的更新策略：`RollingUpdate`（`maxSurge` / `maxUnavailable`，整数或百分比，默认都是 25%）
@@ -96,6 +99,10 @@ pub struct Strategy {
     pub recreate: bool,
     pub max_surge: String,
     pub max_unavailable: String,
+    /// `spec.minReadySeconds`：服务型 Pod 跑了这么久才算可用
+    pub min_ready: u64,
+    /// `spec.progressDeadlineSeconds`（默认 600）：滚动更新这么久没有进展就把 Progressing 置为 False
+    pub progress_deadline: u64,
 }
 
 impl Default for Strategy {
@@ -104,6 +111,8 @@ impl Default for Strategy {
             recreate: false,
             max_surge: "25%".into(),
             max_unavailable: "25%".into(),
+            min_ready: 0,
+            progress_deadline: 600,
         }
     }
 }
@@ -121,6 +130,32 @@ fn int_or_pct(v: &str, total: u64, round_up: bool) -> Result<u64, String> {
 
 impl Strategy {
     pub fn parse(spec: Option<&Json>) -> Result<Strategy, String> {
+        let mut out = Strategy::parse_strategy(spec)?;
+        let secs = |k: &str| -> Result<Option<u64>, String> {
+            match spec.and_then(|s| s.get(k)) {
+                None | Some(Json::Null) => Ok(None),
+                Some(v) => v
+                    .u64()
+                    .map(Some)
+                    .ok_or(format!("spec.{k} must be a non-negative integer")),
+            }
+        };
+        if let Some(m) = secs("minReadySeconds")? {
+            out.min_ready = m;
+        }
+        if let Some(p) = secs("progressDeadlineSeconds")? {
+            out.progress_deadline = p;
+        }
+        if out.progress_deadline > 0 && out.progress_deadline <= out.min_ready {
+            return Err(
+                "spec.progressDeadlineSeconds: Invalid value: must be greater than minReadySeconds"
+                    .into(),
+            );
+        }
+        Ok(out)
+    }
+
+    fn parse_strategy(spec: Option<&Json>) -> Result<Strategy, String> {
         let Some(st) = spec.and_then(|s| s.get("strategy")) else {
             return Ok(Strategy::default());
         };
@@ -144,6 +179,7 @@ impl Strategy {
                 recreate: false,
                 max_surge: s("maxSurge").unwrap_or("25%".into()),
                 max_unavailable: s("maxUnavailable").unwrap_or("25%".into()),
+                ..Strategy::default()
             },
             other => {
                 return Err(format!(
@@ -212,6 +248,8 @@ pub struct Service {
     pub selector: Vec<(String, String)>,
     /// `spec.clusterIP`：从 10.96.0.0/16 分配；无头服务（`clusterIP: None`）是 None
     pub cluster_ip: Option<String>,
+    /// `type: ExternalName` 的 `spec.externalName`：DNS 里是指向它的 CNAME，没有 ClusterIP 和后端
+    pub external_name: Option<String>,
     pub ports: Vec<ServicePort>,
     pub created: u64,
     pub seq: u64,
@@ -1240,6 +1278,8 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                         .finish(),
                 )
                 .raw("strategy", &d.strategy.json())
+                .n("minReadySeconds", d.strategy.min_ready)
+                .n("progressDeadlineSeconds", d.strategy.progress_deadline)
                 .b("paused", d.paused)
                 .raw("template", &template_json(d.pending.as_ref().unwrap_or(&d.template)))
                 .finish(),
@@ -1258,10 +1298,12 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
                 .raw("conditions", &{
                     let done = rollout_complete(d);
                     format!(
-                        r#"[{{"type":"Available","status":"{}","reason":"{}"}},{{"type":"Progressing","status":"True","reason":"{}"}}]"#,
+                        r#"[{{"type":"Available","status":"{}","reason":"{}"}},{{"type":"Progressing","status":"{}","reason":"{}","message":"{}"}}]"#,
                         if d.available + 1 > d.replicas.saturating_sub(d.strategy.limits(d.replicas).map(|x| x.1).unwrap_or(0)) { "True" } else { "False" },
                         if d.available >= d.replicas { "MinimumReplicasAvailable" } else { "MinimumReplicasUnavailable" },
-                        if d.paused { "DeploymentPaused" } else if done { "NewReplicaSetAvailable" } else { "ReplicaSetUpdated" }
+                        if d.deadline_exceeded && !done { "False" } else { "True" },
+                        if d.paused { "DeploymentPaused" } else if done { "NewReplicaSetAvailable" } else if d.deadline_exceeded { "ProgressDeadlineExceeded" } else { "ReplicaSetUpdated" },
+                        if d.deadline_exceeded && !done { format!("deployment has exceeded its progress deadline ({}s)", d.strategy.progress_deadline) } else { String::new() }
                     )
                 })
                 .n("completedRuns", ok)
@@ -1317,8 +1359,47 @@ fn selects(selector: &[(String, String)], labels: &[(String, String)]) -> bool {
     !selector.is_empty() && selector.iter().all(|kv| labels.contains(kv))
 }
 
+/// `spec.type` / `spec.externalName`：(ExternalName 的目标, 选择器是否必填)。
+/// 只支持 ClusterIP（含无头）和 ExternalName；NodePort / LoadBalancer 明确拒绝。
+pub fn service_type(j: &Json) -> Result<Option<String>, String> {
+    let ty = j
+        .at(&["spec", "type"])
+        .and_then(Json::str)
+        .unwrap_or("ClusterIP");
+    match ty {
+        "ClusterIP" => Ok(None),
+        "ExternalName" => {
+            let n = j
+                .at(&["spec", "externalName"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let label_ok = |l: &str| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+            };
+            if n.is_empty() || n.len() > 253 || !n.split('.').all(label_ok) {
+                return Err(format!(
+                    "spec.externalName: Invalid value: {n:?}: must be a valid DNS name (RFC 1123)"
+                ));
+            }
+            Ok(Some(n))
+        }
+        other => Err(format!(
+            "spec.type: Unsupported value: {other:?}: supported values: \"ClusterIP\", \"ExternalName\""
+        )),
+    }
+}
+
 /// Service 的后端：模板标签匹配选择器的 Deployment（按名字排序）。
 pub fn service_backends(s: &State, svc: &Service) -> Vec<String> {
+    if svc.external_name.is_some() || svc.selector.is_empty() {
+        return Vec::new();
+    }
     s.deployments
         .values()
         .filter(|d| {
@@ -1351,8 +1432,29 @@ pub fn service_json(s: &State, svc: &Service) -> String {
             "spec",
             &Obj::new()
                 .raw("selector", &sel.finish())
-                .s("type", "ClusterIP")
-                .s("clusterIP", svc.cluster_ip.as_deref().unwrap_or("None"))
+                .s(
+                    "type",
+                    if svc.external_name.is_some() {
+                        "ExternalName"
+                    } else {
+                        "ClusterIP"
+                    },
+                )
+                .raw(
+                    "clusterIP",
+                    &if svc.external_name.is_some() {
+                        "null".to_string()
+                    } else {
+                        json::esc(svc.cluster_ip.as_deref().unwrap_or("None"))
+                    },
+                )
+                .raw(
+                    "externalName",
+                    &svc.external_name
+                        .as_deref()
+                        .map(json::esc)
+                        .unwrap_or("null".into()),
+                )
                 .raw(
                     "clusterIPs",
                     &json::str_arr(&svc.cluster_ip.iter().cloned().collect::<Vec<_>>()),
@@ -1701,6 +1803,15 @@ pub fn sets_mut<'a>(
     }
 }
 
+/// 服务型 Pod 跑起来（SERVING）并且已经跑了 `min_ready` 秒（minReadySeconds）。
+fn ready_for(s: &State, id: u64, min_ready: u64) -> bool {
+    s.tasks.get(&id).is_some_and(|t| {
+        t.reason.is_empty()
+            && t.started
+                .is_some_and(|st| unix_now().saturating_sub(st) >= min_ready)
+    })
+}
+
 /// Deployment：模板一变就滚动更新。ReplicaSet：和 k8s 一样只保证副本数，改模板不影响已有的 Pod。
 fn reconcile_sets(s: &mut State, kind: &str) {
     let rolling = kind == "Deployment";
@@ -1751,9 +1862,7 @@ fn reconcile_sets(s: &mut State, kind: &str) {
             // 可用的 = Running 且没出错；保证至少 replicas - maxUnavailable 个可用
             let avail = |s: &State, v: &[(u64, Phase)]| {
                 v.iter()
-                    .filter(|(id, p)| {
-                        *p == Phase::Running && s.tasks.get(id).is_some_and(|t| t.reason.is_empty())
-                    })
+                    .filter(|(id, p)| *p == Phase::Running && ready_for(s, *id, strategy.min_ready))
                     .count()
             };
             let mut min_avail = replicas.saturating_sub(max_unavail as usize);
@@ -1831,9 +1940,7 @@ fn reconcile_sets(s: &mut State, kind: &str) {
             current
                 .iter()
                 .chain(old.iter())
-                .filter(|(id, p)| {
-                    *p == Phase::Running && s.tasks.get(id).is_some_and(|t| t.reason.is_empty())
-                })
+                .filter(|(id, p)| *p == Phase::Running && ready_for(s, *id, strategy.min_ready))
                 .count()
         } else {
             // 循环型 Pod：一轮跑完就结束、马上补一个，活跃的副本都算可用
@@ -1844,6 +1951,18 @@ fn reconcile_sets(s: &mut State, kind: &str) {
         d.observed = revision;
         d.updated = (current.len() + spawn) as u64;
         d.active = (current.len() + spawn + old.len()) as u64;
+        // progressDeadlineSeconds：revision、新 Pod 数或可用数有变化就算有进展
+        let now = unix_now();
+        let mark = (revision, d.updated, d.available);
+        if (d.progress.0, d.progress.1, d.progress.2) != mark || d.progress.3 == 0 || d.paused {
+            d.progress = (mark.0, mark.1, mark.2, now);
+            d.deadline_exceeded = false;
+        } else if !rollout_complete(d)
+            && strategy.progress_deadline > 0
+            && now.saturating_sub(d.progress.3) > strategy.progress_deadline
+        {
+            d.deadline_exceeded = true;
+        }
         d.running = current
             .iter()
             .chain(old.iter())

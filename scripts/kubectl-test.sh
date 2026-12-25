@@ -134,6 +134,16 @@ has "^PTR greeter\.default\.svc\.cluster\.local$" python3 scripts/dnsq.py 127.0.
   && pass "cluster DNS answers PTR for a ClusterIP" || fail "ptr: $(python3 scripts/dnsq.py 127.0.0.1:38053 "$REV.in-addr.arpa" PTR 2>&1)"
 has "^NOERROR-EMPTY$" python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local AAAA \
   && pass "cluster DNS answers AAAA with an empty NOERROR" || fail "aaaa"
+kubectl create service externalname greeter-alias --external-name greeter.default.svc.cluster.local >/dev/null
+has "greeter-alias +ExternalName +<none> .*greeter\.default\.svc\.cluster\.local" kubectl get svc greeter-alias \
+  && pass "kubectl create service externalname; get svc shows the target" || fail "extname: $(kubectl get svc greeter-alias 2>&1)"
+ext=$(python3 scripts/dnsq.py 127.0.0.1:38053 greeter-alias.default.svc.cluster.local A | tr '\n' ' ')
+[[ "$ext" == "CNAME greeter.default.svc.cluster.local A $GIP " ]] && pass "ExternalName answers a CNAME plus the target's address" || fail "extname dns: $ext"
+has "ExternalName service" kubectl get --raw /api/v1/namespaces/default/services/greeter-alias/proxy/ \
+  && pass "ExternalName services are not proxied" || fail "extname proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter-alias/proxy/ 2>&1)"
+kubectl delete svc greeter-alias >/dev/null
+has "Unsupported value: \"NodePort\"" kubectl create service nodeport np --tcp=80 \
+  && pass "NodePort services are refused with a clear error" || fail "nodeport: $(kubectl create service nodeport np --tcp=80 2>&1)"
 
 echo "== Ingress"
 scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
@@ -246,6 +256,26 @@ kubectl rollout resume deployment/kubectl-roll >/dev/null
 has "successfully rolled out" kubectl rollout status deployment/kubectl-roll --timeout=60s && P=$(kubectl get pods -l app=kubectl-roll -o name | head -1) && has "^four" kubectl exec "${P#pod/}" -- '"V" env@ emit' \
   && pass "kubectl rollout resume rolls it out" || fail "resume"
 kubectl delete deployment kubectl-roll >/dev/null
+cat > target/kubectl-pd.yaml <<'DEP'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kubectl-pd}
+spec:
+  replicas: 1
+  minReadySeconds: 2
+  progressDeadlineSeconds: 6
+  template:
+    metadata: {labels: {app: kubectl-pd}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8441}]}]
+      program: '"x" emit'
+DEP
+kubectl apply -f target/kubectl-pd.yaml >/dev/null
+wait_for "minReadySeconds: a serving Pod counts as available only after it has run that long" 30 has "^1$" kubectl get deploy kubectl-pd -o jsonpath='{.status.availableReplicas}'
+kubectl patch deploy kubectl-pd --type=merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"disk":"none"}}}}}' >/dev/null
+has "exceeded its progress deadline" kubectl rollout status deploy/kubectl-pd --timeout=40s \
+  && pass "progressDeadlineSeconds: a stuck rollout reports ProgressDeadlineExceeded" || fail "deadline: $(kubectl get deploy kubectl-pd -o jsonpath='{.status.conditions}')"
+kubectl delete deployment kubectl-pd >/dev/null
 echo "== strategic merge patch"
 cat > target/kubectl-smp.yaml <<'DEP'
 apiVersion: apps/v1

@@ -362,6 +362,17 @@ pub fn call_service(
                 sv.ports.is_empty() || sv.ports.iter().any(|x| x.port == u64::from(p))
             })
         });
+        if let Some(e) = s
+            .services
+            .get(&(ns.clone(), name.clone()))
+            .and_then(|sv| sv.external_name.clone())
+        {
+            return status_err(
+                503,
+                "ServiceUnavailable",
+                &format!("service {ns}/{name} is an ExternalName service ({e}); it has no endpoints to proxy to"),
+            );
+        }
         match ok_port {
             None => return status_err(404, "NotFound", &format!("services \"{name}\" not found")),
             Some(false) => {
@@ -1903,6 +1914,7 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
                 "NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "SELECTOR", "BACKENDS", "AGE"
             );
+            // ExternalName 的 BACKENDS 列显示目标名字（kubectl 的 EXTERNAL-IP 列）
             for sv in s
                 .services
                 .values()
@@ -1919,11 +1931,25 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
                     sv.meta.namespace,
                     sv.meta.name,
-                    "ClusterIP",
-                    sv.cluster_ip.as_deref().unwrap_or("None"),
+                    if sv.external_name.is_some() {
+                        "ExternalName"
+                    } else {
+                        "ClusterIP"
+                    },
+                    if sv.external_name.is_some() {
+                        "<none>"
+                    } else {
+                        sv.cluster_ip.as_deref().unwrap_or("None")
+                    },
                     crate::k8s::service_ports_text(&sv.ports),
-                    sel.join(","),
-                    if b.is_empty() {
+                    if sel.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        sel.join(",")
+                    },
+                    if let Some(e) = &sv.external_name {
+                        e.clone()
+                    } else if b.is_empty() {
                         "<none>".into()
                     } else {
                         b.join(",")
@@ -2233,6 +2259,8 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     observed: 0,
                     paused: false,
                     pending: None,
+                    progress: (0, 0, 0, 0),
+                    deadline_exceeded: false,
                 },
             );
         }
@@ -2291,12 +2319,22 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         }
         Kind::Service => {
             let selector = labels_of(j.at(&["spec", "selector"]));
-            if selector.is_empty() {
+            let external_name = crate::k8s::service_type(j).map_err(|e| fail(422, "Invalid", e))?;
+            if selector.is_empty() && external_name.is_none() {
                 return Err(fail(400, "BadRequest", "spec.selector is required"));
             }
             let ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
             let want = j.at(&["spec", "clusterIP"]).and_then(Json::str);
-            let cluster_ip = if want == Some("None") {
+            let cluster_ip = if external_name.is_some() {
+                if want.is_some_and(|w| !w.is_empty()) {
+                    return Err(fail(
+                        422,
+                        "Invalid",
+                        "spec.clusterIP: Invalid value: may not be set for ExternalName services",
+                    ));
+                }
+                None
+            } else if want == Some("None") {
                 None
             } else {
                 Some(
@@ -2310,6 +2348,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     meta,
                     selector,
                     cluster_ip,
+                    external_name,
                     ports,
                     created: now,
                     seq: 0,
@@ -2666,15 +2705,27 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
         }
         Kind::Service => {
             let selector = labels_of(j.at(&["spec", "selector"]));
+            let external_name = crate::k8s::service_type(j).map_err(|e| fail(422, "Invalid", e))?;
             let sv = s
                 .services
                 .get_mut(&key)
                 .ok_or_else(|| fail(404, "NotFound", "service not found"))?;
-            if selector.is_empty() {
+            if selector.is_empty() && external_name.is_none() {
                 return Err(fail(400, "BadRequest", "spec.selector is required"));
             }
+            if external_name.is_some() != sv.external_name.is_some() {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "spec.type: Invalid value: changing between ClusterIP and ExternalName is not supported; delete and recreate the service",
+                ));
+            }
+            sv.external_name = external_name;
             if let Some(want) = j.at(&["spec", "clusterIP"]).and_then(Json::str) {
-                if !want.is_empty() && Some(want) != sv.cluster_ip.as_deref().or(Some("None")) {
+                if !want.is_empty()
+                    && sv.external_name.is_none()
+                    && Some(want) != sv.cluster_ip.as_deref().or(Some("None"))
+                {
                     return Err(fail(
                         422,
                         "Invalid",
@@ -4186,9 +4237,9 @@ fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use crate::scheduler;
     use crate::state::Node;
+    use std::collections::HashMap;
     use std::sync::mpsc;
     use std::time::Instant;
 
