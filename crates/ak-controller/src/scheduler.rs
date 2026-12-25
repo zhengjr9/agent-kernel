@@ -50,17 +50,28 @@ pub fn tick(s: &mut State) -> usize {
             .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
             .map(|n| n.name.clone());
         let Some(name) = best else { continue };
+        // 绑定前解析 env（ConfigMap / Secret 取当时的最新值）
+        let env = match crate::k8s::resolve_env(s, &t.meta.namespace, &t.spec.env) {
+            Ok(e) => e,
+            Err(why) => {
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!("CreateContainerConfigError: {why}");
+                continue;
+            }
+        };
         let caps = if t.spec.caps.is_empty() {
             "-".to_string()
         } else {
             t.spec.caps.join(",")
         };
-        let line = Line::new("RUN")
+        let mut line = Line::new("RUN")
             .num("task", id)
             .num("fuel", t.spec.fuel)
-            .kv("caps", &caps)
-            .text("prog", &t.spec.src)
-            .finish();
+            .kv("caps", &caps);
+        if !env.is_empty() {
+            line = line.text("env", &crate::k8s::env_wire(&env));
+        }
+        let line = line.text("prog", &t.spec.src).finish();
         let node = s.nodes.get_mut(&name).unwrap();
         if !node.send(line) {
             continue;
@@ -71,6 +82,7 @@ pub fn tick(s: &mut State) -> usize {
         t.phase = Phase::Running;
         t.node = Some(name.clone());
         t.attempts += 1;
+        t.reason.clear();
         let msg = format!("task {id} -> {name}");
         s.event(&name, "scheduler", "task.bind", &msg);
         bound += 1;
@@ -125,9 +137,7 @@ mod tests {
         TaskSpec {
             src: src.into(),
             fuel: 1000,
-            caps: vec![],
-            require_vmx: false,
-            node: None,
+            ..TaskSpec::default()
         }
     }
 

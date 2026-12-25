@@ -55,7 +55,8 @@ echo "== Pod"
 $A apply -f examples/manifests/pod.json
 wait_for "pod/hello Succeeded" 30 has '"phase":"Succeeded"' $A get pod hello
 has "1 4 9 16 25 36 49 64 81 100" $A logs hello && pass "pod logs" || fail "pod logs"
-$A apply -f examples/manifests/pod.json | grep -q unchanged && pass "apply is idempotent" || fail "apply idempotent"
+out=$($A apply -f examples/manifests/pod.json)
+grep -q unchanged <<<"$out" && pass "apply is idempotent" || fail "apply idempotent: $out"
 
 echo "== Job"
 $A apply -f examples/manifests/job.json
@@ -75,6 +76,38 @@ $A delete deployment memory-agent
 wait_for "cascade delete removed its pods" 10 bash -c "! $A get pods | grep -q memory-agent-"
 $A delete job factorials
 wait_for "job pods deleted" 10 bash -c "! $A get pods | grep -q factorials-"
+
+echo "== ConfigMap / Secret / env injection (YAML manifests)"
+$A apply -f examples/manifests/agent-config.yaml
+wait_for "pod/config-demo Succeeded" 30 has '"phase":"Succeeded"' $A get pod config-demo
+has "greeting=hello from configmap token-len=12" $A logs config-demo && pass "pod reads ConfigMap and Secret via env@" || fail "env injection"
+$A get secret agent-creds | grep -q '"token":"czNjcjN0LXRva2Vu"' && pass "secret data is base64 in the API" || fail "secret encoding"
+out=$($A apply -f examples/manifests/agent-config.yaml)
+grep -q "configmap/agent-settings unchanged" <<<"$out" && pass "re-apply reports unchanged" || fail "re-apply: $out"
+
+echo "== optimistic concurrency"
+old_rv=$($A get configmap agent-settings | grep -oE '"resourceVersion":"[0-9]+"' | grep -oE '[0-9]+')
+$A patch configmap agent-settings -p '{"data":{"MODEL":"real"}}' >/dev/null
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$API/api/v1/namespaces/default/configmaps/agent-settings" \
+  -d "{\"metadata\":{\"name\":\"agent-settings\",\"resourceVersion\":\"$old_rv\"},\"data\":{\"MODEL\":\"stale\"}}")
+[[ "$code" == 409 ]] && pass "stale PUT rejected with 409" || fail "stale PUT returned $code"
+
+echo "== rolling update, rollback, watch, label selectors"
+$A apply -f examples/manifests/rolling.yaml
+wait_for "greeter running agent loops" 40 bash -c \
+  "$A get deployment greeter | grep -oE '\"completedRuns\":[0-9]+' | grep -qE ':([3-9]|[1-9][0-9]+)$'"
+watch_out=$(curl -sN "http://$API/api/v1/namespaces/default/pods?watch=true&timeoutSeconds=4&labelSelector=app%3Dgreeter" || true)
+grep -q '"type":"ADDED"' <<<"$watch_out" && grep -qE '"type":"(MODIFIED|DELETED)"' <<<"$watch_out" \
+  && pass "watch streams ADDED and MODIFIED/DELETED events" || fail "watch"
+$A patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
+timeout 60 $A rollout status deployment greeter && pass "rollout to revision 2 complete" || fail "rollout status"
+wait_for "revision-2 pods print v2" 40 bash -c \
+  "p=\$($A get pods -l 'deployment.kubernetes.io/revision=2' | awk '\$3==\"Succeeded\"{print \$2; exit}'); [[ -n \$p ]] && $A logs \$p | grep -q '^v2 on kernel-'"
+[[ $($A get pods -l 'app=greeter,deployment.kubernetes.io/revision=2' | tail -n +2 | wc -l) -ge 1 ]] && pass "label selector filters pods" || fail "selector"
+$A rollout undo deployment greeter
+wait_for "rollback brings back v1 (revision 3)" 40 bash -c \
+  "p=\$($A get pods -l 'deployment.kubernetes.io/revision=3' | awk '\$3==\"Succeeded\"{print \$2; exit}'); [[ -n \$p ]] && $A logs \$p | grep -q '^v1 on kernel-'"
+$A delete deployment greeter
 
 echo "== scheduling constraints"
 $A apply -f examples/manifests/vmx-pod.json

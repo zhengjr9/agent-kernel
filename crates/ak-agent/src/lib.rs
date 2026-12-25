@@ -256,7 +256,8 @@ impl Agent {
                     .map(|c| split_list(c).filter(|c| TASK_CAPS.contains(c)).collect())
                     .unwrap_or_default();
                 let caps: Vec<String> = caps.into_iter().map(String::from).collect();
-                self.run_task(id, fuel, &caps, &src, link, plat);
+                let env = parse_env(&m.get_text("env").unwrap_or_default());
+                self.run_task_env(id, fuel, &caps, &env, &src, link, plat);
             }
             "HOOK" => {
                 let (Some(id), Some(point), Some(src)) =
@@ -343,6 +344,21 @@ impl Agent {
         link: &mut dyn Link,
         plat: &mut dyn Platform,
     ) {
+        self.run_task_env(id, fuel, caps, &BTreeMap::new(), src, link, plat)
+    }
+
+    /// 运行任务，`env` 是控制面从 Pod 规格（env / ConfigMap / Secret）解析出的环境变量。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_task_env(
+        &mut self,
+        id: u64,
+        fuel: u64,
+        caps: &[String],
+        env: &BTreeMap<String, String>,
+        src: &str,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) {
         plat.console(&format!(
             "[agent] task {id}: start (fuel={fuel}, caps={})\n",
             caps.join(",")
@@ -362,6 +378,7 @@ impl Agent {
                     let nhooks = self.hooks.len() as u64;
                     let mut host = TaskHost {
                         task: id,
+                        env,
                         last_hb: &mut self.last_hb,
                         done: self.tasks_done,
                         nhooks,
@@ -408,6 +425,14 @@ impl Agent {
             plat,
         );
     }
+}
+
+/// 环境变量的线上格式：`名字=值` 一行一个（整体十六进制编码放在 RUN 的 env 字段里）。
+pub fn parse_env(s: &str) -> BTreeMap<String, String> {
+    s.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.replace("\\n", "\n")))
+        .collect()
 }
 
 fn failed(msg: String) -> Exec {
@@ -524,6 +549,7 @@ impl Host for HookHost<'_> {
 
 struct TaskHost<'a> {
     task: u64,
+    env: &'a BTreeMap<String, String>,
     last_hb: &'a mut u64,
     done: u64,
     nhooks: u64,
@@ -559,6 +585,9 @@ impl Host for TaskHost<'_> {
             return r;
         }
         match t {
+            Tool::Env => Ok(Some(Value::Str(
+                self.env.get(&arg0).cloned().unwrap_or_default(),
+            ))),
             Tool::Clock => Ok(Some(Value::Int(self.plat.uptime_secs() as i64))),
             Tool::Ask => self.ask(&arg0).map(|a| Some(Value::Str(a))),
             _ => Err("unsupported".into()),
@@ -699,6 +728,24 @@ mod tests {
         c.0 = 10;
         a.poll(&mut p, &mut c);
         assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    #[test]
+    fn env_is_visible_to_the_task() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        p.feed("WELCOME node=n1\n");
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 5)
+                .text("env", "GREETING=hi\nTARGET=world")
+                .text(
+                    "prog",
+                    "\"GREETING\" env@ \" \" cat \"TARGET\" env@ cat \"NOPE\" env@ cat emit",
+                )
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 5), ("ok".into(), "hi world".into()));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! akctl：命令行客户端（对应 kubectl）。
-use ak_controller::json::Json;
+use ak_controller::json::{self, Json};
+use ak_controller::yaml;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -7,11 +8,15 @@ use std::path::Path;
 const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
 
   Kubernetes 风格（-n 命名空间，默认 default）：
-  apply -f <清单.json>                创建 Pod / Job / Deployment（支持 List 和数组；spec 里可用 programFile）
-  get <pods|nodes|jobs|deployments> [名字] [-n ns] [-o json]
-  logs <pod> [-n ns]                  Pod 的输出
-  delete <pod|job|deployment> <名字> [-n ns]
+  apply -f <清单.yaml|.json>          创建或更新（支持多文档 YAML、List、数组；spec 里可用 programFile）
+  get <资源> [名字] [-l 选择器] [-o json|yaml] [-w]
+                                      资源：pods nodes namespaces jobs deployments configmaps secrets
+  logs <pod>                          Pod 的输出
+  delete <资源> <名字>
+  patch <资源> <名字> -p '<JSON merge patch>'
   scale deployment <名字> --replicas N
+  rollout status|undo deployment <名字>
+  create configmap|secret <名字> --from-literal k=v [--from-literal ...]
 
   原生命令：
 
@@ -85,16 +90,51 @@ fn opt(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-fn kind_path(kind: &str, ns: &str) -> Option<(&'static str, String)> {
-    Some(match kind {
-        "pod" | "pods" | "po" | "Pod" => ("Pod", format!("/api/v1/namespaces/{ns}/pods")),
-        "job" | "jobs" | "Job" => ("Job", format!("/apis/batch/v1/namespaces/{ns}/jobs")),
-        "deployment" | "deployments" | "deploy" | "Deployment" => (
-            "Deployment",
-            format!("/apis/apps/v1/namespaces/{ns}/deployments"),
-        ),
+struct Res {
+    kind: &'static str,
+    plural: &'static str,
+    group: &'static str,
+    namespaced: bool,
+}
+
+fn res(word: &str) -> Option<Res> {
+    let r = |kind, plural, group, namespaced| Res {
+        kind,
+        plural,
+        group,
+        namespaced,
+    };
+    Some(match word {
+        "pod" | "pods" | "po" | "Pod" => r("Pod", "pods", "", true),
+        "node" | "nodes" | "no" | "Node" => r("Node", "nodes", "", false),
+        "namespace" | "namespaces" | "ns" | "Namespace" => r("Namespace", "namespaces", "", false),
+        "job" | "jobs" | "Job" => r("Job", "jobs", "batch", true),
+        "deployment" | "deployments" | "deploy" | "Deployment" => {
+            r("Deployment", "deployments", "apps", true)
+        }
+        "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
+        "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
         _ => return None,
     })
+}
+
+impl Res {
+    /// 集合路径；`ns` 为 None 时（命名空间资源）跨命名空间列出。
+    fn path(&self, ns: Option<&str>) -> String {
+        let base = if self.group.is_empty() {
+            "/api/v1".to_string()
+        } else {
+            format!("/apis/{}/v1", self.group)
+        };
+        match (self.namespaced, ns) {
+            (true, Some(ns)) => format!("{base}/namespaces/{ns}/{}", self.plural),
+            _ => format!("{base}/{}", self.plural),
+        }
+    }
+}
+
+fn res_or_die(word: &str) -> Res {
+    res(word).unwrap_or_else(|| die(&format!("unknown resource {word:?}")))
 }
 
 /// 把 spec.programFile 换成文件内容（相对清单所在目录）。
@@ -108,18 +148,39 @@ fn inline_program(spec: Option<&mut Json>, dir: &Path) {
     }
 }
 
+fn rv_of(body: &str) -> String {
+    Json::parse(body)
+        .ok()
+        .and_then(|j| {
+            j.at(&["metadata", "resourceVersion"])
+                .and_then(Json::str)
+                .map(String::from)
+        })
+        .unwrap_or_default()
+}
+
+/// apply：不存在就创建，存在就用清单做 merge patch（规格变化会触发滚动更新）。
 fn apply(server: &str, file: &str, ns_flag: Option<&str>) {
     let raw = read_src(file);
-    let doc = Json::parse(&raw).unwrap_or_else(|e| die(&format!("{file}: {e}")));
-    let items: Vec<Json> = match &doc {
-        Json::Arr(a) => a.clone(),
-        j if j.get("kind").and_then(Json::str) == Some("List") => j
-            .get("items")
-            .and_then(Json::arr)
-            .map(|a| a.to_vec())
-            .unwrap_or_default(),
-        j => vec![j.clone()],
+    let t = raw.trim_start();
+    let docs = if t.starts_with('{') || t.starts_with('[') {
+        vec![Json::parse(&raw).unwrap_or_else(|e| die(&format!("{file}: {e}")))]
+    } else {
+        yaml::parse_documents(&raw).unwrap_or_else(|e| die(&format!("{file}: {e}")))
     };
+    let mut items = Vec::new();
+    for d in docs {
+        match d {
+            Json::Arr(a) => items.extend(a),
+            j if j.get("kind").and_then(Json::str) == Some("List") => items.extend(
+                j.get("items")
+                    .and_then(Json::arr)
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default(),
+            ),
+            j => items.push(j),
+        }
+    }
     let dir = Path::new(file)
         .parent()
         .map(Path::to_path_buf)
@@ -141,33 +202,186 @@ fn apply(server: &str, file: &str, ns_flag: Option<&str>) {
             .map(String::from)
             .or(ns_flag.map(String::from))
             .unwrap_or("default".into());
-        let Some((k, path)) = kind_path(&kind, &ns) else {
-            die(&format!("unsupported kind {kind:?}"))
-        };
-        if k == "Pod" {
+        let r = res(&kind).unwrap_or_else(|| die(&format!("unsupported kind {kind:?}")));
+        if r.kind == "Pod" {
             inline_program(item.get_mut("spec"), &dir);
         } else if let Some(t) = item.get_mut("spec").and_then(|s| s.get_mut("template")) {
             inline_program(t.get_mut("spec"), &dir);
         }
-        match http(server, "POST", &path, &item.to_string()) {
-            Ok((201, _)) => println!("{}/{name} created", k.to_lowercase()),
-            Ok((409, _)) => println!("{}/{name} unchanged (already exists)", k.to_lowercase()),
-            Ok((c, b)) => die(&format!("{}/{name}: HTTP {c}: {b}", k.to_lowercase())),
+        let label = format!("{}/{name}", r.kind.to_lowercase());
+        let coll = r.path(Some(&ns));
+        match http(server, "POST", &coll, &item.to_string()) {
+            Ok((201, _)) => println!("{label} created"),
+            Ok((409, _)) => {
+                let one = format!("{coll}/{name}");
+                let before = http(server, "GET", &one, "")
+                    .map(|(_, b)| rv_of(&b))
+                    .unwrap_or_default();
+                item.remove("status");
+                match http(server, "PATCH", &one, &item.to_string()) {
+                    Ok((200, b)) if rv_of(&b) == before => println!("{label} unchanged"),
+                    Ok((200, _)) => println!("{label} configured"),
+                    Ok((c, b)) => die(&format!("{label}: HTTP {c}: {b}")),
+                    Err(e) => die(&e),
+                }
+            }
+            Ok((c, b)) => die(&format!("{label}: HTTP {c}: {b}")),
             Err(e) => die(&e),
         }
+    }
+}
+
+/// 把 JSON 打印成 YAML（给 `-o yaml` 用）。
+fn to_yaml(j: &Json, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match j {
+        Json::Obj(o) if !o.is_empty() => {
+            for (k, v) in o {
+                match v {
+                    Json::Obj(x) if !x.is_empty() => {
+                        out.push_str(&format!("{pad}{k}:\n"));
+                        to_yaml(v, indent + 2, out);
+                    }
+                    Json::Arr(x) if !x.is_empty() => {
+                        out.push_str(&format!("{pad}{k}:\n"));
+                        to_yaml(v, indent, out);
+                    }
+                    Json::Str(s) if s.contains('\n') => {
+                        out.push_str(&format!("{pad}{k}: |\n"));
+                        for l in s.trim_end_matches('\n').lines() {
+                            out.push_str(&format!("{pad}  {l}\n"));
+                        }
+                    }
+                    _ => out.push_str(&format!("{pad}{k}: {}\n", scalar_yaml(v))),
+                }
+            }
+        }
+        Json::Arr(a) if !a.is_empty() => {
+            for v in a {
+                match v {
+                    Json::Obj(_) | Json::Arr(_) => {
+                        let mut inner = String::new();
+                        to_yaml(v, indent + 2, &mut inner);
+                        let inner = inner.replacen(&format!("{pad}  "), &format!("{pad}- "), 1);
+                        out.push_str(&inner);
+                    }
+                    _ => out.push_str(&format!("{pad}- {}\n", scalar_yaml(v))),
+                }
+            }
+        }
+        other => out.push_str(&format!("{pad}{}\n", scalar_yaml(other))),
+    }
+}
+
+fn scalar_yaml(v: &Json) -> String {
+    match v {
+        Json::Str(s) => {
+            let plain = !s.is_empty()
+                && !s.contains([':', '#', '{', '}', '[', ']', ',', '"', '\'', '\n'])
+                && !s.starts_with([' ', '-', '!', '&', '*', '|', '>', '@', '`'])
+                && !matches!(s.as_str(), "true" | "false" | "null" | "~")
+                && s.parse::<f64>().is_err();
+            if plain {
+                s.clone()
+            } else {
+                json::esc(s)
+            }
+        }
+        Json::Obj(_) => "{}".into(),
+        Json::Arr(_) => "[]".into(),
+        other => other.to_string(),
+    }
+}
+
+fn print_obj(body: &str, yaml_out: bool) {
+    if yaml_out {
+        let mut o = String::new();
+        if let Ok(j) = Json::parse(body) {
+            to_yaml(&j, 0, &mut o);
+        }
+        print!("{o}");
+    } else {
+        println!("{body}");
+    }
+}
+
+/// watch：读分块响应，把每个事件打印成一行。
+fn watch(server: &str, path: &str) {
+    let mut s =
+        TcpStream::connect(server).unwrap_or_else(|e| die(&format!("connect {server}: {e}")));
+    let _ = write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\n\r\n"
+    );
+    let mut r = std::io::BufReader::new(s);
+    use std::io::BufRead;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = Json::parse(l) else { continue };
+        let ty = ev.get("type").and_then(Json::str).unwrap_or("?");
+        if ty == "BOOKMARK" {
+            continue;
+        }
+        let o = ev.get("object").cloned().unwrap_or(Json::Null);
+        let name = o
+            .at(&["metadata", "name"])
+            .and_then(Json::str)
+            .unwrap_or("");
+        let ns = o
+            .at(&["metadata", "namespace"])
+            .and_then(Json::str)
+            .unwrap_or("");
+        let phase = o
+            .at(&["status", "phase"])
+            .and_then(Json::str)
+            .map(String::from)
+            .or_else(|| {
+                o.at(&["status", "replicas"])
+                    .map(|r| format!("replicas={r}"))
+            })
+            .unwrap_or_default();
+        println!("{ty:<9} {ns:<10} {name:<26} {phase}");
+        let _ = std::io::stdout().flush();
     }
 }
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut server = std::env::var("AK_SERVER").unwrap_or("127.0.0.1:8080".into());
-    if let Some(i) = args.iter().position(|a| a == "--server") {
-        server = args
+    let take = |args: &mut Vec<String>, names: &[&str]| -> Option<String> {
+        let i = args.iter().position(|a| names.contains(&a.as_str()))?;
+        let v = args
             .get(i + 1)
             .cloned()
-            .unwrap_or_else(|| die("--server needs ADDR"));
+            .unwrap_or_else(|| die(&format!("{} needs a value", args[i])));
         args.drain(i..i + 2);
+        Some(v)
+    };
+    if let Some(s) = take(&mut args, &["--server"]) {
+        server = s;
     }
+    let ns = take(&mut args, &["-n", "--namespace"]);
+    let selector = take(&mut args, &["-l", "--selector"]);
+    let output = take(&mut args, &["-o", "--output"]);
+    let flag = |args: &mut Vec<String>, names: &[&str]| -> bool {
+        match args.iter().position(|a| names.contains(&a.as_str())) {
+            Some(i) => {
+                args.remove(i);
+                true
+            }
+            None => false,
+        }
+    };
+    let watch_mode = flag(&mut args, &["-w", "--watch"]);
+    let all_ns = flag(&mut args, &["-A", "--all-namespaces"]);
     let get = |path: &str| -> String {
         match http(&server, "GET", path, "") {
             Ok((200, b)) => b,
@@ -175,63 +389,79 @@ fn main() {
             Err(e) => die(&e),
         }
     };
-    let mut ns: Option<String> = None;
-    if let Some(i) = args.iter().position(|a| a == "-n" || a == "--namespace") {
-        ns = Some(
-            args.get(i + 1)
-                .cloned()
-                .unwrap_or_else(|| die("-n needs a namespace")),
-        );
-        args.drain(i..i + 2);
-    }
-    let mut output_json = false;
-    if let Some(i) = args.iter().position(|a| a == "-o") {
-        output_json = args.get(i + 1).map(|o| o == "json").unwrap_or(false);
-        args.drain(i..(i + 2).min(args.len()));
-    }
     let nsv = ns.clone().unwrap_or("default".into());
     let cmd: Vec<&str> = args.iter().map(String::as_str).collect();
-    let fmt = if output_json { "" } else { "?format=text" };
     match cmd.as_slice() {
+        ["nodes", ..] => print!("{}", get("/nodes?format=text")),
+        ["tasks", ..] => print!("{}", get("/tasks?format=text")),
         ["get", id] if id.parse::<u64>().is_ok() => {
             print!("{}", get(&format!("/tasks/{id}?format=text")))
         }
         ["apply", "-f", file] => apply(&server, file, ns.as_deref()),
-        ["get", "nodes" | "node" | "no"] => {
-            if output_json {
-                println!("{}", get("/api/v1/nodes"))
+        ["get", kind, rest @ ..] if res(kind).is_some() => {
+            let r = res_or_die(kind);
+            let nsq = if !r.namespaced || all_ns {
+                None
             } else {
-                print!("{}", get("/nodes?format=text"))
+                Some(nsv.as_str())
+            };
+            let mut q: Vec<String> = Vec::new();
+            if let Some(l) = &selector {
+                q.push(format!("labelSelector={}", enc(l)));
             }
-        }
-        ["get", "nodes" | "node" | "no", name] => {
-            println!("{}", get(&format!("/api/v1/nodes/{name}")))
-        }
-        ["get", "pods" | "pod" | "po"] if ns.is_none() => {
-            print!("{}", get(&format!("/api/v1/pods{fmt}")))
-        }
-        ["get", kind] => {
-            let (_, path) =
-                kind_path(kind, &nsv).unwrap_or_else(|| die(&format!("unknown resource {kind}")));
-            print!("{}", get(&format!("{path}{fmt}")));
-            if output_json {
-                println!()
+            match rest {
+                [] if watch_mode => {
+                    q.push("watch=true".into());
+                    watch(&server, &format!("{}?{}", r.path(nsq), q.join("&")));
+                }
+                [] => {
+                    if output.is_none() {
+                        q.push("format=text".into());
+                    }
+                    let body = get(&format!("{}?{}", r.path(nsq), q.join("&")));
+                    if output.is_some() {
+                        print_obj(&body, output.as_deref() == Some("yaml"));
+                    } else {
+                        print!("{body}");
+                    }
+                }
+                [name] => {
+                    let path = if r.namespaced {
+                        format!("{}/{name}", r.path(Some(&nsv)))
+                    } else {
+                        format!("{}/{name}", r.path(None))
+                    };
+                    print_obj(&get(&path), output.as_deref() == Some("yaml"));
+                }
+                _ => die("usage: get <resource> [name]"),
             }
-        }
-        ["get", kind, name] => {
-            let (_, path) =
-                kind_path(kind, &nsv).unwrap_or_else(|| die(&format!("unknown resource {kind}")));
-            println!("{}", get(&format!("{path}/{name}")));
         }
         ["logs", pod] => print!(
             "{}",
             get(&format!("/api/v1/namespaces/{nsv}/pods/{pod}/log"))
         ),
         ["delete", kind, name] => {
-            let (k, path) =
-                kind_path(kind, &nsv).unwrap_or_else(|| die(&format!("unknown resource {kind}")));
-            match http(&server, "DELETE", &format!("{path}/{name}"), "") {
-                Ok((200, _)) => println!("{}/{name} deleted", k.to_lowercase()),
+            let r = res_or_die(kind);
+            match http(
+                &server,
+                "DELETE",
+                &format!("{}/{name}", r.path(Some(&nsv))),
+                "",
+            ) {
+                Ok((200, _)) => println!("{}/{name} deleted", r.kind.to_lowercase()),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["patch", kind, name, "-p", patch] => {
+            let r = res_or_die(kind);
+            match http(
+                &server,
+                "PATCH",
+                &format!("{}/{name}", r.path(Some(&nsv))),
+                patch,
+            ) {
+                Ok((200, _)) => println!("{}/{name} patched", r.kind.to_lowercase()),
                 Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
                 Err(e) => die(&e),
             }
@@ -252,8 +482,69 @@ fn main() {
                 Err(e) => die(&e),
             }
         }
-        ["nodes", ..] => print!("{}", get("/nodes?format=text")),
-        ["tasks", ..] => print!("{}", get("/tasks?format=text")),
+        ["rollout", "status", "deployment" | "deploy", name] => {
+            let path = format!("/apis/apps/v1/namespaces/{nsv}/deployments/{name}");
+            for _ in 0..600 {
+                let d = Json::parse(&get(&path)).unwrap_or(Json::Null);
+                let st = |k: &str| d.at(&["status", k]).and_then(Json::u64).unwrap_or(0);
+                if d.at(&["status", "rolloutComplete"]) == Some(&Json::Bool(true)) {
+                    println!(
+                        "deployment \"{name}\" successfully rolled out (revision {})",
+                        st("revision")
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = (st("updatedReplicas"), st("replicas"));
+            }
+            die("timed out waiting for rollout");
+        }
+        ["rollout", "undo", "deployment" | "deploy", name] => {
+            match http(
+                &server,
+                "POST",
+                &format!("/apis/apps/v1/namespaces/{nsv}/deployments/{name}/rollback"),
+                "",
+            ) {
+                Ok((200, _)) => println!("deployment/{name} rolled back"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["create", kind @ ("configmap" | "cm" | "secret"), rest @ ..] => {
+            let rest: Vec<&str> = rest.iter().copied().filter(|a| *a != "generic").collect();
+            let Some(name) = rest.first() else {
+                die("create needs a name")
+            };
+            let mut data = json::Obj::new();
+            let mut i = 1;
+            while i < rest.len() {
+                if rest[i] == "--from-literal" {
+                    let kv = rest
+                        .get(i + 1)
+                        .unwrap_or_else(|| die("--from-literal needs k=v"));
+                    let (k, v) = kv
+                        .split_once('=')
+                        .unwrap_or_else(|| die("--from-literal needs k=v"));
+                    data = data.s(k, v);
+                    i += 2;
+                } else {
+                    die(&format!("unknown flag {}", rest[i]));
+                }
+            }
+            let secret = *kind == "secret";
+            let r = res_or_die(kind);
+            let obj = json::Obj::new()
+                .s("kind", r.kind)
+                .raw("metadata", &json::Obj::new().s("name", name).finish())
+                .raw(if secret { "stringData" } else { "data" }, &data.finish())
+                .finish();
+            match http(&server, "POST", &r.path(Some(&nsv)), &obj) {
+                Ok((201, _)) => println!("{}/{name} created", r.kind.to_lowercase()),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
         ["run", file, rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let mut q = Vec::new();

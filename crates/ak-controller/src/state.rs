@@ -100,13 +100,36 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskSpec {
     pub src: String,
     pub fuel: u64,
     pub caps: Vec<String>,
     pub require_vmx: bool,
     pub node: Option<String>,
+    /// Pod 的环境变量来源，绑定到节点时解析（见 `k8s::resolve_env`）
+    pub env: Vec<EnvVar>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvVar {
+    /// `env: [{name, value}]`
+    Value { name: String, value: String },
+    /// `env: [{name, valueFrom: {configMapKeyRef|secretKeyRef: {name, key, optional}}}]`
+    KeyRef {
+        name: String,
+        secret: bool,
+        source: String,
+        key: String,
+        optional: bool,
+    },
+    /// `envFrom: [{configMapRef|secretRef: {name, optional}, prefix}]`
+    All {
+        secret: bool,
+        source: String,
+        prefix: String,
+        optional: bool,
+    },
 }
 
 /// k8s 风格的对象元数据。
@@ -238,6 +261,8 @@ pub struct State {
     pub events: VecDeque<Event>,
     pub jobs: BTreeMap<(String, String), crate::k8s::Job>,
     pub deployments: BTreeMap<(String, String), crate::k8s::Deployment>,
+    pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
+    pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
     next_task: u64,
     next_hook: u64,
     next_event: u64,

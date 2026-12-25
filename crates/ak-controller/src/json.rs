@@ -391,3 +391,98 @@ mod tests {
         assert!(Json::parse("{} x").is_err());
     }
 }
+
+// ------------------------------------------------------------------ base64（Secret 用）
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut o = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                o.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                o.push('=');
+            }
+        }
+    }
+    o
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            break;
+        }
+        let v = B64.iter().position(|&b| b == c)? as u32;
+        buf = buf << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// RFC 7386 JSON merge patch。
+pub fn merge_patch(target: &mut Json, patch: &Json) {
+    match patch {
+        Json::Obj(p) => {
+            if !matches!(target, Json::Obj(_)) {
+                *target = Json::Obj(Vec::new());
+            }
+            for (k, v) in p {
+                if *v == Json::Null {
+                    target.remove(k);
+                } else if let Some(t) = target.get_mut(k) {
+                    merge_patch(t, v);
+                } else {
+                    let mut fresh = Json::Null;
+                    merge_patch(&mut fresh, v);
+                    target.set(k, fresh);
+                }
+            }
+        }
+        other => *target = other.clone(),
+    }
+}
+
+/// FNV-1a，用作对象的 resourceVersion（内容哈希）。
+pub fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn base64_and_patch() {
+        for s in ["", "a", "ab", "abc", "hello world", "密钥"] {
+            assert_eq!(b64_decode(&b64_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
+        assert_eq!(b64_encode(b"hello"), "aGVsbG8=");
+        let mut t = Json::parse(r#"{"a":1,"b":{"c":2,"d":3},"e":[1]}"#).unwrap();
+        merge_patch(
+            &mut t,
+            &Json::parse(r#"{"a":null,"b":{"c":9},"e":[2,3],"f":{"g":1}}"#).unwrap(),
+        );
+        assert_eq!(
+            t.to_string(),
+            r#"{"b":{"c":9,"d":3},"e":[2,3],"f":{"g":1}}"#
+        );
+    }
+}

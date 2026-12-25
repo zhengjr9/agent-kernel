@@ -1,0 +1,17 @@
+# 滚动更新演示：改 spec.template 后，新的 Agent 循环用新程序，旧的跑完就退出
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeter
+  labels: {app: greeter}
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels: {app: greeter}
+    spec:
+      fuel: 20000
+      env:
+      - {name: VERSION, value: v1}
+      program: |
+        "VERSION" env@ " on " cat node cat emit

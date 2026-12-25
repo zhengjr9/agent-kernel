@@ -1,29 +1,45 @@
-//! Kubernetes 核心子集的 Rust 重写：资源模型、REST 路由和控制器循环。
+//! Kubernetes 核心子集的 Rust 重写：资源模型、控制器循环、环境变量解析。
+//! REST 路由、watch、PATCH 在 [`crate::k8s_api`]。
 //!
-//! 资源（JSON 清单，字段名沿用 k8s）：
-//! - `v1/Node`        —— 只读，来自内核节点注册
+//! 资源（字段名沿用 k8s，JSON 或 YAML 清单都可以）：
+//! - `v1/Node`        —— 来自内核节点注册（只读）
 //! - `v1/Pod`         —— 一次 AgentScript 运行；`spec.program` 是程序
+//! - `v1/ConfigMap`、`v1/Secret` —— 通过 `env` / `envFrom` 注入 Pod，任务里用 `env@` 读取
 //! - `batch/v1/Job`   —— `completions` / `parallelism` / `backoffLimit`
-//! - `apps/v1/Deployment` —— 保持 `replicas` 个活跃的 Agent 循环：Pod 结束后控制器立刻补一个新的
+//! - `apps/v1/Deployment` —— 保持 `replicas` 个活跃的 Agent 循环，模板变化时滚动更新
 //!
 //! Pod 规格：
-//! ```json
-//! {"program": "...", "caps": ["kv","ask"], "fuel": 100000,
-//!  "nodeName": "kernel-1", "nodeSelector": {"vmx": "on"}}
+//! ```yaml
+//! program: |
+//!   "GREETING" env@ emit
+//! caps: [kv, ask]
+//! fuel: 100000
+//! nodeName: kernel-1            # 可选
+//! nodeSelector: {vmx: "on"}     # 可选
+//! env:
+//! - {name: GREETING, value: hi}
+//! - name: TOKEN
+//!   valueFrom: {secretKeyRef: {name: creds, key: token}}
+//! envFrom:
+//! - configMapRef: {name: settings}
 //! ```
-use crate::api::{Req, Resp};
-use crate::json::{self, esc, Json, Obj};
-use crate::state::{unix_now, Meta, Node, Phase, State, Task, TaskSpec};
-use crate::Shared;
-use std::fmt::Write as _;
+use crate::json::{self, esc, fnv, Json, Obj};
+use crate::state::{unix_now, EnvVar, Meta, Node, Phase, State, Task, TaskSpec};
 
 /// Deployment 为每个对象保留的已结束 Pod 数（更早的被回收，计入统计）。
-const KEEP_FINISHED: usize = 5;
+pub const KEEP_FINISHED: usize = 5;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PodTemplate {
     pub labels: Vec<(String, String)>,
     pub spec: TaskSpec,
+}
+
+impl PodTemplate {
+    /// 模板哈希，对应 k8s 的 `pod-template-hash` 标签。
+    pub fn hash(&self) -> String {
+        format!("{:010x}", fnv(&template_json(self)) & 0xff_ffff_ffff)
+    }
 }
 
 #[derive(Debug)]
@@ -50,44 +66,53 @@ pub struct Deployment {
     pub replicas: u64,
     pub created: u64,
     pub seq: u64,
+    /// 模板每变一次加一
+    pub revision: u64,
+    pub previous: Option<PodTemplate>,
     pub active: u64,
     pub running: u64,
+    pub updated: u64,
     /// 已回收的 Pod 统计
     pub gc_succeeded: u64,
     pub gc_failed: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfigMap {
+    pub meta: Meta,
+    pub data: Vec<(String, String)>,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Secret {
+    pub meta: Meta,
+    pub kind: String,
+    /// 已解码的明文（API 输出时 base64 编码）
+    pub data: Vec<(String, String)>,
+    pub created: u64,
+}
+
 // ------------------------------------------------------------------ 清单解析
 
-fn status_err(code: u16, reason: &str, msg: &str) -> Resp {
-    Resp::json(
-        code,
-        Obj::new()
-            .s("apiVersion", "v1")
-            .s("kind", "Status")
-            .s("status", "Failure")
-            .s("reason", reason)
-            .s("message", msg)
-            .n("code", code)
-            .finish(),
-    )
-}
-
-fn bad(msg: &str) -> Resp {
-    status_err(400, "BadRequest", msg)
-}
-
-fn labels_of(j: Option<&Json>) -> Vec<(String, String)> {
+pub fn labels_of(j: Option<&Json>) -> Vec<(String, String)> {
     j.and_then(Json::obj)
         .map(|o| {
             o.iter()
-                .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
+                .filter_map(|(k, v)| {
+                    let v = match v {
+                        Json::Str(s) => s.clone(),
+                        Json::Null => return None,
+                        other => other.to_string(),
+                    };
+                    Some((k.clone(), v))
+                })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn labels_json(l: &[(String, String)]) -> String {
+pub fn labels_json(l: &[(String, String)]) -> String {
     let mut o = Obj::new();
     for (k, v) in l {
         o = o.s(k, v);
@@ -95,12 +120,89 @@ fn labels_json(l: &[(String, String)]) -> String {
     o.finish()
 }
 
-fn valid_name(n: &str) -> bool {
+pub fn valid_name(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= 63
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
         && !n.starts_with('-')
+}
+
+fn ref_of(j: &Json, field: &str) -> Option<(String, bool)> {
+    let r = j.get(field)?;
+    Some((
+        r.get("name")?.str()?.to_string(),
+        r.get("optional").and_then(Json::bool).unwrap_or(false),
+    ))
+}
+
+fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
+    let mut out = Vec::new();
+    for e in spec.get("env").and_then(Json::arr).unwrap_or(&[]) {
+        let name = e
+            .get("name")
+            .and_then(Json::str)
+            .ok_or("env[].name is required")?
+            .to_string();
+        if let Some(v) = e.get("value") {
+            let value = match v {
+                Json::Str(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push(EnvVar::Value { name, value });
+        } else if let Some(vf) = e.get("valueFrom") {
+            let (secret, r) = if let Some(r) = vf.get("configMapKeyRef") {
+                (false, r)
+            } else if let Some(r) = vf.get("secretKeyRef") {
+                (true, r)
+            } else {
+                return Err(format!(
+                    "env {name}: valueFrom needs configMapKeyRef or secretKeyRef"
+                ));
+            };
+            out.push(EnvVar::KeyRef {
+                name,
+                secret,
+                source: r
+                    .get("name")
+                    .and_then(Json::str)
+                    .ok_or("keyRef.name is required")?
+                    .into(),
+                key: r
+                    .get("key")
+                    .and_then(Json::str)
+                    .ok_or("keyRef.key is required")?
+                    .into(),
+                optional: r.get("optional").and_then(Json::bool).unwrap_or(false),
+            });
+        } else {
+            out.push(EnvVar::Value {
+                name,
+                value: String::new(),
+            });
+        }
+    }
+    for e in spec.get("envFrom").and_then(Json::arr).unwrap_or(&[]) {
+        let prefix = e
+            .get("prefix")
+            .and_then(Json::str)
+            .unwrap_or("")
+            .to_string();
+        let (secret, (source, optional)) = if let Some(r) = ref_of(e, "configMapRef") {
+            (false, r)
+        } else if let Some(r) = ref_of(e, "secretRef") {
+            (true, r)
+        } else {
+            return Err("envFrom[] needs configMapRef or secretRef".into());
+        };
+        out.push(EnvVar::All {
+            secret,
+            source,
+            prefix,
+            optional,
+        });
+    }
+    Ok(out)
 }
 
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
@@ -139,10 +241,67 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         caps,
         require_vmx,
         node,
+        env: parse_env(spec)?,
     })
 }
 
-fn spec_json(s: &TaskSpec) -> String {
+fn env_json(env: &[EnvVar]) -> (String, String) {
+    let mut e = Vec::new();
+    let mut ef = Vec::new();
+    let kind = |secret: bool, a: &'static str, b: &'static str| if secret { b } else { a };
+    for v in env {
+        match v {
+            EnvVar::Value { name, value } => {
+                e.push(Obj::new().s("name", name).s("value", value).finish())
+            }
+            EnvVar::KeyRef {
+                name,
+                secret,
+                source,
+                key,
+                optional,
+            } => e.push(
+                Obj::new()
+                    .s("name", name)
+                    .raw(
+                        "valueFrom",
+                        &Obj::new()
+                            .raw(
+                                kind(*secret, "configMapKeyRef", "secretKeyRef"),
+                                &Obj::new()
+                                    .s("name", source)
+                                    .s("key", key)
+                                    .b("optional", *optional)
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            ),
+            EnvVar::All {
+                secret,
+                source,
+                prefix,
+                optional,
+            } => ef.push(
+                Obj::new()
+                    .raw(
+                        kind(*secret, "configMapRef", "secretRef"),
+                        &Obj::new()
+                            .s("name", source)
+                            .b("optional", *optional)
+                            .finish(),
+                    )
+                    .s("prefix", prefix)
+                    .finish(),
+            ),
+        }
+    }
+    (json::arr(e), json::arr(ef))
+}
+
+pub fn spec_json(s: &TaskSpec) -> String {
+    let (env, env_from) = env_json(&s.env);
     Obj::new()
         .s("program", &s.src)
         .raw("caps", &json::str_arr(&s.caps))
@@ -156,11 +315,13 @@ fn spec_json(s: &TaskSpec) -> String {
                 "{}".into()
             },
         )
+        .raw("env", &env)
+        .raw("envFrom", &env_from)
         .s("restartPolicy", "Never")
         .finish()
 }
 
-fn template_of(j: &Json) -> Result<PodTemplate, String> {
+pub fn template_of(j: &Json) -> Result<PodTemplate, String> {
     let t = j
         .at(&["spec", "template"])
         .ok_or("spec.template is required")?;
@@ -171,7 +332,7 @@ fn template_of(j: &Json) -> Result<PodTemplate, String> {
     })
 }
 
-fn template_json(t: &PodTemplate) -> String {
+pub fn template_json(t: &PodTemplate) -> String {
     Obj::new()
         .raw(
             "metadata",
@@ -182,7 +343,7 @@ fn template_json(t: &PodTemplate) -> String {
 }
 
 /// 校验清单的 kind / 名字 / 命名空间，返回元数据。
-fn meta_of(j: &Json, kind: &str, ns_from_path: &str) -> Result<Meta, String> {
+pub fn meta_of(j: &Json, kind: &str, ns_from_path: &str) -> Result<Meta, String> {
     if let Some(k) = j.get("kind").and_then(Json::str) {
         if k != kind {
             return Err(format!("kind {k} does not match endpoint ({kind})"));
@@ -213,11 +374,60 @@ fn meta_of(j: &Json, kind: &str, ns_from_path: &str) -> Result<Meta, String> {
     })
 }
 
-fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
+/// 解析 ConfigMap 的 data / Secret 的 data（base64）+ stringData（明文）。
+pub fn data_of(j: &Json, base64: bool) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: String| {
+        if let Some(slot) = out.iter_mut().find(|(kk, _)| kk == k) {
+            slot.1 = v;
+        } else {
+            out.push((k.to_string(), v));
+        }
+    };
+    for (k, v) in j.get("data").and_then(Json::obj).unwrap_or(&[]) {
+        let raw = match v {
+            Json::Str(s) => s.clone(),
+            Json::Null => continue,
+            other => other.to_string(),
+        };
+        let val = if base64 {
+            let bytes =
+                json::b64_decode(&raw).ok_or_else(|| format!("data.{k}: invalid base64"))?;
+            String::from_utf8(bytes)
+                .map_err(|_| format!("data.{k}: only UTF-8 secrets are supported"))?
+        } else {
+            raw
+        };
+        put(k, val);
+    }
+    if base64 {
+        for (k, v) in j.get("stringData").and_then(Json::obj).unwrap_or(&[]) {
+            if let Some(s) = v.str() {
+                put(k, s.to_string());
+            }
+        }
+    }
+    for (k, _) in &out {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return Err(format!("invalid data key {k:?}"));
+        }
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ 资源 → JSON
+
+/// 生成 metadata；`resourceVersion` 先占位，[`finish_rv`] 再填成内容哈希。
+pub fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
     let mut o = Obj::new()
         .s("name", &m.name)
         .s("namespace", &m.namespace)
         .s("uid", uid)
+        .s("resourceVersion", "0")
         .raw("labels", &labels_json(&m.labels));
     if let Some((kind, name)) = &m.owner {
         o = o.raw(
@@ -235,7 +445,18 @@ fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
     o.n("creationTimestamp", created).finish()
 }
 
-// ------------------------------------------------------------------ 资源 → JSON
+/// 用对象内容的哈希做 resourceVersion：内容不变版本就不变，PUT 时可做乐观并发检查。
+pub fn finish_rv(json: String) -> (String, String) {
+    let rv = (fnv(&json) % 1_000_000_000_000).to_string();
+    (
+        json.replacen(
+            r#""resourceVersion":"0""#,
+            &format!(r#""resourceVersion":"{rv}""#),
+            1,
+        ),
+        rv,
+    )
+}
 
 pub fn pod_json(t: &Task) -> String {
     let status = Obj::new()
@@ -262,6 +483,15 @@ pub fn pod_json(t: &Task) -> String {
         .finish()
 }
 
+pub fn node_labels(n: &Node) -> Vec<(String, String)> {
+    vec![
+        ("kubernetes.io/hostname".into(), n.name.clone()),
+        ("kubernetes.io/arch".into(), "amd64".into()),
+        ("vmx".into(), n.vmx.clone()),
+        ("nested".into(), n.nested.to_string()),
+    ]
+}
+
 pub fn node_json(n: &Node) -> String {
     let ready = n.ready();
     Obj::new()
@@ -271,14 +501,8 @@ pub fn node_json(n: &Node) -> String {
             "metadata",
             &Obj::new()
                 .s("name", &n.name)
-                .raw(
-                    "labels",
-                    &Obj::new()
-                        .s("kubernetes.io/hostname", &n.name)
-                        .s("vmx", &n.vmx)
-                        .s("arch", "x86_64")
-                        .finish(),
-                )
+                .s("resourceVersion", "0")
+                .raw("labels", &labels_json(&node_labels(n)))
                 .finish(),
         )
         .raw(
@@ -291,10 +515,6 @@ pub fn node_json(n: &Node) -> String {
                         .s("memory", &format!("{}Mi", n.mem_mb))
                         .s("pods", "1")
                         .finish(),
-                )
-                .raw(
-                    "allocatable",
-                    &Obj::new().s("memory", &format!("{}Mi", n.free_mb)).finish(),
                 )
                 .raw(
                     "conditions",
@@ -316,6 +536,10 @@ pub fn node_json(n: &Node) -> String {
                         .raw("agentCaps", &json::str_arr(&n.caps))
                         .n("hooks", n.hooks)
                         .finish(),
+                )
+                .raw(
+                    "running",
+                    &n.running.map(|t| t.to_string()).unwrap_or("null".into()),
                 )
                 .finish(),
         )
@@ -369,36 +593,154 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
             "spec",
             &Obj::new()
                 .n("replicas", d.replicas)
+                .raw("strategy", r#"{"type":"RollingUpdate"}"#)
                 .raw("template", &template_json(&d.template))
                 .finish(),
         )
         .raw(
             "status",
             &Obj::new()
+                .n("revision", d.revision)
+                .s("templateHash", &d.template.hash())
                 .n("replicas", d.active)
                 .n("readyReplicas", d.running)
+                .n("updatedReplicas", d.updated)
                 .n("completedRuns", ok)
                 .n("failedRuns", failed)
+                .b("rolloutComplete", rollout_complete(d))
                 .finish(),
         )
         .finish()
 }
 
-fn list(kind: &str, api: &str, items: Vec<String>) -> Resp {
-    Resp::json(
-        200,
-        format!(
-            r#"{{"apiVersion":{},"kind":{},"items":{}}}"#,
-            esc(api),
-            esc(kind),
-            json::arr(items)
-        ),
+/// 所有活跃副本都来自当前模板。
+pub fn rollout_complete(d: &Deployment) -> bool {
+    d.updated >= d.replicas && d.active == d.updated
+}
+
+pub fn configmap_json(c: &ConfigMap) -> String {
+    let mut data = Obj::new();
+    for (k, v) in &c.data {
+        data = data.s(k, v);
+    }
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "ConfigMap")
+        .raw(
+            "metadata",
+            &meta_json(&c.meta, &format!("cm-{}", c.meta.name), c.created),
+        )
+        .raw("data", &data.finish())
+        .finish()
+}
+
+pub fn secret_json(c: &Secret) -> String {
+    let mut data = Obj::new();
+    for (k, v) in &c.data {
+        data = data.s(k, &json::b64_encode(v.as_bytes()));
+    }
+    Obj::new()
+        .s("apiVersion", "v1")
+        .s("kind", "Secret")
+        .s("type", &c.kind)
+        .raw(
+            "metadata",
+            &meta_json(&c.meta, &format!("secret-{}", c.meta.name), c.created),
+        )
+        .raw("data", &data.finish())
+        .finish()
+}
+
+pub fn list_json(kind: &str, api: &str, items: Vec<String>) -> String {
+    format!(
+        r#"{{"apiVersion":{},"kind":{},"items":{}}}"#,
+        esc(api),
+        esc(kind),
+        json::arr(items)
     )
+}
+
+// ------------------------------------------------------------------ 环境变量
+
+fn lookup<'a>(s: &'a State, ns: &str, secret: bool, name: &str) -> Option<&'a [(String, String)]> {
+    let key = (ns.to_string(), name.to_string());
+    if secret {
+        s.secrets.get(&key).map(|x| x.data.as_slice())
+    } else {
+        s.configmaps.get(&key).map(|x| x.data.as_slice())
+    }
+}
+
+/// 把 Pod 的 env / envFrom 解析成键值对。引用的 ConfigMap/Secret 不存在且未标 optional 时返回错误，
+/// Pod 会停在 Pending（对应 k8s 的 CreateContainerConfigError）。
+pub fn resolve_env(s: &State, ns: &str, env: &[EnvVar]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    fn put(out: &mut Vec<(String, String)>, k: String, v: String) {
+        if let Some(slot) = out.iter_mut().find(|(kk, _)| *kk == k) {
+            slot.1 = v;
+        } else {
+            out.push((k, v));
+        }
+    }
+    let what = |secret: bool| if secret { "secret" } else { "configmap" };
+    // envFrom 先展开，env 覆盖同名变量（与 k8s 一致）
+    for e in env {
+        if let EnvVar::All {
+            secret,
+            source,
+            prefix,
+            optional,
+        } = e
+        {
+            match lookup(s, ns, *secret, source) {
+                Some(data) => {
+                    for (k, v) in data {
+                        put(&mut out, format!("{prefix}{k}"), v.clone());
+                    }
+                }
+                None if *optional => {}
+                None => return Err(format!("{} \"{source}\" not found", what(*secret))),
+            }
+        }
+    }
+    for e in env {
+        match e {
+            EnvVar::Value { name, value } => put(&mut out, name.clone(), value.clone()),
+            EnvVar::KeyRef {
+                name,
+                secret,
+                source,
+                key,
+                optional,
+            } => {
+                match lookup(s, ns, *secret, source).and_then(|d| d.iter().find(|(k, _)| k == key))
+                {
+                    Some((_, v)) => put(&mut out, name.clone(), v.clone()),
+                    None if *optional => {}
+                    None => {
+                        return Err(format!(
+                            "{} \"{source}\" has no key \"{key}\"",
+                            what(*secret)
+                        ))
+                    }
+                }
+            }
+            EnvVar::All { .. } => {}
+        }
+    }
+    Ok(out)
+}
+
+/// RUN 消息里 env 字段的明文（之后整体十六进制编码）。
+pub fn env_wire(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{k}={}\n", v.replace('\n', "\\n")))
+        .collect()
 }
 
 // ------------------------------------------------------------------ 控制器
 
-fn owned<'a>(
+pub fn owned<'a>(
     s: &'a State,
     ns: &'a str,
     kind: &'a str,
@@ -414,9 +756,26 @@ fn owned<'a>(
     })
 }
 
-fn spawn_pod(s: &mut State, owner_kind: &str, ns: &str, owner: &str, seq: u64, t: &PodTemplate) {
+fn label<'a>(t: &'a Task, k: &str) -> Option<&'a str> {
+    t.meta
+        .labels
+        .iter()
+        .find(|(kk, _)| kk == k)
+        .map(|(_, v)| v.as_str())
+}
+
+fn spawn_pod(
+    s: &mut State,
+    owner_kind: &str,
+    ns: &str,
+    owner: &str,
+    seq: u64,
+    t: &PodTemplate,
+    extra: &[(String, String)],
+) {
     let mut labels = t.labels.clone();
     labels.push((format!("{}-name", owner_kind.to_lowercase()), owner.into()));
+    labels.extend_from_slice(extra);
     let meta = Meta {
         name: format!("{owner}-{seq}"),
         namespace: ns.into(),
@@ -428,6 +787,11 @@ fn spawn_pod(s: &mut State, owner_kind: &str, ns: &str, owner: &str, seq: u64, t
 
 /// 一轮调和（reconcile）：让 Job / Deployment 的实际状态向期望状态收敛。
 pub fn reconcile(s: &mut State) {
+    reconcile_jobs(s);
+    reconcile_deployments(s);
+}
+
+fn reconcile_jobs(s: &mut State) {
     let job_keys: Vec<_> = s.jobs.keys().cloned().collect();
     for key in job_keys {
         let (ns, name) = &key;
@@ -467,27 +831,47 @@ pub fn reconcile(s: &mut State) {
             let j = s.jobs.get_mut(&key).unwrap();
             j.seq += 1;
             let seq = j.seq;
-            spawn_pod(s, "Job", ns, name, seq, &tmpl);
+            spawn_pod(s, "Job", ns, name, seq, &tmpl, &[]);
         }
     }
+}
 
+fn reconcile_deployments(s: &mut State) {
     let dep_keys: Vec<_> = s.deployments.keys().cloned().collect();
     for key in dep_keys {
         let (ns, name) = &key;
-        let mut active: Vec<(u64, Phase)> = Vec::new();
+        let (hash, replicas, tmpl, revision) = {
+            let d = &s.deployments[&key];
+            (
+                d.template.hash(),
+                d.replicas as usize,
+                d.template.clone(),
+                d.revision,
+            )
+        };
+        let mut current: Vec<(u64, Phase)> = Vec::new(); // 当前模板、未结束
+        let mut old: Vec<(u64, Phase)> = Vec::new(); // 旧模板、未结束
         let mut finished: Vec<(u64, Phase)> = Vec::new();
         for t in owned(s, ns, "Deployment", name) {
             if t.phase.finished() {
                 finished.push((t.id, t.phase));
+            } else if label(t, "pod-template-hash") == Some(hash.as_str()) {
+                current.push((t.id, t.phase));
             } else {
-                active.push((t.id, t.phase));
+                old.push((t.id, t.phase));
             }
         }
-        let replicas = s.deployments[&key].replicas as usize;
-        // 缩容：先删还没开始跑的 Pod
-        if active.len() > replicas {
-            let mut excess = active.len() - replicas;
-            let pending: Vec<u64> = active
+        // 滚动更新：旧模板中还没开始跑的 Pod 直接替换；正在跑的让它跑完（Agent 循环天然是短命的）
+        for (id, p) in old.clone() {
+            if p == Phase::Pending {
+                s.delete_pod(id);
+                old.retain(|(x, _)| *x != id);
+            }
+        }
+        // 缩容：先删还没开始跑的新 Pod
+        if current.len() > replicas {
+            let mut excess = current.len() - replicas;
+            let pending: Vec<u64> = current
                 .iter()
                 .rev()
                 .filter(|(_, p)| *p == Phase::Pending)
@@ -498,7 +882,7 @@ pub fn reconcile(s: &mut State) {
                     break;
                 }
                 s.delete_pod(id);
-                active.retain(|(a, _)| *a != id);
+                current.retain(|(a, _)| *a != id);
                 excess -= 1;
             }
         }
@@ -515,21 +899,32 @@ pub fn reconcile(s: &mut State) {
                 }
             }
         }
+        let spawn = replicas.saturating_sub(current.len());
         let d = s.deployments.get_mut(&key).unwrap();
-        d.active = active.len() as u64;
-        d.running = active.iter().filter(|(_, p)| *p == Phase::Running).count() as u64;
-        let tmpl = d.template.clone();
-        d.active = active.len().max(replicas) as u64;
-        for _ in active.len()..replicas {
+        d.updated = (current.len() + spawn) as u64;
+        d.active = (current.len() + spawn + old.len()) as u64;
+        d.running = current
+            .iter()
+            .chain(old.iter())
+            .filter(|(_, p)| *p == Phase::Running)
+            .count() as u64;
+        let extra = vec![
+            ("pod-template-hash".to_string(), hash.clone()),
+            (
+                "deployment.kubernetes.io/revision".to_string(),
+                revision.to_string(),
+            ),
+        ];
+        for _ in 0..spawn {
             let d = s.deployments.get_mut(&key).unwrap();
             d.seq += 1;
             let seq = d.seq;
-            spawn_pod(s, "Deployment", ns, name, seq, &tmpl);
+            spawn_pod(s, "Deployment", ns, name, seq, &tmpl, &extra);
         }
     }
 }
 
-fn deployment_counts(s: &State, d: &Deployment) -> (u64, u64) {
+pub fn deployment_counts(s: &State, d: &Deployment) -> (u64, u64) {
     let mut ok = d.gc_succeeded;
     let mut failed = d.gc_failed;
     for t in owned(s, &d.meta.namespace, "Deployment", &d.meta.name) {
@@ -542,529 +937,9 @@ fn deployment_counts(s: &State, d: &Deployment) -> (u64, u64) {
     (ok, failed)
 }
 
-fn cascade_delete(s: &mut State, ns: &str, kind: &str, name: &str) {
+pub fn cascade_delete(s: &mut State, ns: &str, kind: &str, name: &str) {
     let ids: Vec<u64> = owned(s, ns, kind, name).map(|t| t.id).collect();
     for id in ids {
         s.delete_pod(id);
-    }
-}
-
-// ------------------------------------------------------------------ REST 路由
-
-fn age(ts: u64) -> String {
-    let d = unix_now().saturating_sub(ts);
-    if d < 120 {
-        format!("{d}s")
-    } else if d < 7200 {
-        format!("{}m", d / 60)
-    } else {
-        format!("{}h", d / 3600)
-    }
-}
-
-fn pods_table(pods: &[&Task]) -> String {
-    let mut o = format!(
-        "{:<10} {:<24} {:<10} {:<12} {:>8} {:>9} {:>5}\n",
-        "NAMESPACE", "NAME", "PHASE", "NODE", "ATTEMPTS", "FUEL", "AGE"
-    );
-    for t in pods {
-        let _ = writeln!(
-            o,
-            "{:<10} {:<24} {:<10} {:<12} {:>8} {:>9} {:>5}",
-            t.meta.namespace,
-            t.meta.name,
-            t.phase.name(),
-            t.node.as_deref().unwrap_or("<none>"),
-            t.attempts,
-            t.fuel_used,
-            age(t.created)
-        );
-    }
-    o
-}
-
-fn parse_body(req: &Req) -> Result<Json, Resp> {
-    Json::parse(&req.body).map_err(|e| bad(&e))
-}
-
-pub fn route(req: &Req, st: &Shared) -> Resp {
-    let text = req
-        .query
-        .get("format")
-        .map(|f| f == "text")
-        .unwrap_or(false);
-    let segs: Vec<&str> = req
-        .path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let m = req.method.as_str();
-    let mut s = st.lock().unwrap();
-    match (m, segs.as_slice()) {
-        ("GET", ["api"]) => Resp::json(200, r#"{"kind":"APIVersions","versions":["v1"]}"#.into()),
-        ("GET", ["apis"]) => Resp::json(200, r#"{"kind":"APIGroupList","groups":[{"name":"apps","versions":["v1"]},{"name":"batch","versions":["v1"]}]}"#.into()),
-
-        // ---- Node
-        ("GET", ["api", "v1", "nodes"]) => list("NodeList", "v1", s.nodes.values().map(node_json).collect()),
-        ("GET", ["api", "v1", "nodes", name]) => match s.nodes.get(*name) {
-            Some(n) => Resp::json(200, node_json(n)),
-            None => status_err(404, "NotFound", &format!("nodes \"{name}\" not found")),
-        },
-
-        // ---- Pod
-        ("GET", ["api", "v1", "pods"]) => {
-            let pods: Vec<&Task> = s.tasks.values().collect();
-            if text {
-                Resp::text(pods_table(&pods))
-            } else {
-                list("PodList", "v1", pods.iter().map(|t| pod_json(t)).collect())
-            }
-        }
-        ("GET", ["api", "v1", "namespaces", ns, "pods"]) => {
-            let pods: Vec<&Task> = s.tasks.values().filter(|t| t.meta.namespace == *ns).collect();
-            if text {
-                Resp::text(pods_table(&pods))
-            } else {
-                list("PodList", "v1", pods.iter().map(|t| pod_json(t)).collect())
-            }
-        }
-        ("POST", ["api", "v1", "namespaces", ns, "pods"]) => {
-            let j = match parse_body(req) {
-                Ok(j) => j,
-                Err(r) => return r,
-            };
-            let meta = match meta_of(&j, "Pod", ns) {
-                Ok(m) => m,
-                Err(e) => return bad(&e),
-            };
-            let spec = match j.get("spec").ok_or("spec is required".to_string()).and_then(parse_pod_spec) {
-                Ok(sp) => sp,
-                Err(e) => return bad(&e),
-            };
-            match s.create_pod(meta, spec) {
-                Ok(id) => Resp::json(201, pod_json(&s.tasks[&id])),
-                Err(e) => status_err(409, "AlreadyExists", &e),
-            }
-        }
-        ("GET", ["api", "v1", "namespaces", ns, "pods", name]) => match s.find_pod(ns, name) {
-            Some(id) => Resp::json(200, pod_json(&s.tasks[&id])),
-            None => status_err(404, "NotFound", &format!("pods \"{name}\" not found")),
-        },
-        ("GET", ["api", "v1", "namespaces", ns, "pods", name, "log"]) => match s.find_pod(ns, name) {
-            Some(id) => Resp::text(s.tasks[&id].output.clone()),
-            None => status_err(404, "NotFound", &format!("pods \"{name}\" not found")),
-        },
-        ("DELETE", ["api", "v1", "namespaces", ns, "pods", name]) => match s.find_pod(ns, name) {
-            Some(id) => {
-                let body = pod_json(&s.tasks[&id]);
-                s.delete_pod(id);
-                Resp::json(200, body)
-            }
-            None => status_err(404, "NotFound", &format!("pods \"{name}\" not found")),
-        },
-
-        // ---- Job
-        ("GET", ["apis", "batch", "v1", "namespaces", ns, "jobs"]) => {
-            let jobs: Vec<&Job> = s.jobs.values().filter(|j| j.meta.namespace == *ns).collect();
-            if text {
-                let mut o = format!("{:<24} {:<12} {:>6} {:>6} {:<10} {:>5}\n", "NAME", "COMPLETIONS", "ACTIVE", "FAILED", "STATUS", "AGE");
-                for j in jobs {
-                    let _ = writeln!(
-                        o,
-                        "{:<24} {:<12} {:>6} {:>6} {:<10} {:>5}",
-                        j.meta.name,
-                        format!("{}/{}", j.succeeded, j.completions),
-                        j.active,
-                        j.failed,
-                        j.condition.unwrap_or("Running"),
-                        age(j.created)
-                    );
-                }
-                Resp::text(o)
-            } else {
-                list("JobList", "batch/v1", jobs.into_iter().map(job_json).collect())
-            }
-        }
-        ("POST", ["apis", "batch", "v1", "namespaces", ns, "jobs"]) => {
-            let j = match parse_body(req) {
-                Ok(j) => j,
-                Err(r) => return r,
-            };
-            let meta = match meta_of(&j, "Job", ns) {
-                Ok(m) => m,
-                Err(e) => return bad(&e),
-            };
-            let template = match template_of(&j) {
-                Ok(t) => t,
-                Err(e) => return bad(&e),
-            };
-            let key = (ns.to_string(), meta.name.clone());
-            if s.jobs.contains_key(&key) {
-                return status_err(409, "AlreadyExists", &format!("jobs \"{}\" already exists", meta.name));
-            }
-            let spec = j.get("spec").unwrap();
-            let completions = spec.get("completions").and_then(Json::u64).unwrap_or(1).clamp(1, 10_000);
-            let job = Job {
-                meta,
-                template,
-                completions,
-                parallelism: spec.get("parallelism").and_then(Json::u64).unwrap_or(1).clamp(1, 1000),
-                backoff_limit: spec.get("backoffLimit").and_then(Json::u64).unwrap_or(6),
-                created: unix_now(),
-                seq: 0,
-                succeeded: 0,
-                failed: 0,
-                active: 0,
-                condition: None,
-                completion_time: None,
-            };
-            let body = job_json(&job);
-            s.jobs.insert(key, job);
-            Resp::json(201, body)
-        }
-        ("GET", ["apis", "batch", "v1", "namespaces", ns, "jobs", name]) => {
-            match s.jobs.get(&(ns.to_string(), name.to_string())) {
-                Some(j) => Resp::json(200, job_json(j)),
-                None => status_err(404, "NotFound", &format!("jobs \"{name}\" not found")),
-            }
-        }
-        ("DELETE", ["apis", "batch", "v1", "namespaces", ns, "jobs", name]) => {
-            match s.jobs.remove(&(ns.to_string(), name.to_string())) {
-                Some(j) => {
-                    cascade_delete(&mut s, ns, "Job", name);
-                    Resp::json(200, job_json(&j))
-                }
-                None => status_err(404, "NotFound", &format!("jobs \"{name}\" not found")),
-            }
-        }
-
-        // ---- Deployment
-        ("GET", ["apis", "apps", "v1", "namespaces", ns, "deployments"]) => {
-            let deps: Vec<&Deployment> = s.deployments.values().filter(|d| d.meta.namespace == *ns).collect();
-            if text {
-                let mut o = format!("{:<24} {:<8} {:>9} {:>11} {:>5}\n", "NAME", "READY", "RUNS-OK", "RUNS-FAILED", "AGE");
-                for d in deps {
-                    let (ok, failed) = deployment_counts(&s, d);
-                    let _ = writeln!(
-                        o,
-                        "{:<24} {:<8} {:>9} {:>11} {:>5}",
-                        d.meta.name,
-                        format!("{}/{}", d.active, d.replicas),
-                        ok,
-                        failed,
-                        age(d.created)
-                    );
-                }
-                Resp::text(o)
-            } else {
-                list(
-                    "DeploymentList",
-                    "apps/v1",
-                    deps.iter()
-                        .map(|d| {
-                            let (ok, f) = deployment_counts(&s, d);
-                            deployment_json(d, ok, f)
-                        })
-                        .collect(),
-                )
-            }
-        }
-        ("POST", ["apis", "apps", "v1", "namespaces", ns, "deployments"]) => {
-            let j = match parse_body(req) {
-                Ok(j) => j,
-                Err(r) => return r,
-            };
-            let meta = match meta_of(&j, "Deployment", ns) {
-                Ok(m) => m,
-                Err(e) => return bad(&e),
-            };
-            let template = match template_of(&j) {
-                Ok(t) => t,
-                Err(e) => return bad(&e),
-            };
-            let key = (ns.to_string(), meta.name.clone());
-            if s.deployments.contains_key(&key) {
-                return status_err(409, "AlreadyExists", &format!("deployments \"{}\" already exists", meta.name));
-            }
-            let replicas = j.at(&["spec", "replicas"]).and_then(Json::u64).unwrap_or(1).min(1000);
-            let d = Deployment {
-                meta,
-                template,
-                replicas,
-                created: unix_now(),
-                seq: 0,
-                active: 0,
-                running: 0,
-                gc_succeeded: 0,
-                gc_failed: 0,
-            };
-            let body = deployment_json(&d, 0, 0);
-            s.deployments.insert(key, d);
-            Resp::json(201, body)
-        }
-        ("GET", ["apis", "apps", "v1", "namespaces", ns, "deployments", name]) => {
-            match s.deployments.get(&(ns.to_string(), name.to_string())) {
-                Some(d) => {
-                    let (ok, f) = deployment_counts(&s, d);
-                    Resp::json(200, deployment_json(d, ok, f))
-                }
-                None => status_err(404, "NotFound", &format!("deployments \"{name}\" not found")),
-            }
-        }
-        ("PUT" | "PATCH", ["apis", "apps", "v1", "namespaces", ns, "deployments", name, "scale"]) => {
-            let j = match parse_body(req) {
-                Ok(j) => j,
-                Err(r) => return r,
-            };
-            let Some(r) = j.at(&["spec", "replicas"]).and_then(Json::u64) else {
-                return bad("spec.replicas is required");
-            };
-            match s.deployments.get_mut(&(ns.to_string(), name.to_string())) {
-                Some(d) => {
-                    d.replicas = r.min(1000);
-                    let msg = format!("deployment {ns}/{name} scaled to {r}");
-                    s.event("control-plane", "api", "deployment.scale", &msg);
-                    Resp::json(200, Obj::new().s("kind", "Scale").raw("spec", &Obj::new().n("replicas", r).finish()).finish())
-                }
-                None => status_err(404, "NotFound", &format!("deployments \"{name}\" not found")),
-            }
-        }
-        ("DELETE", ["apis", "apps", "v1", "namespaces", ns, "deployments", name]) => {
-            match s.deployments.remove(&(ns.to_string(), name.to_string())) {
-                Some(d) => {
-                    cascade_delete(&mut s, ns, "Deployment", name);
-                    Resp::json(200, deployment_json(&d, 0, 0))
-                }
-                None => status_err(404, "NotFound", &format!("deployments \"{name}\" not found")),
-            }
-        }
-        _ => status_err(404, "NotFound", "the server could not find the requested resource"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scheduler;
-    use crate::state::NODE_TIMEOUT;
-    use std::collections::HashMap;
-    use std::sync::mpsc;
-    use std::time::Instant;
-
-    fn req(method: &str, path: &str, body: &str) -> Req {
-        Req {
-            method: method.into(),
-            path: path.into(),
-            query: HashMap::new(),
-            body: body.into(),
-        }
-    }
-
-    fn add_node(st: &Shared, name: &str) -> mpsc::Receiver<String> {
-        let (tx, rx) = mpsc::channel();
-        st.lock().unwrap().nodes.insert(
-            name.into(),
-            Node {
-                name: name.into(),
-                cpus: 1,
-                mem_mb: 256,
-                vmx: "off".into(),
-                nested: false,
-                caps: vec!["kv".into()],
-                version: "0.1".into(),
-                free_mb: 100,
-                done: 0,
-                hooks: 0,
-                conn: 1,
-                connected: true,
-                last_seen: Instant::now(),
-                running: None,
-                tx: Some(tx),
-                assigned: 0,
-            },
-        );
-        let _ = NODE_TIMEOUT;
-        rx
-    }
-
-    /// 模拟节点：把发给它的 RUN 都当成成功完成。
-    fn drain(st: &Shared, node: &str, rx: &mpsc::Receiver<String>) {
-        while let Ok(line) = rx.try_recv() {
-            let m = ak_proto::Msg::parse(&line).unwrap();
-            if m.verb == "RUN" {
-                let id = m.get_u64("task").unwrap();
-                st.lock()
-                    .unwrap()
-                    .finish_task(node, id, true, "ok".into(), 1);
-            }
-        }
-    }
-
-    fn step(st: &Shared, nodes: &[(&str, &mpsc::Receiver<String>)]) {
-        for _ in 0..4 {
-            {
-                let mut s = st.lock().unwrap();
-                reconcile(&mut s);
-                scheduler::tick(&mut s);
-            }
-            for (n, rx) in nodes {
-                drain(st, n, rx);
-            }
-        }
-    }
-
-    #[test]
-    fn pod_crud() {
-        let st = crate::new_state();
-        let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"hello","labels":{"app":"demo"}},"spec":{"program":"1 .","caps":["kv"]}}"#;
-        let r = route(&req("POST", "/api/v1/namespaces/default/pods", pod), &st);
-        assert_eq!(r.code, 201, "{}", r.body);
-        assert_eq!(
-            route(&req("POST", "/api/v1/namespaces/default/pods", pod), &st).code,
-            409
-        );
-        let r = route(
-            &req("GET", "/api/v1/namespaces/default/pods/hello", ""),
-            &st,
-        );
-        let j = Json::parse(&r.body).unwrap();
-        assert_eq!(
-            j.at(&["status", "phase"]).and_then(Json::str),
-            Some("Pending")
-        );
-        assert_eq!(
-            j.at(&["metadata", "labels", "app"]).and_then(Json::str),
-            Some("demo")
-        );
-        assert_eq!(
-            route(
-                &req(
-                    "POST",
-                    "/api/v1/namespaces/default/pods",
-                    r#"{"metadata":{"name":"Bad_Name"},"spec":{"program":"1"}}"#
-                ),
-                &st
-            )
-            .code,
-            400
-        );
-        assert_eq!(
-            route(
-                &req(
-                    "POST",
-                    "/api/v1/namespaces/default/pods",
-                    r#"{"metadata":{"name":"x"},"spec":{}}"#
-                ),
-                &st
-            )
-            .code,
-            400
-        );
-        assert_eq!(
-            route(
-                &req("DELETE", "/api/v1/namespaces/default/pods/hello", ""),
-                &st
-            )
-            .code,
-            200
-        );
-        assert_eq!(
-            route(
-                &req("GET", "/api/v1/namespaces/default/pods/hello", ""),
-                &st
-            )
-            .code,
-            404
-        );
-    }
-
-    #[test]
-    fn job_runs_to_completion() {
-        let st = crate::new_state();
-        let (ra, rb) = (add_node(&st, "a"), add_node(&st, "b"));
-        let job = r#"{"kind":"Job","metadata":{"name":"batch"},"spec":{"completions":5,"parallelism":2,"template":{"spec":{"program":"1 ."}}}}"#;
-        assert_eq!(
-            route(
-                &req("POST", "/apis/batch/v1/namespaces/default/jobs", job),
-                &st
-            )
-            .code,
-            201
-        );
-        for _ in 0..10 {
-            step(&st, &[("a", &ra), ("b", &rb)]);
-        }
-        let s = st.lock().unwrap();
-        let j = &s.jobs[&("default".into(), "batch".into())];
-        assert_eq!(j.condition, Some("Complete"));
-        assert_eq!(j.succeeded, 5);
-        assert_eq!(owned(&s, "default", "Job", "batch").count(), 5);
-    }
-
-    #[test]
-    fn deployment_keeps_replicas_and_scales() {
-        let st = crate::new_state();
-        let _ra = add_node(&st, "a");
-        let dep = r#"{"kind":"Deployment","metadata":{"name":"agents"},"spec":{"replicas":3,"template":{"metadata":{"labels":{"app":"agent"}},"spec":{"program":"1 ."}}}}"#;
-        assert_eq!(
-            route(
-                &req("POST", "/apis/apps/v1/namespaces/default/deployments", dep),
-                &st
-            )
-            .code,
-            201
-        );
-        {
-            let mut s = st.lock().unwrap();
-            reconcile(&mut s);
-            assert_eq!(owned(&s, "default", "Deployment", "agents").count(), 3);
-        }
-        let r = route(
-            &req(
-                "PATCH",
-                "/apis/apps/v1/namespaces/default/deployments/agents/scale",
-                r#"{"spec":{"replicas":1}}"#,
-            ),
-            &st,
-        );
-        assert_eq!(r.code, 200);
-        {
-            let mut s = st.lock().unwrap();
-            reconcile(&mut s);
-            assert_eq!(
-                owned(&s, "default", "Deployment", "agents")
-                    .filter(|t| !t.phase.finished())
-                    .count(),
-                1
-            );
-        }
-        // Pod 跑完后控制器补新的，旧 Pod 被回收但计入统计
-        let ra = add_node(&st, "a");
-        for _ in 0..10 {
-            step(&st, &[("a", &ra)]);
-        }
-        let s = st.lock().unwrap();
-        let d = &s.deployments[&("default".into(), "agents".into())];
-        let (ok, _) = deployment_counts(&s, d);
-        assert!(ok >= 10, "completed runs {ok}");
-        assert!(owned(&s, "default", "Deployment", "agents").count() <= KEEP_FINISHED + 1);
-        drop(s);
-        assert_eq!(
-            route(
-                &req(
-                    "DELETE",
-                    "/apis/apps/v1/namespaces/default/deployments/agents",
-                    ""
-                ),
-                &st
-            )
-            .code,
-            200
-        );
-        assert_eq!(
-            owned(&st.lock().unwrap(), "default", "Deployment", "agents").count(),
-            0
-        );
     }
 }

@@ -1,0 +1,33 @@
+# ConfigMap + Secret 注入到 Pod：任务里用 env@ 读取
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-settings
+data:
+  GREETING: hello from configmap
+  MODEL: mock
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agent-creds
+type: Opaque
+stringData:
+  token: s3cr3t-token
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: config-demo
+  labels: {app: config-demo}
+spec:
+  envFrom:
+  - configMapRef: {name: agent-settings}
+  env:
+  - name: TOKEN
+    valueFrom:
+      secretKeyRef: {name: agent-creds, key: token}
+  program: |
+    \ 读配置和密钥（只打印密钥长度）
+    "greeting=" "GREETING" env@ cat emit
+    " token-len=" "TOKEN" env@ len cat emit

@@ -147,17 +147,32 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
     let Some(req) = read_req(&stream)? else {
         return Ok(());
     };
+    let is_k8s = req.path.starts_with("/api/") || req.path.starts_with("/apis/");
+    let watch = req
+        .query
+        .get("watch")
+        .map(|w| w == "true" || w == "1")
+        .unwrap_or(false);
+    if is_k8s && watch && req.method == "GET" {
+        return crate::k8s_api::watch(stream, &req, &st);
+    }
     let resp = route(&req, &st);
+    let mut w = stream;
+    write_resp(&mut w, &resp)
+}
+
+pub fn write_resp(w: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
     let reason = match resp.code {
         200 => "OK",
         201 => "Created",
-        409 => "Conflict",
         400 => "Bad Request",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         _ => "Error",
     };
-    let mut w = stream;
     write!(
         w,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -196,7 +211,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .filter(|s| !s.is_empty())
         .collect();
     if matches!(segs.first(), Some(&"api") | Some(&"apis")) && req.method != "TOOBIG" {
-        return crate::k8s::route(req, st);
+        return crate::k8s_api::route(req, st);
     }
     match (req.method.as_str(), segs.as_slice()) {
         ("TOOBIG", _) => Resp::err(413, "body too large"),
@@ -237,6 +252,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     .map(|r| r.split(',').any(|x| x == "vmx"))
                     .unwrap_or(false),
                 node: req.query.get("node").filter(|n| !n.is_empty()).cloned(),
+                env: Vec::new(),
             };
             let id = st.lock().unwrap().submit(spec);
             Resp::json(201, Obj::new().n("id", id).finish())

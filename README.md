@@ -5,7 +5,7 @@
 - **内核即节点**：x86_64 小内核，PVH 直启（QEMU / KVM），开机即注册到集群；kubelet 的能力内置在内核里。
 - **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
 - **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Pod / Job / Deployment），带 Job、Deployment 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。覆盖范围和不做的部分见设计文档 6 节。
+- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / Deployment），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚，带 Job、Deployment 控制器和调度器（过滤 + 打分 + 失败重排），纯 std，无第三方依赖。已覆盖和未覆盖的部分见设计文档 6 节。
 - **嵌套虚拟化**：内核检测并开启 VMX（VMXON），上报给调度器，支持 `require=vmx` 放置。
 
 设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -43,6 +43,11 @@ AK_LLM_CMD='你的模型命令' ./target/release/akd   # ask 工具的后端：s
 Kubernetes 风格用法：
 
 ```bash
+akctl apply -f examples/manifests/agent-config.yaml # ConfigMap + Secret 注入到 Pod（env@）
+akctl apply -f examples/manifests/rolling.yaml      # Deployment，改模板后滚动更新
+akctl patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
+akctl rollout status deployment greeter
+akctl get pods -l app=greeter -w                    # watch
 akctl apply -f examples/manifests/job.json         # Job：6 次完成，并行 2
 akctl apply -f examples/manifests/deployment.json  # Deployment：2 个持续运行的 Agent 循环
 akctl get pods
@@ -72,6 +77,7 @@ curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
 "runs" kv@                   \ 读节点记忆（--caps kv）
 "what next?" ask emit        \ 问控制面的模型（--caps ask）
 "step done" notify           \ 发到集群事件流（--caps notify）
+"TOKEN" env@                 \ 读 Pod 环境变量（来自 env / ConfigMap / Secret）
 ```
 
 ## 目录
