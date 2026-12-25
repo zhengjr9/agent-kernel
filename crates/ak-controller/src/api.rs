@@ -426,6 +426,11 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             return crate::exec::serve(stream, &req, &st, &ns, &name);
         }
     }
+    if let Some((ns, name)) = crate::exec::parse_attach(&req.path) {
+        if matches!(req.method.as_str(), "GET" | "POST") {
+            return crate::exec::serve_attach(stream, &req, &st, &ns, &name);
+        }
+    }
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             return crate::portforward::serve(stream, &req, &st, &ns, &name);

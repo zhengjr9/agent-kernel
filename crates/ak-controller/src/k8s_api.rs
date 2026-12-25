@@ -3261,6 +3261,7 @@ fn resource_list(group_version: &str) -> Option<String> {
             Kind::Pod => &[
                 ("log", "Pod", r#"["get"]"#),
                 ("exec", "PodExecOptions", r#"["create","get"]"#),
+                ("attach", "PodAttachOptions", r#"["create","get"]"#),
                 (
                     "portforward",
                     "PodPortForwardOptions",
@@ -4385,7 +4386,7 @@ pub fn attr_of(req: &Req) -> Option<crate::auth::Attr> {
         _ => "unknown",
     };
     // exec / portforward 不管是 GET（WebSocket）还是 POST 都按 create 授权，和 Kubernetes 一样
-    let verb = if matches!(t.sub.as_deref(), Some("exec" | "portforward")) {
+    let verb = if matches!(t.sub.as_deref(), Some("exec" | "attach" | "portforward")) {
         "create"
     } else {
         verb

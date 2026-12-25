@@ -504,6 +504,27 @@ wait_for "the slow pod is running on sim-a" 10 has "^sim-a .* kubectl-slow|^sim-
 kubectl delete pod kubectl-slow --wait=false >/dev/null
 wait_for "deleting a running pod cancels it on the node right away" 5 has "^sim-a .* - *$" kubectl get nodes
 grep -q "cancelled by the control plane\|task [0-9]* on sim-a: err" target/kubectl-akd.log && pass "the node reports the task as cancelled" || fail "cancel log: $(tail -5 target/kubectl-akd.log)"
+echo "== kubectl attach"
+python3 - <<'PY' >/dev/null 2>&1 &
+import http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(3); b=b"slow-ok"
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 38098), H).serve_forever()
+PY
+PIDS+=($!)
+sleep 0.5
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: kubectl-attach}\nspec:\n  caps: [http]\n  program: %s\n' "'\"GET\" \"http://127.0.0.1:38098/\" \"\" http emit'" | kubectl apply -f - >/dev/null
+wait_for "the pod to attach to is running" 10 has "^Running$" kubectl get pod kubectl-attach -o jsonpath='{.status.phase}'
+out=$(timeout 30 kubectl attach kubectl-attach 2>/dev/null); rc=$?
+[[ $rc == 0 && $out == *slow-ok* ]] && pass "kubectl attach waits for the running pod and prints its output" || fail "attach: rc=$rc $out"
+has "cannot attach a container in a completed pod" timeout 10 kubectl attach kubectl-attach \
+  && pass "kubectl attach to a completed pod is refused" || fail "attach completed: $(timeout 10 kubectl attach kubectl-attach 2>&1)"
+has "^no$" kubectl auth can-i create pods/attach --as=system:serviceaccount:default:nobody \
+  && pass "pods/attach is authorized as its own subresource" || fail "attach rbac"
+kubectl delete pod kubectl-attach >/dev/null
 kubectl apply -f - >/dev/null <<'SA'
 apiVersion: v1
 kind: ServiceAccount

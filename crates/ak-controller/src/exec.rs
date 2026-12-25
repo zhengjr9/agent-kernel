@@ -23,11 +23,20 @@ const MAX_STDIN: usize = 4 << 20;
 
 /// `/api/v1/namespaces/{ns}/pods/{name}/exec` → (ns, name)
 pub fn parse(path: &str) -> Option<(String, String)> {
+    parse_sub(path, "exec")
+}
+
+/// `/api/v1/namespaces/{ns}/pods/{name}/attach` → (ns, name)
+pub fn parse_attach(path: &str) -> Option<(String, String)> {
+    parse_sub(path, "attach")
+}
+
+fn parse_sub(path: &str, sub: &str) -> Option<(String, String)> {
     let p = path.trim_end_matches('/');
     let rest = p.strip_prefix("/api/v1/namespaces/")?;
     let segs: Vec<&str> = rest.split('/').collect();
     match segs.as_slice() {
-        [ns, "pods", name, "exec"] => Some((ns.to_string(), name.to_string())),
+        [ns, "pods", name, s] if *s == sub => Some((ns.to_string(), name.to_string())),
         _ => None,
     }
 }
@@ -355,6 +364,122 @@ pub fn serve<S: Read + Write>(
     stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
     stream.flush()?;
     // 等客户端回关闭帧（最多读几个帧），然后断开
+    for _ in 0..4 {
+        match read_frame(stream) {
+            Ok((8, _)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ kubectl attach
+
+/// `kubectl attach`：同样的 WebSocket 子协议。Agent Pod 的输出是跑完时由节点一次交回的，
+/// 所以 attach 等到 Pod 结束，把它的输出发到 stdout 通道，再在状态通道报告退出情况；
+/// 服务型 Pod 不会结束，连接一直保持到客户端断开（每 15 秒发一次 ping 来发现断开）。
+/// Pod 没有 stdin（`-i` 时客户端发来的数据被丢掉），没有 TTY。
+pub fn serve_attach<S: Read + Write>(
+    stream: &mut S,
+    req: &Req,
+    st: &Shared,
+    ns: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    use crate::k8s_api::status_err;
+    let upgrade = req
+        .header("upgrade")
+        .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+    let offered: Vec<String> = req
+        .headers_all("sec-websocket-protocol")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|p| p.trim().to_string())
+        .collect();
+    let proto = ["v5.channel.k8s.io", "v4.channel.k8s.io"]
+        .into_iter()
+        .find(|p| offered.iter().any(|o| o == p));
+    let Some(proto) = proto.filter(|_| upgrade && req.header("sec-websocket-key").is_some()) else {
+        return crate::api::write_resp(
+            stream,
+            &status_err(
+                400,
+                "BadRequest",
+                "Upgrade request required (attach only supports WebSocket: v5.channel.k8s.io / v4.channel.k8s.io)",
+            ),
+        );
+    };
+    {
+        let s = st.lock().unwrap();
+        let t = s.find_pod(ns, name).and_then(|id| s.tasks.get(&id));
+        let err = match t {
+            None => Some(status_err(
+                404,
+                "NotFound",
+                &format!("pods \"{name}\" not found"),
+            )),
+            Some(t) if t.phase.finished() => Some(status_err(
+                400,
+                "BadRequest",
+                &format!(
+                    "cannot attach a container in a completed pod; current phase is {:?}",
+                    t.phase
+                ),
+            )),
+            _ => None,
+        };
+        if let Some(e) = err {
+            drop(s);
+            return crate::api::write_resp(stream, &e);
+        }
+    }
+    let key = req.header("sec-websocket-key").unwrap_or("").to_string();
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: {proto}\r\n\r\n",
+        accept_key(&key)
+    )?;
+    stream.flush()?;
+    let mut last_ping = Instant::now();
+    let (ok, out, why) = loop {
+        {
+            let s = st.lock().unwrap();
+            let Some(t) = s.find_pod(ns, name).and_then(|id| s.tasks.get(&id)) else {
+                break (false, String::new(), "pod was deleted".to_string());
+            };
+            if t.phase.finished() {
+                break (
+                    t.phase == Phase::Succeeded,
+                    t.output.clone(),
+                    if t.reason.is_empty() {
+                        "task error".to_string()
+                    } else {
+                        t.reason.clone()
+                    },
+                );
+            }
+        }
+        if last_ping.elapsed() > Duration::from_secs(15) {
+            stream.write_all(&frame(9, b""))?;
+            stream.flush()?;
+            last_ping = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let mut o = out.into_bytes();
+    if !o.is_empty() && !o.ends_with(b"\n") {
+        o.push(b'\n');
+    }
+    for chunk in o.chunks(32 * 1024) {
+        stream.write_all(&chan(1, chunk))?;
+    }
+    if !ok {
+        stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
+    }
+    let status = if ok { status_ok() } else { status_fail(&why) };
+    stream.write_all(&chan(3, status.as_bytes()))?;
+    stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
+    stream.flush()?;
     for _ in 0..4 {
         match read_frame(stream) {
             Ok((8, _)) | Err(_) => break,
