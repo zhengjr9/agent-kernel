@@ -177,6 +177,17 @@ fn handle(stream: TcpStream, st: Shared) -> std::io::Result<()> {
         let s = st.lock().unwrap();
         let Some(user) = s.auth.authenticate(req.auth.as_deref()) else {
             drop(s);
+            // 只记录有没有带、是什么方案，不记录令牌本身
+            let scheme = req
+                .auth
+                .as_deref()
+                .map(|a| a.split_whitespace().next().unwrap_or("").to_string());
+            eprintln!(
+                "[api] 401 {} {} (authorization: {})",
+                req.method,
+                req.path,
+                scheme.as_deref().unwrap_or("none")
+            );
             let mut w = stream;
             return write_resp(
                 &mut w,

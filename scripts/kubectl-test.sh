@@ -14,7 +14,12 @@ PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 pass() { printf '  PASS %s\n' "$1"; }
-fail() { printf '  FAIL %s\n' "$1"; echo "--- akd log"; tail -30 target/kubectl-akd.log || true; exit 1; }
+fail() {
+  printf '  FAIL %s\n' "$1"
+  echo "--- akd log"; tail -30 target/kubectl-akd.log || true
+  echo "--- kubectl -v=8 get nodes (tokens are masked by kubectl)"; kubectl -v=8 get nodes 2>&1 | tail -40 || true
+  exit 1
+}
 wait_for() {
   local what=$1 t=$2; shift 2
   for _ in $(seq 1 $((t * 5))); do
