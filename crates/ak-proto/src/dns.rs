@@ -1,4 +1,5 @@
-//! 最小的 DNS 报文编解码（RFC 1035，只管 A 记录），内核、模拟节点和控制面的集群 DNS 共用。
+//! 最小的 DNS 报文编解码（RFC 1035：A 记录的查询和解析；集群 DNS 还能回答 SRV 和 PTR），
+//! 内核、模拟节点和控制面的集群 DNS 共用。
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -13,6 +14,9 @@ pub fn is_pod_ip(ip: [u8; 4]) -> bool {
 }
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_PTR: u16 = 12;
+pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
 pub const CLASS_IN: u16 = 1;
 /// 响应码
 pub const NOERROR: u8 = 0;
@@ -109,6 +113,103 @@ pub fn response(q: &[u8], rcode: u8, answers: &[[u8; 4]], ttl: u32) -> Option<Ve
     Some(r)
 }
 
+/// 一条应答记录。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Record {
+    A([u8; 4]),
+    Ptr(String),
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: String,
+    },
+}
+
+/// 给查询构造响应：应答记录都挂在问题里的名字下面，`additional` 是附加的 A 记录（SRV 的目标地址）。
+pub fn response_records(
+    q: &[u8],
+    rcode: u8,
+    answers: &[Record],
+    additional: &[(String, [u8; 4])],
+    ttl: u32,
+) -> Option<Vec<u8>> {
+    let (_, qend) = read_name(q, 12)?;
+    let qend = qend + 4;
+    let mut r = Vec::with_capacity(qend + answers.len() * 32);
+    r.extend_from_slice(q.get(..2)?);
+    r.push(0x84 | (q[2] & 0x01));
+    r.push(0x80 | (rcode & 0x0f));
+    r.extend_from_slice(&[0, 1]);
+    r.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+    r.extend_from_slice(&[0, 0]);
+    r.extend_from_slice(&(additional.len() as u16).to_be_bytes());
+    r.extend_from_slice(q.get(12..qend)?);
+    let rr = |r: &mut Vec<u8>, ty: u16, data: &[u8]| {
+        r.extend_from_slice(&ty.to_be_bytes());
+        r.extend_from_slice(&CLASS_IN.to_be_bytes());
+        r.extend_from_slice(&ttl.to_be_bytes());
+        r.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        r.extend_from_slice(data);
+    };
+    for a in answers {
+        r.extend_from_slice(&[0xc0, 12]);
+        let mut data = Vec::new();
+        let ty = match a {
+            Record::A(ip) => {
+                data.extend_from_slice(ip);
+                TYPE_A
+            }
+            Record::Ptr(name) => {
+                push_name(&mut data, name).ok()?;
+                TYPE_PTR
+            }
+            Record::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => {
+                data.extend_from_slice(&priority.to_be_bytes());
+                data.extend_from_slice(&weight.to_be_bytes());
+                data.extend_from_slice(&port.to_be_bytes());
+                push_name(&mut data, target).ok()?;
+                TYPE_SRV
+            }
+        };
+        rr(&mut r, ty, &data);
+    }
+    for (name, ip) in additional {
+        push_name(&mut r, name).ok()?;
+        rr(&mut r, TYPE_A, ip);
+    }
+    Some(r)
+}
+
+/// 响应里所有记录（应答、权威、附加）最小的 TTL；没有记录时返回 None。上游的结果缓存这么久。
+pub fn min_ttl(b: &[u8]) -> Option<u32> {
+    let qd = u16_at(b, 4)?;
+    let total = u16_at(b, 6)? as usize + u16_at(b, 8)? as usize + u16_at(b, 10)? as usize;
+    let mut i = 12;
+    for _ in 0..qd {
+        i = read_name(b, i)?.1 + 4;
+    }
+    let mut min: Option<u32> = None;
+    for _ in 0..total {
+        let (_, j) = read_name(b, i)?;
+        let ttl = u32::from_be_bytes([
+            *b.get(j + 4)?,
+            *b.get(j + 5)?,
+            *b.get(j + 6)?,
+            *b.get(j + 7)?,
+        ]);
+        let len = u16_at(b, j + 8)? as usize;
+        min = Some(min.map_or(ttl, |m| m.min(ttl)));
+        i = j + 10 + len;
+    }
+    min
+}
+
 /// 解析响应：Ok(地址列表)，或 Err(响应码 / 格式错误)。只认 id 对得上的响应。
 pub fn parse_response(b: &[u8], id: u16) -> Result<Vec<[u8; 4]>, &'static str> {
     if b.len() < 12 || u16_at(b, 0) != Some(id) || b[2] & 0x80 == 0 {
@@ -186,6 +287,28 @@ mod tests {
             parse_response(&r, 0x1234).unwrap(),
             alloc::vec![[10, 96, 0, 10]]
         );
+        let r = response_records(
+            &q,
+            NOERROR,
+            &[
+                Record::Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: 80,
+                    target: "web.default.svc.cluster.local".into(),
+                },
+                Record::A([10, 96, 0, 11]),
+            ],
+            &[("web.default.svc.cluster.local".into(), [10, 96, 0, 10])],
+            7,
+        )
+        .unwrap();
+        // 只认 A 记录：SRV 跳过，A 读出来
+        assert_eq!(
+            parse_response(&r, 0x1234).unwrap(),
+            alloc::vec![[10, 96, 0, 11]]
+        );
+        assert_eq!(min_ttl(&r), Some(7));
         let r = response(&q, NXDOMAIN, &[], 5).unwrap();
         assert_eq!(parse_response(&r, 0x1234), Err("no such host"));
         assert!(parse_response(&r, 0x9999).is_err());

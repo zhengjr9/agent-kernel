@@ -1,11 +1,16 @@
 //! 集群网络服务：集群 DNS、发往 ClusterIP 的 HTTP（相当于 kube-proxy）、HTTPS 出站。
 //!
-//! **集群 DNS**（`akd --dns 0.0.0.0:5353`，相当于 CoreDNS）：UDP，A 记录。
-//! - `<svc>.<ns>.svc.cluster.local` → Service 的 ClusterIP；无头服务（`clusterIP: None`）→ 后端里
-//!   正在运行的 Pod 的 IP；
-//! - `<pod>.<svc>.<ns>.svc.cluster.local` → 那个 Pod 的 IP（StatefulSet 的固定名字）；
-//! - `kubernetes.default.svc.cluster.local` → 10.96.0.1（API 服务器）；
-//! - 其他名字转发给上游 DNS（`--dns-upstream`，默认取 `/etc/resolv.conf` 的第一个 nameserver）。
+//! **集群 DNS**（`akd --dns 0.0.0.0:5353`，相当于 CoreDNS）：UDP。
+//! - A：`<svc>.<ns>.svc.cluster.local` → Service 的 ClusterIP；无头服务（`clusterIP: None`）→ 后端里
+//!   正在运行的 Pod 的 IP；`<pod>.<svc>.<ns>.svc.cluster.local` → 那个 Pod 的 IP（StatefulSet 的固定名字）；
+//!   `a-b-c-d.<ns>.pod.cluster.local` → a.b.c.d（这个命名空间里有 Pod 用这个地址时）；
+//!   `kubernetes.default.svc.cluster.local` → 10.96.0.1（API 服务器）；
+//! - SRV：`_<端口名>._<协议>.<svc>.<ns>.svc.cluster.local` → 这个命名端口（目标是 Service 的名字，
+//!   无头服务是每个后端 Pod），`<svc>.<ns>.svc.cluster.local` 的 SRV 列出所有端口；附加段带目标的 A 记录；
+//! - PTR：`d.c.b.a.in-addr.arpa` → ClusterIP 反查 Service 名字，Pod IP 反查 `a-b-c-d.<ns>.pod.cluster.local`；
+//! - AAAA 和其他类型：名字存在时回空答案（没有 IPv6）；
+//! - 其他名字转发给上游 DNS（`--dns-upstream`，默认取 `/etc/resolv.conf` 的第一个 nameserver），
+//!   结果按记录的 TTL 缓存（最多 5 分钟，没有记录的否定回答缓存 10 秒）。
 //!
 //! 节点在 WELCOME 里拿到 DNS 端口（`dns=`），和控制面同一个地址。Agent 的 `http` 工具按 k8s 的 search
 //! 规则补全短名（`web` → `web.<ns>.svc.cluster.local`）。
@@ -28,9 +33,39 @@ pub const API_CLUSTER_IP: [u8; 4] = [10, 96, 0, 1];
 const TTL: u32 = 5;
 const MAX_BODY: usize = 96 * 1024;
 
+/// `a-b-c-d` → 地址
+fn dashed_ip(s: &str) -> Option<[u8; 4]> {
+    ak_proto::dns::parse_ipv4(&s.replace('-', "."))
+}
+
+fn pod_ip_namespaces(s: &State, ip: [u8; 4]) -> Vec<String> {
+    let want = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let mut v: Vec<String> = s
+        .tasks
+        .values()
+        .filter(|t| {
+            t.phase == crate::state::Phase::Running && t.pod_ip.as_deref() == Some(want.as_str())
+        })
+        .map(|t| t.meta.namespace.clone())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// 按集群状态解析名字。Some(Ok(地址)) / Some(Err(NXDOMAIN)) / None（不是集群域名）。
 pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>> {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = n.strip_suffix(".pod.cluster.local") {
+        // Pod 的 A 记录（CoreDNS 的 pods verified）：这个命名空间里真有 Pod 用这个地址
+        let (ip, ns) = rest.split_once('.')?;
+        return Some(
+            dashed_ip(ip)
+                .filter(|ip| pod_ip_namespaces(s, *ip).iter().any(|n| n == ns))
+                .map(|ip| vec![ip])
+                .ok_or(()),
+        );
+    }
     let rest = n.strip_suffix(".svc.cluster.local")?;
     let parts: Vec<&str> = rest.split('.').collect();
     let ip = |s: &str| ak_proto::dns::parse_ipv4(s);
@@ -107,9 +142,195 @@ fn upstream_from_resolv_conf() -> Option<SocketAddr> {
         .map(|a| SocketAddr::new(a, 53))
 }
 
+/// SRV：`_<端口名>._<协议>.<svc>.<ns>.svc.cluster.local`，或者 `<svc>.<ns>.svc.cluster.local`（所有端口）。
+/// 返回 (应答, 附加的 A 记录)；None 是名字不存在。
+pub fn srv_lookup(s: &State, name: &str) -> Option<(Vec<Record>, Vec<(String, [u8; 4])>)> {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    let rest = n.strip_suffix(".svc.cluster.local")?;
+    let parts: Vec<&str> = rest.split('.').collect();
+    let (port_name, proto, svc, ns) = match parts.as_slice() {
+        [p, pr, svc, ns] if p.starts_with('_') && pr.starts_with('_') => {
+            (Some(&p[1..]), Some(pr[1..].to_ascii_uppercase()), *svc, *ns)
+        }
+        [svc, ns] => (None, None, *svc, *ns),
+        _ => return None,
+    };
+    let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
+    let ports: Vec<&crate::k8s::ServicePort> = sv
+        .ports
+        .iter()
+        .filter(|p| !p.name.is_empty() || port_name.is_none())
+        .filter(|p| port_name.is_none_or(|w| p.name == w))
+        .filter(|p| {
+            proto
+                .as_deref()
+                .is_none_or(|w| p.protocol.eq_ignore_ascii_case(w))
+        })
+        .collect();
+    if ports.is_empty() && port_name.is_some() {
+        return None;
+    }
+    let svc_name = format!("{svc}.{ns}.svc.cluster.local");
+    let mut answers = Vec::new();
+    let mut extra = Vec::new();
+    let ip = |x: &str| ak_proto::dns::parse_ipv4(x);
+    match &sv.cluster_ip {
+        Some(c) => {
+            for p in &ports {
+                answers.push(Record::Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: p.port as u16,
+                    target: svc_name.clone(),
+                });
+            }
+            if let Some(a) = ip(c) {
+                extra.push((svc_name, a));
+            }
+        }
+        None => {
+            // 无头服务：每个后端 Pod 一条，目标是 `<pod>.<svc>.<ns>.svc.cluster.local`
+            let backends = crate::k8s::service_backends(s, sv);
+            for t in s.tasks.values().filter(|t| {
+                t.meta.namespace == ns
+                    && t.phase == crate::state::Phase::Running
+                    && t.meta
+                        .owner
+                        .as_ref()
+                        .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+            }) {
+                let Some(a) = t.pod_ip.as_deref().or(t.host_ip.as_deref()).and_then(ip) else {
+                    continue;
+                };
+                let target = format!("{}.{svc_name}", t.meta.name);
+                for p in &ports {
+                    answers.push(Record::Srv {
+                        priority: 0,
+                        weight: 100,
+                        port: p.target as u16,
+                        target: target.clone(),
+                    });
+                }
+                extra.push((target, a));
+            }
+        }
+    }
+    Some((answers, extra))
+}
+
+/// PTR：`d.c.b.a.in-addr.arpa` → ClusterIP 的 Service 名字，或者 Pod IP 的 `a-b-c-d.<ns>.pod.cluster.local`。
+/// None 是不归集群管的地址（转发上游），Some(vec![]) 是集群地址但没有对应的名字。
+pub fn ptr_lookup(s: &State, name: &str) -> Option<Vec<Record>> {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    let rev = n.strip_suffix(".in-addr.arpa")?;
+    let o: Vec<&str> = rev.split('.').collect();
+    let [d, c, b, a] = o.as_slice() else {
+        return None;
+    };
+    let ip = ak_proto::dns::parse_ipv4(&format!("{a}.{b}.{c}.{d}"))?;
+    let text = format!("{a}.{b}.{c}.{d}");
+    if ak_proto::dns::is_service_ip(ip) {
+        if ip == API_CLUSTER_IP {
+            return Some(vec![Record::Ptr(
+                "kubernetes.default.svc.cluster.local".into(),
+            )]);
+        }
+        return Some(
+            s.services
+                .values()
+                .filter(|sv| sv.cluster_ip.as_deref() == Some(text.as_str()))
+                .map(|sv| {
+                    Record::Ptr(format!(
+                        "{}.{}.svc.cluster.local",
+                        sv.meta.name, sv.meta.namespace
+                    ))
+                })
+                .collect(),
+        );
+    }
+    if ak_proto::dns::is_pod_ip(ip) {
+        return Some(
+            pod_ip_namespaces(s, ip)
+                .into_iter()
+                .map(|ns| Record::Ptr(format!("{a}-{b}-{c}-{d}.{ns}.pod.cluster.local")))
+                .collect(),
+        );
+    }
+    None
+}
+
+/// 上游 DNS 的结果缓存：(名字, 类型) → (响应, 过期时间)。
+static CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<(String, u16), (Vec<u8>, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+fn cached(name: &str, ty: u16, q: &[u8]) -> Option<Vec<u8>> {
+    let mut c = CACHE.lock().unwrap();
+    let m = c.get_or_insert_with(Default::default);
+    let key = (name.to_ascii_lowercase(), ty);
+    match m.get(&key) {
+        Some((r, until)) if *until > std::time::Instant::now() => {
+            let mut r = r.clone();
+            // 换成这次查询的 id
+            r[..2].copy_from_slice(q.get(..2)?);
+            Some(r)
+        }
+        Some(_) => {
+            m.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn remember(name: &str, ty: u16, r: &[u8]) {
+    if r.len() < 12 {
+        return;
+    }
+    let rcode = r[3] & 0x0f;
+    if rcode != ak_proto::dns::NOERROR && rcode != ak_proto::dns::NXDOMAIN {
+        return;
+    }
+    let secs = match ak_proto::dns::min_ttl(r) {
+        Some(t) => u64::from(t).min(300),
+        None => 10,
+    };
+    if secs == 0 {
+        return;
+    }
+    let mut c = CACHE.lock().unwrap();
+    let m = c.get_or_insert_with(Default::default);
+    if m.len() > 4096 {
+        m.clear();
+    }
+    m.insert(
+        (name.to_ascii_lowercase(), ty),
+        (
+            r.to_vec(),
+            std::time::Instant::now() + Duration::from_secs(secs),
+        ),
+    );
+}
+
+use ak_proto::dns::Record;
+
 /// 回答一个查询（集群名字自己答，其他转发上游）。
 pub fn answer(st: &Shared, q: &[u8], upstream: Option<SocketAddr>) -> Option<Vec<u8>> {
+    use ak_proto::dns::{response_records, NOERROR, NXDOMAIN, TYPE_PTR, TYPE_SRV};
     let (_, name, ty) = ak_proto::dns::parse_query(q)?;
+    if ty == TYPE_SRV {
+        let s = st.lock().unwrap();
+        if let Some(r) = srv_lookup(&s, &name) {
+            return response_records(q, NOERROR, &r.0, &r.1, TTL);
+        }
+    }
+    if ty == TYPE_PTR {
+        let s = st.lock().unwrap();
+        if let Some(r) = ptr_lookup(&s, &name) {
+            let code = if r.is_empty() { NXDOMAIN } else { NOERROR };
+            return response_records(q, code, &r, &[], TTL);
+        }
+    }
     let local = {
         let s = st.lock().unwrap();
         cluster_lookup(&s, &name)
@@ -122,10 +343,19 @@ pub fn answer(st: &Shared, q: &[u8], upstream: Option<SocketAddr>) -> Option<Vec
         Some(Ok(_)) => ak_proto::dns::response(q, ak_proto::dns::NOERROR, &[], TTL),
         Some(Err(())) => ak_proto::dns::response(q, ak_proto::dns::NXDOMAIN, &[], TTL),
         None => {
+            if let Some(r) = cached(&name, ty, q) {
+                return Some(r);
+            }
             let Some(up) = upstream else {
                 return ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0);
             };
-            forward(q, up).or_else(|| ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0))
+            match forward(q, up) {
+                Some(r) => {
+                    remember(&name, ty, &r);
+                    Some(r)
+                }
+                None => ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0),
+            }
         }
     }
 }
@@ -725,6 +955,114 @@ mod tests {
         assert_eq!(
             port_and_path("http://web/a?b=1"),
             (80, "/a?b=1".to_string())
+        );
+    }
+
+    fn typed(id: u16, name: &str, ty: u16) -> Vec<u8> {
+        let mut q = ak_proto::dns::query(id, name).unwrap();
+        let n = q.len();
+        q[n - 4..n - 2].copy_from_slice(&ty.to_be_bytes());
+        q
+    }
+
+    /// 应答段里每条记录的 (类型, rdata)。
+    fn records(r: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let an = u16::from_be_bytes([r[6], r[7]]) as usize;
+        let mut i = 12;
+        while r[i] != 0 {
+            i += 1 + r[i] as usize;
+        }
+        i += 5;
+        let mut out = Vec::new();
+        for _ in 0..an {
+            i += 2; // 压缩指针
+            let ty = u16::from_be_bytes([r[i], r[i + 1]]);
+            let len = u16::from_be_bytes([r[i + 8], r[i + 9]]) as usize;
+            out.push((ty, r[i + 10..i + 10 + len].to_vec()));
+            i += 10 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn srv_ptr_aaaa_and_upstream_cache() {
+        use ak_proto::dns::{TYPE_AAAA, TYPE_PTR, TYPE_SRV};
+        let st = crate::new_state();
+        let r = crate::k8s_api::route(
+            &crate::api::Req {
+                method: "POST".into(),
+                path: "/api/v1/namespaces/default/services".into(),
+                body: r#"{"metadata":{"name":"web"},"spec":{"selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":8080},{"name":"metrics","port":9090}]}}"#.into(),
+                ..Default::default()
+            },
+            &st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+        // 命名端口的 SRV：端口 80，目标是 Service 的名字，附加段有它的 A 记录
+        let q = typed(1, "_http._tcp.web.default.svc.cluster.local", TYPE_SRV);
+        let r = answer(&st, &q, None).unwrap();
+        let recs = records(&r);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].0, TYPE_SRV);
+        assert_eq!(&recs[0].1[..6], &[0, 0, 0, 100, 0, 80]);
+        assert_eq!(u16::from_be_bytes([r[10], r[11]]), 1);
+        // 不写端口名：所有端口
+        let r = answer(
+            &st,
+            &typed(2, "web.default.svc.cluster.local", TYPE_SRV),
+            None,
+        )
+        .unwrap();
+        assert_eq!(records(&r).len(), 2);
+        // 没有的端口名：NXDOMAIN
+        let r = answer(
+            &st,
+            &typed(3, "_grpc._tcp.web.default.svc.cluster.local", TYPE_SRV),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r[3] & 0x0f, ak_proto::dns::NXDOMAIN);
+        // PTR：ClusterIP 反查 Service，API 地址反查 kubernetes.default
+        let r = answer(&st, &typed(4, "10.0.96.10.in-addr.arpa", TYPE_PTR), None).unwrap();
+        let recs = records(&r);
+        assert_eq!(recs[0].0, TYPE_PTR);
+        assert_eq!(
+            recs[0].1,
+            b"\x03web\x07default\x03svc\x07cluster\x05local\x00".to_vec()
+        );
+        let r = answer(&st, &typed(5, "1.0.96.10.in-addr.arpa", TYPE_PTR), None).unwrap();
+        assert_eq!(records(&r).len(), 1);
+        let r = answer(&st, &typed(6, "99.0.96.10.in-addr.arpa", TYPE_PTR), None).unwrap();
+        assert_eq!(r[3] & 0x0f, ak_proto::dns::NXDOMAIN);
+        // AAAA：名字存在，没有记录
+        let r = answer(
+            &st,
+            &typed(7, "web.default.svc.cluster.local", TYPE_AAAA),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (r[3] & 0x0f, records(&r).len()),
+            (ak_proto::dns::NOERROR, 0)
+        );
+        // 上游的结果按 TTL 缓存：上游只回答一次，第二次没有上游也能答
+        let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let up = fake.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            let (n, from) = fake.recv_from(&mut b).unwrap();
+            let r = ak_proto::dns::response(&b[..n], 0, &[[1, 2, 3, 4]], 60).unwrap();
+            fake.send_to(&r, from).unwrap();
+        });
+        let q = ak_proto::dns::query(20, "cache-test.example.org").unwrap();
+        assert_eq!(
+            ak_proto::dns::parse_response(&answer(&st, &q, Some(up)).unwrap(), 20).unwrap(),
+            vec![[1, 2, 3, 4]]
+        );
+        let q = ak_proto::dns::query(21, "cache-test.example.org").unwrap();
+        assert_eq!(
+            ak_proto::dns::parse_response(&answer(&st, &q, None).unwrap(), 21).unwrap(),
+            vec![[1, 2, 3, 4]]
         );
     }
 }

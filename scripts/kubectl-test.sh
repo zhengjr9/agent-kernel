@@ -126,6 +126,14 @@ wait_for "agent on a sim node reaches the Service by name (DNS over UDP to akd)"
 has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello \
   && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
 has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
+GIP=$(kubectl get svc greeter -o jsonpath='{.spec.clusterIP}')
+has "^SRV 0 100 80 greeter\.default\.svc\.cluster\.local$" python3 scripts/dnsq.py 127.0.0.1:38053 _http._tcp.greeter.default.svc.cluster.local SRV \
+  && pass "cluster DNS answers SRV for a named Service port" || fail "srv: $(python3 scripts/dnsq.py 127.0.0.1:38053 _http._tcp.greeter.default.svc.cluster.local SRV 2>&1)"
+REV=$(awk -F. '{print $4"."$3"."$2"."$1}' <<<"$GIP")
+has "^PTR greeter\.default\.svc\.cluster\.local$" python3 scripts/dnsq.py 127.0.0.1:38053 "$REV.in-addr.arpa" PTR \
+  && pass "cluster DNS answers PTR for a ClusterIP" || fail "ptr: $(python3 scripts/dnsq.py 127.0.0.1:38053 "$REV.in-addr.arpa" PTR 2>&1)"
+has "^NOERROR-EMPTY$" python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local AAAA \
+  && pass "cluster DNS answers AAAA with an empty NOERROR" || fail "aaaa"
 
 echo "== Ingress"
 scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
