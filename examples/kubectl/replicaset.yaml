@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: kubectl-rs
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: kubectl-rs}
+  template:
+    metadata:
+      labels: {app: kubectl-rs}
+    spec:
+      program: '"rs on " node cat emit'

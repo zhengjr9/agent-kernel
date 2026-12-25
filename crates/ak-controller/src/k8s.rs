@@ -100,10 +100,144 @@ pub struct Secret {
 pub struct Service {
     pub meta: Meta,
     pub selector: Vec<(String, String)>,
+    /// `spec.clusterIP`：从 10.96.0.0/16 分配；无头服务（`clusterIP: None`）是 None
+    pub cluster_ip: Option<String>,
+    pub ports: Vec<ServicePort>,
     pub created: u64,
     pub seq: u64,
     pub calls_ok: u64,
     pub calls_failed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServicePort {
+    pub name: String,
+    pub port: u64,
+    pub target: u64,
+    pub protocol: String,
+}
+
+/// Service 的虚拟 IP 段。
+pub const SERVICE_CIDR: &str = "10.96.0.0/16";
+
+fn ip_u32(ip: &str) -> Option<u32> {
+    let p: Vec<u32> = ip
+        .split('.')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    if p.len() != 4 || p.iter().any(|x| *x > 255) {
+        return None;
+    }
+    Some((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3])
+}
+
+fn u32_ip(v: u32) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        v >> 24,
+        (v >> 16) & 255,
+        (v >> 8) & 255,
+        v & 255
+    )
+}
+
+/// 给 Service 分配 ClusterIP。`want` 是清单里写的 `spec.clusterIP`（`None` / 空表示自动）。
+/// 10.96.0.1 留给 API 服务器（和 k8s 一样），自动分配从 10.96.0.10 开始。
+pub fn allocate_cluster_ip(s: &State, want: Option<&str>) -> Result<String, String> {
+    let base = ip_u32("10.96.0.0").unwrap();
+    let used = |ip: &str| {
+        s.services
+            .values()
+            .any(|v| v.cluster_ip.as_deref() == Some(ip))
+    };
+    if let Some(w) = want.filter(|w| !w.is_empty()) {
+        let v = ip_u32(w).ok_or_else(|| {
+            format!("spec.clusterIP: Invalid value: {w:?}: must be a valid IP address")
+        })?;
+        if v >> 16 != base >> 16 || v & 0xffff == 0 || v & 0xffff == 0xffff || v == base + 1 {
+            return Err(format!(
+                "spec.clusterIP: Invalid value: {w:?}: provided IP is not in the valid range. The range of valid IPs is {SERVICE_CIDR}"
+            ));
+        }
+        if used(w) {
+            return Err(format!(
+                "spec.clusterIP: Invalid value: {w:?}: provided IP is already allocated"
+            ));
+        }
+        return Ok(w.to_string());
+    }
+    (10..0xffff)
+        .map(|i| u32_ip(base + i))
+        .find(|ip| !used(ip))
+        .ok_or_else(|| format!("no free cluster IP in {SERVICE_CIDR}"))
+}
+
+/// `spec.ports`
+pub fn parse_service_ports(j: &Json) -> Result<Vec<ServicePort>, String> {
+    let mut out = Vec::new();
+    for (i, p) in j
+        .at(&["spec", "ports"])
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let port = p
+            .get("port")
+            .and_then(Json::u64)
+            .filter(|x| (1..=65535).contains(x))
+            .ok_or_else(|| format!("spec.ports[{i}].port must be between 1 and 65535"))?;
+        let target = match p.get("targetPort") {
+            Some(Json::Num(_)) => p.get("targetPort").and_then(Json::u64).unwrap_or(port),
+            Some(Json::Str(s)) => s.parse().unwrap_or(port),
+            // protobuf 的 IntOrString
+            Some(o @ Json::Obj(_)) => o
+                .get("intVal")
+                .and_then(Json::u64)
+                .or_else(|| {
+                    o.get("strVal")
+                        .and_then(Json::str)
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(port),
+            _ => port,
+        };
+        out.push(ServicePort {
+            name: p.get("name").and_then(Json::str).unwrap_or("").to_string(),
+            port,
+            target,
+            protocol: p
+                .get("protocol")
+                .and_then(Json::str)
+                .unwrap_or("TCP")
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn service_ports_json(ports: &[ServicePort]) -> String {
+    json::arr(ports.iter().map(|p| {
+        let mut o = Obj::new();
+        if !p.name.is_empty() {
+            o = o.s("name", &p.name);
+        }
+        o.s("protocol", &p.protocol)
+            .n("port", p.port)
+            .n("targetPort", p.target)
+            .finish()
+    }))
+}
+
+pub fn service_ports_text(ports: &[ServicePort]) -> String {
+    if ports.is_empty() {
+        return "<none>".into();
+    }
+    ports
+        .iter()
+        .map(|p| format!("{}/{}", p.port, p.protocol))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // ------------------------------------------------------------------ 清单解析
@@ -280,7 +414,9 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         .filter(|n| !n.is_empty() && *n != crate::serviceaccount::DEFAULT)
         .map(String::from);
     let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
+    let resources = crate::resources::parse(spec)?;
     Ok(TaskSpec {
+        resources,
         volumes,
         mounts,
         src: program.into(),
@@ -388,8 +524,9 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "containers",
             &format!(
-                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{}}}]"#,
-                crate::storage::mounts_json(&s.mounts)
+                r#"[{{"name":"agent","image":"agentscript","volumeMounts":{},"resources":{}}}]"#,
+                crate::storage::mounts_json(&s.mounts),
+                crate::resources::json(&s.resources)
             ),
         )
         .finish()
@@ -514,14 +651,40 @@ pub fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
             &format!(
                 "[{}]",
                 Obj::new()
+                    .s("apiVersion", owner_api(kind))
                     .s("kind", kind)
                     .s("name", name)
+                    .s("uid", &owner_uid(kind, name))
                     .b("controller", true)
+                    .b("blockOwnerDeletion", true)
                     .finish()
             ),
         );
     }
     o.s("creationTimestamp", &rfc3339(created)).finish()
+}
+
+fn owner_api(kind: &str) -> &'static str {
+    match kind {
+        "Job" | "CronJob" => "batch/v1",
+        "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" => "apps/v1",
+        _ => "v1",
+    }
+}
+
+/// 属主对象的 uid（和各资源 `metadata.uid` 的写法一致）。
+pub fn owner_uid(kind: &str, name: &str) -> String {
+    let p = match kind {
+        "Job" => "job",
+        "CronJob" => "cj",
+        "Deployment" => "deploy",
+        "ReplicaSet" => "rs",
+        "DaemonSet" => "ds",
+        "StatefulSet" => "sts",
+        "Service" => "svc",
+        _ => "obj",
+    };
+    format!("{p}-{name}")
 }
 
 /// unix 秒 → `2026-12-25T06:00:00Z`
@@ -541,6 +704,21 @@ pub fn finish_rv(json: String) -> (String, String) {
         ),
         rv,
     )
+}
+
+/// Deployment 的 Pod 在 k8s 里归它的 ReplicaSet（`<deployment>-<pod-template-hash>`）管。
+fn pod_meta(t: &Task) -> std::borrow::Cow<'_, Meta> {
+    match &t.meta.owner {
+        Some((k, n)) if k == "Deployment" => {
+            let Some(h) = label(t, "pod-template-hash") else {
+                return std::borrow::Cow::Borrowed(&t.meta);
+            };
+            let mut m = t.meta.clone();
+            m.owner = Some(("ReplicaSet".into(), format!("{n}-{h}")));
+            std::borrow::Cow::Owned(m)
+        }
+        _ => std::borrow::Cow::Borrowed(&t.meta),
+    }
 }
 
 pub fn pod_json(t: &Task) -> String {
@@ -564,7 +742,7 @@ pub fn pod_json(t: &Task) -> String {
             "podIPs",
             &json::arr(t.host_ip.iter().map(|ip| Obj::new().s("ip", ip).finish())),
         )
-        .s("qosClass", "BestEffort")
+        .s("qosClass", crate::resources::qos(&t.spec.resources))
         .raw("conditions", &pod_conditions(t))
         .raw("containerStatuses", &container_status(t))
         .finish();
@@ -573,7 +751,7 @@ pub fn pod_json(t: &Task) -> String {
         .s("kind", "Pod")
         .raw(
             "metadata",
-            &meta_json(&t.meta, &format!("pod-{}", t.id), t.created),
+            &meta_json(&pod_meta(t), &format!("pod-{}", t.id), t.created),
         )
         .raw("spec", &spec_json_on(&t.spec, t.node.as_deref()))
         .raw("status", &status)
@@ -624,12 +802,31 @@ fn container_status(t: &Task) -> String {
             .finish(),
         Phase::Succeeded | Phase::Failed => {
             let ok = t.phase == Phase::Succeeded;
+            let oom = t.reason == "OOMKilled";
             Obj::new()
                 .raw(
                     "terminated",
                     &Obj::new()
-                        .n("exitCode", if ok { 0 } else { 1 })
-                        .s("reason", if ok { "Completed" } else { "Error" })
+                        .n(
+                            "exitCode",
+                            if ok {
+                                0
+                            } else if oom {
+                                137
+                            } else {
+                                1
+                            },
+                        )
+                        .s(
+                            "reason",
+                            if ok {
+                                "Completed"
+                            } else if oom {
+                                "OOMKilled"
+                            } else {
+                                "Error"
+                            },
+                        )
                         .opt_s(
                             "message",
                             (!ok && !t.reason.is_empty()).then_some(t.reason.as_str()),
@@ -717,6 +914,15 @@ pub fn node_json(n: &Node) -> String {
                     &Obj::new()
                         .s("cpu", &n.cpus.to_string())
                         .s("memory", &format!("{}Mi", n.mem_mb))
+                        .s("pods", "1")
+                        .finish(),
+                )
+                // 可分配：CPU 按核数，内存按节点当前上报的空闲内存（调度器用的就是它）
+                .raw(
+                    "allocatable",
+                    &Obj::new()
+                        .s("cpu", &n.cpus.to_string())
+                        .s("memory", &format!("{}Mi", n.free_mb))
                         .s("pods", "1")
                         .finish(),
                 )
@@ -923,7 +1129,14 @@ pub fn service_json(s: &State, svc: &Service) -> String {
             "spec",
             &Obj::new()
                 .raw("selector", &sel.finish())
-                .s("type", "AgentService")
+                .s("type", "ClusterIP")
+                .s("clusterIP", svc.cluster_ip.as_deref().unwrap_or("None"))
+                .raw(
+                    "clusterIPs",
+                    &json::str_arr(&svc.cluster_ip.iter().cloned().collect::<Vec<_>>()),
+                )
+                .raw("ports", &service_ports_json(&svc.ports))
+                .s("sessionAffinity", "None")
                 .finish(),
         )
         .raw(
@@ -1207,11 +1420,41 @@ fn reconcile_jobs(s: &mut State) {
 }
 
 fn reconcile_deployments(s: &mut State) {
-    let dep_keys: Vec<_> = s.deployments.keys().cloned().collect();
+    reconcile_sets(s, "Deployment");
+    reconcile_sets(s, "ReplicaSet");
+}
+
+/// Deployment 和单独创建的 ReplicaSet 的 Pod 存在各自的表里。
+pub fn sets<'a>(
+    s: &'a State,
+    kind: &str,
+) -> &'a std::collections::BTreeMap<(String, String), Deployment> {
+    if kind == "ReplicaSet" {
+        &s.replicasets
+    } else {
+        &s.deployments
+    }
+}
+
+pub fn sets_mut<'a>(
+    s: &'a mut State,
+    kind: &str,
+) -> &'a mut std::collections::BTreeMap<(String, String), Deployment> {
+    if kind == "ReplicaSet" {
+        &mut s.replicasets
+    } else {
+        &mut s.deployments
+    }
+}
+
+/// Deployment：模板一变就滚动更新。ReplicaSet：和 k8s 一样只保证副本数，改模板不影响已有的 Pod。
+fn reconcile_sets(s: &mut State, kind: &str) {
+    let rolling = kind == "Deployment";
+    let dep_keys: Vec<_> = sets(s, kind).keys().cloned().collect();
     for key in dep_keys {
         let (ns, name) = &key;
         let (hash, replicas, tmpl, revision) = {
-            let d = &s.deployments[&key];
+            let d = &sets(s, kind)[&key];
             (
                 d.template.hash(),
                 d.replicas as usize,
@@ -1222,10 +1465,10 @@ fn reconcile_deployments(s: &mut State) {
         let mut current: Vec<(u64, Phase)> = Vec::new(); // 当前模板、未结束
         let mut old: Vec<(u64, Phase)> = Vec::new(); // 旧模板、未结束
         let mut finished: Vec<(u64, Phase)> = Vec::new();
-        for t in owned(s, ns, "Deployment", name) {
+        for t in owned(s, ns, kind, name) {
             if t.phase.finished() {
                 finished.push((t.id, t.phase));
-            } else if label(t, "pod-template-hash") == Some(hash.as_str()) {
+            } else if !rolling || label(t, "pod-template-hash") == Some(hash.as_str()) {
                 current.push((t.id, t.phase));
             } else {
                 old.push((t.id, t.phase));
@@ -1261,7 +1504,7 @@ fn reconcile_deployments(s: &mut State) {
             let drop_n = finished.len() - KEEP_FINISHED;
             for (id, phase) in finished.iter().take(drop_n) {
                 s.tasks.remove(id);
-                let d = s.deployments.get_mut(&key).unwrap();
+                let d = sets_mut(s, kind).get_mut(&key).unwrap();
                 if *phase == Phase::Succeeded {
                     d.gc_succeeded += 1;
                 } else {
@@ -1270,7 +1513,7 @@ fn reconcile_deployments(s: &mut State) {
             }
         }
         let spawn = replicas.saturating_sub(current.len());
-        let d = s.deployments.get_mut(&key).unwrap();
+        let d = sets_mut(s, kind).get_mut(&key).unwrap();
         d.updated = (current.len() + spawn) as u64;
         d.active = (current.len() + spawn + old.len()) as u64;
         d.running = current
@@ -1278,26 +1521,30 @@ fn reconcile_deployments(s: &mut State) {
             .chain(old.iter())
             .filter(|(_, p)| *p == Phase::Running)
             .count() as u64;
-        let extra = vec![
-            ("pod-template-hash".to_string(), hash.clone()),
-            (
+        let mut extra = vec![("pod-template-hash".to_string(), hash.clone())];
+        if rolling {
+            extra.push((
                 "deployment.kubernetes.io/revision".to_string(),
                 revision.to_string(),
-            ),
-        ];
+            ));
+        }
         for _ in 0..spawn {
-            let d = s.deployments.get_mut(&key).unwrap();
+            let d = sets_mut(s, kind).get_mut(&key).unwrap();
             d.seq += 1;
             let seq = d.seq;
-            spawn_pod(s, "Deployment", ns, name, seq, &tmpl, &extra);
+            spawn_pod(s, kind, ns, name, seq, &tmpl, &extra);
         }
     }
 }
 
 pub fn deployment_counts(s: &State, d: &Deployment) -> (u64, u64) {
+    set_counts(s, "Deployment", d)
+}
+
+pub fn set_counts(s: &State, kind: &str, d: &Deployment) -> (u64, u64) {
     let mut ok = d.gc_succeeded;
     let mut failed = d.gc_failed;
-    for t in owned(s, &d.meta.namespace, "Deployment", &d.meta.name) {
+    for t in owned(s, &d.meta.namespace, kind, &d.meta.name) {
         match t.phase {
             Phase::Succeeded => ok += 1,
             Phase::Failed => failed += 1,

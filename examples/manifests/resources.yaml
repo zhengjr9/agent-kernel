@@ -1,0 +1,42 @@
+# 资源请求和限制在真实内核节点上的效果：
+# - limits.memory：节点上的 AgentScript 虚拟机按值计内存，超了就终止（OOMKilled），L2 里也一样
+# - limits.cpu：按每核一百万条指令封顶燃料
+# - requests：没有节点放得下就一直 Pending（Insufficient cpu / memory）
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mem-hog
+spec:
+  program: '0 1000 0 do "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" loop'
+  resources:
+    limits: {memory: 4Ki}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mem-hog-l2
+spec:
+  runtimeClassName: l2
+  program: '0 1000 0 do "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" loop'
+  resources:
+    limits: {memory: 4Ki}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cpu-capped
+spec:
+  fuel: 1000000
+  # 一个跑不完的循环：limits.cpu 10m = 1 万条指令
+  program: '0 1000000 0 do i drop loop "done" emit'
+  resources:
+    limits: {cpu: 10m}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fits-nowhere
+spec:
+  program: '"never" emit'
+  resources:
+    requests: {memory: 64Gi}

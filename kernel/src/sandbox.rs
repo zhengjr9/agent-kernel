@@ -41,6 +41,7 @@ struct Job {
     max_rstack: u64,
     max_out: u64,
     max_str: u64,
+    max_mem: u64,
     src_len: u64,
     caps_len: u64,
     src: [u8; SRC_BYTES],
@@ -62,6 +63,7 @@ static mut JOB: Job = Job {
     max_rstack: 0,
     max_out: 0,
     max_str: 0,
+    max_mem: 0,
     src_len: 0,
     caps_len: 0,
     src: [0; SRC_BYTES],
@@ -193,6 +195,7 @@ extern "C" fn guest_main() -> ! {
         max_rstack: job.max_rstack as usize,
         max_out: job.max_out as usize,
         max_str: job.max_str as usize,
+        max_mem: job.max_mem as usize,
     };
     let e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost);
     let mut o = Vec::new();
@@ -371,6 +374,7 @@ impl L2Runtime {
         job.max_rstack = lim.max_rstack as u64;
         job.max_out = lim.max_out as u64;
         job.max_str = lim.max_str as u64;
+        job.max_mem = lim.max_mem as u64;
         job.src[..src.len()].copy_from_slice(src.as_bytes());
         job.src_len = src.len() as u64;
         let caps = caps.join(",");

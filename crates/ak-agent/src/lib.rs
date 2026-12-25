@@ -135,6 +135,7 @@ const HOOK_LIMITS: Limits = Limits {
     max_rstack: 64,
     max_out: 4096,
     max_str: 4096,
+    max_mem: 0,
 };
 const MAX_HOOKS: usize = 64;
 const MAX_FUEL: u64 = 10_000_000;
@@ -165,6 +166,8 @@ pub struct Agent {
     boot_fired: bool,
     /// 节点支持的隔离运行时（内核在 L2 自检通过后装上）
     pub isolator: Option<alloc::boxed::Box<dyn Isolator>>,
+    /// 下一个任务的内存上限（RUN 的 `mem=`，来自 Pod 的 `limits.memory`；0 不限）
+    task_mem: usize,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -208,6 +211,7 @@ impl Agent {
             tasks_done: 0,
             boot_fired: false,
             isolator: None,
+            task_mem: 0,
         }
     }
 
@@ -315,6 +319,7 @@ impl Agent {
                 let caps: Vec<String> = caps.into_iter().map(String::from).collect();
                 let env = parse_env(&m.get_text("env").unwrap_or_default());
                 let iso = m.get("iso").filter(|s| !s.is_empty()).map(String::from);
+                self.task_mem = m.get_u64("mem").unwrap_or(0) as usize;
                 self.run_task_iso(id, fuel, &caps, &env, iso.as_deref(), &src, link, plat);
             }
             "HOOK" => {
@@ -469,6 +474,7 @@ impl Agent {
                 Ok(p) => {
                     let lim = Limits {
                         fuel,
+                        max_mem: core::mem::take(&mut self.task_mem),
                         ..Limits::default()
                     };
                     let nhooks = self.hooks.len() as u64;

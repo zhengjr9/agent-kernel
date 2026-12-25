@@ -15,7 +15,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   logs <pod>                          Pod 的输出
   delete <资源> <名字>
   patch <资源> <名字> -p '<JSON merge patch>'
-  scale deployment|statefulset <名字> --replicas N
+  scale deployment|statefulset|replicaset <名字> --replicas N
   rollout status|undo deployment <名字>
   create configmap|secret <名字> --from-literal k=v [--from-literal ...]
   create serviceaccount <名字>
@@ -162,6 +162,10 @@ fn res(word: &str) -> Option<Res> {
         "statefulset" | "statefulsets" | "sts" | "StatefulSet" => {
             r("StatefulSet", "statefulsets", "apps", true)
         }
+        "replicaset" | "replicasets" | "rs" | "ReplicaSet" => {
+            r("ReplicaSet", "replicasets", "apps", true)
+        }
+        "lease" | "leases" | "Lease" => r("Lease", "leases", "coordination.k8s.io", true),
         "cronjob" | "cronjobs" | "cj" | "CronJob" => r("CronJob", "cronjobs", "batch", true),
         "configmap" | "configmaps" | "cm" | "ConfigMap" => r("ConfigMap", "configmaps", "", true),
         "secret" | "secrets" | "Secret" => r("Secret", "secrets", "", true),
@@ -647,13 +651,15 @@ fn main() {
                 Err(e) => die(&e),
             }
         }
-        ["scale", kind @ ("deployment" | "deploy" | "statefulset" | "sts"), name, "--replicas", n] =>
+        ["scale", kind @ ("deployment" | "deploy" | "statefulset" | "sts" | "replicaset" | "rs"), name, "--replicas", n] =>
         {
             let n: u64 = n
                 .parse()
                 .unwrap_or_else(|_| die("--replicas needs a number"));
             let (plural, label) = if kind.starts_with('d') {
                 ("deployments", "deployment")
+            } else if kind.starts_with('r') {
+                ("replicasets", "replicaset")
             } else {
                 ("statefulsets", "statefulset")
             };

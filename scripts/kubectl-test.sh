@@ -71,23 +71,52 @@ has "cronjobs +cj +batch/v1" kubectl api-resources && pass "api-resources lists 
 echo "== get / apply / logs"
 wait_for "kubectl get nodes shows both nodes Ready" 20 bash -c "[[ \$(kubectl get nodes | grep -c ' Ready') -eq 2 ]]"
 kubectl get nodes
-out=$(kubectl apply --validate=false -f examples/kubectl/pod.yaml 2>&1) || fail "apply: $out"
+out=$(kubectl apply -f examples/kubectl/pod.yaml 2>&1) || fail "apply: $out"
 grep -q "pod/kubectl-hello created" <<<"$out" && pass "kubectl apply creates the pod" || fail "apply output: $out"
 wait_for "pod reaches Succeeded" 20 has "^Succeeded$" kubectl get pod kubectl-hello -o jsonpath='{.status.phase}'
 has "hello from sim-" kubectl logs kubectl-hello && pass "kubectl logs returns the agent output" || fail "logs: $(kubectl logs kubectl-hello 2>&1)"
-has "pod/kubectl-hello unchanged" kubectl apply --validate=false -f examples/kubectl/pod.yaml && pass "re-apply is unchanged (last-applied annotation kept)" || fail "re-apply: $(kubectl apply --validate=false -f examples/kubectl/pod.yaml 2>&1)"
+has "pod/kubectl-hello unchanged" kubectl apply -f examples/kubectl/pod.yaml && pass "re-apply is unchanged (last-applied annotation kept)" || fail "re-apply: $(kubectl apply -f examples/kubectl/pod.yaml 2>&1)"
 has "kubectl-hello +Succeeded" kubectl get pods && pass "kubectl get pods renders the server-side table" || fail "table: $(kubectl get pods 2>&1)"
 has "pod/kubectl-hello labeled" kubectl label pod kubectl-hello tier=demo && pass "kubectl label (strategic merge patch)" || fail "label"
 has "kubectl-hello" kubectl get pods -l tier=demo && pass "label selector through kubectl" || fail "label selector"
 has '"name": "kubectl-hello"' kubectl get pod kubectl-hello -o json && pass "kubectl get -o json" || fail "-o json"
 
 echo "== workloads"
-has "deployment.apps/kubectl-loop created" kubectl apply --validate=false -f examples/kubectl/deployment.yaml && pass "kubectl apply creates a deployment" || fail "deploy apply"
+has "deployment.apps/kubectl-loop created" kubectl apply -f examples/kubectl/deployment.yaml && pass "kubectl apply creates a deployment" || fail "deploy apply"
 wait_for "deployment pods run" 20 bash -c "kubectl get pods -l app=kubectl-loop | grep -q Succeeded"
 has "deployment.apps/kubectl-loop scaled" kubectl scale deployment kubectl-loop --replicas=1 && pass "kubectl scale uses the scale subresource" || fail "scale: $(kubectl scale deployment kubectl-loop --replicas=1 2>&1)"
 has '"replicas": 1' kubectl get deployment kubectl-loop -o json && pass "scaled replicas visible" || fail "replicas"
 has "No resources found|NAME" kubectl get statefulsets && pass "kubectl get statefulsets" || fail "sts"
 has "No resources found|NAME" kubectl get cronjobs && pass "kubectl get cronjobs" || fail "cj"
+
+has "ReplicaSet" kubectl api-resources && has "kubectl-loop-[0-9a-f]{10} +[0-9]+ +[0-9]+" kubectl get rs && pass "kubectl get rs lists the deployment's ReplicaSet" || fail "rs: $(kubectl get rs 2>&1)"
+has "NewReplicaSet: +kubectl-loop-[0-9a-f]{10}" kubectl describe deployment kubectl-loop && pass "kubectl describe deployment names its NewReplicaSet" || fail "describe deploy: $(kubectl describe deployment kubectl-loop 2>&1)"
+has "^1 " kubectl rollout history deployment/kubectl-loop && pass "kubectl rollout history reads ReplicaSet revisions" || fail "rollout history: $(kubectl rollout history deployment/kubectl-loop 2>&1)"
+has "replicaset.apps/kubectl-rs created" kubectl apply -f examples/kubectl/replicaset.yaml && pass "kubectl apply creates a standalone ReplicaSet" || fail "rs apply"
+wait_for "standalone ReplicaSet runs its pods" 20 bash -c "kubectl get pods -l app=kubectl-rs | grep -q Succeeded"
+has "replicaset.apps/kubectl-rs scaled" kubectl scale rs kubectl-rs --replicas=1 && pass "kubectl scale rs" || fail "scale rs: $(kubectl scale rs kubectl-rs --replicas=1 2>&1)"
+has 'replicaset.apps "kubectl-rs" deleted' kubectl delete rs kubectl-rs && pass "kubectl delete rs" || fail "delete rs"
+
+echo "== OpenAPI, resources, Service, Lease"
+has "Tool capabilities" kubectl explain pod.spec.caps && pass "kubectl explain reads the OpenAPI v3 schema" || fail "explain: $(kubectl explain pod.spec.caps 2>&1)"
+has 'strict decoding error: unknown field "bogus"' bash -c "printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: bad}\nspec: {program: \"1 .\"}\nbogus: 1\n' | kubectl apply -f -" \
+  && pass "kubectl apply validates fields on the server (fieldValidation=Strict)" || fail "strict validation"
+has "pod/kubectl-oom created" kubectl apply -f examples/kubectl/resources.yaml && pass "kubectl apply pods with requests and limits" || fail "resources apply"
+wait_for "memory limit kills the agent (OOMKilled)" 20 has "^OOMKilled$" kubectl get pod kubectl-oom -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}'
+has "^Guaranteed$" kubectl get pod kubectl-oom -o jsonpath='{.status.qosClass}' && pass "QoS class Guaranteed when requests equal limits" || fail "qos"
+wait_for "an oversized request stays Pending: Insufficient cpu" 10 has "Insufficient cpu" kubectl describe pod kubectl-too-big
+has "service/kubectl-svc created" kubectl create service clusterip kubectl-svc --tcp=80:8080 && pass "kubectl create service clusterip (protobuf body)" || fail "create svc: $(kubectl create service clusterip kubectl-svc --tcp=80:8080 2>&1)"
+has "kubectl-svc +ClusterIP +10\.96\.[0-9]+\.[0-9]+ +80/TCP" kubectl get svc && pass "the Service got a ClusterIP" || fail "svc: $(kubectl get svc 2>&1)"
+has "Lease:" kubectl describe node sim-a && has "HolderIdentity: +sim-a" kubectl describe node sim-a && pass "kubectl describe node shows the node Lease" || fail "node lease: $(kubectl describe node sim-a 2>&1 | grep -A3 Lease)"
+has "lease.coordination.k8s.io/kubectl-lock created" bash -c "printf 'apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata: {name: kubectl-lock}\nspec: {holderIdentity: me, leaseDurationSeconds: 15}\n' | kubectl apply -f -" \
+  && has "kubectl-lock +me" kubectl get leases && pass "user Leases can be created and listed" || fail "lease: $(kubectl get leases -A 2>&1)"
+
+envdep() { printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: kubectl-env}\nspec:\n  replicas: 0\n  template:\n    metadata: {labels: {app: kubectl-env}}\n    spec:\n      program: "1 ."\n      caps: [%s]\n      env:\n%b' "$1" "$2"; }
+envdep kv "      - {name: A, value: \"1\"}\n      - {name: B, value: \"2\"}\n" | kubectl apply -f - >/dev/null
+out=$(envdep "kv,ask" "      - {name: B, value: \"3\"}\n" | kubectl apply -f - 2>&1)
+envj=$(kubectl get deploy kubectl-env -o jsonpath='{.spec.template.spec.env[*].name}={.spec.template.spec.env[*].value} {.spec.template.spec.caps}')
+[[ "$out" == *configured* && "$envj" == 'B=3 ["kv","ask"]' ]] && pass "second kubectl apply replaces the env and caps lists" || fail "re-apply lists: $out / $envj"
+kubectl delete deploy kubectl-env >/dev/null
 
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
@@ -103,7 +132,7 @@ kubectl get pods -w --request-timeout=0 > target/kubectl-watch.out 2>&1 &
 WATCH=$!
 PIDS+=($WATCH)
 sleep 2
-kubectl apply --validate=false -f - >/dev/null <<'POD'
+kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1
 kind: Pod
 metadata: {name: kubectl-watched}
@@ -115,7 +144,7 @@ head -1 target/kubectl-watch.out | grep -q "^NAME\|^NAMESPACE" && pass "watch ou
 [[ $(grep -c "kubectl-hello" target/kubectl-watch.out) -eq 1 ]] && pass "watch does not replay objects the list already showed" || fail "watch replay: $(cat target/kubectl-watch.out)"
 
 echo "== volumes"
-has "persistentvolumeclaim/kubectl-claim created" kubectl apply --validate=false -f examples/kubectl/pvc.yaml && pass "kubectl apply creates a PVC" || fail "pvc apply"
+has "persistentvolumeclaim/kubectl-claim created" kubectl apply -f examples/kubectl/pvc.yaml && pass "kubectl apply creates a PVC" || fail "pvc apply"
 wait_for "kubectl get pvc shows it Bound" 10 has "kubectl-claim +Bound +pvc-default-" kubectl get pvc
 has "standard\(default\) +ak.agent/akd" kubectl get storageclass && pass "kubectl get storageclass" || fail "sc: $(kubectl get sc 2>&1)"
 has "default/kubectl-claim" kubectl get pv && pass "kubectl get pv shows the claim" || fail "pv: $(kubectl get pv 2>&1)"

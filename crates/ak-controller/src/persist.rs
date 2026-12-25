@@ -104,7 +104,7 @@ pub fn snapshot(s: &State) -> String {
             .raw("completion_time", &opt_num(j.completion_time))
             .finish()
     }));
-    let deps = json::arr(s.deployments.values().map(|d| {
+    let set_json = |d: &Deployment| {
         Obj::new()
             .raw("meta", &meta_obj(&d.meta))
             .raw("template", &k8s::template_json(&d.template))
@@ -121,6 +121,19 @@ pub fn snapshot(s: &State) -> String {
             .n("revision", d.revision)
             .n("gc_succeeded", d.gc_succeeded)
             .n("gc_failed", d.gc_failed)
+            .finish()
+    };
+    let deps = json::arr(s.deployments.values().map(set_json));
+    let rss = json::arr(s.replicasets.values().map(set_json));
+    let leases = json::arr(s.leases.values().map(|l| {
+        Obj::new()
+            .raw("meta", &meta_obj(&l.meta))
+            .opt_s("holder", l.holder.as_deref())
+            .opt_s("acquire", l.acquire.as_deref())
+            .opt_s("renew", l.renew.as_deref())
+            .raw("duration", &opt_num(l.duration))
+            .n("transitions", l.transitions)
+            .n("created", l.created)
             .finish()
     }));
     let cms = json::arr(s.configmaps.values().map(|c| {
@@ -148,6 +161,8 @@ pub fn snapshot(s: &State) -> String {
         Obj::new()
             .raw("meta", &meta_obj(&v.meta))
             .raw("selector", &kv_obj(&v.selector))
+            .s("cluster_ip", v.cluster_ip.as_deref().unwrap_or("None"))
+            .raw("ports", &crate::k8s::service_ports_json(&v.ports))
             .n("created", v.created)
             .n("seq", v.seq)
             .n("calls_ok", v.calls_ok)
@@ -300,6 +315,8 @@ pub fn snapshot(s: &State) -> String {
         .raw("pods", &pods)
         .raw("jobs", &jobs)
         .raw("deployments", &deps)
+        .raw("replicasets", &rss)
+        .raw("leases", &leases)
         .raw("daemonsets", &dss)
         .raw("statefulsets", &stss)
         .raw("cronjobs", &cjs)
@@ -394,28 +411,52 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             },
         );
     }
-    for x in items(&j, "deployments") {
+    for (list, rs) in [("deployments", false), ("replicasets", true)] {
+        for x in items(&j, list) {
+            let meta = meta_from(x.get("meta"))?;
+            let previous = match x.get("previous") {
+                Some(Json::Null) | None => None,
+                Some(p) => Some(k8s::template_from(p)?),
+            };
+            let key = (meta.namespace.clone(), meta.name.clone());
+            let map = if rs {
+                &mut s.replicasets
+            } else {
+                &mut s.deployments
+            };
+            map.insert(
+                key,
+                Deployment {
+                    meta,
+                    template: template_from(x.get("template"))?,
+                    replicas: u(x, "replicas"),
+                    created: u(x, "created"),
+                    seq: u(x, "seq"),
+                    revision: u(x, "revision").max(1),
+                    previous,
+                    active: 0,
+                    running: 0,
+                    updated: 0,
+                    gc_succeeded: u(x, "gc_succeeded"),
+                    gc_failed: u(x, "gc_failed"),
+                },
+            );
+        }
+    }
+    for x in items(&j, "leases") {
         let meta = meta_from(x.get("meta"))?;
-        let previous = match x.get("previous") {
-            Some(Json::Null) | None => None,
-            Some(p) => Some(k8s::template_from(p)?),
-        };
         let key = (meta.namespace.clone(), meta.name.clone());
-        s.deployments.insert(
+        let st = |k: &str| x.get(k).and_then(Json::str).map(String::from);
+        s.leases.insert(
             key,
-            Deployment {
+            crate::lease::Lease {
                 meta,
-                template: template_from(x.get("template"))?,
-                replicas: u(x, "replicas"),
+                holder: st("holder"),
+                acquire: st("acquire"),
+                renew: st("renew"),
+                duration: opt_u(x, "duration"),
+                transitions: u(x, "transitions"),
                 created: u(x, "created"),
-                seq: u(x, "seq"),
-                revision: u(x, "revision").max(1),
-                previous,
-                active: 0,
-                running: 0,
-                updated: 0,
-                gc_succeeded: u(x, "gc_succeeded"),
-                gc_failed: u(x, "gc_failed"),
             },
         );
     }
@@ -611,6 +652,19 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
             Service {
                 meta,
                 selector: kv_from(x.get("selector")),
+                cluster_ip: match x.get("cluster_ip").and_then(Json::str) {
+                    Some("None") => None,
+                    Some(ip) => Some(ip.to_string()),
+                    // 早期的快照没有 ClusterIP：读进来时补分配
+                    None => Some(crate::k8s::allocate_cluster_ip(&s, None)?),
+                },
+                ports: crate::k8s::parse_service_ports(&Json::Obj(vec![(
+                    "spec".into(),
+                    Json::Obj(vec![(
+                        "ports".into(),
+                        x.get("ports").cloned().unwrap_or(Json::Arr(vec![])),
+                    )]),
+                )]))?,
                 created: u(x, "created"),
                 seq: u(x, "seq"),
                 calls_ok: u(x, "calls_ok"),

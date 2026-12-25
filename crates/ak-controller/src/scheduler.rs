@@ -15,6 +15,7 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
         && n.running.is_none()
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
         && fits(n, &t.spec)
+        && crate::resources::fits(n, &t.spec.resources).is_ok()
 }
 
 /// 节点本身满足 Pod 规格的约束（不看节点忙不忙、也不看 nodeName）。DaemonSet 用它挑节点。
@@ -72,7 +73,37 @@ pub fn tick(s: &mut State) -> usize {
             .filter(|n| feasible(n, t) && pin.as_ref().is_none_or(|p| *p == n.name))
             .max_by_key(|n| (score(n), std::cmp::Reverse(n.name.clone())))
             .map(|n| n.name.clone());
-        let Some(name) = best else { continue };
+        let Some(name) = best else {
+            // 没有节点放得下请求的资源（不看忙不忙）时，和 kube-scheduler 一样说明缺什么
+            let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();
+            let short: Vec<&str> = ready
+                .iter()
+                .filter(|n| fits(n, &t.spec))
+                .filter_map(|n| crate::resources::fits(n, &t.spec.resources).err())
+                .collect();
+            if !ready.is_empty()
+                && !short.is_empty()
+                && short.len() == ready.iter().filter(|n| fits(n, &t.spec)).count()
+            {
+                let mut kinds: Vec<&str> = short.clone();
+                kinds.sort();
+                kinds.dedup();
+                let why = kinds
+                    .iter()
+                    .map(|k| {
+                        format!(
+                            "{} Insufficient {k}",
+                            short.iter().filter(|x| x == &k).count()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let total = s.nodes.len();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = format!("Unschedulable: 0/{total} nodes are available: {why}");
+            }
+            continue;
+        };
         // 绑定前解析 env（ConfigMap / Secret 取当时的最新值）
         let env = match crate::k8s::resolve_env(s, &t.meta.namespace, &t.spec.env) {
             Ok(e) => e,
@@ -89,8 +120,14 @@ pub fn tick(s: &mut State) -> usize {
         };
         let mut line = Line::new("RUN")
             .num("task", id)
-            .num("fuel", t.spec.fuel)
+            .num(
+                "fuel",
+                crate::resources::effective_fuel(t.spec.fuel, &t.spec.resources),
+            )
             .kv("caps", &caps);
+        if t.spec.resources.mem_lim > 0 {
+            line = line.num("mem", t.spec.resources.mem_lim);
+        }
         if let Some(r) = &t.spec.runtime {
             line = line.kv("iso", r);
         }

@@ -429,6 +429,10 @@ pub fn split_target(target: &str) -> (String, HashMap<String, String>) {
 
 /// 原生接口也映射到 RBAC（API 组 ak.agent）。
 fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
+    // OpenAPI 文档和 k8s 一样对所有已认证用户开放（system:discovery）
+    if req.path.starts_with("/openapi/") {
+        return None;
+    }
     let is_k8s = req.path.starts_with("/api/")
         || req.path.starts_with("/apis/")
         || req.path == "/api"
@@ -518,6 +522,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+    if req.method == "GET" && segs.first() == Some(&"openapi") {
+        return match crate::openapi::serve(&req.path) {
+            Some(doc) => Resp::json(200, doc),
+            None => crate::k8s_api::status_err(
+                404,
+                "NotFound",
+                "the server could not find the requested resource (only /openapi/v3 is served)",
+            ),
+        };
+    }
     if (matches!(segs.first(), Some(&"api") | Some(&"apis")) || segs == ["version"])
         && req.method != "TOOBIG"
     {
@@ -568,6 +582,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 env: Vec::new(),
                 volumes: Vec::new(),
                 mounts: Vec::new(),
+                resources: Default::default(),
             };
             let id = st.lock().unwrap().submit(spec);
             Resp::json(201, Obj::new().n("id", id).finish())

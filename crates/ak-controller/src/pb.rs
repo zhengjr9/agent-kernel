@@ -90,6 +90,25 @@ const TOKEN_SPEC: Schema = &[
     (4, "expirationSeconds", F::Int),
 ];
 
+const INT_OR_STR: Schema = &[
+    (1, "type", F::Int),
+    (2, "intVal", F::Int),
+    (3, "strVal", F::Str),
+];
+const SERVICE_PORT: Schema = &[
+    (1, "name", F::Str),
+    (2, "protocol", F::Str),
+    (3, "port", F::Int),
+    (4, "targetPort", F::Msg(INT_OR_STR)),
+    (5, "nodePort", F::Int),
+];
+const SERVICE_SPEC: Schema = &[
+    (1, "ports", F::RepMsg(SERVICE_PORT)),
+    (2, "selector", F::MapStr),
+    (3, "clusterIP", F::Str),
+    (4, "type", F::Str),
+];
+
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
         "ServiceAccount" | "Namespace" => &[(1, "metadata", F::Msg(META))],
@@ -114,6 +133,10 @@ fn schema(kind: &str) -> Option<Schema> {
             (3, "type", F::Str),
             (4, "stringData", F::MapStr),
             (5, "immutable", F::Bool),
+        ],
+        "Service" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "spec", F::Msg(SERVICE_SPEC)),
         ],
         _ => return None,
     })

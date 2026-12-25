@@ -129,6 +129,8 @@ pub struct TaskSpec {
     pub volumes: Vec<crate::storage::Volume>,
     /// `volumeMounts`（写在 spec 下或 containers[0] 下）
     pub mounts: Vec<crate::storage::Mount>,
+    /// `resources.requests` / `resources.limits`
+    pub resources: crate::resources::Resources,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -323,6 +325,9 @@ pub struct State {
     pub events: VecDeque<Event>,
     pub jobs: BTreeMap<(String, String), crate::k8s::Job>,
     pub deployments: BTreeMap<(String, String), crate::k8s::Deployment>,
+    /// 单独创建的 ReplicaSet（Deployment 名下的 ReplicaSet 是从 Deployment 推出来的，不在这里）
+    pub replicasets: BTreeMap<(String, String), crate::k8s::Deployment>,
+    pub leases: BTreeMap<(String, String), crate::lease::Lease>,
     pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
     pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
     pub services: BTreeMap<(String, String), crate::k8s::Service>,
@@ -553,6 +558,8 @@ impl State {
         t.finished = Some(unix_now());
         t.reason = if ok {
             String::new()
+        } else if t.output.contains("memory limit exceeded (OOMKilled)") {
+            "OOMKilled".into()
         } else {
             "task error".into()
         };

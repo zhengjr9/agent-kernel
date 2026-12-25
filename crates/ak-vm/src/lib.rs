@@ -217,6 +217,8 @@ pub struct Limits {
     pub max_rstack: usize,
     pub max_out: usize,
     pub max_str: usize,
+    /// 内存上限（字节，0 表示不限）：栈上的值加上已输出的内容。对应 Pod 的 `limits.memory`。
+    pub max_mem: usize,
 }
 
 impl Default for Limits {
@@ -227,9 +229,21 @@ impl Default for Limits {
             max_rstack: 256,
             max_out: 64 * 1024,
             max_str: 4096,
+            max_mem: 0,
         }
     }
 }
+
+/// 一个值占用的字节数（内存上限按它计）。
+fn value_size(v: &Value) -> usize {
+    match v {
+        Value::Int(_) => 16,
+        Value::Str(s) => 24 + s.len(),
+    }
+}
+
+/// 超出 `limits.memory` 时的错误（控制面据此把 Pod 标成 OOMKilled）。
+pub const OOM: &str = "memory limit exceeded (OOMKilled)";
 
 /// 执行结果：无论成功失败都带回已产生的输出和消耗的燃料。
 #[derive(Debug, Clone)]
@@ -499,13 +513,24 @@ struct M<'a> {
     loops: Vec<(i64, i64)>,
     out: String,
     lim: &'a Limits,
+    mem: usize,
 }
 
 impl M<'_> {
     fn pop(&mut self) -> Result<Value, String> {
-        self.stack
+        let v = self
+            .stack
             .pop()
-            .ok_or_else(|| "stack underflow".to_string())
+            .ok_or_else(|| "stack underflow".to_string())?;
+        self.mem -= value_size(&v);
+        Ok(v)
+    }
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.mem += n;
+        if self.lim.max_mem > 0 && self.mem + self.out.len() > self.lim.max_mem {
+            return Err(OOM.into());
+        }
+        Ok(())
     }
     fn pop_int(&mut self) -> Result<i64, String> {
         match self.pop()? {
@@ -522,6 +547,7 @@ impl M<'_> {
                 return Err("string too long".into());
             }
         }
+        self.charge(value_size(&v))?;
         self.stack.push(v);
         Ok(())
     }
@@ -530,7 +556,7 @@ impl M<'_> {
             return Err("output limit exceeded".into());
         }
         self.out.push_str(s);
-        Ok(())
+        self.charge(0)
     }
     fn bin(&mut self, f: impl Fn(i64, i64) -> Result<i64, String>) -> Result<(), String> {
         let b = self.pop_int()?;
@@ -549,6 +575,7 @@ pub fn run(p: &Program, init: Vec<Value>, lim: &Limits, host: &mut dyn Host) -> 
         loops: Vec::new(),
         out: String::new(),
         lim,
+        mem: 0,
     };
     let mut fuel_used = 0u64;
     let mut result = Ok(());
@@ -730,6 +757,7 @@ fn exec(p: &Program, m: &mut M, fuel_used: &mut u64, host: &mut dyn Host) -> Res
                     return Err("stack underflow".into());
                 }
                 let args = m.stack.split_off(m.stack.len() - n);
+                m.mem -= args.iter().map(value_size).sum::<usize>();
                 if let Some(v) = host
                     .call(*t, args)
                     .map_err(|e| format!("{}: {e}", t.name()))?
@@ -805,6 +833,20 @@ mod tests {
         );
         assert_eq!(out("\"héllo\" len ."), "5 ");
         assert_eq!(out("\" 41\" num 1 + ."), "42 ");
+    }
+
+    #[test]
+    fn memory_limit() {
+        let p = compile("0 1000 0 do \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" loop", &[]).unwrap();
+        let lim = Limits {
+            max_mem: 4096,
+            ..Limits::default()
+        };
+        let e = run(&p, vec![], &lim, &mut NoHost);
+        assert_eq!(e.result, Err(OOM.into()));
+        // 同一个程序不设上限时只受栈深限制
+        let p = compile("0 100 0 do \"xx\" drop loop", &[]).unwrap();
+        assert!(run(&p, vec![], &lim, &mut NoHost).result.is_ok());
     }
 
     #[test]

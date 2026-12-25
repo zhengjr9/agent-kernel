@@ -269,6 +269,15 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" 
 sleep 1
 has '"phase":"Pending"' $A get pod needs-intel && pass "nodeSelector virt=vmx stays Pending (no Intel nodes)" || fail "needs-intel pending"
 
+echo "== resources"
+$A apply -f examples/manifests/resources.yaml
+wait_for "limits.memory: the kernel node's VM kills a memory hog (OOMKilled)" 40 has '"reason":"OOMKilled"' $A get pod mem-hog -o json
+has '"exitCode":137' $A get pod mem-hog -o json && pass "OOMKilled container exits with 137" || fail "exit code: $($A get pod mem-hog -o json)"
+wait_for "limits.memory is enforced inside the L2 sandbox too" 60 has '"reason":"OOMKilled"' $A get pod mem-hog-l2 -o json
+wait_for "limits.cpu caps the fuel (10m = 10000 instructions)" 40 has '"fuelUsed":1000[0-9],|out of fuel' $A get pod cpu-capped -o json
+has '"reason":"Unschedulable: 0/2 nodes are available: 2 Insufficient memory"' $A get pod fits-nowhere -o json \
+  && pass "a 64Gi memory request stays Pending: Insufficient memory" || fail "fits-nowhere: $($A get pod fits-nowhere -o json)"
+
 echo
 $A get pods
 echo "smoke test passed"

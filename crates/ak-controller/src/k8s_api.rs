@@ -44,10 +44,12 @@ pub enum Kind {
     ClusterRole,
     RoleBinding,
     ClusterRoleBinding,
+    ReplicaSet,
+    Lease,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 22] = [
         Kind::Pod,
         Kind::Node,
         Kind::Namespace,
@@ -64,12 +66,14 @@ impl Kind {
         Kind::Deployment,
         Kind::DaemonSet,
         Kind::StatefulSet,
+        Kind::ReplicaSet,
+        Kind::Lease,
         Kind::Role,
         Kind::ClusterRole,
         Kind::RoleBinding,
         Kind::ClusterRoleBinding,
     ];
-    fn short_names(self) -> &'static [&'static str] {
+    pub(crate) fn short_names(self) -> &'static [&'static str] {
         match self {
             Kind::Pod => &["po"],
             Kind::Node => &["no"],
@@ -85,6 +89,7 @@ impl Kind {
             Kind::Deployment => &["deploy"],
             Kind::DaemonSet => &["ds"],
             Kind::StatefulSet => &["sts"],
+            Kind::ReplicaSet => &["rs"],
             _ => &[],
         }
     }
@@ -110,6 +115,8 @@ impl Kind {
             ("apps", "daemonsets") => Kind::DaemonSet,
             ("apps", "statefulsets") => Kind::StatefulSet,
             ("batch", "cronjobs") => Kind::CronJob,
+            ("apps", "replicasets") => Kind::ReplicaSet,
+            ("coordination.k8s.io", "leases") => Kind::Lease,
             _ => return None,
         })
     }
@@ -135,9 +142,11 @@ impl Kind {
             Kind::ClusterRole => "ClusterRole",
             Kind::RoleBinding => "RoleBinding",
             Kind::ClusterRoleBinding => "ClusterRoleBinding",
+            Kind::ReplicaSet => "ReplicaSet",
+            Kind::Lease => "Lease",
         }
     }
-    fn plural(self) -> &'static str {
+    pub(crate) fn plural(self) -> &'static str {
         match self {
             Kind::Pod => "pods",
             Kind::Node => "nodes",
@@ -159,12 +168,15 @@ impl Kind {
             Kind::ClusterRole => "clusterroles",
             Kind::RoleBinding => "rolebindings",
             Kind::ClusterRoleBinding => "clusterrolebindings",
+            Kind::ReplicaSet => "replicasets",
+            Kind::Lease => "leases",
         }
     }
     pub fn group(self) -> &'static str {
         match self {
             Kind::Job | Kind::CronJob => "batch",
-            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet => "apps",
+            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps",
+            Kind::Lease => "coordination.k8s.io",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io"
             }
@@ -172,13 +184,14 @@ impl Kind {
             _ => "",
         }
     }
-    fn writable(self) -> bool {
+    pub(crate) fn writable(self) -> bool {
         !matches!(self, Kind::Node | Kind::Namespace | Kind::Event)
     }
-    fn api(self) -> &'static str {
+    pub(crate) fn api(self) -> &'static str {
         match self {
             Kind::Job | Kind::CronJob => "batch/v1",
-            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet => "apps/v1",
+            Kind::Deployment | Kind::DaemonSet | Kind::StatefulSet | Kind::ReplicaSet => "apps/v1",
+            Kind::Lease => "coordination.k8s.io/v1",
             Kind::Role | Kind::ClusterRole | Kind::RoleBinding | Kind::ClusterRoleBinding => {
                 "rbac.authorization.k8s.io/v1"
             }
@@ -186,7 +199,7 @@ impl Kind {
             _ => "v1",
         }
     }
-    fn namespaced(self) -> bool {
+    pub(crate) fn namespaced(self) -> bool {
         !matches!(
             self,
             Kind::Node
@@ -448,6 +461,14 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
             .storage_classes
             .values()
             .map(|c| view("", &c.name, c.labels.clone(), crate::storage::class_json(c)))
+            .collect(),
+        Kind::ReplicaSet => crate::replicaset::all(s, ns)
+            .into_iter()
+            .map(|r| view(&r.ns, &r.name, r.labels, r.json))
+            .collect(),
+        Kind::Lease => crate::lease::all(s, ns)
+            .into_iter()
+            .map(|(n, m, l, j)| view(&n, &m, l, j))
             .collect(),
         Kind::Pod => s
             .tasks
@@ -922,6 +943,59 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
         .collect();
     let mut o = String::new();
     match kind {
+        Kind::ReplicaSet => {
+            let _ = writeln!(
+                o,
+                "{:<10} {:<34} {:>7} {:>7} {:>5} {:>5}",
+                "NAMESPACE", "NAME", "DESIRED", "CURRENT", "READY", "AGE"
+            );
+            for r in crate::replicaset::all(s, None)
+                .iter()
+                .filter(|r| keys.contains(&(r.ns.as_str(), r.name.as_str())))
+            {
+                let _ = writeln!(
+                    o,
+                    "{:<10} {:<34} {:>7} {:>7} {:>5} {:>5}",
+                    r.ns,
+                    r.name,
+                    r.desired,
+                    r.current,
+                    r.ready,
+                    age(r.created)
+                );
+            }
+        }
+        Kind::Lease => {
+            let _ = writeln!(
+                o,
+                "{:<16} {:<24} {:<24} {:>5}",
+                "NAMESPACE", "NAME", "HOLDER", "AGE"
+            );
+            for v in items {
+                let j = Json::parse(&v.json).unwrap_or(Json::Null);
+                let holder = j
+                    .at(&["spec", "holderIdentity"])
+                    .and_then(Json::str)
+                    .unwrap_or("<none>")
+                    .to_string();
+                let created = if v.ns == crate::lease::NODE_LEASE_NS {
+                    s.nodes.get(&v.name).map(|n| n.joined).unwrap_or(0)
+                } else {
+                    s.leases
+                        .get(&(v.ns.clone(), v.name.clone()))
+                        .map(|l| l.created)
+                        .unwrap_or(0)
+                };
+                let _ = writeln!(
+                    o,
+                    "{:<16} {:<24} {:<24} {:>5}",
+                    v.ns,
+                    v.name,
+                    holder,
+                    age(created)
+                );
+            }
+        }
         Kind::PersistentVolumeClaim | Kind::PersistentVolume | Kind::StorageClass => {
             let names: Vec<(String, String)> = items
                 .iter()
@@ -1217,8 +1291,8 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
         Kind::Service => {
             let _ = writeln!(
                 o,
-                "{:<10} {:<20} {:<24} {:<24} {:>5}",
-                "NAMESPACE", "NAME", "SELECTOR", "BACKENDS", "AGE"
+                "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
+                "NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "SELECTOR", "BACKENDS", "AGE"
             );
             for sv in s
                 .services
@@ -1233,9 +1307,12 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 let b = service_backends(s, sv);
                 let _ = writeln!(
                     o,
-                    "{:<10} {:<20} {:<24} {:<24} {:>5}",
+                    "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
                     sv.meta.namespace,
                     sv.meta.name,
+                    "ClusterIP",
+                    sv.cluster_ip.as_deref().unwrap_or("None"),
+                    crate::k8s::service_ports_text(&sv.ports),
                     sel.join(","),
                     if b.is_empty() {
                         "<none>".into()
@@ -1284,6 +1361,11 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::Pod => s.find_pod(ns, name).is_some(),
         Kind::Job => s.jobs.contains_key(&k),
         Kind::Deployment => s.deployments.contains_key(&k),
+        Kind::ReplicaSet => s.replicasets.contains_key(&k),
+        Kind::Lease => {
+            s.leases.contains_key(&k)
+                || (ns == crate::lease::NODE_LEASE_NS && s.nodes.contains_key(name))
+        }
         Kind::ConfigMap => s.configmaps.contains_key(&k),
         Kind::Secret => s.secrets.contains_key(&k),
         Kind::Service => s.services.contains_key(&k),
@@ -1364,14 +1446,18 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             };
             s.jobs.insert(key, job);
         }
-        Kind::Deployment => {
+        Kind::Lease => {
+            let l = crate::lease::Lease::parse(meta, j, now).map_err(e400)?;
+            s.leases.insert(key, l);
+        }
+        Kind::Deployment | Kind::ReplicaSet => {
             let template = template_of(j).map_err(e400)?;
             let replicas = j
                 .at(&["spec", "replicas"])
                 .and_then(Json::u64)
                 .unwrap_or(1)
                 .min(1000);
-            s.deployments.insert(
+            crate::k8s::sets_mut(s, kind.name()).insert(
                 key,
                 Deployment {
                     meta,
@@ -1446,11 +1532,23 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             if selector.is_empty() {
                 return Err(fail(400, "BadRequest", "spec.selector is required"));
             }
+            let ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
+            let want = j.at(&["spec", "clusterIP"]).and_then(Json::str);
+            let cluster_ip = if want == Some("None") {
+                None
+            } else {
+                Some(
+                    crate::k8s::allocate_cluster_ip(s, want)
+                        .map_err(|e| fail(422, "Invalid", e))?,
+                )
+            };
             s.services.insert(
                 key,
                 Service {
                     meta,
                     selector,
+                    cluster_ip,
+                    ports,
                     created: now,
                     seq: 0,
                     calls_ok: 0,
@@ -1604,6 +1702,37 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             }
             job.meta.labels = labels;
         }
+        Kind::Lease => {
+            if ns == crate::lease::NODE_LEASE_NS {
+                return Err(fail(
+                    405,
+                    "MethodNotAllowed",
+                    "node leases are managed by the nodes",
+                ));
+            }
+            let l = s
+                .leases
+                .get_mut(&key)
+                .ok_or_else(|| fail(404, "NotFound", "lease not found"))?;
+            l.update(j);
+            l.meta.labels = labels;
+        }
+        Kind::ReplicaSet => {
+            let r = s.replicasets.get_mut(&key).ok_or_else(|| {
+                fail(
+                    404,
+                    "NotFound",
+                    "replicaset not found (replicasets of a deployment are managed by it)",
+                )
+            })?;
+            if let Some(n) = j.at(&["spec", "replicas"]).and_then(Json::u64) {
+                r.replicas = n.min(1000);
+            }
+            if j.at(&["spec", "template"]).is_some() {
+                r.template = template_of(j).map_err(e400)?;
+            }
+            r.meta.labels = labels;
+        }
         Kind::Deployment => {
             let d = s
                 .deployments
@@ -1692,6 +1821,18 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             if selector.is_empty() {
                 return Err(fail(400, "BadRequest", "spec.selector is required"));
             }
+            if let Some(want) = j.at(&["spec", "clusterIP"]).and_then(Json::str) {
+                if !want.is_empty() && Some(want) != sv.cluster_ip.as_deref().or(Some("None")) {
+                    return Err(fail(
+                        422,
+                        "Invalid",
+                        "spec.clusterIP: Invalid value: field is immutable",
+                    ));
+                }
+            }
+            if j.at(&["spec", "ports"]).is_some() {
+                sv.ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
+            }
             sv.selector = selector;
             sv.meta.labels = labels;
         }
@@ -1752,6 +1893,14 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
             }
             ok
         }
+        Kind::ReplicaSet => {
+            let ok = s.replicasets.remove(&key).is_some();
+            if ok {
+                cascade_delete(s, ns, "ReplicaSet", name);
+            }
+            ok
+        }
+        Kind::Lease => s.leases.remove(&key).is_some(),
         Kind::ConfigMap => s.configmaps.remove(&key).is_some(),
         Kind::Secret => s.secrets.remove(&key).is_some(),
         Kind::Service => s.services.remove(&key).is_some(),
@@ -1843,7 +1992,7 @@ fn resource_list(group_version: &str) -> Option<String> {
         ));
         let subs: &[(&str, &str, &str)] = match k {
             Kind::Pod => &[("log", "Pod", r#"["get"]"#)],
-            Kind::Deployment | Kind::StatefulSet => {
+            Kind::Deployment | Kind::StatefulSet | Kind::ReplicaSet => {
                 &[("scale", "Scale", r#"["get","patch","update"]"#)]
             }
             Kind::ServiceAccount => &[("token", "TokenRequest", r#"["create"]"#)],
@@ -1887,6 +2036,7 @@ fn group_list() -> String {
         "batch",
         "rbac.authorization.k8s.io",
         "storage.k8s.io",
+        "coordination.k8s.io",
         "authorization.k8s.io",
     ]
     .map(|g| {
@@ -1984,19 +2134,26 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
     let cols = header.len().max(1);
     let name_col = header.iter().position(|h| *h == "NAME").unwrap_or(0);
     let ns_col = header.iter().position(|h| *h == "NAMESPACE");
-    let defs = json::arr(header.iter().enumerate().map(|(i, h)| {
-        let mut name = h.to_lowercase().replace('-', " ");
-        if let Some(c) = name.get_mut(0..1) {
-            c.make_ascii_uppercase();
-        }
-        Obj::new()
-            .s("name", &name)
-            .s("type", "string")
-            .s("format", if i == name_col { "name" } else { "" })
-            .s("description", "")
-            .n("priority", 0)
-            .finish()
-    }));
+    // NAMESPACE 列不放进表格：kubectl 自己会在 `-A` 时加上（不然会出现两列）
+    let defs = json::arr(
+        header
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != ns_col)
+            .map(|(i, h)| {
+                let mut name = h.to_lowercase();
+                if let Some(c) = name.get_mut(0..1) {
+                    c.make_ascii_uppercase();
+                }
+                Obj::new()
+                    .s("name", &name)
+                    .s("type", "string")
+                    .s("format", if i == name_col { "name" } else { "" })
+                    .s("description", "")
+                    .n("priority", 0)
+                    .finish()
+            }),
+    );
     let rows = json::arr(lines.map(|l| {
         let mut cells: Vec<String> = l.split_whitespace().map(String::from).collect();
         if cells.len() > cols {
@@ -2008,6 +2165,9 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
         }
         let name = cells.get(name_col).cloned().unwrap_or_default();
         let ns = ns_col.and_then(|i| cells.get(i).cloned());
+        if let Some(i) = ns_col {
+            cells.remove(i);
+        }
         let obj = items
             .iter()
             .find(|v| v.name == name && ns.as_ref().map_or(true, |n| *n == v.ns))
@@ -2186,7 +2346,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret and RBAC objects; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service and RBAC objects; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -2220,6 +2380,26 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         Ok(f) => f,
         Err(e) => return bad(&e),
     };
+    // fieldValidation=Strict（kubectl apply/create 默认）：顶层出现 schema 里没有的字段就拒绝
+    if req.query.get("fieldValidation").map(String::as_str) == Some("Strict")
+        && matches!(req.method.as_str(), "POST" | "PUT" | "PATCH")
+        && t.sub.is_none()
+    {
+        if let Ok(Json::Obj(top)) = parse_body(&req.body) {
+            let known = crate::openapi::known_top_level(t.kind);
+            if let Some((k, _)) = top.iter().find(|(k, _)| !known.contains(k)) {
+                return status_err(
+                    400,
+                    "BadRequest",
+                    &format!(
+                        "{} in version \"v1\" cannot be handled as a {}: strict decoding error: unknown field \"{k}\"",
+                        t.kind.name(),
+                        t.kind.name()
+                    ),
+                );
+            }
+        }
+    }
     let ns = t.ns.clone().unwrap_or_default();
     let mut s = st.lock().unwrap();
     match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
@@ -2374,7 +2554,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
         }
         ("GET" | "PUT" | "PATCH", Some(name), Some("scale"))
-            if matches!(t.kind, Kind::Deployment | Kind::StatefulSet) =>
+            if matches!(
+                t.kind,
+                Kind::Deployment | Kind::StatefulSet | Kind::ReplicaSet
+            ) =>
         {
             let key = (ns.clone(), name.to_string());
             if req.method != "GET" {
@@ -2385,8 +2568,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 let Some(r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
                     return bad("spec.replicas is required");
                 };
-                let found = if t.kind == Kind::Deployment {
-                    s.deployments
+                let found = if t.kind != Kind::StatefulSet {
+                    crate::k8s::sets_mut(&mut s, t.kind.name())
                         .get_mut(&key)
                         .map(|d| d.replicas = r.min(1000))
                 } else {
@@ -2404,8 +2587,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     &format!("{ns}/{name} scaled to {r}"),
                 );
             }
-            let cur = if t.kind == Kind::Deployment {
-                s.deployments.get(&key).map(|d| (d.replicas, d.active))
+            let cur = if t.kind != Kind::StatefulSet {
+                crate::k8s::sets(&s, t.kind.name())
+                    .get(&key)
+                    .map(|d| (d.replicas, d.active))
             } else {
                 s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
             };
