@@ -154,6 +154,33 @@ has "Bound" kubectl get pvc notes && pass "the local-path PVC is Bound" || fail 
 kubectl delete pod disk-writer >/dev/null; kubectl delete pvc notes >/dev/null
 wait_for "deleting the PVC removes its files from sim-a's disk" 20 bash -c "[[ -z \$(ls -A target/kubectl-disk-a/local-path 2>/dev/null) ]]"
 
+echo "== CronJob time zones"
+kubectl apply -f - >/dev/null <<'CJ'
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: kubectl-tokyo}
+spec:
+  schedule: "0 9 * * *"
+  timeZone: Asia/Tokyo
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      template:
+        spec: {program: '"good morning" emit'}
+CJ
+has "^Asia/Tokyo 120$" kubectl get cronjob kubectl-tokyo -o jsonpath='{.spec.timeZone} {.spec.startingDeadlineSeconds}' \
+  && pass "CronJob keeps timeZone and startingDeadlineSeconds" || fail "cj tz: $(kubectl get cronjob kubectl-tokyo -o yaml 2>&1 | head -20)"
+has "unknown time zone" kubectl apply -f - <<'CJ' && pass "an unknown timeZone is rejected" || fail "bad tz accepted"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: kubectl-badtz}
+spec:
+  schedule: "0 9 * * *"
+  timeZone: Mars/Olympus_Mons
+  jobTemplate: {spec: {template: {spec: {program: '"x" emit'}}}}
+CJ
+kubectl delete cronjob kubectl-tokyo >/dev/null
+
 echo "== auth / delete"
 has "^yes" kubectl auth can-i create pods && pass "kubectl auth can-i" || fail "can-i: $(kubectl auth can-i create pods 2>&1)"
 

@@ -9,9 +9,9 @@
 //!   按序号依次创建（前一个跑起来或跑完过一次，才建下一个），缩容从最大序号开始。
 //!   每个序号第一次落到某个节点后就固定在那个节点上，这样它的 `kv` 记忆（节点本地）一直跟着它，
 //!   相当于 k8s 里每个副本自己的持久卷。Pod 里可以用 `env@` 读 `POD_NAME`、`POD_ORDINAL`。
-//! - `batch/v1/CronJob`：按 `schedule` 定时创建 Job。支持标准 5 段 cron（UTC）、`@hourly`、`@daily`
+//! - `batch/v1/CronJob`：按 `schedule` 定时创建 Job。支持标准 5 段 cron（UTC 或 `spec.timeZone`）、`@hourly`、`@daily`
 //!   等别名，以及扩展写法 `@every 30s` / `@every 5m`；`concurrencyPolicy` 支持 Allow / Forbid / Replace，
-//!   `suspend`、`successfulJobsHistoryLimit`、`failedJobsHistoryLimit`。
+//!   `suspend`、`successfulJobsHistoryLimit`、`failedJobsHistoryLimit`、`startingDeadlineSeconds`。
 use crate::json::{self, Json, Obj};
 use crate::k8s::{
     cascade_delete, labels_json, meta_json, owned, template_json, template_of, Job, PodTemplate,
@@ -691,15 +691,25 @@ impl Schedule {
         bit(min, mi) && bit(hour, h) && bit(month, mo) && day
     }
 
-    /// 上次运行（或创建）在 `last`，现在是 `now`：返回该运行的计划时间。
+    /// 上次运行（或创建）在 `last`，现在是 `now`：返回该运行的计划时间（UTC）。
     pub fn due(&self, last: u64, now: u64) -> Option<u64> {
+        self.due_in(last, now, &crate::tz::Zone::utc("UTC"))
+    }
+
+    /// 同上，cron 的字段按 `zone` 的当地时间算（`spec.timeZone`）。夏令时开始时跳过的那段当地时间不会触发，
+    /// 结束时重复的那一小时会触发两次（和 Kubernetes 一样）。
+    pub fn due_in(&self, last: u64, now: u64, zone: &crate::tz::Zone) -> Option<u64> {
         match self {
             Schedule::Every(n) => (now >= last + n).then_some(now),
             Schedule::Cron { .. } => {
                 let first = (last / 60 + 1).max((now / 60).saturating_sub(1440));
                 (first..=now / 60)
                     .rev()
-                    .find(|m| self.matches_minute(m * 60))
+                    .find(|m| {
+                        let t = (m * 60) as i64;
+                        let local = t + zone.offset(t) as i64;
+                        local >= 0 && self.matches_minute(local as u64)
+                    })
                     .map(|m| m * 60)
             }
         }
@@ -749,6 +759,13 @@ pub struct CronJob {
     pub seq: u64,
     pub last_schedule: Option<u64>,
     pub skipped: u64,
+    /// `spec.timeZone`（None 即 UTC）
+    pub time_zone: Option<String>,
+    pub zone: crate::tz::Zone,
+    /// `spec.startingDeadlineSeconds`：错过计划时间超过这么久就不补跑了
+    pub starting_deadline: Option<u64>,
+    /// 最近一次因为超过 startingDeadlineSeconds 而放弃的计划时间（只记一次事件）
+    pub missed: Option<u64>,
 }
 
 impl CronJob {
@@ -768,8 +785,33 @@ impl CronJob {
                 .ok_or("spec.jobTemplate.spec.template is required")?,
         )?;
         let u = |k: &str, d: u64| jspec.get(k).and_then(Json::u64).unwrap_or(d);
+        if sched.contains("TZ=") {
+            return Err(
+                "spec.schedule: CRON_TZ or TZ is not supported, use spec.timeZone instead".into(),
+            );
+        }
+        let time_zone = spec
+            .get("timeZone")
+            .and_then(Json::str)
+            .filter(|z| !z.is_empty())
+            .map(String::from);
+        let zone = match &time_zone {
+            Some(z) => crate::tz::load(z).map_err(|e| format!("spec.timeZone: {e}"))?,
+            None => crate::tz::Zone::utc("UTC"),
+        };
+        let starting_deadline = match spec.get("startingDeadlineSeconds") {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(
+                v.u64()
+                    .ok_or("spec.startingDeadlineSeconds must be a non-negative integer")?,
+            ),
+        };
         Ok(CronJob {
             meta,
+            time_zone,
+            zone,
+            starting_deadline,
+            missed: None,
             schedule_src: sched.into(),
             schedule: Schedule::parse(sched)?,
             template,
@@ -799,45 +841,51 @@ impl CronJob {
         new.seq = self.seq;
         new.last_schedule = self.last_schedule;
         new.skipped = self.skipped;
+        new.missed = self.missed;
         *self = new;
         Ok(())
     }
 
     pub fn spec_json(&self) -> String {
-        Obj::new()
-            .s("schedule", &self.schedule_src)
-            .s(
-                "concurrencyPolicy",
-                match self.concurrency {
-                    Concurrency::Allow => "Allow",
-                    Concurrency::Forbid => "Forbid",
-                    Concurrency::Replace => "Replace",
-                },
-            )
-            .b("suspend", self.suspend)
-            .n("successfulJobsHistoryLimit", self.success_limit)
-            .n("failedJobsHistoryLimit", self.failed_limit)
-            .raw(
-                "jobTemplate",
-                &Obj::new()
-                    .raw(
-                        "metadata",
-                        &Obj::new()
-                            .raw("labels", &labels_json(&self.job_labels))
-                            .finish(),
-                    )
-                    .raw(
-                        "spec",
-                        &Obj::new()
-                            .n("completions", self.completions)
-                            .n("parallelism", self.parallelism)
-                            .n("backoffLimit", self.backoff_limit)
-                            .raw("template", &template_json(&self.template))
-                            .finish(),
-                    )
-                    .finish(),
-            )
-            .finish()
+        let mut o = Obj::new().s("schedule", &self.schedule_src);
+        if let Some(z) = &self.time_zone {
+            o = o.s("timeZone", z);
+        }
+        if let Some(d) = self.starting_deadline {
+            o = o.n("startingDeadlineSeconds", d);
+        }
+        o.s(
+            "concurrencyPolicy",
+            match self.concurrency {
+                Concurrency::Allow => "Allow",
+                Concurrency::Forbid => "Forbid",
+                Concurrency::Replace => "Replace",
+            },
+        )
+        .b("suspend", self.suspend)
+        .n("successfulJobsHistoryLimit", self.success_limit)
+        .n("failedJobsHistoryLimit", self.failed_limit)
+        .raw(
+            "jobTemplate",
+            &Obj::new()
+                .raw(
+                    "metadata",
+                    &Obj::new()
+                        .raw("labels", &labels_json(&self.job_labels))
+                        .finish(),
+                )
+                .raw(
+                    "spec",
+                    &Obj::new()
+                        .n("completions", self.completions)
+                        .n("parallelism", self.parallelism)
+                        .n("backoffLimit", self.backoff_limit)
+                        .raw("template", &template_json(&self.template))
+                        .finish(),
+                )
+                .finish(),
+        )
+        .finish()
     }
 
     pub fn to_json(&self, s: &State) -> String {
@@ -930,9 +978,34 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
         if c.suspend {
             continue;
         }
-        let Some(at) = c.schedule.due(c.last_schedule.unwrap_or(c.created), now) else {
+        let Some(at) = c
+            .schedule
+            .due_in(c.last_schedule.unwrap_or(c.created), now, &c.zone)
+        else {
             continue;
         };
+        // 错过太久（控制面停机、挂起后恢复等）：不补跑，等下一个计划时间
+        if let Some(d) = c.starting_deadline {
+            if now.saturating_sub(at) > d {
+                if c.missed != Some(at) {
+                    let c = s.cronjobs.get_mut(&key).unwrap();
+                    c.missed = Some(at);
+                    let msg = format!(
+                        "{ns}/{name}: missed the scheduled time {} by more than startingDeadlineSeconds ({d}s), not starting",
+                        crate::k8s::rfc3339(at)
+                    );
+                    let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+                    s.event_for(
+                        obj,
+                        "control-plane",
+                        "cronjob-controller",
+                        "cronjob.missed",
+                        &msg,
+                    );
+                }
+                continue;
+            }
+        }
         let active: Vec<String> = cron_jobs(s, &meta)
             .into_iter()
             .filter(|j| j.2.is_none())
@@ -1063,5 +1136,60 @@ mod tests {
             "not due before the interval"
         );
         assert_eq!(Schedule::Every(10).due(100, 111), Some(111));
+    }
+
+    #[test]
+    fn cron_starting_deadline() {
+        let st = crate::new_state();
+        let mut s = st.lock().unwrap();
+        let j = Json::parse(
+            r#"{"spec":{"schedule":"* * * * *","startingDeadlineSeconds":10,"jobTemplate":{"spec":{"template":{"spec":{"program":"1 ."}}}}}}"#,
+        )
+        .unwrap();
+        let meta = Meta {
+            name: "c".into(),
+            namespace: "default".into(),
+            ..Meta::default()
+        };
+        let t0 = 1_798_156_800;
+        s.cronjobs.insert(
+            ("default".into(), "c".into()),
+            CronJob::parse(meta, &j, t0).unwrap(),
+        );
+        // 30 秒后才轮到：超过 10 秒的期限，不跑
+        reconcile_cronjobs(&mut s, t0 + 60 + 30);
+        assert!(s.jobs.is_empty());
+        assert_eq!(s.cronjobs.values().next().unwrap().missed, Some(t0 + 60));
+        // 下一分钟及时轮到：跑
+        reconcile_cronjobs(&mut s, t0 + 120 + 2);
+        assert_eq!(s.jobs.len(), 1);
+        assert!(CronJob::parse(Meta::default(), &Json::parse(r#"{"spec":{"schedule":"CRON_TZ=UTC * * * * *","jobTemplate":{"spec":{"template":{"spec":{"program":"1 ."}}}}}}"#).unwrap(), 0).is_err());
+    }
+
+    #[test]
+    fn cron_time_zones() {
+        use crate::tz::Zone;
+        let t = 1_798_156_800; // 2026-12-25 周五 00:00 UTC
+        let tokyo = Zone::from_posix("Asia/Tokyo", "JST-9").unwrap();
+        let s = Schedule::parse("0 9 * * *").unwrap();
+        // 东京 9:00 = UTC 0:00
+        assert_eq!(s.due_in(t - 120, t + 30, &tokyo), Some(t));
+        assert_eq!(s.due_in(t - 120, t + 30, &Zone::utc("UTC")), None);
+        // 纽约：7 月是 EDT（UTC-4），1 月是 EST（UTC-5）
+        let ny = Zone::from_posix("America/New_York", "EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let jul1 = 1_782_864_000; // 2026-07-01 00:00 UTC
+        assert_eq!(
+            s.due_in(jul1, jul1 + 14 * 3600, &ny),
+            Some(jul1 + 13 * 3600)
+        );
+        let jan15 = 1_800_000_000 - 1_800_000_000 % 86400; // 2027-01-15 00:00 UTC
+        assert_eq!(
+            s.due_in(jan15, jan15 + 15 * 3600, &ny),
+            Some(jan15 + 14 * 3600)
+        );
+        // 夏令时开始那天（2026-03-08）2:30 不存在，不触发
+        let s = Schedule::parse("30 2 * * *").unwrap();
+        let mar8 = 1_772_928_000; // 2026-03-08 00:00 UTC
+        assert_eq!(s.due_in(mar8, mar8 + 86400 - 60, &ny), None);
     }
 }

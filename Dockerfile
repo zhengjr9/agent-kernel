@@ -11,6 +11,8 @@ RUN rustup target add x86_64-unknown-none \
 
 FROM debian:bookworm-slim AS controller
 COPY --from=build /src/target/release/akd /src/target/release/akctl /usr/local/bin/
+# CronJob 的 spec.timeZone 读 IANA 时区库
+COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
 EXPOSE 7000 8080 6443
 ENTRYPOINT ["akd", "--nodes", "0.0.0.0:7000", "--api", "0.0.0.0:8080"]
 

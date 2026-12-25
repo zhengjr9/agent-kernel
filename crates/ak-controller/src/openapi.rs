@@ -289,6 +289,13 @@ fn spec_for(k: Kind) -> String {
                     s("IANA time zone for the schedule (default UTC)."),
                 ),
                 ("suspend", boolean("Stop creating jobs.")),
+                (
+                    "startingDeadlineSeconds",
+                    int("Do not start a run that is later than this many seconds past its scheduled time."),
+                ),
+                ("concurrencyPolicy", s("Allow, Forbid or Replace.")),
+                ("successfulJobsHistoryLimit", int("Finished jobs to keep.")),
+                ("failedJobsHistoryLimit", int("Failed jobs to keep.")),
                 ("jobTemplate", job),
             ])
         }

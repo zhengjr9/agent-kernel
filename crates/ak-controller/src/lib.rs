@@ -32,6 +32,7 @@ pub mod scheduler;
 pub mod serviceaccount;
 pub mod state;
 pub mod storage;
+pub mod tz;
 pub mod workloads;
 pub mod yaml;
 
