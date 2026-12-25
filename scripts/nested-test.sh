@@ -26,12 +26,8 @@ set -e
 cat "$LOG"
 if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   echo "PASS: L2 guest ran under the kernel ($MODE): $(grep -o 'virt=[a-z]* l2=[a-z]*' "$LOG")"
-  grep -q "exits: VMMCALL NPF HLT" "$LOG" && echo "PASS: L2 exits VMMCALL -> NPF (memory isolated by nested paging) -> HLT"
-  exit 0
-fi
-# Intel 机器上目前只做到 VMXON（VMCS + VMLAUNCH 还没写），不算失败
-if grep -q "\[vmx\]  state=on" "$LOG" && [[ $rc -eq 35 ]]; then
-  echo "NOTE: VMXON ok on Intel, L2 launch via VMCS not implemented yet"
+  grep -qE "exits: (VMMCALL NPF|VMCALL EPT_VIOLATION) HLT" "$LOG" \
+    && echo "PASS: L2 exits hypercall -> second-level page fault (memory isolated) -> HLT"
   exit 0
 fi
 echo "FAIL: nested virtualization test (qemu exit $rc)"

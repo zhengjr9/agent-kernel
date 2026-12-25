@@ -62,7 +62,8 @@
 | `heap` | 32 MiB 静态区域上的有序空闲链表分配器，释放时合并相邻块 |
 | `rtc` | 读 CMOS 时钟得到单调秒数（无需中断） |
 | `pvh` | 解析 `hvm_start_info`：命令行（`node=名字`）和内存表 |
-| `vmx` | Intel：检测 VMX、配置 `IA32_FEATURE_CONTROL`、按 fixed MSR 调整 CR0/CR4、执行 `VMXON` |
+| `vmx` | Intel：检测 VMX、配置 `IA32_FEATURE_CONTROL`、按 fixed MSR 调整 CR0/CR4、`VMXON`；建 VMCS 和四级 EPT，用 `VMLAUNCH`/`VMRESUME` 跑 L2 guest |
+| `l2` | 两条路径共用的 L2 guest：内存、代码、guest 页表和自检判定 |
 | `svm` | AMD：检测 AMD-V、开 `EFER.SVME`、设主机保存区、建 VMCB 和嵌套页表，用 `VMRUN` 跑 L2 guest 并处理 `#VMEXIT` |
 
 内核目前是**单核、轮询式**的：不开外部中断，主循环不停调用 `agent.poll()`。这让 v0.1 简单可靠；中断、多核、调度在路线图里。
@@ -74,17 +75,18 @@
 现在做到：
 
 - CPUID 检测 VMX / AMD-V 和“是否运行在 hypervisor 之上”（`nested`）；
-- **Intel**：打开 VMX 并执行 `VMXON` 进入 VMX root 模式（VMCS + `VMLAUNCH` 还没写，Intel 上 L2 还跑不起来）；
-- **AMD**：完整走通一个 L2 guest。内核开 `EFER.SVME`、设 `VM_HSAVE_PA`，建 VMCB（拦截 `VMRUN`/`VMMCALL`/`HLT`/`SHUTDOWN`，ASID 1）和四级嵌套页表（NPT），只把 guest 物理 `[0, 64 KiB)` 映射到内核里一块专用缓冲区。L2 跑 32 位保护模式、开 4 MiB 大页分页，执行三步：
-  1. 算 1+2+…+100 后 `vmmcall` → 内核收到 `VMMCALL` 退出，检查 guest 的 EAX 是 5050；
-  2. 读 guest 物理 `0x400000`（guest 自己的页表有映射，嵌套页表没有）→ 内核收到 `NPF` 退出，`EXITINFO2` 正是 `0x400000`，说明 L2 碰不到 L1 的内存；
+- **AMD**（`svm.rs`）：开 `EFER.SVME`、设 `VM_HSAVE_PA`，建 VMCB（拦截 `VMRUN`/`VMMCALL`/`HLT`/`SHUTDOWN`，ASID 1）和四级嵌套页表（NPT），`VMRUN` 进 guest；
+- **Intel**（`vmx.rs`）：`VMXON` 后 `VMCLEAR`/`VMPTRLD` 一个 VMCS，控制位按能力 MSR（含 TRUE 系列）调整，开二级控制里的 EPT 和 HLT 退出，宿主状态取当前 CR0/CR3/CR4、段、GDTR/IDTR，`VMLAUNCH` 进 guest、`VMRESUME` 继续；
+- 两条路径跑同一个 L2 guest（`l2.rs`）：第二层页表只把 guest 物理 `[0, 64 KiB)` 映射到内核里一块专用缓冲区；L2 跑 32 位保护模式、开 4 MiB 大页分页，执行三步：
+  1. 算 1+2+…+100 后做 hypercall（`vmmcall` / `vmcall`）→ 内核收到退出，检查 guest 的 EAX 是 5050；
+  2. 读 guest 物理 `0x400000`（guest 自己的页表有映射，第二层页表没有）→ 内核收到 `NPF` / `EPT_VIOLATION` 退出，故障地址正是 `0x400000`，说明 L2 碰不到 L1 的内存；
   3. `hlt` → `HLT` 退出。
   三步都对才算 `l2=pass`。每次启动都跑一遍，耗时可以忽略。
 - 上报给控制面：`vmx=on|off|unsupported|locked|failed`（字段名沿用 v0.1，含义是“硬件虚拟化是否已开启”，Intel 和 AMD 都算）、`virt=vmx|svm|none`、`l2=pass|fail|skip`。这三个值都是 Node 标签，`nodeSelector` 可以直接选，例如 `{virt: svm, l2: pass}`；`requireVmx` / `nodeSelector: {vmx: on}` 仍然可用。
 
-**尚未完成**：Agent 任务本身还是跑在 L1 内核的 AgentScript 解释器里，没有放进 L2（L2 目前是固定的自检程序）；L2 没有设备、中断注入、多 vCPU；Intel 的 VMCS/EPT 路径。
+**尚未完成**：Agent 任务本身还是跑在 L1 内核的 AgentScript 解释器里，没有放进 L2（L2 目前是固定的自检程序）；L2 没有设备、中断注入、多 vCPU。
 
-验证方式见 `scripts/nested-test.sh`：有 `/dev/kvm` 时用 `-accel kvm -cpu host`，没有时用 QEMU TCG 的 `-cpu max`（它模拟 AMD-V 和 NPT）。CI 里两种都跑：`test + smoke` job 跑 TCG，`nested virtualization (KVM)` job 在 GitHub 的 AMD EPYC 机器上（`kvm_amd nested=1`）跑真正的 KVM 嵌套。
+验证方式见 `scripts/nested-test.sh`：有 `/dev/kvm` 时用 `-accel kvm -cpu host`，没有时用 QEMU TCG 的 `-cpu max`（它模拟 AMD-V 和 NPT）。CI 里两种都跑：`test + smoke` job 跑 TCG，`nested virtualization (KVM)` job 在 GitHub 的 AMD EPYC 机器上（`kvm_amd nested=1`）跑真正的 KVM 嵌套。GitHub 分配的机器有时是 AMD EPYC、有时是 Intel Xeon，两条路径哪个被分到就验证哪个。
 
 ## 4. AgentScript（ak-vm）
 
@@ -204,16 +206,17 @@
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）和 GitHub Actions（另有一台开了 KVM 的 AMD EPYC 机器）上：
 
 - `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压）、调度器（过滤打分、重排）单元测试全部通过；
-- `scripts/nested-test.sh`：内核作为 L1 hypervisor 用 `VMRUN` 跑 L2 guest，依次收到 `VMMCALL → NPF → HLT` 三次退出；TCG 下和 CI 的真实 KVM（AMD EPYC，嵌套）下都通过；
+- `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下都通过；
 - `scripts/smoke.sh`（冒烟测试，47 项，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；重启控制面后内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
-- **未验证**：Intel 上的 `VMXON` 成功分支（GitHub 的机器是 AMD，开发机没有 KVM）；在 Firecracker / cloud-hypervisor 上的 PVH 启动。
+- Intel 路径：`VMXON` 在 CI 分到的 Intel Xeon 8573C（KVM 嵌套）上成功过；VMCS + EPT 跑 L2 的部分见第 3 轮汇报里的 CI 结果（TCG 不模拟 VMX，只能等 CI 分到 Intel 机器）；
+- **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
 ## 9. 路线图
 
 1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
 2. virtio-vsock / virtio-net 链路，替代串口。
-3. 嵌套虚拟化下一步：把 Agent 任务放进 L2（给 L2 一个最小运行时和 hypercall 接口，工具调用经 `VMMCALL` 回到 L1 的 Hook 总线）；Intel 的 VMCS + EPT 路径。
+3. 嵌套虚拟化下一步：把 Agent 任务放进 L2（给 L2 一个最小运行时和 hypercall 接口，工具调用经 `VMMCALL` 回到 L1 的 Hook 总线）。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 控制面高可用（多副本 + 共识）、ServiceAccount、OpenAPI 发现文档，让 kubectl 能直接对接；DaemonSet / StatefulSet / CronJob。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
