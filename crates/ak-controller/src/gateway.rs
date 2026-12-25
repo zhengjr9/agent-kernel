@@ -261,6 +261,7 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .map(String::from),
         pod_ip: None,
         disk_mb: m.get_u64("disk").unwrap_or(0),
+        user: s.node_users.get(name).cloned().unwrap_or_default(),
     };
     let mut node = node;
     // Pod 网络：每个节点一个编号（持久化），地址是 10.244.<编号>.1（内核的二层网段）或 127.10.<编号>.1（模拟节点）

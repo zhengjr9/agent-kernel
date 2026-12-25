@@ -400,6 +400,17 @@ pub fn snapshot(s: &State) -> String {
     Obj::new()
         .n("version", VERSION)
         .raw("priorityclasses", &crate::priority::persist_json(s))
+        .raw(
+            "nodeusers",
+            &crate::json::arr(s.node_users.iter().map(|(n, u)| {
+                Obj::new()
+                    .s("name", n)
+                    .raw("labels", &kv_obj(&u.labels))
+                    .raw("taints", &crate::placement::taints_json_full(&u.taints))
+                    .b("unschedulable", u.unschedulable)
+                    .finish()
+            })),
+        )
         .raw("managed", &managed)
         .n("next_task", s.next_task)
         .n("next_hook", s.next_hook)
@@ -883,6 +894,27 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
         .and_then(ak_proto::hex_decode)
         .unwrap_or_default();
     crate::priority::restore(s, &j)?;
+    for x in items(&j, "nodeusers") {
+        let name = x.get("name").and_then(Json::str).unwrap_or("").to_string();
+        let taints = crate::placement::parse_taints(x.get("taints"), &[], 0)?
+            .into_iter()
+            .zip(x.get("taints").and_then(Json::arr).unwrap_or(&[]))
+            .map(|(mut t, j)| {
+                t.added = j.get("added").and_then(Json::u64).unwrap_or(0);
+                t
+            })
+            .collect();
+        let u = crate::placement::NodeUser {
+            labels: kv_from(x.get("labels")),
+            annotations: Vec::new(),
+            taints,
+            unschedulable: x.get("unschedulable").and_then(Json::bool).unwrap_or(false),
+        };
+        if let Some(n) = s.nodes.get_mut(&name) {
+            n.user = u.clone();
+        }
+        s.node_users.insert(name, u);
+    }
     for x in items(&j, "managed") {
         let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
         let e = crate::ssa::entries_from(x.get("fields"));

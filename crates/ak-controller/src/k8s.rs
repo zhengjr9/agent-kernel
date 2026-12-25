@@ -641,7 +641,11 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         Some(Json::Num(n)) => *n as i64,
         _ => 0,
     };
+    let tolerations = crate::placement::parse_tolerations(spec)?;
+    let affinity = crate::placement::parse_affinity(spec)?;
     Ok(TaskSpec {
+        tolerations,
+        affinity,
         priority_class,
         priority,
         preempt_never,
@@ -778,6 +782,11 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 crate::resources::json(&s.resources),
                 json::arr(s.ports.iter().map(|p| format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#)))
             ),
+        )
+        .raw("tolerations", &crate::placement::tolerations_json(&s.tolerations))
+        .raw(
+            "affinity",
+            &crate::placement::affinity_json(&s.affinity).unwrap_or("null".into()),
         )
         .finish()
 }
@@ -1139,15 +1148,32 @@ fn container_status(t: &Task) -> String {
         .finish()])
 }
 
-pub fn node_labels(n: &Node) -> Vec<(String, String)> {
+/// 节点上报的标签（用户经 API 加的标签另外记在 `n.user.labels`）。
+pub fn system_node_labels(n: &Node) -> Vec<(String, String)> {
     vec![
         ("kubernetes.io/hostname".into(), n.name.clone()),
         ("kubernetes.io/arch".into(), "amd64".into()),
+        ("kubernetes.io/os".into(), "agent-kernel".into()),
         ("vmx".into(), n.vmx.clone()),
         ("nested".into(), n.nested.to_string()),
         ("virt".into(), n.virt.clone()),
         ("l2".into(), n.l2.clone()),
     ]
+}
+
+/// 节点的全部标签：上报的加上用户加的（同名时用户的为准，hostname 不能改）。
+pub fn node_labels(n: &Node) -> Vec<(String, String)> {
+    let mut v = system_node_labels(n);
+    for (k, val) in &n.user.labels {
+        if k == "kubernetes.io/hostname" {
+            continue;
+        }
+        match v.iter_mut().find(|(x, _)| x == k) {
+            Some(e) => e.1 = val.clone(),
+            None => v.push((k.clone(), val.clone())),
+        }
+    }
+    v
 }
 
 pub fn node_json(n: &Node) -> String {
@@ -1173,6 +1199,13 @@ pub fn node_json(n: &Node) -> String {
                 o = o
                     .s("podCIDR", &format!("{ip}/32"))
                     .raw("podCIDRs", &json::str_arr([&format!("{ip}/32")]));
+            }
+            let taints = n.user.effective_taints();
+            if !taints.is_empty() {
+                o = o.raw("taints", &crate::placement::taints_json(&taints));
+            }
+            if n.user.unschedulable {
+                o = o.b("unschedulable", true);
             }
             o.finish()
         })

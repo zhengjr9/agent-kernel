@@ -51,6 +51,8 @@ pub struct Node {
     pub podnet: Option<String>,
     /// 控制面分配的 Pod 网络地址
     pub pod_ip: Option<String>,
+    /// 经 API 改的部分：用户加的标签、污点、cordon（见 `placement.rs`）
+    pub user: crate::placement::NodeUser,
 }
 
 impl Node {
@@ -156,6 +158,9 @@ pub struct TaskSpec {
     pub priority: i64,
     /// `preemptionPolicy: Never`：只排队、不抢占别的 Pod
     pub preempt_never: bool,
+    pub tolerations: Vec<crate::placement::Toleration>,
+    /// `affinity.nodeAffinity`
+    pub affinity: crate::placement::Affinity,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -421,6 +426,8 @@ pub struct State {
     pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
     /// 用户建的 PriorityClass（内置的两个见 `priority::builtins`）
     pub priority_classes: BTreeMap<String, crate::priority::PriorityClass>,
+    /// 节点经 API 改的部分（标签、污点、cordon），节点重连时带上
+    pub node_users: BTreeMap<String, crate::placement::NodeUser>,
     pub pvs: BTreeMap<String, crate::storage::Pv>,
     pub pvcs: BTreeMap<(String, String), crate::storage::Pvc>,
     pub next_pvc_uid: u64,

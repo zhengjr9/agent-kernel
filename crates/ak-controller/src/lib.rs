@@ -30,6 +30,7 @@ pub mod netsvc;
 pub mod openapi;
 pub mod pb;
 pub mod persist;
+pub mod placement;
 pub mod portforward;
 pub mod priority;
 pub mod quota;

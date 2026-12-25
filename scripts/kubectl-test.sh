@@ -546,6 +546,48 @@ has "Container +cpu +- +1 +400m +500m" kubectl describe limits defaults -n quota
 kubectl delete namespace quota-ns >/dev/null
 kubectl delete deployment counter >/dev/null; kubectl delete service counter >/dev/null; kubectl delete pod allowed-client blocked-client >/dev/null
 
+echo "== taints, tolerations, node affinity, cordon"
+apod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n%s\n  program: %s\n' "$1" "$2" "'\"ok\" emit'" | kubectl apply -f - 2>&1; }
+has "node/sim-a labeled" kubectl label node sim-a kubectl-zone=east && has "^sim-a$" kubectl get nodes -l kubectl-zone=east -o name --no-headers -o jsonpath='{.items[*].metadata.name}' \
+  && pass "kubectl label node; label selectors see the new node label" || fail "label node: $(kubectl get nodes --show-labels 2>&1)"
+apod aff-east '  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubectl-zone, operator: In, values: [east]}]}]}}}' >/dev/null
+apod aff-west '  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubectl-zone, operator: In, values: [west]}]}]}}}' >/dev/null
+wait_for "required nodeAffinity puts the pod on the matching node" 20 has "^Succeeded sim-a$" kubectl get pod aff-east -o jsonpath='{.status.phase} {.spec.nodeName}'
+has "2 node\(s\) didn't match Pod's node affinity/selector" kubectl get pod aff-west -o jsonpath='{.status.reason}' \
+  && pass "a pod whose nodeAffinity matches no node stays Pending with the reason" || fail "aff west: $(kubectl get pod aff-west -o jsonpath='{.status.reason}')"
+has "node/sim-b tainted" kubectl taint node sim-b kubectl-dedicated=gpu:NoSchedule \
+  && has '"key":"kubectl-dedicated"' kubectl get node sim-b -o jsonpath='{.spec.taints}' && pass "kubectl taint node" || fail "taint"
+onb='  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [sim-b]}]}]}}}'
+apod taint-no "$onb" >/dev/null
+apod taint-yes "$onb
+  tolerations: [{key: kubectl-dedicated, operator: Equal, value: gpu, effect: NoSchedule}]" >/dev/null
+wait_for "a pod that tolerates the taint runs on the tainted node" 20 has "^Succeeded sim-b$" kubectl get pod taint-yes -o jsonpath='{.status.phase} {.spec.nodeName}'
+has "untolerated taint \{kubectl-dedicated: gpu\}" kubectl get pod taint-no -o jsonpath='{.status.reason}' \
+  && pass "a pod without the toleration is kept off the tainted node" || fail "taint-no: $(kubectl get pod taint-no -o jsonpath='{.status.reason}')"
+has "node/sim-a cordoned" kubectl cordon sim-a && has "sim-a +Ready,SchedulingDisabled" kubectl get nodes \
+  && apod cordon-east '  nodeSelector: {kubectl-zone: east}' >/dev/null && sleep 1.5 \
+  && has "were unschedulable" kubectl get pod cordon-east -o jsonpath='{.status.reason}' \
+  && pass "kubectl cordon keeps new pods off the node" || fail "cordon: $(kubectl get pod cordon-east -o jsonpath='{.status.reason}' 2>&1)"
+kubectl uncordon sim-a >/dev/null
+wait_for "kubectl uncordon lets the waiting pod run" 20 has "^Succeeded$" kubectl get pod cordon-east -o jsonpath='{.status.phase}'
+apod evict-me "$onb
+  tolerations: [{key: kubectl-dedicated, operator: Exists}]
+  containers: [{name: agent, ports: [{containerPort: 8660}]}]" >/dev/null
+wait_for "a serving pod runs on the tainted node" 20 has "^Running$" kubectl get pod evict-me -o jsonpath='{.status.phase}'
+kubectl taint node sim-b kubectl-drain=now:NoExecute >/dev/null
+wait_for "a NoExecute taint evicts running pods that do not tolerate it" 15 bash -c '! kubectl get pod evict-me >/dev/null 2>&1'
+has "TaintManagerEviction" kubectl get events && pass "the eviction is recorded as TaintManagerEviction" || fail "eviction event"
+kubectl taint node sim-b kubectl-dedicated- kubectl-drain- >/dev/null; kubectl label node sim-a kubectl-zone- >/dev/null
+has "^$" kubectl get node sim-b -o jsonpath='{.spec.taints}' && pass "kubectl taint ... - removes taints" || fail "untaint: $(kubectl get node sim-b -o jsonpath='{.spec.taints}')"
+kubectl delete pod aff-east aff-west taint-no taint-yes cordon-east --ignore-not-found >/dev/null
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: drain-me, labels: {kubectl-drain: "yes"}}\nspec:\n  nodeName: sim-a\n  containers: [{name: agent, ports: [{containerPort: 8661}]}]\n  program: x\n' | kubectl apply -f - >/dev/null
+wait_for "a pod runs on sim-a before the drain" 20 has "^Running$" kubectl get pod drain-me -o jsonpath='{.status.phase}'
+# 只驱逐带标签的 Pod（节点上还有后面要 describe 的 Pod）
+has "node/sim-a drained" kubectl drain sim-a --ignore-daemonsets --force --timeout=30s --pod-selector=kubectl-drain=yes \
+  && ! kubectl get pod drain-me >/dev/null 2>&1 && has "sim-a +Ready,SchedulingDisabled" kubectl get nodes \
+  && pass "kubectl drain cordons the node and deletes its pods" || fail "drain: $(kubectl drain sim-a --ignore-daemonsets --force 2>&1 | tail -3)"
+kubectl uncordon sim-a >/dev/null
+
 echo "== PriorityClass and preemption"
 kubectl apply -f - >/dev/null <<'PC'
 apiVersion: scheduling.k8s.io/v1

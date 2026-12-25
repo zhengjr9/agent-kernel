@@ -22,6 +22,21 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
 
 /// 节点本身满足 Pod 规格的约束（不看节点忙不忙、也不看 nodeName）。DaemonSet 用它挑节点。
 pub fn fits(n: &Node, spec: &TaskSpec) -> bool {
+    fits_labels(n, spec) && untolerated(n, spec).is_none()
+}
+
+/// 节点上不被 Pod 容忍的 NoSchedule / NoExecute 污点。
+pub fn untolerated(n: &Node, spec: &TaskSpec) -> Option<crate::placement::Taint> {
+    crate::placement::blocking_taint(&n.user.effective_taints(), &spec.tolerations).cloned()
+}
+
+/// 不看污点的部分：caps、vmx、runtimeClass、nodeSelector、nodeAffinity。
+fn fits_labels(n: &Node, spec: &TaskSpec) -> bool {
+    let labels = crate::k8s::node_labels(n);
+    crate::placement::required_ok(&spec.affinity, &n.name, &labels) && fits_basic(n, spec)
+}
+
+fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
     spec.caps.iter().all(|c| n.caps.contains(c))
         && (!spec.require_vmx || n.vmx == "on")
         // runtimeClassName: l2 只能落到 L2 自检通过的节点
@@ -58,6 +73,34 @@ pub fn tick(s: &mut State) -> usize {
         .collect();
     for n in stale {
         s.node_lost(&n, "not ready (heartbeat timeout)");
+    }
+    // NoExecute 污点：不容忍的 Pod 驱逐掉（容忍里写了 tolerationSeconds 的到时间再驱逐）
+    let now = crate::state::unix_now();
+    let evict: Vec<(u64, String)> = s
+        .tasks
+        .values()
+        .filter(|t| t.phase == Phase::Running)
+        .filter_map(|t| {
+            let n = s.nodes.get(t.node.as_deref()?)?;
+            let at = crate::placement::evict_at(&n.user.effective_taints(), &t.spec.tolerations)?;
+            (at <= now).then(|| (t.id, n.name.clone()))
+        })
+        .collect();
+    for (id, node) in evict {
+        let obj = s.tasks.get(&id).map(crate::state::ObjRef::pod);
+        let who = s
+            .tasks
+            .get(&id)
+            .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
+            .unwrap_or_default();
+        s.event_for(
+            obj,
+            "control-plane",
+            "taint-eviction-controller",
+            "TaintManagerEviction",
+            &format!("Marking for deletion Pod {who} (NoExecute taint on node {node})"),
+        );
+        s.delete_pod(id);
     }
     s.expire_adoptions();
 
@@ -106,7 +149,15 @@ pub fn tick(s: &mut State) -> usize {
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
                 let uplink = t.spec.caps.iter().any(|c| c == "http") && n.ip.is_some();
-                (uplink, score(n), std::cmp::Reverse(n.name.clone()))
+                // 偏好的节点亲和性加分，没容忍的 PreferNoSchedule 污点减分
+                let labels = crate::k8s::node_labels(n);
+                let pref = crate::placement::preferred_score(&t.spec.affinity, &n.name, &labels)
+                    - 100
+                        * crate::placement::soft_taints(
+                            &n.user.effective_taints(),
+                            &t.spec.tolerations,
+                        ) as i64;
+                (pref, uplink, score(n), std::cmp::Reverse(n.name.clone()))
             })
             .map(|n| n.name.clone());
         let Some(name) = best else {
@@ -164,24 +215,39 @@ pub fn tick(s: &mut State) -> usize {
             // 没有一个就绪节点满足 nodeSelector / caps / runtimeClass 这些约束
             if !ready.is_empty() && !ready.iter().any(|n| fits(n, &t.spec)) {
                 let total = s.nodes.len();
-                let why = if !t.spec.selector.is_empty()
-                    && ready.iter().all(|n| {
-                        let labels = crate::k8s::node_labels(n);
-                        !t.spec
-                            .selector
-                            .iter()
-                            .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
-                    }) {
-                    format!(
-                        "{} node(s) didn't match Pod's node affinity/selector",
-                        ready.len()
-                    )
-                } else {
-                    format!(
-                        "{} node(s) don't have what the pod needs (caps, vmx or runtimeClass)",
-                        ready.len()
-                    )
-                };
+                // 和 kube-scheduler 一样按原因分组计数
+                let mut counts: Vec<(String, usize)> = Vec::new();
+                for n in &ready {
+                    let labels = crate::k8s::node_labels(n);
+                    let sel_ok = t
+                        .spec
+                        .selector
+                        .iter()
+                        .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
+                        && crate::placement::required_ok(&t.spec.affinity, &n.name, &labels);
+                    let r = if !sel_ok {
+                        "didn't match Pod's node affinity/selector".to_string()
+                    } else if let Some(tn) = untolerated(n, &t.spec) {
+                        if tn.key == crate::placement::UNSCHEDULABLE {
+                            "were unschedulable".to_string()
+                        } else if tn.value.is_empty() {
+                            format!("had untolerated taint {{{}: }}", tn.key)
+                        } else {
+                            format!("had untolerated taint {{{}: {}}}", tn.key, tn.value)
+                        }
+                    } else {
+                        "don't have what the pod needs (caps, vmx or runtimeClass)".to_string()
+                    };
+                    match counts.iter_mut().find(|(x, _)| *x == r) {
+                        Some(c) => c.1 += 1,
+                        None => counts.push((r, 1)),
+                    }
+                }
+                let why = counts
+                    .iter()
+                    .map(|(r, c)| format!("{c} node(s) {r}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let t = s.tasks.get_mut(&id).unwrap();
                 t.reason = format!("Unschedulable: 0/{total} nodes are available: {why}");
                 continue;
@@ -501,6 +567,7 @@ mod tests {
                 ip: None,
                 podnet: None,
                 pod_ip: None,
+                user: Default::default(),
                 disk_mb: 0,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),

@@ -253,8 +253,7 @@ impl Kind {
     pub(crate) fn writable(self) -> bool {
         !matches!(
             self,
-            Kind::Node
-                | Kind::Event
+            Kind::Event
                 | Kind::EventV1
                 | Kind::Endpoints
                 | Kind::EndpointSlice
@@ -1889,7 +1888,11 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     o,
                     "{:<14} {:<12} {:>5}M {:<12} {:<5} {:<5} {:<6} {:>5} {:<8}",
                     n.name,
-                    n.status(),
+                    if n.user.unschedulable {
+                        format!("{},SchedulingDisabled", n.status())
+                    } else {
+                        n.status().to_string()
+                    },
                     n.mem_mb,
                     n.vmx,
                     n.virt,
@@ -2951,8 +2954,72 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 .labels = labels;
             crate::netpol::sync_ns_labels(s);
         }
-        Kind::Node
-        | Kind::Event
+        Kind::Node => {
+            let n = s
+                .nodes
+                .get(name)
+                .ok_or_else(|| fail(404, "NotFound", format!("nodes \"{name}\" not found")))?;
+            let system = crate::k8s::system_node_labels(n);
+            // 用户的标签 = 写进来的标签里和节点上报的不一样的那些
+            let user_labels: Vec<(String, String)> = labels
+                .iter()
+                .filter(|(k, v)| !system.iter().any(|(sk, sv)| sk == k && sv == v))
+                .cloned()
+                .collect();
+            if user_labels
+                .iter()
+                .any(|(k, _)| k == "kubernetes.io/hostname")
+            {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "metadata.labels: kubernetes.io/hostname cannot be changed",
+                ));
+            }
+            let spec = j.get("spec");
+            let old = n.user.clone();
+            let taints = match spec {
+                Some(sp) => {
+                    crate::placement::parse_taints(sp.get("taints"), &old.taints, unix_now())
+                        .map_err(|e| fail(422, "Invalid", e))?
+                        .into_iter()
+                        // cordon 的污点由 unschedulable 管，不单独记
+                        .filter(|t| t.key != crate::placement::UNSCHEDULABLE)
+                        .collect()
+                }
+                None => old.taints.clone(),
+            };
+            let unschedulable = spec
+                .map(|sp| {
+                    sp.get("unschedulable")
+                        .and_then(Json::bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(old.unschedulable);
+            let user = crate::placement::NodeUser {
+                labels: user_labels,
+                annotations: Vec::new(),
+                taints,
+                unschedulable,
+            };
+            if user.unschedulable != old.unschedulable {
+                let what = if user.unschedulable {
+                    "NodeNotSchedulable"
+                } else {
+                    "NodeSchedulable"
+                };
+                s.event_for(
+                    Some(crate::state::ObjRef::of("Node", "", name, "node")),
+                    name,
+                    "api",
+                    what,
+                    &format!("Node {name} status is now: {what}"),
+                );
+            }
+            s.nodes.get_mut(name).unwrap().user = user.clone();
+            s.node_users.insert(name.to_string(), user);
+        }
+        Kind::Event
         | Kind::EventV1
         | Kind::Endpoints
         | Kind::EndpointSlice
@@ -3547,6 +3614,14 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     {
         return token_review(req, st);
     }
+    if req.ctype.contains("protobuf") && !req.raw.is_empty() && req.method == "DELETE" {
+        // DELETE 的请求体是 DeleteOptions（kubectl drain 用 protobuf 发）：akd 不看它（没有优雅终止期）
+        let mut r = req.clone();
+        r.raw = Vec::new();
+        r.body = String::new();
+        r.ctype = "application/json".into();
+        return route(&r, st);
+    }
     if req.ctype.contains("protobuf") && !req.raw.is_empty() {
         // kubectl 的 typed 命令：认识的类型转成 JSON 再走同一条路
         return match crate::pb::to_json(&req.raw) {
@@ -3908,6 +3983,11 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     .unwrap_or_default(),
             )
         }
+        ("DELETE", Some(_), None) if t.kind == Kind::Node => status_err(
+            405,
+            "MethodNotAllowed",
+            "deleting nodes is not supported: a node registers itself while its agent runs; stop the agent (and use kubectl cordon / drain to move work away first)",
+        ),
         ("DELETE", Some(name), None)
             if t.kind == Kind::PriorityClass
                 && !s.priority_classes.contains_key(name)
@@ -4481,6 +4561,7 @@ mod tests {
                 ip: None,
                 podnet: None,
                 pod_ip: None,
+                user: Default::default(),
                 disk_mb: 0,
                 nested: false,
                 caps: vec!["kv".into()],

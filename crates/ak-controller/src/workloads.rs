@@ -347,10 +347,22 @@ fn reconcile_daemonsets(s: &mut State) {
         let hash = tmpl.hash();
         let rkey = (key.0.clone(), "DaemonSet".to_string(), key.1.clone());
         crate::revision::record(s, &rkey, &tmpl, rollout.history, &[]);
+        // DaemonSet 的 Pod 和 k8s 一样自动容忍 cordon（node.kubernetes.io/unschedulable）
+        let mut run_tmpl = tmpl.clone();
+        run_tmpl
+            .spec
+            .tolerations
+            .push(crate::placement::Toleration {
+                key: crate::placement::UNSCHEDULABLE.into(),
+                op: "Exists".into(),
+                value: String::new(),
+                effect: "NoSchedule".into(),
+                seconds: None,
+            });
         let eligible: Vec<String> = s
             .nodes
             .values()
-            .filter(|n| n.ready() && crate::scheduler::fits(n, &tmpl.spec))
+            .filter(|n| n.ready() && crate::scheduler::fits(n, &run_tmpl.spec))
             .map(|n| n.name.clone())
             .collect();
         // 每个节点上的活跃 Pod
@@ -431,7 +443,7 @@ fn reconcile_daemonsets(s: &mut State) {
                 "DaemonSet",
                 &meta,
                 name,
-                &tmpl,
+                &run_tmpl,
                 Some(node.clone()),
                 &extra,
                 &[],
