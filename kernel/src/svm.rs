@@ -287,31 +287,13 @@ const EXIT_IOIO: u64 = 0x7B;
 const EXIT_MSR: u64 = 0x7C;
 
 // PML4 + PDPT + PD + 32 个 PT（4 KiB 页，64 MiB）
-const SB_PT_PAGES: usize = 32;
-static mut SB_NPT: [Page; 3 + SB_PT_PAGES] = [const { Page([0; 4096]) }; 3 + SB_PT_PAGES];
 static mut SB_IOPM: [Page; 3] = [Page([0xFF; 4096]), Page([0xFF; 4096]), Page([0xFF; 4096])];
 static mut SB_MSRPM: [Page; 2] = [Page([0xFF; 4096]), Page([0xFF; 4096])];
 
 /// 嵌套页表：guest 物理 [0, size) → 宿主物理 [base, base+size)，4 KiB 页。
-unsafe fn build_sandbox_npt(base: u64, size: u64) -> u64 {
-    let t = &mut *core::ptr::addr_of_mut!(SB_NPT);
-    for p in t.iter_mut() {
-        p.0.fill(0);
-    }
-    let pa = |p: &Page| p.0.as_ptr() as u64;
-    (t[0].0.as_mut_ptr() as *mut u64).write(pa(&t[1]) | 0x7);
-    (t[1].0.as_mut_ptr() as *mut u64).write(pa(&t[2]) | 0x7);
-    let tables = ((size >> 21) as usize).min(SB_PT_PAGES);
-    for i in 0..tables {
-        let pt = pa(&t[3 + i]);
-        (t[2].0.as_mut_ptr() as *mut u64).add(i).write(pt | 0x7);
-        let pte = t[3 + i].0.as_mut_ptr() as *mut u64;
-        for j in 0..512u64 {
-            pte.add(j as usize)
-                .write((base + ((i as u64) << 21) + (j << 12)) | 0x7);
-        }
-    }
-    pa(&t[0])
+unsafe fn build_sandbox_npt(_base: u64, _size: u64) -> u64 {
+    // 第二层页表由 sandbox 维护（写时复制，4 KiB 粒度）
+    crate::sandbox::slpt_root()
 }
 
 /// 准备一个 64 位长模式的 guest：页表、GDT、IDT 都是 guest 自己那份内核副本里的。

@@ -1,9 +1,14 @@
 //! L2 沙箱运行时：把一个 Agent 任务放进 L2 guest 里执行（Pod 的 `runtimeClassName: l2`）。
 //!
-//! 做法是“fork 内核”：每个任务开始时，把整个内核映像（代码、数据、堆）复制一份到一块专用的
-//! 物理内存（`GUEST_BASE` 起 64 MiB），再用第二层页表（AMD 的 NPT / Intel 的 EPT）把 guest 物理地址
-//! `[0, 64 MiB)` 映射到这块内存。guest 看到的地址和 L1 完全一样，于是直接复用内核自己的页表、
-//! GDT、IDT 和 AgentScript 解释器，从 `guest_main` 进入 64 位长模式运行。
+//! 做法是“fork 内核”：运行时装上时（开机，节点还没收到任何任务和令牌），把整个内核映像（代码、数据、堆）
+//! 复制一份到一块专用的物理内存（`GUEST_BASE` 起 64 MiB）作为**模板**。每个任务用第二层页表
+//! （AMD 的 NPT / Intel 的 EPT，4 KiB 粒度）把 guest 物理地址 `[0, 64 MiB)` 只读地映射到模板上；
+//! guest 第一次写某一页时退出到 L1，L1 从私有页池（模板后面的 32 MiB）拿一页、复制模板里的内容、
+//! 改成可写再继续（写时复制）。任务结束后私有页全部收回，下一个任务又从干净的模板开始。
+//! 这样每个任务只复制它真正写过的页（通常几百 KiB），而不是整份约 35 MiB 的内核映像，
+//! 而且 guest 看到的是开机时的快照，看不到 L1 现在的内存（别的任务的数据、kv 记忆、令牌）。
+//! guest 看到的地址和 L1 完全一样，于是直接复用内核自己的页表、GDT、IDT 和 AgentScript 解释器，
+//! 从 `guest_main` 进入 64 位长模式运行。
 //!
 //! guest 碰不到 L1 的任何内存（第二层页表里没有），所有端口 I/O 和 MSR 访问都会退出。
 //! 程序在 guest 里编译和执行；每次工具调用（kv、ask、call、notify……）guest 把请求写进自己的
@@ -17,9 +22,15 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
 
-/// guest 物理内存放在宿主物理 128 MiB 起的 64 MiB（需要节点内存 ≥ 192 MiB）
+/// guest 物理内存的模板放在宿主物理 128 MiB 起的 64 MiB，后面 32 MiB 是写时复制的私有页池
+/// （需要节点内存 ≥ 224 MiB）
 pub const GUEST_BASE: u64 = 0x0800_0000;
 pub const GUEST_SIZE: u64 = 64 << 20;
+pub const POOL_BASE: u64 = GUEST_BASE + GUEST_SIZE;
+pub const POOL_SIZE: u64 = 32 << 20;
+const GUEST_PAGES: usize = (GUEST_SIZE >> 12) as usize;
+const POOL_PAGES: usize = (POOL_SIZE >> 12) as usize;
+const PT_PAGES: usize = GUEST_PAGES / 512;
 const MAX_EXITS: u64 = 50_000_000;
 
 extern "C" {
@@ -294,10 +305,144 @@ pub unsafe fn sidt() -> (u64, u16) {
     )
 }
 
+// ------------------------------------------------------------------ 第二层页表（写时复制）
+
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
+/// PML4、PDPT、PD 各一页，加上 32 页 PT（64 MiB / 4 KiB）
+static mut SLPT: [Page; 3 + PT_PAGES] = [const { Page([0; 4096]) }; 3 + PT_PAGES];
+/// 每个 guest 页的私有页下标 + 1（0 表示还映射在模板上）
+static mut PRIV: [u16; GUEST_PAGES] = [0; GUEST_PAGES];
+/// 私有页池已经用了多少页
+static mut USED: usize = 0;
+
+/// 表项格式：AMD 的 NPT 是普通页表项（P/RW/US），Intel 的 EPT 是 R/W/X 加内存类型。
+#[derive(Clone, Copy)]
+struct Fmt {
+    ept: bool,
+    wb: bool,
+}
+
+impl Fmt {
+    fn table(self, pa: u64) -> u64 {
+        pa | 0x7
+    }
+    fn leaf(self, hpa: u64, writable: bool) -> u64 {
+        if self.ept {
+            // R=1 W=2 X=4，内存类型在 bit 3..5（6 = 回写）
+            hpa | 0x1 | 0x4 | if writable { 0x2 } else { 0 } | if self.wb { 6 << 3 } else { 0 }
+        } else {
+            // P=1 RW=2 US=4（guest 的访问在第二层都当作用户态）
+            hpa | 0x1 | 0x4 | if writable { 0x2 } else { 0 }
+        }
+    }
+}
+
+static mut FMT: Fmt = Fmt {
+    ept: false,
+    wb: false,
+};
+
+fn page_pa(i: usize) -> u64 {
+    unsafe { (*core::ptr::addr_of!(SLPT))[i].0.as_ptr() as u64 }
+}
+
+unsafe fn pte(gpage: usize) -> *mut u64 {
+    ((*core::ptr::addr_of_mut!(SLPT))[3 + gpage / 512]
+        .0
+        .as_mut_ptr() as *mut u64)
+        .add(gpage % 512)
+}
+
+/// 每个任务开始时：整个窗口只读地映射到模板，私有页全部收回。
+unsafe fn reset_slpt(fmt: Fmt) {
+    FMT = fmt;
+    let t = &mut *core::ptr::addr_of_mut!(SLPT);
+    for p in t.iter_mut().take(3) {
+        p.0.fill(0);
+    }
+    (t[0].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(1)));
+    (t[1].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(2)));
+    for i in 0..PT_PAGES {
+        (t[2].0.as_mut_ptr() as *mut u64)
+            .add(i)
+            .write(fmt.table(page_pa(3 + i)));
+    }
+    for g in 0..GUEST_PAGES {
+        pte(g).write(fmt.leaf(GUEST_BASE + ((g as u64) << 12), false));
+    }
+    (*core::ptr::addr_of_mut!(PRIV)).fill(0);
+    USED = 0;
+}
+
+/// 第二层页表的根（PML4 的物理地址），给 svm / vmx 建 nCR3 / EPTP 用。
+pub fn slpt_root() -> u64 {
+    page_pa(0)
+}
+
+/// 把一页 guest 内存变成私有的可写页（复制模板内容），返回它的宿主物理地址。
+unsafe fn make_private(gpage: usize) -> Result<u64, String> {
+    let privs = &mut *core::ptr::addr_of_mut!(PRIV);
+    if privs[gpage] != 0 {
+        return Ok(POOL_BASE + ((privs[gpage] as u64 - 1) << 12));
+    }
+    if USED >= POOL_PAGES {
+        return Err(format!(
+            "the L2 guest wrote more than {} MiB of memory",
+            POOL_SIZE >> 20
+        ));
+    }
+    let hpa = POOL_BASE + ((USED as u64) << 12);
+    core::ptr::copy_nonoverlapping(
+        (GUEST_BASE + ((gpage as u64) << 12)) as *const u8,
+        hpa as *mut u8,
+        4096,
+    );
+    USED += 1;
+    privs[gpage] = USED as u16;
+    pte(gpage).write(FMT.leaf(hpa, true));
+    Ok(hpa)
+}
+
+/// guest 物理地址 → L1 里能访问的地址（私有页或模板）
+fn host_addr(gpa: u64) -> u64 {
+    let g = (gpa >> 12) as usize;
+    let p = unsafe { (*core::ptr::addr_of!(PRIV))[g] };
+    let base = if p == 0 {
+        GUEST_BASE + ((g as u64) << 12)
+    } else {
+        POOL_BASE + ((p as u64 - 1) << 12)
+    };
+    base + (gpa & 0xFFF)
+}
+
+/// L1 要写 guest 里的一个对象：先把它占的页都变成私有页（按顺序分配，所以在宿主内存里是连续的）。
+unsafe fn private_obj<T>(p: *const T) -> Result<*mut T, String> {
+    let start = p as u64;
+    let end = start + core::mem::size_of::<T>() as u64;
+    let first = (start >> 12) as usize;
+    let last = ((end - 1) >> 12) as usize;
+    let mut prev: Option<u64> = None;
+    for g in first..=last {
+        let h = make_private(g)?;
+        if let Some(ph) = prev {
+            if h != ph + 4096 {
+                return Err("guest mailbox pages are not contiguous".into());
+            }
+        }
+        prev = Some(h);
+    }
+    Ok(host_addr(start) as *mut T)
+}
+
 pub struct L2Runtime {
     backend: Backend,
     revision: u32,
     pub tasks: u64,
+    /// 上一个任务写过的私有页数
+    pub last_private_pages: usize,
+    wb: bool,
 }
 
 fn image() -> (u64, u64) {
@@ -305,11 +450,6 @@ fn image() -> (u64, u64) {
         core::ptr::addr_of!(__kernel_start) as u64,
         core::ptr::addr_of!(__kernel_end) as u64,
     )
-}
-
-/// guest 物理地址 → L1 里能访问的指针
-fn gpa<T>(p: *const T) -> *mut T {
-    (GUEST_BASE + p as u64) as *mut T
 }
 
 /// 递归地给 guest 副本里的页表项置 Accessed / Dirty 位。
@@ -334,22 +474,36 @@ unsafe fn premark(table: u64, level: u32) {
 impl L2Runtime {
     /// 内存够、L2 自检通过才装上。
     pub fn new(backend: Backend, revision: u32, ram_bytes: u64) -> Result<L2Runtime, String> {
-        let (_, end) = image();
-        if ram_bytes < GUEST_BASE + GUEST_SIZE {
+        let (start, end) = image();
+        if ram_bytes < POOL_BASE + POOL_SIZE {
             return Err(format!(
                 "need {} MiB RAM, have {}",
-                (GUEST_BASE + GUEST_SIZE) >> 20,
+                (POOL_BASE + POOL_SIZE) >> 20,
                 ram_bytes >> 20
             ));
         }
         if end > GUEST_SIZE || end > GUEST_BASE {
             return Err("kernel image too large for the L2 window".into());
         }
-        unsafe { core::ptr::write_bytes(GUEST_BASE as *mut u8, 0, GUEST_SIZE as usize) };
+        unsafe {
+            // 模板：开机时的内核映像（地址不变），之后不再改
+            core::ptr::write_bytes(GUEST_BASE as *mut u8, 0, GUEST_SIZE as usize);
+            core::ptr::copy_nonoverlapping(
+                start as *const u8,
+                (GUEST_BASE + start) as *mut u8,
+                (end - start) as usize,
+            );
+            // guest 页表（模板里那份内核页表）预先置上 A/D 位，guest 不用在运行中回写页表项
+            let cr3 = crate::io::read_cr3() & !0xFFF;
+            premark(cr3, 4);
+        }
+        let wb = backend == Backend::Vmx && crate::vmx::ept_wb();
         Ok(L2Runtime {
             backend,
             revision,
             tasks: 0,
+            last_private_pages: 0,
+            wb,
         })
     }
 
@@ -357,17 +511,12 @@ impl L2Runtime {
         if src.len() > SRC_BYTES {
             return Err(format!("program larger than {SRC_BYTES} bytes"));
         }
-        let (start, end) = image();
-        // fork：整个内核映像复制进 guest 内存，地址不变
-        core::ptr::copy_nonoverlapping(
-            start as *const u8,
-            (GUEST_BASE + start) as *mut u8,
-            (end - start) as usize,
-        );
-        // guest 页表（复制来的内核页表）：预先置上 A/D 位，guest 不用在运行中回写页表项
-        let cr3 = crate::io::read_cr3() & !0xFFF;
-        premark(cr3, 4);
-        let job = &mut *gpa(core::ptr::addr_of!(JOB));
+        // 从干净的模板开始：任务区和邮箱先变成私有页，其余页 guest 写到时再复制
+        reset_slpt(Fmt {
+            ept: self.backend == Backend::Vmx,
+            wb: self.wb,
+        });
+        let job = &mut *private_obj(core::ptr::addr_of!(JOB))?;
         job.intel = (self.backend == Backend::Vmx) as u64;
         job.fuel = lim.fuel;
         job.max_stack = lim.max_stack as u64;
@@ -381,7 +530,7 @@ impl L2Runtime {
         let n = caps.len().min(256);
         job.caps[..n].copy_from_slice(&caps.as_bytes()[..n]);
         job.caps_len = n as u64;
-        (*gpa(core::ptr::addr_of!(MAIL))).kind = 0;
+        (*private_obj(core::ptr::addr_of!(MAIL))?).kind = 0;
         let stack_top = core::ptr::addr_of!(STACK) as u64 + 512 * 1024 - 8;
         Ok(Entry {
             rip: guest_main as *const () as u64,
@@ -416,8 +565,12 @@ impl Isolator for L2Runtime {
                 Backend::Vmx => vmx::sandbox_setup(self.revision, &entry, GUEST_BASE, GUEST_SIZE),
             }
             .map_err(|e| format!("setting up the L2 guest failed ({e})"))?;
+            if self.backend == Backend::Vmx {
+                // 上一个任务的私有页映射可能还缓存着
+                vmx::invept();
+            }
             (*core::ptr::addr_of_mut!(GUEST_REGS)).0 = [0; 16];
-            let mail = &mut *gpa(core::ptr::addr_of!(MAIL));
+            let mail = &mut *(host_addr(core::ptr::addr_of!(MAIL) as u64) as *mut Mail);
             let mut first = true;
             for _ in 0..MAX_EXITS {
                 let exit = match self.backend {
@@ -433,6 +586,19 @@ impl Isolator for L2Runtime {
                         ))
                     }
                     Exit::Msr => return Err("guest accessed an MSR".into()),
+                    // 窗口里的页都映射着：缺页只可能是写只读的模板页，复制一份私有页再继续
+                    Exit::Fault(a) if a < GUEST_SIZE => {
+                        let g = (a >> 12) as usize;
+                        if (*core::ptr::addr_of!(PRIV))[g] != 0 {
+                            return Err(format!("guest faulted on its own page at {a:#x}"));
+                        }
+                        make_private(g)?;
+                        self.last_private_pages = USED;
+                        if self.backend == Backend::Vmx {
+                            vmx::invept();
+                        }
+                        continue;
+                    }
                     Exit::Fault(a) => {
                         return Err(format!(
                             "guest touched memory outside its sandbox at {a:#x}"
@@ -480,6 +646,7 @@ impl Isolator for L2Runtime {
                         mail.len = n as u64;
                     }
                     K_DONE => {
+                        self.last_private_pages = USED;
                         let result = match r.u8() {
                             Some(0) => Ok(()),
                             Some(1) => Err(r.str().unwrap_or_default()),

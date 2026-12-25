@@ -558,25 +558,32 @@ const REASON_RDMSR: u64 = 31;
 const REASON_WRMSR: u64 = 32;
 const EXIT_QUALIFICATION: u64 = 0x6400;
 
-static mut SB_EPT: [Page; 3] = [Page([0; 4096]), Page([0; 4096]), Page([0; 4096])];
-
-/// EPT：guest 物理 [0, size) → 宿主物理 [base, base+size)，2 MiB 大页。
-unsafe fn build_sandbox_ept(base: u64, size: u64, wb: bool) -> u64 {
-    let t = &mut *core::ptr::addr_of_mut!(SB_EPT);
-    for p in t.iter_mut() {
-        p.0.fill(0);
-    }
-    let pa = |p: &Page| p.0.as_ptr() as u64;
-    let (pdpt, pd) = (pa(&t[1]), pa(&t[2]));
-    (t[0].0.as_mut_ptr() as *mut u64).write(pdpt | 0x7);
-    (t[1].0.as_mut_ptr() as *mut u64).write(pd | 0x7);
+/// EPT：第二层页表由 sandbox 维护（写时复制，4 KiB 粒度），这里只拼 EPTP。
+unsafe fn build_sandbox_ept(_base: u64, _size: u64, wb: bool) -> u64 {
     let memtype = if wb { 6u64 } else { 0 };
-    let pde = t[2].0.as_mut_ptr() as *mut u64;
-    for i in 0..(size >> 21) as usize {
-        pde.add(i)
-            .write((base + ((i as u64) << 21)) | 0x7 | (memtype << 3) | (1 << 7));
+    crate::sandbox::slpt_root() | (3 << 3) | memtype
+}
+
+/// EPT 支持回写内存类型吗
+pub fn ept_wb() -> bool {
+    unsafe { rdmsr(IA32_VMX_EPT_VPID_CAP) & (1 << 14) != 0 }
+}
+
+/// 让缓存的 guest 物理地址映射失效（改了 EPT 之后、换任务时）。
+pub fn invept() {
+    unsafe {
+        let cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+        if cap & (1 << 20) == 0 {
+            return; // 不支持 INVEPT：EPT 违例本身会让出错地址的映射失效
+        }
+        let all = cap & (1 << 26) != 0;
+        let desc: [u64; 2] = [
+            crate::sandbox::slpt_root() | (3 << 3) | if ept_wb() { 6 } else { 0 },
+            0,
+        ];
+        let kind: u64 = if all { 2 } else { 1 };
+        asm!("invept {k}, [{d}]", k = in(reg) kind, d = in(reg) desc.as_ptr(), options(nostack));
     }
-    pa(&t[0]) | (3 << 3) | memtype
 }
 
 pub unsafe fn sandbox_setup(

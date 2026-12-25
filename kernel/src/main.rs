@@ -377,6 +377,47 @@ fn selftest() -> ! {
 /// 在 L2 沙箱里跑一个真正的 AgentScript 任务，工具调用经 hypercall 回到这里。
 fn l2_task_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     use ak_agent::Isolator;
+    if l2_task_once(rt) != "pass" {
+        return "fail";
+    }
+    // 第二个任务从干净的模板开始（上一个任务写过的页都收回了）
+    struct NoHost;
+    impl ak_vm::Host for NoHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            Err(alloc::format!("{} not available", tool.name()))
+        }
+    }
+    match rt.run(
+        "\"again: \" emit 6 7 * .",
+        &[],
+        &ak_vm::Limits::default(),
+        &mut NoHost,
+    ) {
+        Ok(e) if e.result.is_ok() && e.out == "again: 42 " => {
+            println!(
+                "[l2task] second task {:?} copied={}KiB tasks={} -> pass",
+                e.out,
+                rt.last_private_pages * 4,
+                rt.tasks
+            );
+            "pass"
+        }
+        other => {
+            println!(
+                "[l2task] second task failed: {:?}",
+                other.map(|e| (e.out, e.result))
+            );
+            "fail"
+        }
+    }
+}
+
+fn l2_task_once(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
     struct TestHost(u32);
     impl ak_vm::Host for TestHost {
         fn call(
@@ -398,11 +439,12 @@ fn l2_task_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
         Ok(e) => {
             let ok = e.result.is_ok() && e.out == "in L2: 2432902008176640000 l1-host" && h.0 == 1;
             println!(
-                "[l2task] {:?} -> {:?} fuel={} tool_calls={} -> {}",
+                "[l2task] {:?} -> {:?} fuel={} tool_calls={} copied={}KiB -> {}",
                 e.out,
                 e.result,
                 e.fuel_used,
                 h.0,
+                rt.last_private_pages * 4,
                 if ok { "pass" } else { "fail" }
             );
             if ok {
