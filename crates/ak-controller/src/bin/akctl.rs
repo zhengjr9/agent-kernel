@@ -63,6 +63,14 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies resourcebindings
               serviceexports serviceimports
 
+  模型 / Agent：
+  transcript <pod> [-f] [-o json]     Pod 调模型的执行记录（每一步的模型调用、工具调用、token、耗时）
+  transcripts                         有执行记录的 Pod
+  usage                               各命名空间和 Pod 的模型用量（调用次数、token、费用）
+  metrics                             akd 的 Prometheus 指标
+  eval <评测文件> [--json] [--min-score 0.8] [--keep]
+                                      跑一组 Agent 任务并打分（见 examples/evals/）
+
   高可用（管理员）：
   ha status                           第一个连得上的副本的 Raft 和复制状态
   ha members                          控制面的成员（投票成员和 learner）
@@ -1149,6 +1157,57 @@ fn main() {
                 Err(e) => die(&e),
             }
         }
+        ["transcript", pod, rest @ ..] => {
+            if output.as_deref() == Some("json") {
+                print!("{}", get(&format!("/transcripts/{nsv}/{pod}")));
+                return;
+            }
+            let follow = rest.iter().any(|a| *a == "-f" || *a == "--follow");
+            let mut since = 0u64;
+            loop {
+                let out = match http(
+                    &server,
+                    "GET",
+                    &format!("/transcripts/{nsv}/{pod}?format=text&since={since}"),
+                    "",
+                ) {
+                    Ok((200, b)) => b,
+                    Ok((404, _)) if follow => String::new(),
+                    Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                    Err(e) => die(&e),
+                };
+                for line in out.lines() {
+                    println!("{line}");
+                    if let Some(n) = line
+                        .strip_prefix('#')
+                        .and_then(|r| r.split_whitespace().next())
+                        .and_then(|n| n.parse().ok())
+                    {
+                        since = since.max(n);
+                    }
+                }
+                let _ = std::io::stdout().flush();
+                if !follow {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        ["transcripts"] => {
+            let q = if all_ns {
+                String::new()
+            } else {
+                format!("&namespace={nsv}")
+            };
+            print!("{}", get(&format!("/transcripts?format=text{q}")))
+        }
+        ["usage"] if output.as_deref() == Some("json") => print!("{}", get("/usage")),
+        ["usage"] => print!("{}", get("/usage?format=text")),
+        ["metrics"] => print!("{}", get("/metrics")),
+        ["eval", file, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            eval_cmd(&server, file, &nsv, &rest)
+        }
         ["events", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let mut since: u64 = opt(&rest, "--since")
@@ -1482,5 +1541,156 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
             table(rows);
         }
         _ => die("usage: akctl fed join|unjoin|clusters|bindings (see akctl --help)"),
+    }
+}
+
+/// `akctl eval`：每个任务建一个 Pod，等它跑完，按输出和执行记录打分。
+fn eval_cmd(server: &str, file: &str, ns: &str, rest: &[String]) {
+    use ak_controller::eval;
+    let tasks = eval::parse(&read_src(file)).unwrap_or_else(|e| die(&format!("{file}: {e}")));
+    let as_json = rest.iter().any(|a| a == "--json");
+    let keep = rest.iter().any(|a| a == "--keep");
+    let min: Option<f64> = opt(rest, "--min-score").map(|v| {
+        v.parse()
+            .unwrap_or_else(|_| die("--min-score wants a number between 0 and 1"))
+    });
+    let suffix = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64 & 0xffffff)
+            .unwrap_or(0)
+    );
+    let mut rows = Vec::new();
+    let (mut passed, mut checks_ok, mut checks_all) = (0usize, 0usize, 0usize);
+    let (mut tokens, mut cost) = (0u64, 0f64);
+    if !as_json {
+        println!(
+            "{:<24} {:<6} {:>6} {:>8} {:>10} {:>8}  NOTES",
+            "TASK", "RESULT", "STEPS", "TOKENS", "COST(USD)", "SECONDS"
+        );
+    }
+    for t in &tasks {
+        let pod = eval::pod_name(&t.name, &suffix);
+        let coll = format!("/api/v1/namespaces/{ns}/pods");
+        let start = std::time::Instant::now();
+        let mut o = eval::Outcome::default();
+        match http(server, "POST", &coll, &eval::manifest(t, &pod)) {
+            Ok((201, _)) => {}
+            Ok((c, b)) => die(&format!("create pod {pod}: HTTP {c}: {b}")),
+            Err(e) => die(&e),
+        }
+        let deadline = start + std::time::Duration::from_secs(t.timeout);
+        loop {
+            let phase = http(server, "GET", &format!("{coll}/{pod}"), "")
+                .ok()
+                .and_then(|(_, b)| Json::parse(&b).ok())
+                .and_then(|j| {
+                    j.at(&["status", "phase"])
+                        .and_then(Json::str)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            if phase == "Succeeded" || phase == "Failed" {
+                o.phase = phase;
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                o.phase = format!("Timeout({phase})");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        o.secs = start.elapsed().as_secs_f64();
+        o.log = http(server, "GET", &format!("{coll}/{pod}/log"), "")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        if let Ok((200, b)) = http(server, "GET", &format!("/transcripts/{ns}/{pod}"), "") {
+            o.add_transcript(&b);
+        }
+        if !keep {
+            let _ = http(server, "DELETE", &format!("{coll}/{pod}"), "");
+        }
+        let c = eval::checks(t, &o);
+        let ok = c.iter().all(|x| x.1);
+        passed += ok as usize;
+        checks_ok += c.iter().filter(|x| x.1).count();
+        checks_all += c.len();
+        tokens += o.tokens;
+        cost += o.cost;
+        let failed: Vec<&str> = c.iter().filter(|x| !x.1).map(|x| x.0.as_str()).collect();
+        if as_json {
+            rows.push(
+                json::Obj::new()
+                    .s("task", &t.name)
+                    .s("pod", &pod)
+                    .b("passed", ok)
+                    .s("phase", &o.phase)
+                    .n("steps", o.steps)
+                    .n("tokens", o.tokens)
+                    .raw("costUSD", &Json::Num(o.cost).to_string())
+                    .raw(
+                        "seconds",
+                        &Json::Num((o.secs * 1000.0).round() / 1000.0).to_string(),
+                    )
+                    .raw(
+                        "failedChecks",
+                        &json::arr(failed.iter().map(|f| json::esc(f))),
+                    )
+                    .s("output", o.log.trim_end())
+                    .finish(),
+            );
+        } else {
+            println!(
+                "{:<24} {:<6} {:>6} {:>8} {:>10.6} {:>8.2}  {}",
+                t.name,
+                if ok { "PASS" } else { "FAIL" },
+                o.steps,
+                o.tokens,
+                o.cost,
+                o.secs,
+                if ok {
+                    String::new()
+                } else {
+                    format!(
+                        "failed: {}; output: {:?}",
+                        failed.join(", "),
+                        o.log.trim_end().chars().take(160).collect::<String>()
+                    )
+                }
+            );
+        }
+    }
+    let score = if tasks.is_empty() {
+        0.0
+    } else {
+        passed as f64 / tasks.len() as f64
+    };
+    if as_json {
+        println!(
+            "{}",
+            json::Obj::new()
+                .raw("tasks", &json::arr(rows))
+                .n("passed", passed)
+                .n("total", tasks.len())
+                .raw(
+                    "score",
+                    &Json::Num((score * 1000.0).round() / 1000.0).to_string()
+                )
+                .n("checksPassed", checks_ok)
+                .n("checks", checks_all)
+                .n("tokens", tokens)
+                .raw("costUSD", &Json::Num(cost).to_string())
+                .finish()
+        );
+    } else {
+        println!(
+            "score: {passed}/{} tasks passed ({:.0}%), {checks_ok}/{checks_all} checks, {tokens} tokens, ${cost:.6}",
+            tasks.len(),
+            score * 100.0
+        );
+    }
+    if min.is_some_and(|m| score < m) {
+        std::process::exit(1);
     }
 }

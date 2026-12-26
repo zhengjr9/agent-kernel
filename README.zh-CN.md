@@ -29,13 +29,14 @@
 |---|---|
 | 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到内核里的 `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`，和控制面上的 `admission`、`schedule`。Hook 看得到工具的全部参数，能观察、拒绝或者交给人批准，可以限定在一个命名空间里，可以要求带 HMAC 或 Ed25519 签名；每个判定都记进审计记录。 |
-| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
+| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
 | ♻️ **扛得住故障的 Agent** | 记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享，随高可用复制。写了 `checkpoint: true` 的 Pod 丢了节点以后在另一个节点上从最后一次工具调用接着跑，已经做过的调用不会重做。每个 Pod 的工具预算和人工批准把 Agent 管住。 |
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络，用集群密钥加密和认证。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🌍 **多集群联邦** | `akd --federation` 用 PropagationPolicy 和 OverridePolicy 把普通资源分发到多个成员集群（副本划分、按 region 分布、故障转移和恢复后搬回），多集群服务 API 让 Agent 按 `clusterset.local` 名字经双向 TLS 网关 `call` 别的集群里的 Service。 |
+| 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。还有每个 Pod 的执行记录、Prometheus 的 `/metrics` 和评测工具。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
 | 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
@@ -136,7 +137,7 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 ./target/release/akctl events --follow
 ```
 
-想让 `ask` 工具接上模型，启动 `akd` 时设 `AK_LLM_CMD='你的模型命令'`：问题从 stdin 进去，答案从 stdout 读出来。
+什么都不配置时 `ask` 回一个确定性的模拟答案。要接真的模型，在命名空间里放一个 `ak-model` ConfigMap（见[模型和 Agent 循环](#模型和-agent-循环)），或者启动 `akd` 时设 `AK_LLM_CMD='你的模型命令'`：问题从 stdin 进去，答案从 stdout 读出来。
 
 ### 6. Kubernetes 风格的工作负载
 
@@ -281,6 +282,8 @@ try "q" ask emit catch error-msg emit end   \ 工具调用失败是一个能接�
 "@team/plan" kv@                     \ 命名空间里共享的作用域（spec.agent.memory）
 "chat" "user" "hi" hist+  "chat" 10 hist@   \ 对话历史
 "what next?" ask emit                \ 问控制面的模型                 （caps: ask）
+"c" "hi, I am Ada" chat drop "c" "who am I?" chat emit   \ akd 记着的多轮对话（caps: ask）
+"tidy up the kv store" agent emit    \ 模型驱动，调用 Pod 提供的工具（caps: ask）
 "TOKEN" env@                         \ 环境变量、ConfigMap、Secret
 "GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调集群 API（caps: api）
 "GET" "http://greeter/hello" "" http emit        \ 经集群 DNS 按 Service 名字发 HTTP（caps: http）
@@ -307,6 +310,55 @@ akctl audit                          # Hook 的拒绝、批准、预算、Hook �
 akctl memory ls                      # 记忆的作用域；memory get / history / rm
 akctl -n team-a hook add tool.call policy.ak --sign ci:SECRET   # 带命名空间、签了名的 Hook
 ```
+
+## 模型和 Agent 循环
+
+模型由 `akd` 去连，内核从不直接连：Pod 的 `ask`、`chat`、`agent` 经节点链路到控制面，密钥留在控制面。在命名空间里放一个 `ak-model` ConfigMap（`ak-system/ak-model` 是集群默认），密钥放在 Secret 里：
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-model}
+data:
+  provider: anthropic                 # anthropic | openai（任何兼容的服务）| cmd | mock
+  model: claude-sonnet-4-5
+  apiKeySecret: model-key/apiKey      # 同一个命名空间里的 Secret 名/键
+  maxTokens: "1024"
+  stream: "true"                      # SSE；文本实时写进 Pod 的输出
+  retries: "3"                        # 429、5xx 和超时，指数退避，认 Retry-After
+  rateLimitPerMinute: "30"
+  priceInputPerMTok: "3"              # 每百万 token 的美元价，用来算费用
+  priceOutputPerMTok: "15"
+  budgetUSD: "5"                      # 每个命名空间；podBudgetUSD / podBudgetTokens 是每个 Pod
+  contextTokens: "16000"
+  contextStrategy: summarize          # 丢掉最早的几轮，或者总结它们
+  tools: kv,file,notify               # 模型可以调用的内置工具
+```
+
+Pod 用注解决定模型能用什么（注解只能把上限往小改，不能改地址和密钥）：
+
+```yaml
+metadata:
+  annotations:
+    model.ak.dev/words: "triple(n): multiplies n by three"   # 导出给模型的 AgentScript 词
+    model.ak.dev/mcp: "docs=http://mcp.internal:8080/mcp"    # MCP 服务器（Streamable HTTP）
+spec:
+  caps: [ask, kv, http]
+  program: |
+    : triple ( n -- 3n ) num 3 * ;
+    "Store 14 under key n, triple it and report the result." agent emit
+```
+
+`agent` 把工具作为 function 定义发给模型，一直循环到模型给出答案、到了 `maxSteps` 或者预算用完。每个工具调用都回到 Pod 所在的节点（`TOOLCALL`），节点上的 agent 再按 Pod 的 caps 检查一遍，走和程序自己调用一样的路径，所以 `tool.call` Hook、NetworkPolicy 和卷的挂载照常生效；MCP 服务器上的工具在节点上授权、由 `akd` 去调，模型一次要几个时并行。每一步都记进 Pod 的执行记录：
+
+```bash
+akctl transcript agent-loop          # 模型调用、工具调用、token、费用、耗时，每次运行一个追踪编号
+akctl usage                          # 每个命名空间和 Pod 的调用次数、token 和费用
+curl -s 127.0.0.1:8080/metrics       # Prometheus：请求、错误、重试、token、费用、耗时、工具调用
+akctl eval examples/evals/agent.eval # 跑一组 Agent 任务并打分（模拟模型也能跑）
+```
+
+限制：会话、执行记录、用量和预算都在 `akd` 的内存里，重启后从零开始；调用之前的 token 数是估算的；MCP 只支持 Streamable HTTP；节点上的工具调用一个一个地跑。完整的清单见 docs/DESIGN.md 的“模型与 Agent harness”。`examples/manifests/model-config.yaml` 和 `examples/manifests/agent-loop.yaml` 可以直接 apply。
 
 ## 跨宿主机的 Pod
 
@@ -418,13 +470,14 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 | 脚本 | 验证什么 |
 |---|---|
-| `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
+| `cargo test --workspace` | VM、agent、协议和控制器的单元测试，包括模型客户端、SSE 解析、重试、MCP 和 harness |
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/agent-runtime-test.sh` | 42 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
-| `scripts/e2e.sh` | Hook、ask、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重新调度 |
+| `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
+| `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
@@ -435,7 +488,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 4 到 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 4 到 6 节如实列着。
 
 **最新进展**：Agent 运行时长大了。AgentScript 有了浮点、列表、映射、JSON、字符串和正则的词、异常、命名值和标准库；Agent 的记忆搬进了控制面（默认每个 Pod 一份，也堵上了同一节点上的 Pod 能读到彼此的键的漏洞）；Hook 多了模型、结果、内存压力、准入和调度这些点，有了全部参数、身份、命名空间、签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 

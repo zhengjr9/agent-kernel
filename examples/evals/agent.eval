@@ -1,0 +1,51 @@
+# Agent 评测任务（akctl eval examples/evals/agent.eval [-n 命名空间]）。
+# 任务写成真模型也能做的样子；`TOOL 名字 {参数}` 行是给模拟模型（和测试用的假服务器）看的：
+# 它按这些行调用工具，所以用 mock 也能跑通整套评测。
+
+== ask-pong
+caps: ask
+program: "Reply with the single word pong." ask .
+expect-re: [Pp]ong
+
+== chat-remembers
+caps: ask
+program: |
+  "eval" "My name is Ada. Please remember it." chat drop
+  "eval" "What is my name? Answer with the name only." chat .
+expect: Ada
+
+== agent-kv-roundtrip
+caps: ask, kv
+annotation: model.ak.dev/tools=kv
+program: |
+  "Store the value 42 under the key answer with kv_set, read it back with kv_get and reply with the value.
+  TOOL kv_set {\"key\":\"answer\",\"value\":\"42\"}
+  TOOL kv_get {\"key\":\"answer\"}" agent .
+expect: 42
+expect-tool: kv_set
+expect-tool: kv_get
+
+== agent-word-tool
+caps: ask
+annotation: model.ak.dev/words=triple(n): multiplies the number n by three
+program: |
+  : triple ( n -- 3n ) num 3 * ;
+  "Use word_triple to multiply 14 by three and reply with the result.
+  TOOL word_triple {\"n\":\"14\"}" agent .
+expect: 42
+expect-tool: word_triple
+
+== agent-cap-not-granted
+# 配置里列了 http，但 Pod 没有 http 权限：模型拿不到这个工具
+caps: ask
+annotation: model.ak.dev/tools=http
+program: |
+  "Fetch http://example.invalid/ with http_request and summarize it.
+  TOOL http_request {\"method\":\"GET\",\"url\":\"http://example.invalid/\"}" agent .
+expect-no-tool: http_request
+
+== budget-refuses
+caps: ask
+annotation: model.ak.dev/budget-tokens=1
+program: "first" ask drop "second" ask .
+expect-fail: budget exhausted

@@ -92,6 +92,14 @@ pub enum Tool {
     TtySet,
     /// `tty@` ( -- size ) 终端大小，`列x行`（比如 `120x40`）；没有终端时是 `80x24`。无需授权
     TtyGet,
+    /// `chat` ( conv message -- reply ) 多轮对话：控制面按 Pod + 会话名保存历史，需要 caps=ask
+    Chat,
+    /// `chat-sys` ( conv system -- ) 设置会话的系统提示词，需要 caps=ask
+    ChatSystem,
+    /// `chat-reset` ( conv -- ) 清空会话历史，需要 caps=ask
+    ChatReset,
+    /// `agent` ( goal -- answer ) 让模型驱动：模型可以调用 Pod 声明的工具，直到给出答案，需要 caps=ask
+    Agent,
 }
 
 /// 全部工具（文档和测试用）。
@@ -120,6 +128,10 @@ pub const TOOLS: &[Tool] = &[
     Tool::Key,
     Tool::TtySet,
     Tool::TtyGet,
+    Tool::Chat,
+    Tool::ChatSystem,
+    Tool::ChatReset,
+    Tool::Agent,
 ];
 
 impl Tool {
@@ -149,6 +161,10 @@ impl Tool {
             Tool::Key => "key@",
             Tool::TtySet => "tty!",
             Tool::TtyGet => "tty@",
+            Tool::Chat => "chat",
+            Tool::ChatSystem => "chat-sys",
+            Tool::ChatReset => "chat-reset",
+            Tool::Agent => "agent",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -166,6 +182,7 @@ impl Tool {
             Tool::Udp => Some("udp"),
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files | Tool::Stdin => None,
             Tool::Key | Tool::TtySet | Tool::TtyGet => None,
+            Tool::Chat | Tool::ChatSystem | Tool::ChatReset | Tool::Agent => Some("ask"),
         }
     }
     pub fn arity(self) -> usize {
@@ -177,6 +194,8 @@ impl Tool {
             Tool::Api | Tool::Http | Tool::HistAdd => 3,
             Tool::FileGet | Tool::FileDel | Tool::Files => 1,
             Tool::FilePut => 2,
+            Tool::Chat | Tool::ChatSystem => 2,
+            Tool::ChatReset | Tool::Agent => 1,
         }
     }
     /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
@@ -195,6 +214,10 @@ impl Tool {
                 | Tool::Udp
                 | Tool::FilePut
                 | Tool::FileDel
+                | Tool::Chat
+                | Tool::ChatSystem
+                | Tool::ChatReset
+                | Tool::Agent
         )
     }
     pub fn from_word(w: &str) -> Option<Tool> {

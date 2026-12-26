@@ -1,0 +1,28 @@
+# 模型驱动的 Agent 循环：Pod 声明模型能调哪些工具（内置工具、程序里导出的词、MCP 服务器），
+# `agent` 工具把目标交给模型，模型的工具调用在 Pod 所在的节点上执行（caps、tool.call Hook、NetworkPolicy 照常生效）。
+# 这里用模拟模型（provider: mock），它按目标里的 `TOOL 名字 {参数}` 行调用工具；换成 model-config.yaml 就是真模型。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mock-model
+data:
+  provider: mock
+  tools: kv
+  maxSteps: "4"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-loop
+  annotations:
+    model.ak.dev/config: mock-model
+    model.ak.dev/words: "triple(n): multiplies the number n by three"
+    # model.ak.dev/mcp: "docs=http://mcp.example:8080/mcp"
+spec:
+  caps: [ask, kv]
+  program: |
+    : triple ( n -- 3n ) num 3 * ;
+    "Remember 14 under key n, then triple it.
+    TOOL kv_set {\"key\":\"n\",\"value\":\"14\"}
+    TOOL word_triple {\"n\":\"14\"}" agent .
+    cr "n" kv@ .

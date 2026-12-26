@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 端到端演示 + 测试：控制面 + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点。
-# 覆盖：注册、调度、Agent 记忆（按 Pod 隔离、共享作用域）、ask、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
+# 覆盖：注册、调度、Agent 记忆（按 Pod 隔离、共享作用域）、ask、模型驱动的 Agent 循环、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
 #       require=vmx 放置、节点掉线后任务重排。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,6 +61,15 @@ long=$(printf 'x%.0s' $(seq 1 250))
 expect "policy hook denies long ask" "denied by hook" "$(printf '"%s" ask emit' "$long" | $A run - --caps ask --node kernel-2 --wait)"
 expect "audit hook emits events" "hook:1" "$($A events)"
 expect "require=vmx lands on VMX node" "node=vmx-sim" "$($A run examples/hello.ak --require vmx --wait)"
+# 模型驱动的 Agent 循环（模拟模型）：模型要的工具调用在内核节点上执行
+sed 's/^  caps: \[ask, kv\]/  nodeName: kernel-1\n  caps: [ask, kv]/' examples/manifests/agent-loop.yaml | $A apply -f - >/dev/null
+for _ in $(seq 1 100); do
+  out=$($A logs agent-loop 2>/dev/null || true)
+  [[ $out == *done* || $out == *error* ]] && break
+  sleep 0.3
+done
+expect "agent loop runs model tool calls on a kernel node" "[mock-llm] done: kv_set=ok; word_triple=42" "$out"
+expect "the tool really ran in the kernel" "14" "$($A run - --caps kv --node kernel-1 --wait <<<'"n" kv@ .')"
 
 echo "== failover (kernel node killed mid-task)"
 kill $SIM; sleep 0.5   # 只留两个内核节点，保证任务落在内核上

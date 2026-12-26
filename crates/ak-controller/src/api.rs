@@ -672,6 +672,9 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
         Some(&"hooks") => ("ak.agent", "hooks"),
         Some(&"events") => ("ak.agent", "events"),
         Some(&"nodes") => ("", "nodes"),
+        Some(&"transcripts") => ("ak.agent", "transcripts"),
+        Some(&"usage") => ("ak.agent", "usage"),
+        Some(&"metrics") => ("ak.agent", "metrics"),
         _ => ("*", "*"),
     };
     let named = segs.len() > 1;
@@ -682,16 +685,24 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
         ("DELETE", _) => "delete",
         _ => "unknown",
     };
+    // 执行记录按命名空间授权：/transcripts/<ns>/<pod>
+    let (ns, name) = if segs.first() == Some(&"transcripts") && segs.len() == 3 {
+        (Some(segs[1].to_string()), Some(segs[2].to_string()))
+    } else {
+        (None, segs.get(1).map(|x| x.to_string()))
+    };
     // 带命名空间的 Hook：RBAC 按那个命名空间检查（命名空间里的 Role 就能授权）
-    let ns = (resource == "hooks")
-        .then(|| req.query.get("ns").filter(|n| !n.is_empty()).cloned())
-        .flatten();
+    let ns = if resource == "hooks" {
+        req.query.get("ns").filter(|n| !n.is_empty()).cloned()
+    } else {
+        ns
+    };
     Some(crate::auth::Attr {
         verb: verb.into(),
         group: group.into(),
         resource: resource.into(),
         ns,
-        name: segs.get(1).map(|x| x.to_string()),
+        name,
     })
 }
 
@@ -770,6 +781,40 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     match (req.method.as_str(), segs.as_slice()) {
         ("TOOBIG", _) => Resp::err(413, "body too large"),
         ("GET", ["healthz"]) => Resp::text("ok\n".into()),
+        // 模型 / Agent 的指标（Prometheus 文本格式）、用量和每个 Pod 的执行记录（见 harness.rs）
+        ("GET", ["metrics"]) => Resp {
+            code: 200,
+            ctype: "text/plain; version=0.0.4; charset=utf-8",
+            body: crate::harness::metrics(&st.lock().unwrap()),
+        },
+        ("GET", ["usage"]) => {
+            if text {
+                Resp::text(crate::harness::usage(true))
+            } else {
+                Resp::json(200, crate::harness::usage(false))
+            }
+        }
+        ("GET", ["transcripts"]) => {
+            let ns = req.query.get("namespace").map(String::as_str);
+            let body = crate::harness::transcripts_list(ns, text);
+            if text {
+                Resp::text(body)
+            } else {
+                Resp::json(200, body)
+            }
+        }
+        ("GET", ["transcripts", ns, pod]) => {
+            let since = req
+                .query
+                .get("since")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            match crate::harness::transcript(ns, pod, text, since) {
+                Some(b) if text => Resp::text(b),
+                Some(b) => Resp::json(200, b),
+                None => Resp::err(404, &format!("no transcript for pod {ns}/{pod}")),
+            }
+        }
         ("GET", ["nodes"]) => {
             let s = st.lock().unwrap();
             if text {

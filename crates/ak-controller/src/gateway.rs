@@ -1,6 +1,6 @@
 //! 节点网关：每个内核实例的 COM2 被 QEMU 接成一条 TCP 连接，连到这里。
 use crate::state::{Node, Phase, State};
-use crate::{llm, Shared};
+use crate::Shared;
 use ak_proto::{split_list, Line, Msg};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -110,6 +110,11 @@ fn handle(stream: TcpStream, st: Shared) {
                 }
                 if m.verb == "API" {
                     api_request(&mut s, &st, &n, &m, &tx);
+                    continue;
+                }
+                // 模型：ask / chat / agent 和 Agent 循环里节点回来的工具结果（见 harness.rs）
+                if matches!(m.verb, "ASK" | "CHAT" | "AGENT" | "TOOLRESULT") {
+                    crate::harness::on_request(&mut s, &st, &n, &m, &tx);
                     continue;
                 }
                 on_message(&mut s, &n, &m, &tx);
@@ -713,23 +718,6 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                     .text("text", &format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
                     .finish(),
                 Err(e) => l.text("error", &e).finish(),
-            });
-        }
-        "ASK" => {
-            let (Some(id), Some(prompt)) = (m.get_u64("task"), m.get_text("prompt")) else {
-                return;
-            };
-            s.event(node, &format!("task:{id}"), "ask", &prompt);
-            let (tx, node) = (tx.clone(), node.to_string());
-            // 在独立线程里回答，不阻塞网关
-            thread::spawn(move || {
-                let a = llm::answer(&node, id, &prompt);
-                let _ = tx.send(
-                    Line::new("ANSWER")
-                        .num("task", id)
-                        .text("text", &a)
-                        .finish(),
-                );
             });
         }
         "FILE" => {
