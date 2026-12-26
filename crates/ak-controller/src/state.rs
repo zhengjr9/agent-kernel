@@ -609,7 +609,7 @@ impl State {
         };
         // emptyDir 跟着 Pod 走，Pod 自己的记忆、检查点也是
         self.empty_dirs.retain(|(task, _), _| *task != id);
-        crate::memory::on_pod_deleted(self, &t.meta.namespace, &t.meta.name);
+        crate::memory::on_pod_deleted(self, &t.meta);
         crate::checkpoint::forget(self, id);
         self.stdio.remove(&id);
         // 服务型 Pod：让节点停止监听；正在跑的任务：让节点停下来（下一个 tick 就停，结果不再要）

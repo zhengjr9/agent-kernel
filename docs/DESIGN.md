@@ -146,19 +146,42 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 任务和 Hook 都是 AgentScript 程序：一个很小的 Forth 方言，编译成字节码后在内核里解释执行。
 
-选择 Forth 方言的理由：编译器和解释器都很小（无 GC、无浮点，适合 `no_std` 内核），语义完全确定，沙箱边界清楚，LLM 也很容易生成。
+选择 Forth 方言的理由：编译器和解释器都很小（无 GC、`no_std`，适合内核），语义完全确定，沙箱边界清楚，LLM 也很容易生成。
 
-- 数据：64 位整数、字符串
-- 词：`+ - * / mod = < > not and or dup drop swap over rot emit . cr cat len num i`
-- 控制：`if else then`、`begin until`、`do loop`、`: 名字 … ;`、`recurse`、`exit`
-- 工具（宿主提供）：`node`、`clock`、`env@`、`file@`、`file!`、`file-`、`files`（读写挂载的卷）、`stdin@`（读一行标准输入，带行尾换行，输入结束时是空串；见下面“实时输出和标准输入”）、`key@`（读一个按键：一个字符，或者方向键这类一整个转义序列，不等回车）、`tty!`（设终端模式：`raw` / `cooked` / `echo` / `noecho`）、`tty@`（终端大小，像 `120x40`）、`kv!`、`kv@`（需 `kv`）、`ask`（需 `ask`）、`notify`（需 `notify`）、`call`（需 `call`，调用另一个 Agent 服务）、`api`（需 `api`，以 Pod 的 ServiceAccount 身份调用集群 API）、`http`（需 `http`）、`tcp`（需 `tcp`，原始 TCP 的一问一答）
+**值**：64 位整数、浮点数（`1.5`、`1e3`；整数和浮点混算时按浮点）、字符串、列表、映射（键是字符串，按键排序）。
+列表和映射是不可变值：`push`、`put` 这类词产生新值（只有一个引用时原地改，写时复制），所以 `dup` 以后改一份不影响另一份。
+每个容器记着自己占的字节数，内存上限按它算（嵌套的字符串也算进去）。错误值是带 `error`（消息）和 `kind`（`tool` / `throw` / `vm`）的映射，工具错误还有 `tool`。
+
+**词**（内置，`ak-vm/src/words.rs`）：
+
+| 类别 | 词 |
+|---|---|
+| 栈 | `dup drop swap over rot pick depth .s` |
+| 算术、比较 | `+ - * / mod = < > not and or`（`=` 里 1 和 1.0 相等，`<` `>` 也比较字符串）、`floor ceil round sqrt pow`、`num int float str type` |
+| 输出 | `emit . cr` |
+| 字符串 | `cat len split join find replace slice upper lower trim starts? ends? contains?`，正则 `match?`（有没有匹配）和 `match`（`[ 整个匹配 分组1 … ]`，没匹配上是空列表） |
+| 列表、映射 | `[ … ]`、`{ 键 值 … }`、`get get-or has? put push pop del keys values sort reverse range`，`cat` 也能拼列表、合并映射，`len` 是元素个数，负下标从末尾数 |
+| JSON | `>json`（值 → 文本）、`json>`（文本 → 值；`true` / `false` 是 1 / 0，`null` 是空串；浮点总带小数点或指数，所以来回转换类型不变） |
+| 异常 | `try … catch … end`（出错时栈回到 `try` 时的深度，错误值放在栈顶，跳到 `catch`）、`throw`（字符串包成错误值）、`error`（造一个错误值不抛）、`error?` |
+| Hook | `event`：完整的事件内容（映射，任务里是空映射） |
+
+**控制**：`if else then`、`begin until`、`begin … while … repeat`、`do loop` 和 `i`、`for … next`（遍历列表的元素、映射的键和值、字符串的字符，`i` 是下标）、`: 名字 … ;`、`recurse`、`exit`（跳出循环和 `try` 时一并收回）。
+
+**命名值**：`值 -> 名字` 绑定，之后写 `名字` 取值。顶层绑定的是整个程序的命名值，词里能读能改；词里绑定一个顶层没有的名字是这个词自己的局部值（每次调用一份，递归也对）。名字不能和关键字、内置的词、工具重名，可以遮住标准库的词。
+
+**标准库**（`ak-vm/src/prelude.ak`，AgentScript 写的，每个程序前面都会载入）：`nip tuck -rot 2dup 2drop ?dup neg abs min max <> <= >= 1+ 1- empty? first last sum ok? error-msg assert lines words unlines say`。`ak_vm::vocabulary()` 列出全部的词。
+
+**工具**（宿主提供）：`node`、`clock`、`env@`、`file@`、`file!`、`file-`、`files`（读写挂载的卷）、`stdin@`（读一行标准输入，带行尾换行，输入结束时是空串；见下面“实时输出和标准输入”）、`key@`（读一个按键）、`tty!`（设终端模式：`raw` / `cooked` / `echo` / `noecho`）、`tty@`（终端大小，像 `120x40`）、`kv!` `kv@` `kv-` `kvs` `hist+` `hist@`（需 `kv`，记忆在控制面，见下面“Agent 的记忆”）、`ask`（需 `ask`）、`notify`（需 `notify`）、`call`（需 `call`，调用另一个 Agent 服务）、`api`（需 `api`，以 Pod 的 ServiceAccount 身份调用集群 API）、`http`（需 `http`）、`tcp`、`udp`。工具出错时是能用 `try` 接住的错误，接不住的才让任务失败（信息还是以前的 `工具: 原因`）。
 
 沙箱：
 
 - **权限在编译期检查**：程序用到未授权的工具直接编译失败；
-- 燃料（fuel）计量，每条指令 1，工具调用 10；
-- 栈深、调用深度、循环深度、输出大小、字符串长度都有上限；
-- 每 4096 条指令回调一次宿主，节点借此在长任务中继续发心跳。
+- 燃料（fuel）计量，每条指令 1，工具调用 10，处理大字符串、大容器、JSON、正则的词按数据量多扣；**燃料耗尽、超出内存上限（OOMKilled）和被控制面取消是 `try` 接不住的**；
+- 栈深、调用深度、循环和 `try` 的嵌套、输出大小、字符串长度（默认 64 KiB，以前是 4 KiB；Pod 的 `spec.agent.maxString` 能调到 1 MiB）、列表和映射的元素个数（默认 65536）都有上限，内存上限（`limits.memory`）把栈、命名值、循环里的容器和输出都算进去；
+- 正则是 Thompson NFA + Pike VM：不回溯、匹配时不递归，时间是 O(文本 × 模式)，有步数上限；JSON 解析嵌套最多 64 层（内核栈只有 256 KiB）；
+- 每 4096 条指令回调一次宿主，节点借此在长任务中继续发心跳；
+- **检查点**：宿主要的话（`Host::wants_checkpoint`），每次工具调用成功以后虚拟机把完整状态（栈、命名值、调用帧、循环、`try`、`[` 的标记、程序计数器、输出、燃料、调用次数）编码成 JSON 交给宿主，`ak_vm::resume` 从这里接着跑；检查点带着程序（连同标准库）的指纹，换了程序的、内容坏了的、超出这次上限的都不认；
+- L2 沙箱里 guest 和 L1 之间按 `ak_vm::wire` 的二进制格式传值（整数、字符串、浮点、列表、映射）。
 
 ## 5. AI Agent Hook
 
@@ -168,16 +191,66 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 |---------|----------|--------|----------|
 | `boot` | 节点注册成功后一次 | 节点名 | 否 |
 | `task.start` | 任务编译前 | 任务 id, 源码 | 能 |
-| `tool.call` | 任务每次调用工具前 | 任务 id, 工具名, 第一个参数 | 能 |
+| `tool.call` | 任务每次调用工具前 | 任务 id, 工具名, 第一个参数 | 能（还能要求人工批准） |
+| `tool.result` | 工具调用之后 | 任务 id, 工具名, 结果或错误 | 否 |
+| `model.before` | `ask` 把提示词发出去之前 | 任务 id, 提示词 | 能（拒绝时提示词不离开节点） |
+| `model.after` | `ask` 拿到回答之后 | 任务 id, 提示词, 回答 | 能（拒绝时回答被扣下） |
 | `task.exit` | 任务结束后 | 任务 id, 状态, 输出 | 否 |
 | `heartbeat` | 每次心跳 | 运行秒数 | 否 |
+| `memory.pressure` | 心跳时节点空闲内存不到四分之一（持续时每分钟一次） | 空闲 MiB, 总 MiB | 否 |
+| `admission`（控制面） | Pod 准入（API 和控制器建的 Pod 都过） | 命名空间, 名字, 程序 | 能（拒绝时 API 回 403） |
+| `schedule`（控制面） | 调度器对每个候选节点 | Pod 名, 节点名 | 能（否决这个节点；全被否决时 Pod 留在 Pending，原因写着 Hook） |
 
-- Hook 由 AI Agent 通过 `POST /hooks`（或 `akctl hook add`）注册，控制面下发给**所有**节点，新加入的节点也会自动收到（类似 DaemonSet）。
-- Hook 在内核里同步执行，可拦截的点上栈顶为假即拒绝。Hook 输出的文本作为 `EVENT` 回到控制面。
-- Hook 能用的权限限定在 `kv`、`notify`：Hook 处在拦截路径上，不允许做 `ask` 这种阻塞的网络往返。
-- 外部 AI Agent 通过 `GET /events?since=N&wait=秒` 长轮询事件流，看到 Hook 事件、`notify`、`ask`、调度事件，再决定下一步（提交任务、调整 Hook）。
+- Hook 由 AI Agent 通过 `POST /hooks`（或 `akctl hook add`）注册，节点上的点下发给**所有**节点，新加入的节点也会自动收到（类似 DaemonSet）；`admission`、`schedule` 在控制面里编译和执行，不下发。
+- **完整的事件**：初始栈和以前一样（老 Hook 照常工作），`event` 词给出整个事件的映射：`point`、`node`、`task`、`namespace`、`pod`，`tool.call` 还有 `tool`、`args`（**全部参数**的列表）、`seq`（这次调用的编号），`tool.result` 有 `ok`、`result`，`model.*` 有 `prompt`、`answer`，控制面的点有 `caps`、`labels`、`nodeLabels`、`priority` 等。
+- **身份**：注册时记下认证过的用户（`user`）和自报的 `owner`，`GET /hooks`、`akctl hook ls`、事件、审计记录里都有，也随 `HOOK` 下发到节点。
+- **按命名空间**：`POST /hooks?ns=team-a`（`akctl -n team-a hook add`）的 Hook 只看这个命名空间的任务，节点级的点（`boot`、`heartbeat`、`memory.pressure`）不触发；RBAC 按这个命名空间检查，命名空间里的 Role 就能授权注册。
+- **签名**：`akd --hook-keys 文件` 给出密钥（`名字 hmac-sha256 十六进制密钥` 或 `名字 ed25519 十六进制公钥`），注册时带 `sig=名字:十六进制签名`，签名覆盖 `ak-hook-v1\n点\n命名空间\nowner\ncaps\n程序`（`governance::signed_message`）。签名不对的直接拒绝；`--require-signed-hooks` 时没签名的也拒绝，所以**下发到节点的 Hook 都是校验过的**。`akctl hook add --sign 名字:密钥` 算 HMAC，`--sign-ed25519 名字:私钥文件` 用 `akctl hook keygen` 生成的 Ed25519 私钥签。
+- **判定**：可拦截的点上栈顶为假即拒绝；栈顶是以 `approval` 开头的字符串（比如 `"approval: 写生产库要人看一眼"`）时这次调用要人工批准（见下面）。拒绝和要批准的判定除了 `EVENT`，还作为 `AUDIT` 送回控制面记进审计记录。
+- Hook 在内核里同步执行，权限限定在 `kv`、`notify`：Hook 处在拦截路径上，不允许做 `ask` 这种阻塞的网络往返；Hook 的 `kv` 是节点本地的一份草稿（`kv!` `kv@` `kv-` `kvs`），和任务的记忆分开（任务的记忆在控制面，Hook 读不到也写不了）。
+- 外部 AI Agent 通过 `GET /events?since=N&wait=秒` 长轮询事件流，看到 Hook 事件、`notify`、`ask`、调度事件、批准请求，再决定下一步（提交任务、调整 Hook、批准）。
+
+### 预算和人工批准
+
+Pod 的 `spec.agent`：
+
+```yaml
+spec:
+  agent:
+    budgets: {ask: 3, http: 20, "*": 100}   # 每种工具最多调用几次（* 是全部加起来）
+    approval: [http, api]                   # 这些工具每次调用前都要人工批准（* 是全部）
+    approvalTimeoutSeconds: 600             # 等多久没人管就算拒绝
+    checkpoint: true                        # 见“检查点”
+    maxString: 262144                       # 字符串上限
+    memory: {scope: team, shared: [kb], maxKeys: 4096, maxBytes: 4194304}
+```
+
+- **预算**在节点上按每次运行计（开了检查点时计数跟着检查点走，重新调度后接着算），用完以后的调用失败（`budget exceeded: 3 ask allowed`，能 `try` 接住），并记一条 `budget` 审计。
+- **人工批准**：`spec.agent.approval` 列出的工具，或者 Hook 判定要批准的调用，节点发 `APPROVE`（带工具、全部参数、谁要求的、理由、超时），任务停在这个调用上（照常心跳、处理别的消息，Pod 是 Running）。控制面建一条批准请求（持久化、随高可用复制）并发事件 `approval.requested`。用户用 `POST /approvals/ID/approve` 或 `/deny`（请求体可以写理由）、`akctl approval approve|deny ID --note …`、`kubectl create --raw /approvals/ID/approve -f 文件` 决定（RBAC：`ak.agent` 组 `approvals` 资源的 `update`），决定的人记下来；超时算拒绝（`expired`）。批准了工具照常执行，拒绝了这次调用失败（`not approved: denied by bob: 理由`），程序能接住。同一个任务同一个调用编号只建一条请求（重新调度后重放到这里时用已有的决定）。
+- **审计**：Hook 的拒绝和要批准、预算用完、批准的请求和决定（批准、拒绝、超时）、`admission` / `schedule` 的拒绝、Hook 的注册和卸载都记进审计记录（持久化、复制，保留最近 5000 条），`GET /audit?since=N`、`akctl audit` 查看。
+
+### Agent 的记忆
+
+`kv!` `kv@` `kv-`（删）`kvs`（按前缀列出键，是一个列表）以前是每个节点一份内存里的表（最多 1024 个键，节点上所有 Pod 共用，一个 Pod 能读到别的 Pod 的键）。现在记忆在控制面（`memory.rs`），按**作用域**分开：
+
+- 默认每个 Pod 一个作用域 `pod/<命名空间>/<名字>`：别的 Pod 读不到；节点重启、Pod 重新调度到别的节点、控制面重启都还在（随状态持久化，开了高可用时随 Raft 复制，写入在多数副本提交以后才回答节点）；Pod 删掉时一起删掉。
+- `spec.agent.memory.scope: 名字`：默认作用域换成这个命名空间里共享的 `ns/<命名空间>/<名字>`；`shared: [名字…]` 列出的共享作用域用 `@名字/键` 访问；没列出的 `@` 访问被拒绝。
+- 配额：每个作用域默认 1024 个键、1 MiB（写入的 Pod 的 `maxKeys` / `maxBytes` 能调，最多 16384 个键、16 MiB），超了写入失败。
+- **对话历史**：`对话 角色 文本 hist+` 往一段对话末尾加一条消息，`对话 n hist@` 取最近 n 条（0 是全部），是 `{"role","text","ts"}` 的列表；每段最多 1000 条，旧的丢掉。模型 harness 在控制面里直接用 `memory::append` / `memory::history`（和 `pod_scope` / `shared_scope`）读写同一份。
+- 查看和管理：`GET /memory`（所有作用域的概要）、`GET /memory?scope=S[&key=K|&conversation=C&n=N]`、`PUT /memory?scope=S&key=K`、`DELETE /memory?scope=S[&key=K]`，`akctl memory ls|get|history|put|rm`；RBAC 是 `ak.agent` 组的 `memory` 资源，按作用域里的命名空间检查。
+
+### 检查点和幂等键
+
+Pod 写了 `spec.agent.checkpoint: true` 时（`runtimeClassName: l2` 和服务型 Pod 除外）：
+
+- 节点在每次工具调用成功以后发 `CKPT`：虚拟机的完整状态（见上面“检查点”）、调用编号、预算计数。控制面每个 Pod 只留最新的一个（持久化、复制），只收当前这次运行发来的，`GET /checkpoints`、`akctl checkpoints` 看概要。太大的（编码前超过 384 KiB）不存，任务照常跑。
+- Pod 因为节点掉线、心跳超时等原因重新调度时，`RUN` 带上 `resume=` 检查点、`seq=`、`counts=`，新节点编译同一个程序后从检查点接着跑，不从头来：之前的输出、命名值、循环进度、燃料都接着用。检查点不对（程序换了）时从头跑，并发一个 `checkpoint.discarded` 事件。
+- **幂等键**：每次工具调用有一个编号（第几次调用，重放时编号一样）。有副作用的调用（`kv!` `kv-` `hist+` `notify` `call`、非 GET 的 `api` / `http`、`tcp`、`udp`、`file!` `file-`）前节点先发 `BEGIN 编号`，控制面把记录提交以后才回答；做完发 `DONE 编号 结果`。重新调度后重放到一个**已经做完**的编号时，控制面回缓存的结果，节点直接用它，不再调用一遍；**开始了但没报告结果**的（节点在调用中途掉了）回“结果未知”的错误（`outcome unknown: call #4 (http) …`，事件 `call.outcome-unknown`），程序可以用 `try` 接住自己决定，绝不悄悄重做。发往控制面的请求还带着 `idem=编号`。检查点覆盖的编号不会再被问到，从日志里删掉；Pod 跑完或删掉时检查点和日志都删掉。
+- 读的工具（`kv@`、`ask`、`file@`、GET 的 `http` 这些）在恢复后会再调用一次（检查点在调用之后，所以只有节点掉线那一刻正在进行的那次）。
 
 典型用法：策略 Agent（拦截危险工具调用）、审计 Agent（记录每个任务结果）、度量 Agent（用 kv 统计工具调用）、编排 Agent（根据 `task.exit` 事件提交后续任务）。示例在 `examples/hooks/`。
+
+**Agent 运行时还没有覆盖的部分**：AgentScript 没有匿名词 / 执行令牌，所以没有高阶的 `map` / `filter` / `reduce`（用 `for … next` 加 `push` 写）；`json>` 没有布尔和 null 类型（读成 1 / 0 和空串，写回去就变了）；正则没有反向引用、环视、命名分组和 Unicode 类；没有 libm，`sqrt` 是牛顿迭代，`pow` 只接受整数指数，没有三角和对数函数；内存上限按值的大小估算，共享的列表每个引用都算一份（偏保守）。检查点只在 L1 直接跑的任务上有（L2 沙箱的虚拟机在 guest 里，状态拿不出来；服务型 Pod 每个请求跑一次，不需要），检查点存在控制面上，每次工具调用之后发一次，体积大的程序（大的列表、长的输出）每次都发整份，没有增量；幂等只保证“做完的不重做、做了一半的报结果未知”，节点直连的 `http` / `tcp` / `udp` 在节点掉线那一刻正在进行的那次，对方可能已经收到，但控制面不知道（报结果未知，由程序决定）；`DONE` 之前、检查点之前控制面换了主副本时，最近一次调用的结果可能没复制出去（同样报结果未知）；缓存的结果是字符串，超过 256 KiB 的不缓存。预算按 Pod 的运行计，没有跨 Pod、按时间窗的配额；人工批准只有一级、一个人批准，没有通知渠道（看事件流、`akctl approval ls`），kubectl 只能经 `--raw` 用，没有 `kubectl get approvals` 资源；Hook 的签名密钥是 akd 启动时读的静态文件，没有轮换和吊销，签名不覆盖注册者身份（身份来自认证）；`schedule` Hook 只能否决节点，不能改打分，否决的输出不进事件流；`memory.pressure` 只看节点的空闲内存，不看单个 Pod 离 `limits.memory` 多远；Hook 的节点本地 kv 不持久化、节点之间不共享；记忆的配额按写入它的 Pod 的设置算，共享作用域没有单独的配额对象。
 
 ## 6. 控制面（akd）
 
@@ -369,7 +442,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`describe`（对象 YAML + 相关事件）、`logs`、`delete`、`patch -p`、`scale deployment|statefulset|replicaset`、`rollout status|undo`、`create configmap|secret --from-literal`、`create serviceaccount`、`create token`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Pod 的网络命名空间（每个 Pod 有自己的 IP，但都在节点的同一个网络栈里，Pod 自己发起的连接用节点地址作源地址；每个节点最多 253 个 Pod 地址，跑完的 Pod 地址马上可以再用）、跨宿主机 Pod 网络的一部分（覆盖网络是静态配置的全互联，对等宿主机要一个个写上，没有自动发现，也不靠控制面分发；没配 `--pod-net-key` 时 VXLAN 包没有加密和认证，只按对等宿主机的地址过滤；配了密钥也只是全集群共用的预共享密钥，没有每台宿主机的身份、握手和前向保密，换密钥靠手工改文件，同一台机器上节点到交换机的一段是明文，见上面“覆盖网络的加密和认证”；没有 BGP / 路由那样的三层方案；Pod 网卡的 MAC 按节点名的哈希取 16 位，几百个节点以上可能撞；模拟节点之间不过覆盖网络，跨机器时经控制面转发；控制面高可用切换主副本时，接在原来主副本 akd 里的交换机上的节点要等它重新起来，最好把交换机放在单独的 ak-podnet 上）、任意的交互式 TCP 协议（`line-…` 端口按行一问一答，程序跑一次回答一行，不能主动推送、不能等更多输入再回答，二进制协议和按长度分帧的协议用不了；`tcp-…` 端口一条连接一问一答；Agent 的 `tcp` 工具是发完再读到结尾，不能和对方来回对话）、UDP 的一部分（一个数据报一问一答，程序不能主动发数据报，也不能一次回多个；`udp` 工具只等第一个回答；port-forward 没有 UDP，和 k8s 一样）、iptables/IPVS 那样按包转发（ClusterIP 是控制面选端点、节点直连或经控制面转发；NetworkPolicy 的端口不区分 TCP 和 UDP）、原始 TCP 的来源身份（只有别的 Agent 会发 `AK-SOURCE` 那一行，集群外的客户端没有身份，有 NetworkPolicy 时被拒绝；这一行和 `X-AK-Source` 一样能被伪造）、NetworkPolicy 对节点自己发起的流量的管控（只管 Pod）、IPv6 地址（DNS 的 AAAA 回空答案）、LoadBalancer 类型的 Service（明确拒绝；ExternalName 有，DNS 回 CNAME 加目标地址，不经 services/proxy）、NodePort 的一部分（节点端口只开在控制面所在的机器上，节点自己的地址上没有；`externalTrafficPolicy`、`sessionAffinity` 不支持；集群里的 Pod 访问节点端口也走宿主机地址）、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC 认证（有静态令牌、ServiceAccount 令牌和客户端证书，CSR 签发的证书也能用）、`kubectl exec` 的 SPDY 协议、终端的一部分（shell 是控制面内置的，不是 POSIX sh：没有通配符、子 shell 和 `( … )`、`$( … )` 命令替换、here-doc、函数、`if` / `for` / `while`、`test` / `[`、`read`、`printf`、`2>` 这样按文件描述符的重定向（没有单独的 stderr，错误写到终端、不进管道）、`${X:-默认}` 这类参数展开、算术展开和 `~`；没写完的引号直接报错，不会出 `> ` 提示符接着读；AgentScript 命令上不能写重定向（那里 `<` `>` 是比较词，写文件用 `| tee 文件` 或 `| cat > 文件`）；管道的各段依次跑，不是并发，不能接不会结束的程序，每段 AgentScript 的输出受 Pod 输出上限（默认 64 KiB）限制、送进去的输入最多 1 MiB；写到节点本地磁盘上的卷时内容是 AgentScript 字符串，最长 4 KiB；后台的 AgentScript 作业占着节点唯一的任务槽，前台的 AgentScript 命令要等它；挂起靠节点在工具调用前和每 4096 条指令时看一眼，纯计算的循环要到下一个检查点才停，L2 沙箱里的程序要到下一次 tick hypercall；“进程号”只在这个会话里有意义，`kill` 只能停这个会话的作业；会话断开时作业都被删掉，没有 `nohup` / `disown`；没有 curses 那样的库，全屏程序要自己用 `tty@` 和 ANSI 转义序列画；Ctrl-S/Q 流控和 Ctrl-\\ 不处理；不带 shell 的 `exec -it` 和 attach -it 里 Ctrl-Z 不起作用，attach -it 里 Ctrl-C 不发给 Pod）、按字节的交互的一部分（输出在程序调工具或每 4096 条指令时才送出，纯计算的循环里 `emit` 的东西会晚一点到；按键要经控制面一来一回）、L2 沙箱里的 Pod 的实时输出（跑完一次交回）、attach 的 `stdinOnce`（客户端断开不会关掉 Pod 的 stdin）、port-forward 的任意 TCP（`line-…` 端口按行来回，`tcp-…` 端口一条本地连接一问一答、要等本地连接关掉写方向，HTTP 端口只转 HTTP/1.1 请求，见上面“port-forward”；老的 SPDY 升级方式不支持，要 kubectl 1.31 以上）、`kubectl cp` 二进制文件和节点本地卷、准入 webhook（由内核 Hook 替代）、高可用的一部分（主副本内存里和 watch 里能看到还没提交的改动，控制器的改动不等提交；节点上只有 `RUN` 等提交；成员一次只能改一个，新副本的地址不会自动告诉节点和客户端；见上面“高可用”）、server-side apply 的一部分（字段集合不按 apiVersion 区分；自定义资源的列表按 CRD schema 的 `x-kubernetes-list-type` 合并，`map` 按 `x-kubernetes-list-map-keys`、`set` 按值，其余整体处理）、watch 的变更日志的持久化和长度（有人 watch 时，每次 API 写入、每条节点上报、每轮控制器和调度器之后都记一次快照，连着的修改各自是一条 MODIFIED；但一次写入或一轮调度里同一个对象的几步变化合成一条，变更日志只留最近 2 万条，控制面重启后清空）、PodDisruptionBudget 的一部分（NoExecute 驱逐不看 PDB；抢占尽量选不违反 PDB 的节点，实在没有才违反；没有优雅终止期）、Pod 间亲和和拓扑分布的一部分（抢占不会为了满足亲和去删 Pod；分布按实际在跑的 Pod 算）、节点上真正的设备（扩展资源只做计数，没有设备插件）、按 `ephemeral-storage` 调度（emptyDir 的数据在控制面上，见上面“资源请求和限制”）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD 的版本转换 webhook、CEL 的完整语言（`x-kubernetes-validations` 只有常用子集，见上面“自定义资源”）、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对所有嵌套字段的严格校验（顶层字段都查；Pod 规格、工作负载的 Pod 模板和 metadata 里查 Kubernetes 也没有的字段，Kubernetes 有而 akd 不用的字段照旧接受并忽略；选择器、亲和性、探针这些对象里面不查）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型；`kubectl create deployment|job|cronjob --image` 这类按容器镜像生成对象的命令会得到一句说明，因为工作负载是 AgentScript）。
+**还没有覆盖的部分**：Pod 的网络命名空间（每个 Pod 有自己的 IP，但都在节点的同一个网络栈里，Pod 自己发起的连接用节点地址作源地址；每个节点最多 253 个 Pod 地址，跑完的 Pod 地址马上可以再用）、跨宿主机 Pod 网络的一部分（覆盖网络是静态配置的全互联，对等宿主机要一个个写上，没有自动发现，也不靠控制面分发；没配 `--pod-net-key` 时 VXLAN 包没有加密和认证，只按对等宿主机的地址过滤；配了密钥也只是全集群共用的预共享密钥，没有每台宿主机的身份、握手和前向保密，换密钥靠手工改文件，同一台机器上节点到交换机的一段是明文，见上面“覆盖网络的加密和认证”；没有 BGP / 路由那样的三层方案；Pod 网卡的 MAC 按节点名的哈希取 16 位，几百个节点以上可能撞；模拟节点之间不过覆盖网络，跨机器时经控制面转发；控制面高可用切换主副本时，接在原来主副本 akd 里的交换机上的节点要等它重新起来，最好把交换机放在单独的 ak-podnet 上）、任意的交互式 TCP 协议（`line-…` 端口按行一问一答，程序跑一次回答一行，不能主动推送、不能等更多输入再回答，二进制协议和按长度分帧的协议用不了；`tcp-…` 端口一条连接一问一答；Agent 的 `tcp` 工具是发完再读到结尾，不能和对方来回对话）、UDP 的一部分（一个数据报一问一答，程序不能主动发数据报，也不能一次回多个；`udp` 工具只等第一个回答；port-forward 没有 UDP，和 k8s 一样）、iptables/IPVS 那样按包转发（ClusterIP 是控制面选端点、节点直连或经控制面转发；NetworkPolicy 的端口不区分 TCP 和 UDP）、原始 TCP 的来源身份（只有别的 Agent 会发 `AK-SOURCE` 那一行，集群外的客户端没有身份，有 NetworkPolicy 时被拒绝；这一行和 `X-AK-Source` 一样能被伪造）、NetworkPolicy 对节点自己发起的流量的管控（只管 Pod）、IPv6 地址（DNS 的 AAAA 回空答案）、LoadBalancer 类型的 Service（明确拒绝；ExternalName 有，DNS 回 CNAME 加目标地址，不经 services/proxy）、NodePort 的一部分（节点端口只开在控制面所在的机器上，节点自己的地址上没有；`externalTrafficPolicy`、`sessionAffinity` 不支持；集群里的 Pod 访问节点端口也走宿主机地址）、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC 认证（有静态令牌、ServiceAccount 令牌和客户端证书，CSR 签发的证书也能用）、`kubectl exec` 的 SPDY 协议、终端的一部分（shell 是控制面内置的，不是 POSIX sh：没有通配符、子 shell 和 `( … )`、`$( … )` 命令替换、here-doc、函数、`if` / `for` / `while`、`test` / `[`、`read`、`printf`、`2>` 这样按文件描述符的重定向（没有单独的 stderr，错误写到终端、不进管道）、`${X:-默认}` 这类参数展开、算术展开和 `~`；没写完的引号直接报错，不会出 `> ` 提示符接着读；AgentScript 命令上不能写重定向（那里 `<` `>` 是比较词，写文件用 `| tee 文件` 或 `| cat > 文件`）；管道的各段依次跑，不是并发，不能接不会结束的程序，每段 AgentScript 的输出受 Pod 输出上限（默认 64 KiB）限制、送进去的输入最多 1 MiB；写到节点本地磁盘上的卷时内容是 AgentScript 字符串，默认最长 64 KiB（`spec.agent.maxString` 能调到 1 MiB）；后台的 AgentScript 作业占着节点唯一的任务槽，前台的 AgentScript 命令要等它；挂起靠节点在工具调用前和每 4096 条指令时看一眼，纯计算的循环要到下一个检查点才停，L2 沙箱里的程序要到下一次 tick hypercall；“进程号”只在这个会话里有意义，`kill` 只能停这个会话的作业；会话断开时作业都被删掉，没有 `nohup` / `disown`；没有 curses 那样的库，全屏程序要自己用 `tty@` 和 ANSI 转义序列画；Ctrl-S/Q 流控和 Ctrl-\\ 不处理；不带 shell 的 `exec -it` 和 attach -it 里 Ctrl-Z 不起作用，attach -it 里 Ctrl-C 不发给 Pod）、按字节的交互的一部分（输出在程序调工具或每 4096 条指令时才送出，纯计算的循环里 `emit` 的东西会晚一点到；按键要经控制面一来一回）、L2 沙箱里的 Pod 的实时输出（跑完一次交回）、attach 的 `stdinOnce`（客户端断开不会关掉 Pod 的 stdin）、port-forward 的任意 TCP（`line-…` 端口按行来回，`tcp-…` 端口一条本地连接一问一答、要等本地连接关掉写方向，HTTP 端口只转 HTTP/1.1 请求，见上面“port-forward”；老的 SPDY 升级方式不支持，要 kubectl 1.31 以上）、`kubectl cp` 二进制文件和节点本地卷、准入 webhook（由内核 Hook 和控制面的 `admission` Hook 替代，不能调外部的 webhook 服务）、高可用的一部分（主副本内存里和 watch 里能看到还没提交的改动，控制器的改动不等提交；节点上只有 `RUN` 等提交；成员一次只能改一个，新副本的地址不会自动告诉节点和客户端；见上面“高可用”）、server-side apply 的一部分（字段集合不按 apiVersion 区分；自定义资源的列表按 CRD schema 的 `x-kubernetes-list-type` 合并，`map` 按 `x-kubernetes-list-map-keys`、`set` 按值，其余整体处理）、watch 的变更日志的持久化和长度（有人 watch 时，每次 API 写入、每条节点上报、每轮控制器和调度器之后都记一次快照，连着的修改各自是一条 MODIFIED；但一次写入或一轮调度里同一个对象的几步变化合成一条，变更日志只留最近 2 万条，控制面重启后清空）、PodDisruptionBudget 的一部分（NoExecute 驱逐不看 PDB；抢占尽量选不违反 PDB 的节点，实在没有才违反；没有优雅终止期）、Pod 间亲和和拓扑分布的一部分（抢占不会为了满足亲和去删 Pod；分布按实际在跑的 Pod 算）、节点上真正的设备（扩展资源只做计数，没有设备插件）、按 `ephemeral-storage` 调度（emptyDir 的数据在控制面上，见上面“资源请求和限制”）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD 的版本转换 webhook、CEL 的完整语言（`x-kubernetes-validations` 只有常用子集，见上面“自定义资源”）、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对所有嵌套字段的严格校验（顶层字段都查；Pod 规格、工作负载的 Pod 模板和 metadata 里查 Kubernetes 也没有的字段，Kubernetes 有而 akd 不用的字段照旧接受并忽略；选择器、亲和性、探针这些对象里面不查）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型；`kubectl create deployment|job|cronjob --image` 这类按容器镜像生成对象的命令会得到一句说明，因为工作负载是 AgentScript）。
 
 ## 6.5 akv：etcd 风格的复制键值存储（`crates/ak-kv`）
 
@@ -406,7 +479,9 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 ```
 节点 → 控制面: HELLO（带 busy= serving= finished= disk=） HB ASK CALL API FILE HTTP RESOLVE RESULT（带 run=） EVENT HOOKED PONG SERVING SERVED INVOKED
-控制面 → 节点: WELCOME RUN（带 local=） ANSWER HOOK UNHOOK PING RESYNC INVOKE UNSERVE POLICY DISKRM CANCEL STOP CONT
+              KV（记忆）CKPT（检查点）BEGIN DONE（幂等键）APPROVE（人工批准）AUDIT（Hook 的判定）
+控制面 → 节点: WELCOME RUN（带 local= ckpt= resume= seq= counts= budget= approve= approve_timeout= maxstr=） ANSWER
+              HOOK（带 ns= user=） UNHOOK PING RESYNC INVOKE UNSERVE POLICY DISKRM CANCEL STOP CONT
 ```
 
 `CANCEL task=N`：控制面不再要这个任务了（Pod 被删掉，或者节点重新注册时报告的任务已经在别的节点上重跑）。节点的 Agent 在长计算里每 4096 条指令看一次链路（同时处理 RESYNC 和本节点服务型 Pod 的请求），等工具调用和 `http` 回应时也看，收到就停下，任务以 `cancelled by the control plane` 失败；L2 沙箱里的任务在下一次 tick hypercall 时停。
@@ -419,7 +494,8 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）和 GitHub Actions（另有一台开了 KVM 的 AMD EPYC 机器）上：
 
-- `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压、STOP 挂起到 CONT 或 CANCEL）、调度器（过滤打分、重排）、shell（`shparse.rs` 的列表、管道、引号、展开和 AgentScript 段，`shell.rs` 的内置命令、卷上的重定向、变量和 export、后台作业、Ctrl-Z / fg / bg / kill / wait，`pty.rs` 的 Ctrl-Z 和 `print_above`）单元测试全部通过；
+- `cargo test`：VM（浮点、列表、映射、遍历、字符串、正则、JSON、异常、命名值、标准库、检查点在 try / do / for 里面恢复后输出一样）、协议、agent（含 Hook 拦截、带命名空间的 Hook 和完整参数、人工批准和预算、model.before / model.after / tool.result、检查点和重放时用缓存的结果、ask 往返、消息积压、STOP 挂起到 CONT 或 CANCEL）、记忆的作用域和配额、批准和超时、Hook 签名、admission Hook、检查点日志、调度器（过滤打分、重排）、shell（`shparse.rs` 的列表、管道、引号、展开和 AgentScript 段，`shell.rs` 的内置命令、卷上的重定向、变量和 export、后台作业、Ctrl-Z / fg / bg / kill / wait，`pty.rs` 的 Ctrl-Z 和 `print_above`）单元测试全部通过；
+- `scripts/agent-runtime-test.sh`（Agent 运行时，不用 QEMU，两个模拟节点）：浮点、列表、映射、JSON、字符串和正则的词在节点上跑出预期结果，失败的工具调用被 `try` 接住、任务成功；两个 Pod 的记忆互相看不见，`scope` / `shared` 的共享作用域看得见，`akctl memory ls` / `history` 列出作用域和对话；没签名的 Hook 和签错的 Hook 被拒绝（`--require-signed-hooks`），签了名的 Hook 显示注册者、命名空间和签名的密钥，team-a 的 Hook 按完整参数（URL）拒绝 team-a 的 Pod、看不见 default 的 Pod，控制面的 `admission` Hook 拒绝要 `udp` 的 Pod；`budgets: {kv@: 2}` 让第三、四次调用失败；`approval: [notify]` 的 Pod 停在 Running 等批准，bob 用 `akctl approval approve` 批准后接着跑，`kubectl create --raw /approvals/ID/deny -f` 拒绝的调用失败并被程序接住、`kubectl get --raw` 读回决定，2 秒没人管的超时；审计记录里有 hook.add、hook.deny、admission.deny、budget、approval.requested / approved / denied / expired；开了检查点的 Pod 在 sim-a 上 POST 了两步以后杀掉 sim-a，Pod 重新调度到 sim-b 从检查点接着跑（第 1 步的输出写着 sim-a、之后写着 sim-b，attempts=2），每一步的 POST 在服务端都只收到一次；重启控制面后记忆、批准和审计记录都还在，删掉 Pod 时它的记忆一起删掉；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用），接着跑第二个任务，确认它从干净的模板开始（写时复制的私有页收回后重新分配）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
 - `scripts/smoke.sh`（冒烟测试，149 项，kernel-1 用 virtio-net + TCP 连控制面、kernel-2 用串口，两个都再接一块 Pod 网卡，kernel-1 接“宿主机 A”的交换机（akd 里），kernel-2 接“宿主机 B”的交换机（单独的 ak-podnet），两台经 VXLAN（VNI 42）互联，包用同一把预共享密钥加密，中间隔着一个记录字节的 UDP 中继，B 还连着一台密钥不对的“宿主机 C”，所以内核节点之间的 Pod 流量都走加密的覆盖网络，kernel-1 还有一块 virtio-blk 磁盘，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；kernel-1 用 DHCP 拿到 10.0.2.15 并经 TCP 注册，Node 状态里有 InternalIP，`caps: [http]` 的 Pod 调度到 kernel-1、用 `http` 工具从宿主机的 Web 服务器取回页面、podIP 是 10.0.2.15，404 让任务带着状态码失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；PVC 由默认存储类动态绑定 PV，一个 Pod 往卷里写文件、另一个 Pod 只读挂载读出来，StatefulSet 的副本有自己的 PVC 并在里面计数，控制面重启后接着计数，删除 StatefulSet 后 PVC 保留，删除 PVC 后 PV 跟着删掉；kernel-1 上的 Agent 用 `http` 工具按短名和完整域名访问 Service（集群 DNS → ClusterIP → kernel-2 上起的后端 Agent），控制面的集群 DNS 给出和 `kubectl get svc` 一样的 ClusterIP，不存在的名字报 no such host，集群外用 `services/greeter/proxy` 访问到后端、view 角色被 403 拒绝，`https://` 经控制面出站拿到页面、不受信任的证书被拒绝；两个内核节点各跑一个服务型 Pod，Endpoints 列出两个 10.244.x.y 地址，带 role=client 标签的 Pod 经 Service 连续访问两次（计数保留），不带标签的 Pod 被 NetworkPolicy 拒绝，内核节点之间的请求直接走 Pod 网络，两台“宿主机”的交换机都经覆盖网络学到了对面节点的 MAC，中继记下的字节里没有 Pod 之间的 HTTP 请求和 Pod 名（两边都报了 ChaCha20-Poly1305），密钥不对的宿主机 C 上的假节点问 kernel-2 上 Pod 的 ARP 没人回答、宿主机 B 记下了认证失败，同样的 ARP 从宿主机 A 问时 kernel-2 经加密的覆盖网络回答，kernel-2 上的服务型 Pod 有自己的 10.244.x.y 地址（节点 /24 里分的），kernel-1 按 Pod IP 直连 kernel-2 时被接收方按策略拒绝并记事件，kernel-1 上两个服务型 Pod 用同一个端口、各有各的 IP，kernel-2 按 Pod IP 分别连到它们，kernel-2 上的 Agent 用 `tcp` 工具经 Service 名字和 Pod IP 连到 kernel-1 上的原始 TCP Pod（带着来源），宿主机上的客户端经 NodePort 30070 连到这个 Pod（控制面经节点链路转过去），kernel-1 上按行的 Pod 一行一行地接 kernel-2 上的 Agent 发来的两行，宿主机经 NodePort 30071 在一条连接上一行一行地问，kernel-2 上的 Agent 用 `udp` 工具经 Service 名字给 kernel-1 上的 UDP Pod 发数据报、拿回带着来源的回答，宿主机经 UDP 的 NodePort 30053 发数据报到这个 Pod，删掉策略后直连成功，`services/proxy` 访问到服务型 Pod；kernel-1 找到 virtio-blk 磁盘并挂上 akfs，Pod 往 hostPath 和 local-path 卷里写文件（PVC 在第一个 Pod 调度好以后才绑定，PV 钉在 kernel-1 上），重启 kernel-1 后另一个 Pod 读回两份数据，只读挂载拒绝写入，删掉 PVC 后磁盘上的文件被清掉；`limits.memory: 4Ki` 的 Pod 在内核节点上被虚拟机按 OOMKilled 终止（退出码 137），在 L2 沙箱里也一样，`limits.cpu: 10m` 把燃料封顶在一万条指令，请求 64Gi 内存的 Pod 因 Insufficient memory 保持 Pending；kernel-2（串口链路）上写了 `stdin: true` 的 Pod 等输入时 `logs -f` 已经看到它的提示，`attach -i`（`scripts/wsattach.py`，没有 kubectl）一行一行送进去马上拿到回答，`logs -f` 实时跟着、Pod 结束时结束；kernel-2 上的服务型 Pod 用 `kubectl exec -it … -- sh`（`scripts/wstty.py`，没有 kubectl）打开 shell：命令在 kernel-2 上跑、`tty@` 读到 resize 通道报的大小、原始模式下 `key@` 读到一个按键、行编辑后回车、`exit 2` 的退出码；同一个 shell 里 `node emit` 经管道送进 AgentScript 的 `STDIN`、export 的变量 `env@` 读到并经管道给 `grep`、在 `stdin@` 上等着的程序按 Ctrl-Z 挂起（经串口链路发 STOP）、`fg` 后接着读到输入；
 - `scripts/podnet-crypto-test.sh`（覆盖网络加密，23 项，不用 QEMU，半分钟）：两个 `ak-podnet` 之间隔着一个记录字节的 UDP 中继（`scripts/podnet-probe.py relay`），两个假节点（和 QEMU 的 `-netdev dgram` 一样的 UDP 套接字）分别接两台交换机互发带标记的帧：没有密钥时帧送到了、线上能看到标记，启动时提示明文；同一把密钥时两个方向都送到了、线上看不到标记，计数行里有 sent / received；中继把录下的包再发一遍时一帧也不重复送达、dropped-replay 增加，中继翻转一位时帧送不到、dropped-auth 增加，之后恢复；密钥不一样、一边有密钥一边没有时都不通，两边都记下原因（认证失败、要求加密、收到读不了的加密包）；太短的密钥启动时被拒绝，`AK_PODNET_KEY` 能代替 `--key`；一边每 10 毫秒互发一帧，一边分三步改两边的密钥文件（热加载、不重启），一帧不丢、没有认证失败、两边每一步都重新加载了；换完以后只有旧密钥的交换机进不来；最后测明文和加密时单播帧来回的延迟。
@@ -437,7 +513,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 3. L2 沙箱：多个 L2 并发（多 vCPU / 多核，先要节点能同时跑多个任务）；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 高可用：把新副本的地址告诉节点（WELCOME 里带控制面列表，或者跟随者替节点转发到主副本）；控制器的改动先提交再生效；字段级的增量（现在改一个对象写整个对象）；akv 的 gRPC 接口和 TLS；节点上中止任务（被重排的 Pod 在旧节点上停下来）。
-6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
+6. Agent 运行时：L2 沙箱和服务型 Pod 的检查点；按 Pod 的累计预算（跨运行、按时间窗）；批准的分级和多人批准；Hook 签名的密钥轮换和吊销列表；把 Hook 和批准做成 CRD，`kubectl get approvals`；AgentScript 的匿名词（quotation）和高阶的 `map` / `filter`。
 
 ## 10. 构建与发布
 

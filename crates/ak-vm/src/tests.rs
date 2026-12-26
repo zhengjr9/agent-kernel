@@ -576,3 +576,88 @@ fn checkpoint_inside_nested_state() {
         assert_eq!(r.out, "ABCD", "resumed from checkpoint {i}");
     }
 }
+
+#[test]
+fn examples_compile() {
+    let all = ["kv", "ask", "notify", "call", "api", "http", "tcp", "udp"];
+    for (name, src) in [
+        ("hello", include_str!("../../../examples/hello.ak")),
+        ("fact", include_str!("../../../examples/fact.ak")),
+        ("memory", include_str!("../../../examples/memory.ak")),
+        ("ask", include_str!("../../../examples/ask.ak")),
+        ("notify", include_str!("../../../examples/notify.ak")),
+        (
+            "audit-exit",
+            include_str!("../../../examples/hooks/audit-exit.ak"),
+        ),
+        (
+            "count-tools",
+            include_str!("../../../examples/hooks/count-tools.ak"),
+        ),
+        (
+            "limit-ask",
+            include_str!("../../../examples/hooks/limit-ask.ak"),
+        ),
+        ("no-ask", include_str!("../../../examples/hooks/no-ask.ak")),
+        (
+            "approve-writes",
+            include_str!("../../../examples/hooks/approve-writes.ak"),
+        ),
+    ] {
+        assert!(
+            compile(src, &all).is_ok(),
+            "{name}: {:?}",
+            compile(src, &all).err()
+        );
+    }
+    // 清单里的程序（缩进 4 格的 program: | 块）
+    let y = include_str!("../../../examples/manifests/agent-runtime.yaml");
+    let prog: Vec<&str> = y
+        .split("program: |\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .map(|l| l.get(4..).unwrap_or(""))
+        .collect();
+    let prog = prog.join("\n");
+    compile(&prog, &all).unwrap();
+}
+
+#[test]
+fn approve_writes_example() {
+    struct Ev(Value);
+    impl Host for Ev {
+        fn call(&mut self, _: Tool, _: Vec<Value>) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn context(&self) -> Option<Value> {
+            Some(self.0.clone())
+        }
+    }
+    let src = include_str!("../../../examples/hooks/approve-writes.ak");
+    let ev = |tool: &str, method: &str| {
+        Ev(Value::map_of(&[
+            ("tool", Value::str(tool)),
+            (
+                "args",
+                Value::list(vec![
+                    Value::str(method),
+                    Value::str("http://x/y"),
+                    Value::str(""),
+                ]),
+            ),
+        ]))
+    };
+    let e = eval(
+        src,
+        &[],
+        vec![],
+        &Limits::default(),
+        &mut ev("http", "POST"),
+    );
+    assert_eq!(e.verdict(), Verdict::Approval("http://x/y".into()));
+    let e = eval(src, &[], vec![], &Limits::default(), &mut ev("http", "get"));
+    assert_eq!(e.verdict(), Verdict::Allow);
+    let e = eval(src, &[], vec![], &Limits::default(), &mut ev("kv!", "k"));
+    assert_eq!(e.verdict(), Verdict::Allow);
+}

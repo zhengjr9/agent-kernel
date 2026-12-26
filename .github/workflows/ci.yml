@@ -48,6 +48,8 @@ jobs:
         run: ./scripts/podnet-crypto-test.sh
       - name: e2e test (hooks, ask, failover)
         run: ./scripts/e2e.sh
+      - name: agent runtime (memory scopes, signed hooks, approvals, budgets, checkpoint resume)
+        run: ./scripts/agent-runtime-test.sh
       - name: control-plane high availability (3 replicas, leader failover)
         run: ./scripts/ha-test.sh
       - name: upload kernel image
@@ -65,6 +67,7 @@ jobs:
             target/smoke-nodes/
             target/nodes/
             target/quickstart.*/
+            target/agent-runtime/*.log
 
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)

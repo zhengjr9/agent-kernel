@@ -256,9 +256,29 @@ pub fn clear_history(s: &mut State, scope: &str, conv: &str) -> bool {
     has
 }
 
-/// Pod 删掉时：它自己的作用域一起删（共享的作用域留着）
-pub fn on_pod_deleted(s: &mut State, ns: &str, name: &str) {
-    s.memory.remove(&pod_scope(ns, name));
+/// Pod 删掉时：它自己的作用域一起删（共享的作用域留着）。StatefulSet 的副本有固定的身份
+/// （`counter-0` 重建以后还是 `counter-0`），它们的记忆留到 StatefulSet 删掉时再删。
+pub fn on_pod_deleted(s: &mut State, meta: &crate::state::Meta) {
+    if meta.owner.as_ref().is_some_and(|(k, _)| k == "StatefulSet") {
+        return;
+    }
+    s.memory.remove(&pod_scope(&meta.namespace, &meta.name));
+}
+
+pub fn on_statefulset_deleted(s: &mut State, ns: &str, name: &str) {
+    let prefix = format!("{}-", pod_scope(ns, name));
+    let gone: Vec<String> = s
+        .memory
+        .keys()
+        .filter(|k| {
+            k.strip_prefix(&prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .cloned()
+        .collect();
+    for k in gone {
+        s.memory.remove(&k);
+    }
 }
 
 pub fn messages_json(v: &[Message]) -> String {
