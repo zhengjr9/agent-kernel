@@ -96,7 +96,7 @@ cargo build --release                    # akd, akctl, ak-node-sim
 
 ### 3. Boot the kernel once
 
-The kernel runs a built-in self-test (a small AgentScript program) and exits.
+The kernel runs a built-in self-test (a small AgentScript program), prints `[selftest] PASS` and exits. QEMU then exits with status 33: the kernel reports success through the `isa-debug-exit` device, which QEMU turns into `(0x10 << 1) | 1` = 33. A failed self-test prints `[selftest] FAIL` and exits with 35.
 
 ```bash
 qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
@@ -108,7 +108,7 @@ qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
 
 ```bash
 # control plane: API on 127.0.0.1:8080, node gateway on 127.0.0.1:7000
-./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 & AKD=$!
 
 # two kernel nodes on the pod network (serial link to the gateway)
 AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
@@ -164,13 +164,15 @@ $A logs allowed-client
 
 ## Use the official kubectl
 
-kubectl only sends tokens over HTTPS, so give `akd` a certificate and a token file:
+kubectl only sends tokens over HTTPS, so restart `akd` with a certificate and a token file. The new `akd` uses the same ports as the one from step 4, so stop that one first (step 4 kept its pid in `$AKD`; use the same shell). Its store starts empty (no `--data-dir`), so the workloads from steps 5 and 6 are gone; the nodes reconnect and register again by themselves.
 
 ```bash
 mkdir -p target
 TOKEN=admin-$(openssl rand -hex 8)
 printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
 scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+kill $AKD && wait $AKD                   # stop the step-4 akd: the new one takes its ports
 
 ./target/release/akd --token-file target/tokens.csv \
   --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
@@ -212,6 +214,7 @@ spec:
 
 ```bash
 kubectl apply -f echo.yaml
+kubectl wait --for=condition=Ready pod/echo
 printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
 kubectl port-forward pod/echo 17000:7000 &     # raw TCP over port-forward works too
 ```
@@ -310,6 +313,7 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/smoke.sh` | 148 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 325 checks with the official `kubectl` against `akd` over HTTPS |
+| `scripts/quickstart-test.sh` | 35 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |

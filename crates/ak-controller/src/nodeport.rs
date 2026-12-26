@@ -75,7 +75,9 @@ pub fn serve(addr: IpAddr, st: Shared) {
             }
             open.insert((p, false), stop);
         }
-        thread::sleep(Duration::from_millis(300));
+        // 每 50 毫秒看一次：Service 建好后节点端口很快就能连（Pod 可能不到 300 毫秒就 Ready，
+        // `kubectl apply` 再 `kubectl wait` 之后马上连节点端口不该被拒绝）
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

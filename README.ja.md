@@ -96,7 +96,7 @@ cargo build --release                    # akd、akctl、ak-node-sim
 
 ### 3. カーネルを一度起動する
 
-カーネルは組み込みのセルフテスト（小さな AgentScript プログラム）を実行して終了します。
+カーネルは組み込みのセルフテスト（小さな AgentScript プログラム）を実行し、`[selftest] PASS` と表示して終了します。このとき QEMU の終了コードは 33 です。カーネルは `isa-debug-exit` デバイスで成功を知らせ、QEMU はそれを `(0x10 << 1) | 1` = 33 にして返します。セルフテストが失敗すると `[selftest] FAIL` と表示し、終了コードは 35 になります。
 
 ```bash
 qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
@@ -108,7 +108,7 @@ qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
 
 ```bash
 # コントロールプレーン：API は 127.0.0.1:8080、ノードゲートウェイは 127.0.0.1:7000
-./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 & AKD=$!
 
 # Pod ネットワークにつながる 2 台のカーネルノード（ゲートウェイへはシリアル接続）
 AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
@@ -164,13 +164,15 @@ $A logs allowed-client
 
 ## 公式 kubectl を使う
 
-kubectl は HTTPS でしかトークンを送らないので、`akd` に証明書とトークンファイルを渡します。
+kubectl は HTTPS でしかトークンを送らないので、証明書とトークンファイルを付けて `akd` を起動し直します。新しい `akd` は手順 4 のものと同じポートを使うので、先に古いほうを止めます（手順 4 で pid を `$AKD` に入れてあるので、同じシェルで実行します）。ストアは空から始まる（`--data-dir` なし）ため、手順 5・6 のワークロードは消えます。ノードは自分で再接続し、登録し直します。
 
 ```bash
 mkdir -p target
 TOKEN=admin-$(openssl rand -hex 8)
 printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
 scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+kill $AKD && wait $AKD                   # 手順 4 の akd を止める（新しい akd が同じポートを使う）
 
 ./target/release/akd --token-file target/tokens.csv \
   --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
@@ -212,6 +214,7 @@ spec:
 
 ```bash
 kubectl apply -f echo.yaml
+kubectl wait --for=condition=Ready pod/echo
 printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
 kubectl port-forward pod/echo 17000:7000 &     # 生の TCP も port-forward で通ります
 ```
@@ -310,6 +313,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/smoke.sh` | 148 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 325 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
+| `scripts/quickstart-test.sh` | 35 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
