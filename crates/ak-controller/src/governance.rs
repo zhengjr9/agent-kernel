@@ -1072,4 +1072,43 @@ mod tests {
         expire(&mut s);
         assert_eq!(s.approvals[&late].status, "expired");
     }
+    #[test]
+    fn schedule_hook_vetoes_nodes() {
+        let mut s = State::default();
+        let id = s
+            .add_hook_full(crate::state::NewHook {
+                point: "schedule".into(),
+                owner: "placement".into(),
+                user: "alice".into(),
+                caps: vec![],
+                src: r#"swap drop "gpu-" starts? not"#.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t = s
+            .create_pod(
+                Meta {
+                    name: "p".into(),
+                    namespace: "default".into(),
+                    ..Meta::default()
+                },
+                TaskSpec {
+                    src: "1".into(),
+                    fuel: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let t = &s.tasks[&t];
+        assert_eq!(schedule_check(&s, t, "gpu-1"), Some(id));
+        assert_eq!(schedule_check(&s, t, "cpu-1"), None);
+        // 编译不过的控制面 Hook 不收；控制面 Hook 不能用 kv
+        let bad = s.add_hook_full(crate::state::NewHook {
+            point: "admission".into(),
+            caps: vec!["kv".into()],
+            src: "1".into(),
+            ..Default::default()
+        });
+        assert!(bad.is_err());
+    }
 }

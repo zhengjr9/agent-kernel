@@ -4033,4 +4033,39 @@ mod tests {
             .iter()
             .any(|m| m.get("point") == Some("checkpoint.discarded")));
     }
+    #[test]
+    fn memory_pressure_hook_fires_when_free_memory_is_low() {
+        struct Low(u64, u64);
+        impl Platform for Low {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                self.1
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        a.add_hook(
+            1,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"swap "free " swap cat "/" cat swap cat emit"#,
+        )
+        .unwrap();
+        let mut c = Low(10, 100);
+        a.poll(&mut p, &mut c);
+        assert!(!p.take().contains("free "), "100 of 128 MiB free is fine");
+        c = Low(20, 20);
+        a.poll(&mut p, &mut c);
+        assert!(p
+            .take()
+            .contains(&Line::new("x").text("t", "free 20/128").finish()[2..]));
+        // 一分钟里只触发一次
+        c = Low(30, 20);
+        a.poll(&mut p, &mut c);
+        assert!(!p.take().contains("EVENT"));
+    }
 }
