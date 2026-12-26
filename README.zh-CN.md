@@ -96,7 +96,7 @@ cargo build --release                    # akd、akctl、ak-node-sim
 
 ### 3. 先启动一次内核
 
-内核跑一段内置的自检程序（一小段 AgentScript）后退出。
+内核跑一段内置的自检程序（一小段 AgentScript），打印 `[selftest] PASS` 后退出。这时 QEMU 的退出码是 33：内核经 `isa-debug-exit` 设备报告成功，QEMU 把它变成 `(0x10 << 1) | 1` = 33。自检失败时打印 `[selftest] FAIL`，退出码是 35。
 
 ```bash
 qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
@@ -108,7 +108,7 @@ qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
 
 ```bash
 # 控制面：API 在 127.0.0.1:8080，节点网关在 127.0.0.1:7000
-./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 & AKD=$!
 
 # 两个接在 Pod 网络上的内核节点（经串口连网关）
 AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
@@ -152,13 +152,15 @@ $A logs allowed-client
 
 ## 用官方 kubectl
 
-kubectl 只在 HTTPS 上发令牌，所以给 `akd` 一张证书和一个令牌文件：
+kubectl 只在 HTTPS 上发令牌，所以带上证书和令牌文件重启 `akd`。新的 `akd` 用第 4 步那个的同样端口，所以先停掉旧的（第 4 步把它的 pid 记在 `$AKD` 里，要在同一个 shell 里做）。它的存储是空的（没有 `--data-dir`），第 5、6 步的工作负载就没了；节点会自己重连、重新注册。
 
 ```bash
 mkdir -p target
 TOKEN=admin-$(openssl rand -hex 8)
 printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
 scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+kill $AKD && wait $AKD                   # 停掉第 4 步的 akd：新的要用同样的端口
 
 ./target/release/akd --token-file target/tokens.csv \
   --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
@@ -200,6 +202,7 @@ spec:
 
 ```bash
 kubectl apply -f echo.yaml
+kubectl wait --for=condition=Ready pod/echo
 printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
 kubectl port-forward pod/echo 17000:7000 &     # 原始 TCP 也能走 port-forward
 ```
@@ -287,6 +290,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
 | `scripts/smoke.sh` | 145 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/kubectl-test.sh` | 325 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
+| `scripts/quickstart-test.sh` | 35 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |

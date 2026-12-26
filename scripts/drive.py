@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""Drive an interactive command: drive.py [--pty] CMD STEP...
+"""Drive an interactive command: drive.py [--pty] [--plain] CMD STEP...
 
 STEP is `>text` (write text plus a newline; `\\r`, `\\x04` escapes are honored),
 `?text` (wait up to 15 s until the output so far contains text), `~text` (the same, but only
 output after the previous `?`/`~` match counts), `#COLSxROWS` (with --pty: resize the terminal,
 which sends the command SIGWINCH) `.` (close stdin) or `!` (stop the command now, exit 0).
+With --plain, `?`/`~` match the output with terminal escape sequences (colours, cursor moves)
+taken out, as a person reads the screen.
 Prints the whole output on stdout and exits with the command's exit code,
 or 99 if an expectation timed out.
 """
-import os, select, subprocess, sys, time
+import os, re, select, subprocess, sys, time
 
 args = sys.argv[1:]
 use_pty = args and args[0] == "--pty"
 if use_pty:
     args = args[1:]
+plain = args and args[0] == "--plain"
+if plain:
+    args = args[1:]
+ESC = re.compile(rb"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def seen():
+    # 匹配用的输出：--plain 时去掉终端控制序列（只增不减，所以之前的匹配位置不变）
+    return ESC.sub(b"", out) if plain else out
+
 cmd, steps = args[0], args[1:]
 if use_pty:
     import pty
@@ -54,11 +66,11 @@ for st in steps:
         want = unescape(st[1:])
         start = mark if st[0] == "~" else 0
         end = time.time() + 15
-        while want not in out[start:] and time.time() < end:
+        while want not in seen()[start:] and time.time() < end:
             if not pump(0.2):
                 break
-        if want in out[start:]:
-            mark = out.index(want, start) + len(want)
+        if want in seen()[start:]:
+            mark = seen().index(want, start) + len(want)
         else:
             code = 99
             if use_pty:

@@ -14,7 +14,7 @@ jobs:
   test:
     name: test + smoke
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,6 +35,8 @@ jobs:
         run: ./scripts/nested-test.sh
       - name: kubectl compatibility (official kubectl against akd)
         run: ./scripts/kubectl-test.sh
+      - name: README quick start, command by command (kubectl and nc come with the runner image)
+        run: ./scripts/quickstart-test.sh
       - name: smoke test (k8s API on QEMU kernel nodes)
         run: ./scripts/smoke.sh
       - name: e2e test (hooks, ask, failover)
@@ -55,6 +57,7 @@ jobs:
             target/*.log
             target/smoke-nodes/
             target/nodes/
+            target/quickstart.*/
 
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)
