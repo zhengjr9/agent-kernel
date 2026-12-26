@@ -28,6 +28,9 @@ pub struct Stdio {
     pub key: bool,
     /// 程序设的终端模式和 kubectl 报上来的终端大小（见 `pty.rs`）
     pub tty: Tty,
+    /// `live` 里有多少字节是控制面加进去的模型流式输出（不在程序的输出里）：
+    /// 任务结束后 `logs -f` 从程序输出的哪里接着发要减掉它
+    pub model: usize,
 }
 
 /// 终端状态：程序用 `tty!` 改模式，kubectl 的 resize 通道改大小。
@@ -263,7 +266,12 @@ pub fn key_len(b: &[u8]) -> usize {
 pub fn read_out(s: &State, id: u64, from: usize) -> Option<(String, bool, bool, String)> {
     let t = s.tasks.get(&id)?;
     if t.phase.finished() {
-        let rest = t.output.get(from..).unwrap_or("").to_string();
+        let skip = s.stdio.get(&id).map(|x| x.model).unwrap_or(0);
+        let rest = t
+            .output
+            .get(from.saturating_sub(skip)..)
+            .unwrap_or("")
+            .to_string();
         let why = if t.reason.is_empty() {
             "task error".to_string()
         } else {

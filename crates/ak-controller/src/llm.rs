@@ -3,6 +3,9 @@
 //! 设置环境变量 `AK_LLM_CMD` 后，每个问题都会作为 stdin 交给这条 shell 命令，
 //! 命令的 stdout 就是答案（可以接任何模型 CLI 或本地推理服务）。
 //! 未设置时返回一个确定性的模拟答案，方便开发和测试。
+//!
+//! 原生的模型提供方（Anthropic / OpenAI 兼容）、多轮对话和 Agent 循环见 `model.rs` 和 `harness.rs`；
+//! 没有配置 `ak-model` ConfigMap 时它们回落到这里的命令或模拟答案。
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +21,17 @@ pub fn answer(node: &str, task: u64, prompt: &str) -> String {
 }
 
 fn run_cmd(cmd: &str, node: &str, task: u64, prompt: &str) -> String {
+    run_cmd_timeout(cmd, node, task, prompt, TIMEOUT)
+}
+
+/// 跑一次命令：问题从 stdin 进去，stdout 是回答（最多 [`MAX_ANSWER`] 字节）；出错时以 `[llm error] ` 开头。
+pub fn run_cmd_timeout(
+    cmd: &str,
+    node: &str,
+    task: u64,
+    prompt: &str,
+    timeout: Duration,
+) -> String {
     let child = Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -38,7 +52,7 @@ fn run_cmd(cmd: &str, node: &str, task: u64, prompt: &str) -> String {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > TIMEOUT => {
+            Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 return "[llm error] timeout".into();
             }

@@ -35,6 +35,8 @@ jobs:
         run: ./scripts/nested-test.sh
       - name: kubectl compatibility (official kubectl against akd)
         run: ./scripts/kubectl-test.sh
+      - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
+        run: ./scripts/agent-harness-test.sh
       - name: download etcd 3.6.4 for etcdctl (sha256 checked)
         run: |
           curl -sSL -o /tmp/etcd.tgz https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz
@@ -46,7 +48,7 @@ jobs:
         run: ./scripts/smoke.sh
       - name: pod network overlay encryption (two switches, a recording relay)
         run: ./scripts/podnet-crypto-test.sh
-      - name: e2e test (hooks, ask, failover)
+      - name: e2e test (hooks, ask, agent loop, failover)
         run: ./scripts/e2e.sh
       - name: control-plane high availability (3 replicas, leader failover)
         run: ./scripts/ha-test.sh
@@ -65,6 +67,7 @@ jobs:
             target/smoke-nodes/
             target/nodes/
             target/quickstart.*/
+            target/harness-test/
 
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)

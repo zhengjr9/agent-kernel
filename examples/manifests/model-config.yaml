@@ -1,0 +1,34 @@
+# 模型配置（见 docs/DESIGN.md「模型与 Agent harness」）：命名空间里名为 ak-model 的 ConfigMap，
+# 密钥放在 Secret 里（apiKeySecret: 名字/键）。集群默认放在 ak-system/ak-model。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: model-key
+type: Opaque
+stringData:
+  apiKey: sk-ant-REPLACE-ME
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ak-model
+data:
+  provider: anthropic              # anthropic | openai | cmd | mock
+  model: claude-sonnet-4-5
+  baseURL: https://api.anthropic.com
+  apiKeySecret: model-key/apiKey
+  maxTokens: "1024"
+  temperature: "0.2"
+  systemPrompt: You are a concise operations agent.
+  timeoutSeconds: "60"
+  retries: "3"
+  stream: "true"
+  contextTokens: "16000"
+  contextStrategy: summarize       # truncate | summarize
+  rateLimitPerMinute: "30"
+  priceInputPerMTok: "3"
+  priceOutputPerMTok: "15"
+  budgetUSD: "5"                   # 这个命名空间一共
+  podBudgetUSD: "0.5"              # 每个 Pod
+  maxSteps: "8"
+  tools: kv,file,notify            # 模型可以调用的内置工具（还要 Pod 有对应的 caps）

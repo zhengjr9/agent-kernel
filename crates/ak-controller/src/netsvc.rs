@@ -950,7 +950,7 @@ pub fn add_egress_ca(path: &std::path::Path) -> Result<usize, String> {
     Ok(n)
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for c in EGRESS_CA.lock().unwrap().iter() {

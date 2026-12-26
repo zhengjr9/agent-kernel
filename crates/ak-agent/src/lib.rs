@@ -334,6 +334,11 @@ const HOOK_LIMITS: Limits = Limits {
 const MAX_HOOKS: usize = 64;
 const MAX_FUEL: u64 = 10_000_000;
 const ASK_TIMEOUT_SECS: u64 = 120;
+/// ask / chat / agent 等模型的时间：控制面在等模型时每隔一段时间发 KEEPALIVE，收到就再等 [`KEEPALIVE_GRACE_SECS`]
+const MODEL_TIMEOUT_SECS: u64 = 150;
+const KEEPALIVE_GRACE_SECS: u64 = 90;
+/// Pod 导出给模型的词每次调用的燃料
+const WORD_FUEL: u64 = 200_000;
 const HELLO_EVERY: u64 = 3;
 const HB_EVERY: u64 = 5;
 const MAX_LINE: usize = 256 * 1024;
@@ -1025,6 +1030,8 @@ impl Agent {
                         stopped: false,
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
+                        caps,
+                        src,
                     };
                     match isolator.as_mut() {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
@@ -1088,6 +1095,58 @@ impl Agent {
 /// 按 (IP, 端口) 找服务型 Pod；`ip` 空时只看端口（不知道连接打到哪个地址）。
 /// 原始 TCP 的请求：别的节点上的 agent（`tcp` 工具）连 Pod IP 时先发一行 `AK-SOURCE 命名空间/Pod 名`，
 /// 和 HTTP 的 `X-AK-Source` 一样给 NetworkPolicy 用；拿掉这一行，剩下的才是请求体。
+/// 只留下程序里的词定义（`: 名字 … ;`），去掉顶层代码：Pod 导出给模型的词单独编译运行时用。
+/// 认得字符串（`"…"`，里面的 `\` 转义）和注释（`\ …` 到行尾、`( … )`）。
+pub fn definitions_only(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut start: Option<usize> = None;
+    let at_word_start = |i: usize| i == 0 || b[i - 1].is_ascii_whitespace();
+    let word_end = |i: usize| i + 1 >= b.len() || b[i + 1].is_ascii_whitespace();
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' && at_word_start(i) {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if at_word_start(i) && word_end(i) {
+            match c {
+                b'\\' => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'(' => {
+                    while i < b.len() && b[i] != b')' {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                b':' if start.is_none() => start = Some(i),
+                b';' => {
+                    if let Some(s0) = start.take() {
+                        out.push_str(&src[s0..=i]);
+                        out.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn raw_source(req: &mut Incoming) {
     if req.method != "TCP" && req.method != "UDP" {
         return;
@@ -1262,6 +1321,10 @@ struct TaskHost<'a> {
     stream: bool,
     /// 已经送出去的输出长度
     sent: usize,
+    /// 任务被授予的权限：模型驱动的工具调用（`TOOLCALL`）在节点上再按它检查一遍
+    caps: &'a [String],
+    /// 任务的程序源码：Pod 导出给模型的 AgentScript 词从这里取定义
+    src: &'a str,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -1384,6 +1447,32 @@ impl Host for TaskHost<'_> {
                     .text("body", &get(2))
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
+            }
+            Tool::Chat | Tool::ChatSystem | Tool::ChatReset => {
+                // 多轮对话：历史在控制面（按 Pod 和会话名），这里只送会话名和这一轮的内容
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let op = match t {
+                    Tool::Chat => "send",
+                    Tool::ChatSystem => "system",
+                    _ => "reset",
+                };
+                let line = Line::new("CHAT")
+                    .num("task", self.task)
+                    .kv("op", op)
+                    .text("conv", &arg0)
+                    .text("text", &get(1))
+                    .finish();
+                let a = self.wait_answer_for(line, MODEL_TIMEOUT_SECS)?;
+                Ok((t == Tool::Chat).then_some(Value::Str(a)))
+            }
+            Tool::Agent => {
+                // 模型驱动的循环在控制面；它要调工具时发 TOOLCALL 过来，在这里（按本任务的权限和 Hook）执行
+                let line = Line::new("AGENT")
+                    .num("task", self.task)
+                    .text("goal", &arg0)
+                    .finish();
+                self.wait_answer_for(line, MODEL_TIMEOUT_SECS)
+                    .map(|a| Some(Value::Str(a)))
             }
             _ => Err("unsupported".into()),
         }
@@ -1848,6 +1937,8 @@ impl TaskHost<'_> {
                     stopped: false,
                     stream: false,
                     sent: 0,
+                    caps: &srv.caps,
+                    src: &srv.src,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -2009,7 +2100,87 @@ impl TaskHost<'_> {
             .num("task", self.task)
             .text("prompt", prompt)
             .finish();
-        self.wait_answer(req)
+        self.wait_answer_for(req, MODEL_TIMEOUT_SECS)
+    }
+
+    /// 控制面的模型循环要调一个工具（`TOOLCALL`）：按任务的权限检查、经 tool.call Hook，在本节点执行。
+    /// `name` 是 AgentScript 的工具词（`kv@`、`http`…）、`word:名字`（Pod 导出的词）或
+    /// `mcp:服务器/工具`（只做授权，真正的 MCP 请求由控制面发）。
+    fn model_tool(&mut self, m: &Msg) -> Result<String, String> {
+        let name = m.get_text("name").unwrap_or_default();
+        let n = m.get_u64("n").unwrap_or(0).min(8) as usize;
+        let args: Vec<Value> = (0..n)
+            .map(|i| Value::Str(m.get_text(&format!("a{i}")).unwrap_or_default()))
+            .collect();
+        let granted = |cap: &str| self.caps.iter().any(|c| c == cap);
+        if let Some(rest) = name.strip_prefix("mcp:") {
+            if !granted("http") {
+                return Err("capability denied: MCP tools need cap 'http'".into());
+            }
+            let ctx = vec![
+                Value::Int(self.task as i64),
+                Value::Str("mcp".into()),
+                Value::Str(rest.into()),
+            ];
+            if let Some(hid) = fire_hooks(
+                self.hooks,
+                self.kv,
+                self.node,
+                HookPoint::ToolCall,
+                ctx,
+                self.link,
+                self.plat,
+            ) {
+                return Err(format!("denied by hook #{hid}"));
+            }
+            return Ok("approved".into());
+        }
+        if let Some(word) = name.strip_prefix("word:") {
+            // Pod 程序里定义的词：只取定义（不跑顶层代码），参数按顺序压栈，输出加栈顶作为结果
+            if !word.chars().all(|c| !c.is_whitespace()) || word.is_empty() {
+                return Err("bad word name".into());
+            }
+            let caps: Vec<&str> = self.caps.iter().map(String::as_str).collect();
+            let src = format!("{}\n{word}\n", definitions_only(self.src));
+            let p = ak_vm::compile(&src, &caps).map_err(|e| format!("compile: {e}"))?;
+            let lim = Limits {
+                fuel: WORD_FUEL,
+                ..Limits::default()
+            };
+            let exec = ak_vm::run(&p, args, &lim, self);
+            exec.result?;
+            let mut out = exec.out;
+            if let Some(top) = exec.stack.last() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&top.to_string());
+            }
+            return Ok(out);
+        }
+        let t = Tool::from_word(&name).ok_or_else(|| format!("unknown tool '{name}'"))?;
+        if matches!(
+            t,
+            Tool::Ask
+                | Tool::Chat
+                | Tool::ChatSystem
+                | Tool::ChatReset
+                | Tool::Agent
+                | Tool::Stdin
+                | Tool::Key
+                | Tool::TtySet
+                | Tool::TtyGet
+        ) {
+            return Err(format!("tool '{name}' cannot be called by the model"));
+        }
+        if let Some(cap) = t.cap() {
+            if !granted(cap) {
+                return Err(format!("capability denied: '{name}' needs cap '{cap}'"));
+            }
+        }
+        // 和程序自己调用一样走 TaskHost::call（tool.call Hook、NetworkPolicy、卷的挂载表）
+        let r = self.call(t, args)?;
+        Ok(r.map(|v| v.to_string()).unwrap_or_else(|| "ok".into()))
     }
 
     /// 发出请求（ASK / CALL），阻塞等待同一任务的 ANSWER；ANSWER 带 error 字段表示失败。
@@ -2019,10 +2190,28 @@ impl TaskHost<'_> {
 
     fn wait_answer_for(&mut self, request: String, timeout: u64) -> Result<String, String> {
         self.link.write_str(&request);
-        let deadline = self.plat.uptime_secs() + timeout;
+        let mut deadline = self.plat.uptime_secs() + timeout;
         loop {
             if let Some(line) = self.io.read_line(self.link) {
                 if let Some(m) = Msg::parse(&line) {
+                    // 控制面还在等模型（KEEPALIVE）或者模型要调工具（TOOLCALL）：等待时间往后延
+                    if m.verb == "KEEPALIVE" && m.get_u64("task") == Some(self.task) {
+                        deadline = deadline.max(self.plat.uptime_secs() + KEEPALIVE_GRACE_SECS);
+                        continue;
+                    }
+                    if m.verb == "TOOLCALL" && m.get_u64("task") == Some(self.task) {
+                        let call = m.get_u64("call").unwrap_or(0);
+                        let r = self.model_tool(&m);
+                        let l = Line::new("TOOLRESULT")
+                            .num("task", self.task)
+                            .num("call", call);
+                        self.link.write_str(&match r {
+                            Ok(t) => l.kv("status", "ok").text("text", &t).finish(),
+                            Err(e) => l.kv("status", "err").text("text", &e).finish(),
+                        });
+                        deadline = deadline.max(self.plat.uptime_secs() + KEEPALIVE_GRACE_SECS);
+                        continue;
+                    }
                     if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
                         if let Some(e) = m.get_text("error") {
                             return Err(e);
@@ -2138,6 +2327,69 @@ mod tests {
         c.0 = 10;
         a.poll(&mut p, &mut c);
         assert!(p.take().starts_with("HB node=n1"));
+    }
+
+    #[test]
+    fn model_driven_tool_calls_run_on_the_node() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.poll(&mut p, &mut c);
+        p.take();
+        p.feed("WELCOME node=n1\n");
+        let prog = ": dbl ( n -- 2n ) num 2 * ;\n\"goal\" agent . \"k\" kv@ .";
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 9)
+                .kv("caps", "ask,kv")
+                .text("prog", prog)
+                .finish(),
+        );
+        // 控制面在 Agent 循环里发来的工具调用：内置工具、导出的词、没授权的工具、模型不能调的工具、MCP 授权
+        let call = |n: u64, name: &str, args: &[&str]| {
+            let mut l = Line::new("TOOLCALL")
+                .num("task", 9)
+                .num("call", n)
+                .text("name", name)
+                .num("n", args.len() as u64);
+            for (i, a) in args.iter().enumerate() {
+                l = l.text(&format!("a{i}"), a);
+            }
+            l.finish()
+        };
+        p.feed(&call(1, "kv!", &["k", "v1"]));
+        p.feed(&call(2, "word:dbl", &["21"]));
+        p.feed(&call(3, "http", &["GET", "http://x/", ""]));
+        p.feed(&call(4, "stdin@", &[]));
+        p.feed(&call(5, "mcp:calc/add", &[]));
+        p.feed("KEEPALIVE task=9\n");
+        p.feed(&Line::new("ANSWER").num("task", 9).text("text", "fin").finish());
+        a.poll(&mut p, &mut c);
+        let out = p.take();
+        let res: Vec<(u64, String, String)> = out
+            .lines()
+            .filter_map(Msg::parse)
+            .filter(|m| m.verb == "TOOLRESULT")
+            .map(|m| {
+                (
+                    m.get_u64("call").unwrap(),
+                    m.get("status").unwrap().to_string(),
+                    m.get_text("text").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(res[0], (1, "ok".into(), "ok".into()));
+        assert_eq!(res[1], (2, "ok".into(), "42".into()));
+        assert_eq!(res[2].1, "err");
+        assert!(res[2].2.contains("needs cap 'http'"), "{}", res[2].2);
+        assert!(res[3].2.contains("cannot be called by the model"));
+        assert!(res[4].2.contains("MCP tools need cap 'http'"));
+        assert!(out.contains("AGENT task=9"));
+        assert_eq!(result_of(&out, 9), ("ok".into(), "fin v1 ".into()));
+    }
+
+    #[test]
+    fn definitions_only_keeps_words() {
+        let src = "\\ comment : not-a-def\n: a 1 ; \"x ; y\" . ( : b ; ) : c ( n -- n ) dup * ;\n c .";
+        assert_eq!(definitions_only(src), ": a 1 ;\n: c ( n -- n ) dup * ;\n");
     }
 
     #[test]
