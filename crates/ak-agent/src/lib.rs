@@ -1236,6 +1236,7 @@ impl Agent {
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
                         rt: self.rt,
+                        accept: true,
                     };
                     match (isolator.as_mut(), self.rt) {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
@@ -1477,6 +1478,9 @@ struct TaskHost<'a> {
     sent: usize,
     /// 并发模式的运行时：等待时放开大锁睡眠（None 是单线程模式，等待时调 `Platform::idle`）
     rt: Option<&'static dyn Runtime>,
+    /// 等待时可以接本节点服务型 Pod 的入站请求。并发模式的任务线程里是 false：分发线程在接，
+    /// 而且任务线程里的服务型 Pod 列表（`local`）是开始时拍的快照
+    accept: bool,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -2007,7 +2011,7 @@ impl TaskHost<'_> {
                 self.io.backlog.push_back(line);
             }
         }
-        if self.depth < 4 {
+        if self.depth < 4 && self.accept {
             if let Some(mut req) = self.plat.accept() {
                 raw_source(&mut req);
                 let (code, out) = match find_server(self.local, &req.ip, req.port) {
@@ -2129,6 +2133,7 @@ impl TaskHost<'_> {
                     stream: false,
                     sent: 0,
                     rt: self.rt,
+                    accept: self.accept,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }

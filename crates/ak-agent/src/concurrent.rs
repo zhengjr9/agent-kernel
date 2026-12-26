@@ -257,6 +257,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         stream: job.stream,
         sent: 0,
         rt: Some(rt),
+        accept: false,
     };
     let exec = match iso.as_mut() {
         Some(i) => {

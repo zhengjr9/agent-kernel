@@ -160,12 +160,12 @@ pub fn init_bsp(madt: Option<crate::acpi::Madt>, want_x2: bool) -> bool {
 /// 每个 CPU 自己的本地 APIC（BSP 在 init_bsp 里、AP 上线时各调一次）。
 pub fn init_local() {
     unsafe {
-        let mut base = rdmsr(IA32_APIC_BASE);
-        base |= 1 << 11;
-        if MODE.load(Ordering::Relaxed) == 2 {
-            base |= 1 << 10;
-        }
+        // 先打开 xAPIC（EN），再切 x2APIC（EXTD）：从关着的状态直接写 EN|EXTD 是非法的转换
+        let base = rdmsr(IA32_APIC_BASE) | 1 << 11;
         wrmsr(IA32_APIC_BASE, base);
+        if MODE.load(Ordering::Relaxed) == 2 {
+            wrmsr(IA32_APIC_BASE, base | 1 << 10);
+        }
     }
     write(TPR, 0);
     write(LVT_LINT0, MASKED);
@@ -266,8 +266,10 @@ pub fn send_ipi(dest: u32, vector: u8) {
 pub fn send_init(dest: u32) {
     icr(dest, 0x500 | 1 << 14 | 1 << 15);
     crate::clock::delay_us(200);
-    // 老的处理器要再发一次 INIT 撤销（level de-assert）；新的忽略
-    icr(dest, 0x500 | 1 << 15);
+    // 老的处理器要再发一次 INIT 撤销（level de-assert）；新的忽略，x2APIC 模式下不支持
+    if MODE.load(Ordering::Relaxed) != 2 {
+        icr(dest, 0x500 | 1 << 15);
+    }
 }
 
 /// STARTUP IPI：AP 从物理地址 `page << 12` 开始以实模式执行。

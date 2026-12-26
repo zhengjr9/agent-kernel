@@ -115,6 +115,38 @@ pub fn run() -> bool {
         hi > lo * 2 && lo > 0,
         alloc::format!("prio 1 counted {hi}, prio 3 counted {lo} on cpu0"),
     );
+    // 4b. 抢占延迟：cpu0 上有一个不让出的忙循环（优先级 3），优先级 1 的线程反复睡 5 ms，
+    //     量它每次醒来比预定晚多少（时钟是 10 ms 一跳，所以最多晚一跳左右）
+    static LAT_MAX: AtomicU64 = AtomicU64::new(0);
+    static LAT_SUM: AtomicU64 = AtomicU64::new(0);
+    static LAT_DONE: AtomicBool = AtomicBool::new(false);
+    sched::spawn("latency", 1, Some(0), || {
+        for _ in 0..20 {
+            let t = clock::millis();
+            sched::sleep_ms(5);
+            let late = clock::millis().saturating_sub(t + 5);
+            LAT_MAX.fetch_max(late, Ordering::Relaxed);
+            LAT_SUM.fetch_add(late, Ordering::Relaxed);
+        }
+        LAT_DONE.store(true, Ordering::Release);
+    });
+    let _ = busy(1, 400, &[3], Some(0));
+    let deadline = clock::millis() + 5000;
+    while !LAT_DONE.load(Ordering::Acquire) && clock::millis() < deadline {
+        sched::sleep_ms(5);
+    }
+    let (mx, avg) = (
+        LAT_MAX.load(Ordering::Relaxed),
+        LAT_SUM.load(Ordering::Relaxed) / 20,
+    );
+    ok &= report(
+        "preemption latency",
+        LAT_DONE.load(Ordering::Acquire) && mx <= 200,
+        alloc::format!(
+            "prio-1 sleeper next to a busy prio-3 loop on cpu0 woke {avg} ms late on average, {mx} ms at most ({} ms ticks)",
+            sched::TICK_MS
+        ),
+    );
     // 5. 多核：每个 CPU 一个不绑定的忙循环，要分散到不同的 CPU 上
     if ncpus > 1 {
         let one = busy(1, 300, &[2], None)[0].0.max(1);

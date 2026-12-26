@@ -361,15 +361,16 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // 本地磁盘：有 virtio-blk 就挂上 akfs（没有就格式化）
     let mut disk_mb = 0;
     if let Some(b) = virtio_blk::VirtioBlk::probe() {
-        let sectors = b.sectors;
+        let (sectors, irq) = (b.sectors, b.irq);
         match ak_proto::akfs::Fs::mount(b) {
             Ok(fs) => {
                 let (total, used) = fs.usage();
                 let files = fs.list("/").len();
                 println!(
-                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {} KiB used",
+                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {} KiB used, {}",
                     sectors * 512 >> 20,
-                    used >> 10
+                    used >> 10,
+                    if irq { "MSI-X interrupts" } else { "polled" }
                 );
                 disk_mb = (total >> 20).max(1);
                 unsafe { *core::ptr::addr_of_mut!(DISK) = Some(fs) };

@@ -59,19 +59,47 @@
 | 模块 | 说明 |
 |------|------|
 | `serial` | 16550 串口驱动。COM1 是控制台，COM2 是到控制面的数据链路（没有网卡或没给 `cp=` 时） |
-| `idt` | 32 个异常向量的汇编桩 + Rust 处理函数，打印寄存器现场后停机 |
+| `idt` | 256 个向量的汇编桩：0–31 是异常（打印寄存器现场后停机），32–255 是外部中断和 IPI（保存全部通用寄存器后按向量分发，记每个向量的次数，中断返回前按需换线程） |
+| `acpi` | ACPI 表：RSDP（PVH 启动信息给的地址，没有就按规范扫 EBDA 和 0xE0000–0xFFFFF）→ RSDT/XSDT → 按签名找表并校验；解析 MADT（CPU 的 APIC ID、IOAPIC、ISA 中断重定向、x2APIC 条目）。`acpi::find(b"FACP")` 之类的通用接口留给关机（FADT）用 |
+| `apic` | 本地 APIC（有 x2APIC 就用 MSR，否则 MMIO 的 xAPIC）、IOAPIC 重定向表、把 8259 重映射到 0xE0 再全部屏蔽；APIC 定时器按 TSC 校准（周期模式驱动调度，单次模式开机自检一次）；INIT / STARTUP / 固定向量的 IPI；MSI 消息格式 |
+| `mmio` | 顺着当前 CR3 用 2 MiB 大页把 1 GiB 以上的设备寄存器（LAPIC、IOAPIC、MSI-X 表）恒等映射成不缓存，页目录来自一个静态池 |
+| `sync` | 关中断的票据自旋锁、`irq_save` / `irq_restore` |
+| `sched` | 抢占式调度器：内核线程、每个 CPU 一个分级运行队列、时间片、优先级、老化、优先级继承、睡眠 / 唤醒、事件计数、睡眠锁、空闲 `hlt`（见下面“中断、多核和调度”） |
+| `smp` | 实模式跳板 + INIT-SIPI-SIPI 启动其余 CPU |
+| `irq` | 设备中断：virtio 的 MSI-X、串口经 IOAPIC；`[irq]` 统计行 |
+| `rt` | 节点 agent 的并发运行时（`ak_agent::Runtime`）：任务线程、大锁、事件计数 |
+| `selftest` | `selftest=1` 时的调度器和中断自检 |
 | `heap` | 32 MiB 静态区域上的有序空闲链表分配器，释放时合并相邻块 |
-| `rtc` | 读 CMOS 时钟得到单调秒数（无需中断） |
-| `clock` | 用 PIT 通道 2 校准 TSC，得到毫秒时钟（TCP 定时器用） |
+| `rtc` | 开机时读一次 CMOS 实时时钟的日期和时间（`time` 工具的墙上时间） |
+| `clock` | 用 PIT 通道 2 校准 TSC，得到毫秒时钟（TCP 定时器、调度器、`ms` 工具用）和墙上时间 |
 | `pci` | PCI 配置空间（0xCF8/0xCFC）枚举、BAR、打开总线主控 |
-| `virtio_net` | virtio-net 网卡驱动：legacy I/O 接口、split virtqueue（收发各一条，最多 256 项）、轮询收发，缓冲区是恒等映射的静态内存，直接给设备 DMA |
+| `virtio_net` | virtio-net 网卡驱动：legacy I/O 接口、split virtqueue（收发各一条，最多 256 项），收到帧时来 MSI-X 中断（没有就轮询），缓冲区是恒等映射的静态内存，直接给设备 DMA |
 | `net` | smoltcp（`no_std`，IPv4 + DHCP + TCP）：开机用 DHCP 拿地址；`cp=IP:端口` 时控制面链路走 TCP（断了自动重连）；Agent 的 `http` 工具在这里发 HTTP/1.1 请求 |
 | `pvh` | 解析 `hvm_start_info`：命令行（`node=名字`）和内存表 |
 | `vmx` | Intel：检测 VMX、配置 `IA32_FEATURE_CONTROL`、按 fixed MSR 调整 CR0/CR4、`VMXON`；建 VMCS 和四级 EPT，用 `VMLAUNCH`/`VMRESUME` 跑 L2 guest |
 | `l2` | 两条路径共用的 L2 guest：内存、代码、guest 页表和自检判定 |
 | `svm` | AMD：检测 AMD-V、开 `EFER.SVME`、设主机保存区、建 VMCB 和嵌套页表，用 `VMRUN` 跑 L2 guest 并处理 `#VMEXIT` |
 
-内核目前是**单核、轮询式**的：不开外部中断，主循环不停调用 `agent.poll()`，网络栈在链路读写和空闲时推进。这让 v0.1 简单可靠；中断、多核、调度在路线图里。
+### 中断、多核和调度
+
+**中断**：开机先把 8259 重映射到 0xE0 并全部屏蔽（固件留下的映射里 PIT 的 IRQ 0 落在向量 8 上，就是“双重错误”），再从 ACPI MADT 找到 LAPIC 和 IOAPIC：有 x2APIC 就用（命令行 `apic=xapic` 不用），LAPIC 和 IOAPIC 的寄存器在 4 GiB 以下的高处，`mmio.rs` 给它们补上不缓存的恒等映射。向量的分配（`apic.rs` 开头的表）：0x20 是每个 CPU 自己的 APIC 定时器，0x21 是调度 IPI，0x30–0x3F 是经 IOAPIC 的 ISA 中断（COM2 是 IRQ 3），0x50 起是 MSI / MSI-X，0xFF 是 APIC 的伪中断（不发 EOI）。APIC 定时器用已经按 PIT 校准过的 TSC 量频率（分频 16），开机时用单次模式自检一次，之后每个 CPU 周期模式 100 Hz。virtio-net（两块网卡）收到帧时、virtio-blk 请求完成时经 MSI-X 来中断（所有 virtio 设备共用一个向量），COM2 的链路收到数据时经 IOAPIC 来中断；中断处理函数只推进节点 agent 的事件计数（`rt::EVENT`）、叫醒等着的线程，真正的收包、TCP 都在拿着大锁的线程里做。每个向量收到多少次中断、每个 CPU 的时钟中断数和忙的时钟中断数、调度 IPI、切换和抢占次数都在控制台的 `[irq]` 行里（`stats=秒` 控制多久打一次，默认 20 秒），`[sched]` 行是占 CPU 最多的几个线程。`irq=poll` 时什么中断都不开，退回轮询：调度器变成协作式（只在等待、让出时换线程），没有时钟中断时空闲循环自己转着看到点的睡眠线程。
+
+**多核**：MADT 里列出的其余 CPU 用 INIT-SIPI-SIPI 启动（`smp.rs`，`cpus=N` 最多用 N 个）：实模式跳板复制到物理地址 0x8000，依次进保护模式、开 PAE 用启动处理器的 CR3、开长模式和分页、装内核的 GDT 和 IDT、换到给这个 CPU 分的 64 KiB 栈，进 `ak_ap_main`：GS 基址指向自己的每 CPU 数据（`sched::PerCpu`，`gs:[0]` 是自己的地址）、打开自己的 LAPIC，然后进空闲循环，收到第一个调度 IPI 后开自己的定时器。节点在 HELLO 里报真实的 `cpus=`。
+
+**锁**：中断处理函数、调度器、堆、控制台用关中断的票据自旋锁（`sync.rs`：先来先得；持锁时关着本 CPU 的中断，所以不会在持锁时被抢占，也不能睡眠；嵌套顺序是调度器 → 堆 → 控制台）。节点 agent 的全部状态（kv、Hook、信箱、服务型 Pod）、网络栈（smoltcp 和两块网卡）、akfs 磁盘由一把**大锁**（`rt::AGENT`，调度器的睡眠锁）保护：拿不到就睡，持锁时可以被抢占、可以睡眠；等锁的线程优先级更高时，持锁的线程临时继承它的优先级。AgentScript 程序在大锁外执行，所以几个任务的计算真正并行，共享状态的访问（工具调用、tick）串行。这把锁是有意的粗粒度：网络栈和 agent 的状态机都不是为并发写的，大锁让它们保持单线程的语义。
+
+**调度器**（`sched.rs`，文件开头的注释写着给以后的用户态进程用的接口）：
+- 调度单位是内核线程：每个线程一块 256 KiB 的内核栈，切换时只存被调用者保存的寄存器和 RFLAGS（内核目标是软浮点，没有 FPU / SSE 状态）；`spawn(名字, 优先级, 绑定的 CPU, 闭包)`、`yield_now`、`wait_until(键, 条件, 超时)` / `wake(键)`（条件在调度器锁里检查，不会丢唤醒）、`sleep_ms`、`Event`（事件计数）、`Mutex`（睡眠锁）、`exit`（栈在切走之后由下一个线程释放）。
+- 优先级 0–3，0 最高，留给内核自己的线程（启动线程就是节点 agent 的分发线程）；Pod 的任务线程是 1–3，来自 RUN 的 `prio=`：控制面按 PriorityClass 的值和 QoS 算（值 ≥ 1000 或 Guaranteed 是 1，值小于 0 或者值是 0 而 QoS 是 BestEffort 是 3，其余是 2；见 `scheduler.rs` 的 `cpu_priority`）。挑线程时严格按优先级、同一级轮转；排队每等 100 ms 有效优先级升一级（最多到 1），低优先级的不会饿死。
+- 每个 CPU 一个分级的运行队列，整个调度器一把锁（CPU 不多，一把锁简单可靠）；线程变成就绪时放到绑定的 CPU、上次跑的 CPU（空闲的话）、任意空闲的 CPU 或者排队最短的 CPU，再给那个 CPU 发调度 IPI；CPU 自己的队列空了就从排队最长的 CPU 偷一个没绑定的线程。
+- 时间片 20 ms（两个时钟中断）：用完、而且同一级（或老化到同一级以上）有人在等就换；更高优先级的线程就绪时马上抢占。换线程发生在中断返回前，被打断的线程的现场留在它自己的栈上。
+- 空闲时 `sti; hlt`，等下一个中断。
+
+**节点同时跑多个 Pod**：内核的启动线程调 `ak_agent::serve`（见 `crates/ak-agent/src/concurrent.rs`）变成分发线程，每个 RUN 起一个任务线程（名字 `task-<id>`）。任务槽默认每个 CPU 一个，命令行 `slots=N` 可以改（CPU 密集的任务比 CPU 多时按时间片轮流跑）；HELLO 报 `slots=`，`busy=` 是逗号分开的所有正在跑和排队的任务；控制面按槽数调度（Node 的 `status.capacity.pods` 就是槽数），满了的节点 `Busy`。等控制面回答（`ask`、`call`、`api`、`stdin@`……）、等网络、`sleep` 的任务放开大锁睡到下一个事件，不占 CPU；分发线程（优先级 0）在任务跑着时照样处理心跳、Hook、CANCEL、服务型 Pod 的请求，所以 CPU 密集的 Pod 挡不住服务型 Pod。链路上收到的消息由拿着大锁的线程分拣：发给某个任务的（`ANSWER` / `CANCEL` / `STOP` / `CONT` / `STREAM`）进它的信箱，其余的给分发线程；控制面重启后的 `RESYNC` 由分发线程回一个报告所有任务的 HELLO，再转给每个在等回答的任务让它重发请求。模拟节点用同一套代码，任务线程是宿主线程（`--slots N`，默认 1）。
+
+**测量**（开发机，4 vCPU，QEMU 8.2 TCG，`scripts/smp-test.sh`）：两个 CPU 密集的 Pod（各 300 万次循环、900 万条指令）在 2 个 CPU 的节点上同时跑，两个都只比单独跑时多用了几十毫秒，吞吐是单独跑一个的 1.8–2.0 倍（宿主机空闲的 CPU 不够时会低一些）；1 个 CPU 的节点上一个死循环的 Pod 跑着时，服务型 Pod 经 `services/proxy` 十几毫秒回答，第二个 Pod 200 毫秒左右跑完；优先级 1 的 Pod 比先开始的优先级 3 的 Pod 先跑完；内核自检里两个绑在同一个 CPU 上、不让出的忙循环都有进展，优先级 1 的拿到的 CPU 大约是优先级 3 的十几倍；同一个 CPU 上有不让出的优先级 3 的忙循环时，优先级 1 的线程睡 5 毫秒平均晚 5 毫秒、最多晚 6 毫秒醒来（就是下一个 10 毫秒的时钟中断，忙循环不额外拖延）；等事件的线程在通知后 0–1 毫秒醒来；2 个 CPU 上两个忙循环的总计算量是一个的 2.0 倍左右，4 个 CPU 时受宿主机空闲 CPU 的限制在 1–2.3 倍之间。
+
+**尚未完成**：没有页保护的线程栈（栈溢出就是内存踩坏，没有保护页）；大锁让同一个节点上的任务访问共享状态时串行（工具调用、网络、kv 的吞吐是单线程的），服务型 Pod 的请求都在分发线程上一个一个地跑（不按 Pod 并发）；调度器一把全局锁、没有 NUMA 和缓存亲和的考虑，负载均衡只有空闲时偷和就绪时挑空闲 CPU；设备中断都发给启动处理器，没有中断亲和；时钟是固定的 100 Hz（没有无时钟空闲）；磁盘请求同步地等完成（等的时候放开 CPU，但拿着大锁）；x2APIC 在 QEMU TCG 上没有（TCG 的 `-cpu max` 不报 x2APIC，那里用 xAPIC），x2APIC 的路径只在真机 / KVM 上跑；没有 CPU 热插拔和关机时停掉其余 CPU；模拟节点的优先级不起作用（交给宿主操作系统调度）；CPU 的配额只有燃料（指令数），没有按时间片的 CPU 份额（`requests.cpu` 不影响节点上的调度）。
 
 ### 网络
 
@@ -105,7 +133,7 @@ Agent 的 `tcp` 工具（需要 `caps: [tcp]`）：`"redis:6379" "PING" tcp`（`
   - 局限：密钥是全集群共用的预共享密钥，没有每台宿主机自己的身份——拿到密钥的任何一台宿主机都能冒充别的宿主机，也能解开所有宿主机之间的流量；没有握手、没有前向保密（密钥泄露后，录下来的旧流量都能解开），换密钥要手工做；包长度和收发时间照样看得见；发送方的系统时钟往回调过以后重启，对端会把它的新纪元当作重放（日志里 `replayed or too old`），等它的时钟追上或者重启接收方；重放状态只在内存里，接收方重启后、收到对方的新包认出它当前的纪元之前，录下来的旧包每个能被收下一次（内核节点每 10 秒发一次免费 ARP，这段时间一般很短）；同一台宿主机上交换机和内核节点之间（本地端口）还是明文 UDP，靠只监听在本机地址上保护。
 - **Pod 网络的名字**：节点在 HELLO 里报 `podnet=l2`（内核，`AK_PODNET_NAME=名字` 时是 `l2/名字`）或 `podnet=host/<机器标识>`（模拟节点：它们的 Pod 地址在本机的回环网段 127.10.0.0/16 上，只有同一台机器能直连；标识取 `/etc/machine-id` 的前 12 位，`--host-id` 可以指定），Node 上有 `ak.agent/podnet` 标签（`/` 写成 `.`）。控制面只在两个节点的 Pod 网络名字一样时让调用方直连端点，否则经节点链路转过去（`service.route` 事件写着 `via the control plane`）。Agent 按 Pod IP 直连失败时（地址段一样、其实在别的宿主机上，比如另一台机器上的模拟节点），`http` / `tcp` / `udp` 自动改经控制面转发。
 - 其他（IPv4 地址、解析到普通地址的域名）由节点自己连过去，`Host` 头写原来的主机名，另外写 `X-AK-Source: 命名空间/Pod 名`，接收方节点按它执行 NetworkPolicy。
-- 节点是单核轮询的：一个 Pod 在等对方回应时（`http`，或等控制面回答），节点照样接自己服务型 Pod 的请求（从 Pod 网卡进来的连接和控制面转来的 `INVOKE`），所以两个节点互相调用不会互相卡住；请求发给本节点上某个 Pod 的 IP（或者节点地址）时就地运行那个 Pod 的程序。
+- 一个 Pod 在等对方回应时（`http`，或等控制面回答），节点照样接自己服务型 Pod 的请求（从 Pod 网卡进来的连接和控制面转来的 `INVOKE`，由分发线程处理，等待的任务放开了大锁），所以两个节点互相调用不会互相卡住；请求发给本节点上某个 Pod 的 IP（或者节点地址）时就地运行那个 Pod 的程序（网卡发不回自己）。
 
 控制面一侧：Node 的 `status.addresses` 有 `InternalIP`，在 Pod 网络里的节点 `spec.podCIDR` 是它的 /24（`10.244.3.0/24`；模拟节点是 `127.10.3.0/24`，在回环接口上按地址 bind）。Pod 绑定时控制面从节点的 /24 里分一个没被没结束的 Pod 占着的最小地址，`status.podIP` 就是它（节点不在 Pod 网络里时是节点地址），持久化，控制面重启后照旧。端口不再是节点级的：同一节点上的服务型 Pod 可以用同一个端口；节点的 /24 用完时新 Pod Pending（`node(s) have no free pod IP in their podCIDR`）。按节点地址访问时按端口找节点上的 Pod（老的用法）。
 
@@ -138,7 +166,9 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 节点只有在 L2 自检通过、内存 ≥ 224 MiB 时才装上这个运行时并上报 `l2=pass`；调度器只把 `runtimeClassName: l2` 的 Pod 放到这样的节点。不认识的 runtimeClassName 直接拒绝。
 
-**尚未完成**：一个节点同时只有一个 L2 guest（节点本身一次只跑一个任务：单核、轮询、没有抢占，多个 L2 并发要先有多任务的节点）、单 vCPU、没有设备和中断注入；模板不会随内核更新（只在开机时拍一次）。
+多核节点上：硬件虚拟化只在启动处理器上打开（VMXON / `VM_HSAVE_PA` 和 VMCS / VMCB 都在它上面），所以 L2 任务的线程绑在启动处理器上，别的任务照样在其余 CPU 上并行；L2 guest 一直关着中断，外部中断留到 VM 退出以后由 L1 处理（VMX 退出后 RFLAGS 是关中断的，L1 恢复成进去之前的样子），两次退出之间这个线程照样能被抢占。
+
+**尚未完成**：一个节点同时只有一个 L2 guest（沙箱的模板、私有页池和第二层页表都只有一份，第二个 L2 任务排队等它，而且只在启动处理器上跑）、单 vCPU、没有设备和中断注入；模板不会随内核更新（只在开机时拍一次）。
 
 验证方式见 `scripts/nested-test.sh`：有 `/dev/kvm` 时用 `-accel kvm -cpu host`，没有时用 QEMU TCG 的 `-cpu max`（它模拟 AMD-V 和 NPT）。CI 里两种都跑：`test + smoke` job 跑 TCG，`nested virtualization (KVM)` job 在 GitHub 的 AMD EPYC 机器上（`kvm_amd nested=1`）跑真正的 KVM 嵌套。GitHub 分配的机器有时是 AMD EPYC、有时是 Intel Xeon，两条路径哪个被分到就验证哪个。
 
@@ -151,14 +181,14 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - 数据：64 位整数、字符串
 - 词：`+ - * / mod = < > not and or dup drop swap over rot emit . cr cat len num i`
 - 控制：`if else then`、`begin until`、`do loop`、`: 名字 … ;`、`recurse`、`exit`
-- 工具（宿主提供）：`node`、`clock`、`env@`、`file@`、`file!`、`file-`、`files`（读写挂载的卷）、`stdin@`（读一行标准输入，带行尾换行，输入结束时是空串；见下面“实时输出和标准输入”）、`key@`（读一个按键：一个字符，或者方向键这类一整个转义序列，不等回车）、`tty!`（设终端模式：`raw` / `cooked` / `echo` / `noecho`）、`tty@`（终端大小，像 `120x40`）、`kv!`、`kv@`（需 `kv`）、`ask`（需 `ask`）、`notify`（需 `notify`）、`call`（需 `call`，调用另一个 Agent 服务）、`api`（需 `api`，以 Pod 的 ServiceAccount 身份调用集群 API）、`http`（需 `http`）、`tcp`（需 `tcp`，原始 TCP 的一问一答）
+- 工具（宿主提供）：`node`、`clock`、`env@`、`file@`、`file!`、`file-`、`files`（读写挂载的卷）、`stdin@`（读一行标准输入，带行尾换行，输入结束时是空串；见下面“实时输出和标准输入”）、`key@`（读一个按键：一个字符，或者方向键这类一整个转义序列，不等回车）、`tty!`（设终端模式：`raw` / `cooked` / `echo` / `noecho`）、`tty@`（终端大小，像 `120x40`）、`sleep`（`( 毫秒 -- )`，任务睡到点为止，放开 CPU、不消耗燃料，CANCEL 马上叫醒，最多一天）、`time`（墙上时间，Unix 秒；内核节点按开机时读的 CMOS 实时时钟加 TSC 走过的时间）、`ms`（节点开机以来的毫秒数，量时间用）、`kv!`、`kv@`（需 `kv`）、`ask`（需 `ask`）、`notify`（需 `notify`）、`call`（需 `call`，调用另一个 Agent 服务）、`api`（需 `api`，以 Pod 的 ServiceAccount 身份调用集群 API）、`http`（需 `http`）、`tcp`（需 `tcp`，原始 TCP 的一问一答）
 
 沙箱：
 
 - **权限在编译期检查**：程序用到未授权的工具直接编译失败；
 - 燃料（fuel）计量，每条指令 1，工具调用 10；
 - 栈深、调用深度、循环深度、输出大小、字符串长度都有上限；
-- 每 4096 条指令回调一次宿主，节点借此在长任务中继续发心跳。
+- 每 4096 条指令回调一次宿主，节点借此在长任务中继续发心跳、看 CANCEL / STOP（并发模式下锁外跑的任务最多每 10 毫秒才真正拿一次锁看一眼）；节点内核用时钟中断抢占，所以纯计算的循环也不会挡住同一个 CPU 上的别的任务。
 
 ## 5. AI Agent Hook
 
@@ -195,7 +225,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 调度：
 
-- **过滤**：节点 Ready；空闲（每个内核实例一个任务槽）；支持任务所需全部 caps；`require=vmx` 时节点硬件虚拟化已开启；指定了 `node=` 时只能是它；`nodeSelector` 其余键值必须和节点标签完全一致。
+- **过滤**：节点 Ready；有空的任务槽（节点在 HELLO 里报 `slots=`：内核节点默认每个 CPU 一个，老节点和默认的模拟节点一个；服务型 Pod 不占槽）；支持任务所需全部 caps；`require=vmx` 时节点硬件虚拟化已开启；指定了 `node=` 时只能是它；`nodeSelector` 其余键值必须和节点标签完全一致。
 - **污点和亲和性**（`placement.rs`）：节点上不被 Pod 的 `tolerations` 容忍的 `NoSchedule` / `NoExecute` 污点挡住调度；`affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution`（`nodeSelectorTerms` 之间是或，`matchExpressions` 的 In / NotIn / Exists / DoesNotExist / Gt / Lt 和 `matchFields` 的 `metadata.name` 之间是且）必须满足；放不下时按原因分组说明（`1 node(s) had untolerated taint {k: v}`、`node(s) were unschedulable`、`didn't match Pod's node affinity/selector`）。`NoExecute`：已经在节点上跑的不容忍的 Pod 被驱逐（事件 `TaintManagerEviction`），容忍里写了 `tolerationSeconds` 的，污点加上后过了这么久再驱逐。DaemonSet 的 Pod 自动容忍 cordon。
 - **Pod 间亲和和拓扑分布**（`topology.rs`）：按 `topologyKey` 的节点标签值分域（`kubernetes.io/hostname` 就是每个节点一个域），只看 Running 的 Pod。必需的 `podAffinity` 要域里已经有选中的 Pod（集群里一个都没有、而 Pod 自己被选中时放行，一组的第一个）；必需的 `podAntiAffinity` 要域里没有，已经在跑的 Pod 的必需反亲和也反过来挡住新 Pod；偏好的按 `weight` 加减分。`namespaces` / `namespaceSelector` 都没写时只看本命名空间。`topologySpreadConstraints` 的 `DoNotSchedule`：放进来后本域的匹配数减各域最小值不能超过 `maxSkew`，节点没有这个标签就不能放，域不到 `minDomains` 个时最小值按 0 算，域只来自满足 nodeSelector / nodeAffinity 的节点；`ScheduleAnyway` 只扣分。`matchLabelKeys`（分布和亲和）按 Pod 自己这些标签的值收窄选择器，`mismatchLabelKeys`（亲和）排除值相同的 Pod；分布的 `nodeAffinityPolicy: Ignore` 时域来自所有节点，`nodeTaintsPolicy: Honor` 时不算不容忍其污点的节点。放不下时的原因和 kube-scheduler 一样（`didn't match pod affinity rules`、`didn't match pod anti-affinity rules`、`didn't satisfy existing pods anti-affinity rules`、`didn't match pod topology spread constraints`）。
 - **打分**：`preferredDuringSchedulingIgnoredDuringExecution` 按权重加分，没被容忍的 `PreferNoSchedule` 污点减分；然后空闲内存多者优先，历史分配少者优先（摊开负载）。
@@ -272,7 +302,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - `limits.memory` 在节点上强制执行：RUN 带上 `mem=字节数`，AgentScript 虚拟机按栈上的值（整数 16 字节、字符串 24 字节加长度）加上已输出的内容计内存，超过就终止，Pod 失败，容器状态是 `OOMKilled`、退出码 137。L2 沙箱里运行的任务一样受限（上限随任务一起传进 L2）。
 - `limits.cpu`：Agent 的计算量用燃料（指令数）计，`limits.cpu` 按每核一百万条指令封顶这次运行的燃料（`10m` 就是一万条），用完就是 `out of fuel`。
 - 只写 limits 时 requests 取 limits；`status.qosClass` 按 k8s 的规则算（Guaranteed / Burstable / BestEffort）；节点的 `status.allocatable` 是核数和当前空闲内存。
-- 和 k8s 的区别：每个内核节点同时只跑一个任务（单核、一个任务槽），所以调度时不需要把同一节点上多个 Pod 的请求加起来；内存限制管的是 Agent 程序自己的数据，不是整个内核的内存。
+- 和 k8s 的区别：节点的任务槽数（默认每个 CPU 一个）限制同时跑几个普通 Pod；`requests.cpu` 只用来挑节点、不影响节点上的 CPU 调度（节点按 PriorityClass 和 QoS 分优先级，见上面“中断、多核和调度”）；内存限制管的是 Agent 程序自己的数据，不是整个内核的内存。
 
 **认证与 RBAC**（`auth.rs`）：`akd --token-file` 开启认证，令牌文件每行 `令牌,用户名,组1|组2`，请求带 `Authorization: Bearer`。授权用 k8s 的 RBAC 模型（Role/ClusterRole × RoleBinding/ClusterRoleBinding，规则是 verbs × apiGroups × resources × resourceNames，子资源写 `pods/log`），`system:masters` 组是管理员。开启认证时会创建内置 ClusterRole：`cluster-admin`、`view`、`edit`，以及给外部 AI Agent 用的 `ai-agent`（管理 Hook、提交任务、订阅事件，只读工作负载）。原生接口 `/tasks`、`/hooks`、`/events` 归在 `ak.agent` API 组下，同样受 RBAC 约束。节点加入用引导令牌：`akd --node-token`，内核命令行 `token=...`（控制台日志里打码）。不配令牌文件时 API 不做认证，只适合本机开发。
 
@@ -309,7 +339,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - 删除 PVC：还有没结束的 Pod 在用时先标为 Terminating（带 `deletionTimestamp`），不用了再删；PV 按回收策略一起删掉（Delete）或保留数据变成 Released（Retain）。
 - 访问模式：ReadWriteOnce 的卷在某个节点上被运行中的 Pod 用着时，别的 Pod 只能调度到那个节点；ReadWriteOncePod 只能被一个运行中的 Pod 使用；PVC 还没绑定、正在删除时 Pod 保持 Pending（原因写在 `status.reason`）。
 - Pod 的卷：`volumes` 支持 `persistentVolumeClaim`（可 `readOnly`）、`emptyDir`（跟着 Pod，Pod 删除时清掉）、`configMap`、`secret`（只读，键就是文件名）；`volumeMounts` 写在 `containers[0]` 下（和 k8s 一样）或直接写在 spec 下。
-- **节点本地磁盘**：内核有 virtio-blk 驱动（`virtio_blk.rs`，legacy 接口，轮询），开机挂上磁盘上的 akfs（`ak-proto::akfs`：一个超级块、256 项的目录、按文件分配的连续扇区，没有魔数就格式化，单个文件最多 1 MiB）；`scripts/run-node.sh` 设 `AK_DISK=磁盘镜像`（没有就建一个 `AK_DISK_SIZE`，默认 64M）。模拟节点用 `--disk 目录`（宿主上的目录）。有磁盘的节点在 HELLO 里报告 `disk=MiB`，Node 的 `status.capacity` 有 `ephemeral-storage`。
+- **节点本地磁盘**：内核有 virtio-blk 驱动（`virtio_blk.rs`，legacy 接口；请求完成时来 MSI-X 中断，等的线程睡着不占 CPU，没有中断时轮询），开机挂上磁盘上的 akfs（`ak-proto::akfs`：一个超级块、256 项的目录、按文件分配的连续扇区，没有魔数就格式化，单个文件最多 1 MiB）；`scripts/run-node.sh` 设 `AK_DISK=磁盘镜像`（没有就建一个 `AK_DISK_SIZE`，默认 64M）。模拟节点用 `--disk 目录`（宿主上的目录）。有磁盘的节点在 HELLO 里报告 `disk=MiB`，Node 的 `status.capacity` 有 `ephemeral-storage`。
   - `hostPath`（`type` 只认空、`Directory`、`DirectoryOrCreate`）：节点磁盘上的一个目录，同一个节点上的 Pod 共用，节点重启后还在。用了它的 Pod 只调度到有磁盘的节点（都没有时 `Unschedulable: … have no local disk`）。
   - `local` PV：`spec.local.path` 加上 `spec.nodeAffinity.required`（`kubernetes.io/hostname In [节点]`，必须写），用它的 Pod 只能去那个节点。
   - 内置存储类 `local-path`（`provisioner: ak.agent/local-path`，`volumeBindingMode: WaitForFirstConsumer`，相当于 rancher 的 local-path-provisioner）：PVC 先保持 Pending，第一个用它的 Pod 被调度器放到某个有磁盘的节点上时，在那个节点的磁盘上建卷（`/local-path/<PV 名>`），PVC 带上 `volume.kubernetes.io/selected-node` 注解，PV 带上 nodeAffinity。自己建的存储类也可以写 `volumeBindingMode: WaitForFirstConsumer`。
@@ -369,7 +399,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 `akctl` 对应 kubectl：`apply -f`（YAML/JSON，存在则 merge patch，输出 created/configured/unchanged）、`get [-l 选择器] [-o json|yaml] [-w] [-A]`、`describe`（对象 YAML + 相关事件）、`logs`、`delete`、`patch -p`、`scale deployment|statefulset|replicaset`、`rollout status|undo`、`create configmap|secret --from-literal`、`create serviceaccount`、`create token`。示例清单在 `examples/manifests/`。
 
-**还没有覆盖的部分**：Pod 的网络命名空间（每个 Pod 有自己的 IP，但都在节点的同一个网络栈里，Pod 自己发起的连接用节点地址作源地址；每个节点最多 253 个 Pod 地址，跑完的 Pod 地址马上可以再用）、跨宿主机 Pod 网络的一部分（覆盖网络是静态配置的全互联，对等宿主机要一个个写上，没有自动发现，也不靠控制面分发；没配 `--pod-net-key` 时 VXLAN 包没有加密和认证，只按对等宿主机的地址过滤；配了密钥也只是全集群共用的预共享密钥，没有每台宿主机的身份、握手和前向保密，换密钥靠手工改文件，同一台机器上节点到交换机的一段是明文，见上面“覆盖网络的加密和认证”；没有 BGP / 路由那样的三层方案；Pod 网卡的 MAC 按节点名的哈希取 16 位，几百个节点以上可能撞；模拟节点之间不过覆盖网络，跨机器时经控制面转发；控制面高可用切换主副本时，接在原来主副本 akd 里的交换机上的节点要等它重新起来，最好把交换机放在单独的 ak-podnet 上）、任意的交互式 TCP 协议（`line-…` 端口按行一问一答，程序跑一次回答一行，不能主动推送、不能等更多输入再回答，二进制协议和按长度分帧的协议用不了；`tcp-…` 端口一条连接一问一答；Agent 的 `tcp` 工具是发完再读到结尾，不能和对方来回对话）、UDP 的一部分（一个数据报一问一答，程序不能主动发数据报，也不能一次回多个；`udp` 工具只等第一个回答；port-forward 没有 UDP，和 k8s 一样）、iptables/IPVS 那样按包转发（ClusterIP 是控制面选端点、节点直连或经控制面转发；NetworkPolicy 的端口不区分 TCP 和 UDP）、原始 TCP 的来源身份（只有别的 Agent 会发 `AK-SOURCE` 那一行，集群外的客户端没有身份，有 NetworkPolicy 时被拒绝；这一行和 `X-AK-Source` 一样能被伪造）、NetworkPolicy 对节点自己发起的流量的管控（只管 Pod）、IPv6 地址（DNS 的 AAAA 回空答案）、LoadBalancer 类型的 Service（明确拒绝；ExternalName 有，DNS 回 CNAME 加目标地址，不经 services/proxy）、NodePort 的一部分（节点端口只开在控制面所在的机器上，节点自己的地址上没有；`externalTrafficPolicy`、`sessionAffinity` 不支持；集群里的 Pod 访问节点端口也走宿主机地址）、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC 认证（有静态令牌、ServiceAccount 令牌和客户端证书，CSR 签发的证书也能用）、`kubectl exec` 的 SPDY 协议、终端的一部分（shell 是控制面内置的，不是 POSIX sh：没有通配符、子 shell 和 `( … )`、`$( … )` 命令替换、here-doc、函数、`if` / `for` / `while`、`test` / `[`、`read`、`printf`、`2>` 这样按文件描述符的重定向（没有单独的 stderr，错误写到终端、不进管道）、`${X:-默认}` 这类参数展开、算术展开和 `~`；没写完的引号直接报错，不会出 `> ` 提示符接着读；AgentScript 命令上不能写重定向（那里 `<` `>` 是比较词，写文件用 `| tee 文件` 或 `| cat > 文件`）；管道的各段依次跑，不是并发，不能接不会结束的程序，每段 AgentScript 的输出受 Pod 输出上限（默认 64 KiB）限制、送进去的输入最多 1 MiB；写到节点本地磁盘上的卷时内容是 AgentScript 字符串，最长 4 KiB；后台的 AgentScript 作业占着节点唯一的任务槽，前台的 AgentScript 命令要等它；挂起靠节点在工具调用前和每 4096 条指令时看一眼，纯计算的循环要到下一个检查点才停，L2 沙箱里的程序要到下一次 tick hypercall；“进程号”只在这个会话里有意义，`kill` 只能停这个会话的作业；会话断开时作业都被删掉，没有 `nohup` / `disown`；没有 curses 那样的库，全屏程序要自己用 `tty@` 和 ANSI 转义序列画；Ctrl-S/Q 流控和 Ctrl-\\ 不处理；不带 shell 的 `exec -it` 和 attach -it 里 Ctrl-Z 不起作用，attach -it 里 Ctrl-C 不发给 Pod）、按字节的交互的一部分（输出在程序调工具或每 4096 条指令时才送出，纯计算的循环里 `emit` 的东西会晚一点到；按键要经控制面一来一回）、L2 沙箱里的 Pod 的实时输出（跑完一次交回）、attach 的 `stdinOnce`（客户端断开不会关掉 Pod 的 stdin）、port-forward 的任意 TCP（`line-…` 端口按行来回，`tcp-…` 端口一条本地连接一问一答、要等本地连接关掉写方向，HTTP 端口只转 HTTP/1.1 请求，见上面“port-forward”；老的 SPDY 升级方式不支持，要 kubectl 1.31 以上）、`kubectl cp` 二进制文件和节点本地卷、准入 webhook（由内核 Hook 替代）、高可用的一部分（主副本内存里和 watch 里能看到还没提交的改动，控制器的改动不等提交；节点上只有 `RUN` 等提交；成员一次只能改一个，新副本的地址不会自动告诉节点和客户端；见上面“高可用”）、server-side apply 的一部分（字段集合不按 apiVersion 区分；自定义资源的列表按 CRD schema 的 `x-kubernetes-list-type` 合并，`map` 按 `x-kubernetes-list-map-keys`、`set` 按值，其余整体处理）、watch 的变更日志的持久化和长度（有人 watch 时，每次 API 写入、每条节点上报、每轮控制器和调度器之后都记一次快照，连着的修改各自是一条 MODIFIED；但一次写入或一轮调度里同一个对象的几步变化合成一条，变更日志只留最近 2 万条，控制面重启后清空）、PodDisruptionBudget 的一部分（NoExecute 驱逐不看 PDB；抢占尽量选不违反 PDB 的节点，实在没有才违反；没有优雅终止期）、Pod 间亲和和拓扑分布的一部分（抢占不会为了满足亲和去删 Pod；分布按实际在跑的 Pod 算）、节点上真正的设备（扩展资源只做计数，没有设备插件）、按 `ephemeral-storage` 调度（emptyDir 的数据在控制面上，见上面“资源请求和限制”）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD 的版本转换 webhook、CEL 的完整语言（`x-kubernetes-validations` 只有常用子集，见上面“自定义资源”）、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对所有嵌套字段的严格校验（顶层字段都查；Pod 规格、工作负载的 Pod 模板和 metadata 里查 Kubernetes 也没有的字段，Kubernetes 有而 akd 不用的字段照旧接受并忽略；选择器、亲和性、探针这些对象里面不查）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型；`kubectl create deployment|job|cronjob --image` 这类按容器镜像生成对象的命令会得到一句说明，因为工作负载是 AgentScript）。
+**还没有覆盖的部分**：Pod 的网络命名空间（每个 Pod 有自己的 IP，但都在节点的同一个网络栈里，Pod 自己发起的连接用节点地址作源地址；每个节点最多 253 个 Pod 地址，跑完的 Pod 地址马上可以再用）、跨宿主机 Pod 网络的一部分（覆盖网络是静态配置的全互联，对等宿主机要一个个写上，没有自动发现，也不靠控制面分发；没配 `--pod-net-key` 时 VXLAN 包没有加密和认证，只按对等宿主机的地址过滤；配了密钥也只是全集群共用的预共享密钥，没有每台宿主机的身份、握手和前向保密，换密钥靠手工改文件，同一台机器上节点到交换机的一段是明文，见上面“覆盖网络的加密和认证”；没有 BGP / 路由那样的三层方案；Pod 网卡的 MAC 按节点名的哈希取 16 位，几百个节点以上可能撞；模拟节点之间不过覆盖网络，跨机器时经控制面转发；控制面高可用切换主副本时，接在原来主副本 akd 里的交换机上的节点要等它重新起来，最好把交换机放在单独的 ak-podnet 上）、任意的交互式 TCP 协议（`line-…` 端口按行一问一答，程序跑一次回答一行，不能主动推送、不能等更多输入再回答，二进制协议和按长度分帧的协议用不了；`tcp-…` 端口一条连接一问一答；Agent 的 `tcp` 工具是发完再读到结尾，不能和对方来回对话）、UDP 的一部分（一个数据报一问一答，程序不能主动发数据报，也不能一次回多个；`udp` 工具只等第一个回答；port-forward 没有 UDP，和 k8s 一样）、iptables/IPVS 那样按包转发（ClusterIP 是控制面选端点、节点直连或经控制面转发；NetworkPolicy 的端口不区分 TCP 和 UDP）、原始 TCP 的来源身份（只有别的 Agent 会发 `AK-SOURCE` 那一行，集群外的客户端没有身份，有 NetworkPolicy 时被拒绝；这一行和 `X-AK-Source` 一样能被伪造）、NetworkPolicy 对节点自己发起的流量的管控（只管 Pod）、IPv6 地址（DNS 的 AAAA 回空答案）、LoadBalancer 类型的 Service（明确拒绝；ExternalName 有，DNS 回 CNAME 加目标地址，不经 services/proxy）、NodePort 的一部分（节点端口只开在控制面所在的机器上，节点自己的地址上没有；`externalTrafficPolicy`、`sessionAffinity` 不支持；集群里的 Pod 访问节点端口也走宿主机地址）、内核里的 TLS（`https://` 由控制面代发）、节点本地磁盘的完整文件系统（akfs 没有真正的目录、权限、日志和崩溃恢复，只适合节点上的少量小文件；节点本地卷不复制到别的节点，节点坏了数据就没了；控制面停机时删掉的卷不会补清，`hostPath` 的数据也不会被清理）、CSI 插件和快照、OIDC 认证（有静态令牌、ServiceAccount 令牌和客户端证书，CSR 签发的证书也能用）、`kubectl exec` 的 SPDY 协议、终端的一部分（shell 是控制面内置的，不是 POSIX sh：没有通配符、子 shell 和 `( … )`、`$( … )` 命令替换、here-doc、函数、`if` / `for` / `while`、`test` / `[`、`read`、`printf`、`2>` 这样按文件描述符的重定向（没有单独的 stderr，错误写到终端、不进管道）、`${X:-默认}` 这类参数展开、算术展开和 `~`；没写完的引号直接报错，不会出 `> ` 提示符接着读；AgentScript 命令上不能写重定向（那里 `<` `>` 是比较词，写文件用 `| tee 文件` 或 `| cat > 文件`）；管道的各段依次跑，不是并发，不能接不会结束的程序，每段 AgentScript 的输出受 Pod 输出上限（默认 64 KiB）限制、送进去的输入最多 1 MiB；写到节点本地磁盘上的卷时内容是 AgentScript 字符串，最长 4 KiB；后台的 AgentScript 作业占着节点的一个任务槽，槽都占满时前台的 AgentScript 命令要等；挂起靠节点在工具调用前和每 4096 条指令时看一眼，纯计算的循环要到下一个检查点才停，L2 沙箱里的程序要到下一次 tick hypercall；“进程号”只在这个会话里有意义，`kill` 只能停这个会话的作业；会话断开时作业都被删掉，没有 `nohup` / `disown`；没有 curses 那样的库，全屏程序要自己用 `tty@` 和 ANSI 转义序列画；Ctrl-S/Q 流控和 Ctrl-\\ 不处理；不带 shell 的 `exec -it` 和 attach -it 里 Ctrl-Z 不起作用，attach -it 里 Ctrl-C 不发给 Pod）、按字节的交互的一部分（输出在程序调工具或每 4096 条指令时才送出，纯计算的循环里 `emit` 的东西会晚一点到；按键要经控制面一来一回）、L2 沙箱里的 Pod 的实时输出（跑完一次交回）、attach 的 `stdinOnce`（客户端断开不会关掉 Pod 的 stdin）、port-forward 的任意 TCP（`line-…` 端口按行来回，`tcp-…` 端口一条本地连接一问一答、要等本地连接关掉写方向，HTTP 端口只转 HTTP/1.1 请求，见上面“port-forward”；老的 SPDY 升级方式不支持，要 kubectl 1.31 以上）、`kubectl cp` 二进制文件和节点本地卷、准入 webhook（由内核 Hook 替代）、高可用的一部分（主副本内存里和 watch 里能看到还没提交的改动，控制器的改动不等提交；节点上只有 `RUN` 等提交；成员一次只能改一个，新副本的地址不会自动告诉节点和客户端；见上面“高可用”）、server-side apply 的一部分（字段集合不按 apiVersion 区分；自定义资源的列表按 CRD schema 的 `x-kubernetes-list-type` 合并，`map` 按 `x-kubernetes-list-map-keys`、`set` 按值，其余整体处理）、watch 的变更日志的持久化和长度（有人 watch 时，每次 API 写入、每条节点上报、每轮控制器和调度器之后都记一次快照，连着的修改各自是一条 MODIFIED；但一次写入或一轮调度里同一个对象的几步变化合成一条，变更日志只留最近 2 万条，控制面重启后清空）、PodDisruptionBudget 的一部分（NoExecute 驱逐不看 PDB；抢占尽量选不违反 PDB 的节点，实在没有才违反；没有优雅终止期）、Pod 间亲和和拓扑分布的一部分（抢占不会为了满足亲和去删 Pod；分布按实际在跑的 Pod 算）、节点上真正的设备（扩展资源只做计数，没有设备插件）、按时间的 CPU 份额（`requests.cpu` 只用来挑节点，节点上按任务槽和 PriorityClass / QoS 换算的优先级调度，`limits.cpu` 封顶的是燃料；见 3 节“中断、多核和调度”）、按 `ephemeral-storage` 调度（emptyDir 的数据在控制面上，见上面“资源请求和限制”）、容器镜像（工作负载是 AgentScript，不是 OCI 容器）、CRD 的版本转换 webhook、CEL 的完整语言（`x-kubernetes-validations` 只有常用子集，见上面“自定义资源”）、OpenAPI v2（只有 v3；kubectl 用 v3）、服务端对所有嵌套字段的严格校验（顶层字段都查；Pod 规格、工作负载的 Pod 模板和 metadata 里查 Kubernetes 也没有的字段，Kubernetes 有而 akd 不用的字段照旧接受并忽略；选择器、亲和性、探针这些对象里面不查）、完整的 protobuf 和 CBOR 编码（响应只发 JSON；protobuf 请求体只认上面列出的类型；`kubectl create deployment|job|cronjob --image` 这类按容器镜像生成对象的命令会得到一句说明，因为工作负载是 AgentScript）。
 
 ## 6.5 akv：etcd 风格的复制键值存储（`crates/ak-kv`）
 
@@ -405,13 +435,15 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 一行一条消息，`VERB k=v …`，任意文本十六进制编码（见 `crates/ak-proto/src/lib.rs` 顶部注释）。
 
 ```
-节点 → 控制面: HELLO（带 busy= serving= finished= disk=） HB ASK CALL API FILE HTTP RESOLVE RESULT（带 run=） EVENT HOOKED PONG SERVING SERVED INVOKED
-控制面 → 节点: WELCOME RUN（带 local=） ANSWER HOOK UNHOOK PING RESYNC INVOKE UNSERVE POLICY DISKRM CANCEL STOP CONT
+节点 → 控制面: HELLO（带 slots= busy= serving= finished= disk= irq=） HB ASK CALL API FILE HTTP RESOLVE RESULT（带 run=） EVENT HOOKED PONG SERVING SERVED INVOKED
+控制面 → 节点: WELCOME RUN（带 local= prio=） ANSWER HOOK UNHOOK PING RESYNC INVOKE UNSERVE POLICY DISKRM CANCEL STOP CONT
 ```
 
 `CANCEL task=N`：控制面不再要这个任务了（Pod 被删掉，或者节点重新注册时报告的任务已经在别的节点上重跑）。节点的 Agent 在长计算里每 4096 条指令看一次链路（同时处理 RESYNC 和本节点服务型 Pod 的请求），等工具调用和 `http` 回应时也看，收到就停下，任务以 `cancelled by the control plane` 失败；L2 沙箱里的任务在下一次 tick hypercall 时停。
 
-`STOP task=N` / `CONT task=N`：作业控制（shell 里的 Ctrl-Z、`fg`、`bg`、`kill -STOP`）。节点的 Agent 在每次调工具之前和每 4096 条指令时看一下，收到 STOP 就停在那里不往下执行（已有的输出先送上去），照常心跳、处理别的消息和本节点服务型 Pod 的请求，直到 CONT 接着跑或者 CANCEL 停下；等回答（比如 `stdin@`）时收到的 STOP 在等完之后生效。停着的任务照样占着节点的任务槽。
+`STOP task=N` / `CONT task=N`：作业控制（shell 里的 Ctrl-Z、`fg`、`bg`、`kill -STOP`）。节点的 Agent 在每次调工具之前和每 4096 条指令时看一下，收到 STOP 就停在那里不往下执行（已有的输出先送上去），照常心跳、处理别的消息和本节点服务型 Pod 的请求，直到 CONT 接着跑或者 CANCEL 停下；等回答（比如 `stdin@`）时收到的 STOP 在等完之后生效。停着的任务照样占着节点的一个任务槽。
+
+`HELLO … slots=N busy=1,2,3`：节点能同时跑 N 个普通 Pod，`busy=` 是正在跑和排队的任务（老节点只报一个号，也能解析）。`RUN … prio=P`：节点上 CPU 调度的优先级（1–3），老的控制面不带时按 2。
 
 链路有两种实现：COM2 串口（所有 hypervisor 都有，QEMU 把它接到 TCP）和 virtio-net 上的 TCP 连接（`net::TcpLink`）。协议本身一样，换链路只需要实现 `Link`。文本协议方便抓包调试。
 
@@ -419,7 +451,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 在开发机（无 `/dev/kvm`，QEMU 8.2 TCG）和 GitHub Actions（另有一台开了 KVM 的 AMD EPYC 机器）上：
 
-- `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压、STOP 挂起到 CONT 或 CANCEL）、调度器（过滤打分、重排）、shell（`shparse.rs` 的列表、管道、引号、展开和 AgentScript 段，`shell.rs` 的内置命令、卷上的重定向、变量和 export、后台作业、Ctrl-Z / fg / bg / kill / wait，`pty.rs` 的 Ctrl-Z 和 `print_above`）单元测试全部通过；
+- `cargo test`：VM、协议、agent（含 Hook 拦截、ask 往返、消息积压、STOP 挂起到 CONT 或 CANCEL，以及并发模式：两个任务槽同时跑、回答进各自的信箱、槽满了排队、RUN 后紧跟的 CANCEL、`sleep` 不占着节点、CPU 密集的任务跑着时链路照样回 PONG）、调度器（过滤打分、重排、任务槽、CPU 优先级的换算）、shell（`shparse.rs` 的列表、管道、引号、展开和 AgentScript 段，`shell.rs` 的内置命令、卷上的重定向、变量和 export、后台作业、Ctrl-Z / fg / bg / kill / wait，`pty.rs` 的 Ctrl-Z 和 `print_above`）单元测试全部通过；
 - `scripts/nested-test.sh`：内核作为 L1 hypervisor 跑 L2 guest，依次收到 hypercall → 第二层缺页 → `HLT` 三次退出；再在 L2 沙箱里跑一个真实的 AgentScript 任务（20 的阶乘 + 一次 `node` 工具调用），接着跑第二个任务，确认它从干净的模板开始（写时复制的私有页收回后重新分配）。AMD 路径在 TCG 下和 CI 的真实 KVM（AMD EPYC 9V74，嵌套）下通过；Intel 路径在 CI 的真实 KVM（Intel Xeon Platinum 8370C，嵌套）下通过（`VMCALL → EPT_VIOLATION → HLT`）；
 - `scripts/smoke.sh`（冒烟测试，149 项，kernel-1 用 virtio-net + TCP 连控制面、kernel-2 用串口，两个都再接一块 Pod 网卡，kernel-1 接“宿主机 A”的交换机（akd 里），kernel-2 接“宿主机 B”的交换机（单独的 ak-podnet），两台经 VXLAN（VNI 42）互联，包用同一把预共享密钥加密，中间隔着一个记录字节的 UDP 中继，B 还连着一台密钥不对的“宿主机 C”，所以内核节点之间的 Pod 流量都走加密的覆盖网络，kernel-1 还有一块 virtio-blk 磁盘，控制面开着认证、RBAC、引导令牌和持久化）：无令牌 401、错误引导令牌的节点进不来、view 用户能看不能删也读不到 Secret、ai-agent 角色能注册 Hook 但不能建 Deployment；内核在 QEMU 里自检 → akd + 2 个内核节点 → `apply` Pod / Job / Deployment → 检查 Pod 输出、`akctl describe` 列出 Pod 的 Scheduled / Completed 事件、Pod 状态里有 containerStatuses 和 spec.nodeName、Job 6/6 完成且分布到两个节点、Deployment 持续补副本、扩缩容、级联删除；YAML 清单里的 ConfigMap/Secret 注入到 Pod、Secret base64、重复 apply 无变化、过期版本号 PUT 被 409 拒绝、watch 事件流、滚动更新到 revision 2、标签选择器、回滚；Service 调用路由到后端 Agent 并拿到响应、调用不存在的服务干净地失败；kernel-1 用 DHCP 拿到 10.0.2.15 并经 TCP 注册，Node 状态里有 InternalIP，`caps: [http]` 的 Pod 调度到 kernel-1、用 `http` 工具从宿主机的 Web 服务器取回页面、podIP 是 10.0.2.15，404 让任务带着状态码失败；只读 ServiceAccount 的 Agent 用 `api` 工具读到 Pod、删 Pod 时被 403 拒绝（拒绝信息写着 ServiceAccount 名），有 edit 权限的 Agent 写出一个 ConfigMap，`default` 账号的 Agent 被拒绝，`api` 调用出现在事件流里，`akctl create token` 签发的令牌用 curl 能列 Pod、不能删 Pod；重启控制面后 ServiceAccount 令牌仍然有效、内核节点自动重连、ConfigMap / Pod 输出 / RBAC 绑定都还在且 RBAC 继续生效、新任务照常运行；内核节点上报 `virt=svm`、`l2=pass` 标签，`requireVmx` 的 Pod 和 `nodeSelector: {virt: svm, l2: pass}` 的 Pod 都调度到内核节点上跑完，`nodeSelector: {virt: vmx}` 的 Pod 因为没有 Intel 节点保持 Pending；`runtimeClassName: l2` 的 Pod 在节点内核的 L2 沙箱里跑完，kv、node 工具调用由 L1 处理，未知的 runtimeClassName 被拒绝；DaemonSet 在两个内核节点上各跑一个 Pod，StatefulSet 的 `counter-0`、`counter-1` 各自钉在一个节点上、重跑时读到自己上一次写的 kv 记忆，CronJob 每 3 秒建一个 Job 并只保留最近 2 个成功的，删除 DaemonSet/StatefulSet 时它们的 Pod 一起删掉，暂停的 CronJob 在控制面重启后仍然存在；PVC 由默认存储类动态绑定 PV，一个 Pod 往卷里写文件、另一个 Pod 只读挂载读出来，StatefulSet 的副本有自己的 PVC 并在里面计数，控制面重启后接着计数，删除 StatefulSet 后 PVC 保留，删除 PVC 后 PV 跟着删掉；kernel-1 上的 Agent 用 `http` 工具按短名和完整域名访问 Service（集群 DNS → ClusterIP → kernel-2 上起的后端 Agent），控制面的集群 DNS 给出和 `kubectl get svc` 一样的 ClusterIP，不存在的名字报 no such host，集群外用 `services/greeter/proxy` 访问到后端、view 角色被 403 拒绝，`https://` 经控制面出站拿到页面、不受信任的证书被拒绝；两个内核节点各跑一个服务型 Pod，Endpoints 列出两个 10.244.x.y 地址，带 role=client 标签的 Pod 经 Service 连续访问两次（计数保留），不带标签的 Pod 被 NetworkPolicy 拒绝，内核节点之间的请求直接走 Pod 网络，两台“宿主机”的交换机都经覆盖网络学到了对面节点的 MAC，中继记下的字节里没有 Pod 之间的 HTTP 请求和 Pod 名（两边都报了 ChaCha20-Poly1305），密钥不对的宿主机 C 上的假节点问 kernel-2 上 Pod 的 ARP 没人回答、宿主机 B 记下了认证失败，同样的 ARP 从宿主机 A 问时 kernel-2 经加密的覆盖网络回答，kernel-2 上的服务型 Pod 有自己的 10.244.x.y 地址（节点 /24 里分的），kernel-1 按 Pod IP 直连 kernel-2 时被接收方按策略拒绝并记事件，kernel-1 上两个服务型 Pod 用同一个端口、各有各的 IP，kernel-2 按 Pod IP 分别连到它们，kernel-2 上的 Agent 用 `tcp` 工具经 Service 名字和 Pod IP 连到 kernel-1 上的原始 TCP Pod（带着来源），宿主机上的客户端经 NodePort 30070 连到这个 Pod（控制面经节点链路转过去），kernel-1 上按行的 Pod 一行一行地接 kernel-2 上的 Agent 发来的两行，宿主机经 NodePort 30071 在一条连接上一行一行地问，kernel-2 上的 Agent 用 `udp` 工具经 Service 名字给 kernel-1 上的 UDP Pod 发数据报、拿回带着来源的回答，宿主机经 UDP 的 NodePort 30053 发数据报到这个 Pod，删掉策略后直连成功，`services/proxy` 访问到服务型 Pod；kernel-1 找到 virtio-blk 磁盘并挂上 akfs，Pod 往 hostPath 和 local-path 卷里写文件（PVC 在第一个 Pod 调度好以后才绑定，PV 钉在 kernel-1 上），重启 kernel-1 后另一个 Pod 读回两份数据，只读挂载拒绝写入，删掉 PVC 后磁盘上的文件被清掉；`limits.memory: 4Ki` 的 Pod 在内核节点上被虚拟机按 OOMKilled 终止（退出码 137），在 L2 沙箱里也一样，`limits.cpu: 10m` 把燃料封顶在一万条指令，请求 64Gi 内存的 Pod 因 Insufficient memory 保持 Pending；kernel-2（串口链路）上写了 `stdin: true` 的 Pod 等输入时 `logs -f` 已经看到它的提示，`attach -i`（`scripts/wsattach.py`，没有 kubectl）一行一行送进去马上拿到回答，`logs -f` 实时跟着、Pod 结束时结束；kernel-2 上的服务型 Pod 用 `kubectl exec -it … -- sh`（`scripts/wstty.py`，没有 kubectl）打开 shell：命令在 kernel-2 上跑、`tty@` 读到 resize 通道报的大小、原始模式下 `key@` 读到一个按键、行编辑后回车、`exit 2` 的退出码；同一个 shell 里 `node emit` 经管道送进 AgentScript 的 `STDIN`、export 的变量 `env@` 读到并经管道给 `grep`、在 `stdin@` 上等着的程序按 Ctrl-Z 挂起（经串口链路发 STOP）、`fg` 后接着读到输入；
 - `scripts/podnet-crypto-test.sh`（覆盖网络加密，23 项，不用 QEMU，半分钟）：两个 `ak-podnet` 之间隔着一个记录字节的 UDP 中继（`scripts/podnet-probe.py relay`），两个假节点（和 QEMU 的 `-netdev dgram` 一样的 UDP 套接字）分别接两台交换机互发带标记的帧：没有密钥时帧送到了、线上能看到标记，启动时提示明文；同一把密钥时两个方向都送到了、线上看不到标记，计数行里有 sent / received；中继把录下的包再发一遍时一帧也不重复送达、dropped-replay 增加，中继翻转一位时帧送不到、dropped-auth 增加，之后恢复；密钥不一样、一边有密钥一边没有时都不通，两边都记下原因（认证失败、要求加密、收到读不了的加密包）；太短的密钥启动时被拒绝，`AK_PODNET_KEY` 能代替 `--key`；一边每 10 毫秒互发一帧，一边分三步改两边的密钥文件（热加载、不重启），一帧不丢、没有认证失败、两边每一步都重新加载了；换完以后只有旧密钥的交换机进不来；最后测明文和加密时单播帧来回的延迟。
@@ -428,13 +460,14 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - `scripts/ha-test.sh`：3 个 akd 副本 + 2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点（给了 3 个控制面地址）：选出且只选出一个主副本，经跟随者写入的对象落到主副本并复制到跟随者，Pod 在内核节点上跑完；模拟节点和内核节点上各有一个 Pod 正在等一个 8 秒才回的 Web 服务、另有一个服务型 Pod 在跑时 `kill -9` 主副本，剩下的两个在几秒内选出新主副本，之前写的 ConfigMap 和 Pod 输出都在，3 个节点（包括内核节点）都连到新主副本，两个正在跑的 Pod 各只跑了一次（kv 里的启动次数是 1、attempts=1，有 `pod.adopted` 事件），服务型 Pod 没重启、计数接着涨，新 Pod 照常调度；旧主副本重启后作为跟随者追上状态；`kill -9` 之前刚得到确认的写入在新主副本上还在；停掉一个跟随者后写入 150 个 ConfigMap，主副本压缩日志，跟随者重启后收到快照（日志里有 installed a snapshot，`snapshotsSent` > 0），追上提交序号并有最后写的对象；两个跟随者都停掉后主副本的写入回 503（not committed by a majority）、几秒内退位、读也回 503，跟随者回来后重新选出主副本；三个副本全部停掉并删掉 `state.json` 后重启，从 akv 的 WAL 和快照恢复出主副本（任期比之前大），ConfigMap、确认过的写入和 Pod 输出都在；再杀掉两个副本后剩下的一个不会自己当主副本，API 返回 503，多数副本回来后重新选出主副本、数据完整；主副本的状态里记着它写的是一个个对象的操作（`/ha/status` 的 `operations`，`store` 是 akv）；在线改成员：一边连续写 120 个 ConfigMap 一边用 `akctl ha add` 加第 4 个副本并用 `akd --join` 启动，它先是 learner、追上后被升为投票成员，120 个写入都得到确认，它有全部数据、能转发读写；`akctl ha remove` 删掉一个跟随者后 3 个副本照常提交，再删掉主副本自己，它退位（`role` 是 `removed`），剩下的两个选出新主副本，之前所有的数据都在、写入照常；所有副本都开着交叉检查（`AKD_HA_CHECK=1`），切换前和最后都要求检查跑过而且没有对不上的；`cargo test` 里有 `ha.rs` 的测试（状态的改动变成一个对象一个键的 Put/Delete、再拼回来一模一样，列表和普通值互相切换，`--peers` 解析，随机改动 600 步、每步比较增量的操作和整个比较的结果以及跟随者增量应用和整个恢复的结果，进程里起 3 个副本：选主、事务提交后跟随者的状态一样、跟随者不回答读、交叉检查没有对不上，令牌不对的副本连不进集群，进程里在线加第 4 个副本、删主副本、删跟随者），`track.rs` 的测试（记下改了哪些键），Raft 本身的测试在 akv 里；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - `scripts/akv-test.sh`：akv 的 3 副本集成测试（29 项 JSON 网关的检查；有 etcdctl 时再加 28 项官方 etcdctl 走 gRPC 的检查；设了 `ETCD_BIN` 时再加 4 项和 etcd 3.6.4 的对照：JSON 网关的回答逐字节一样、etcdctl 的输出一样；一共 61 项），见 6.5 节；`scripts/akv-bench.sh` 是和 etcd 的对照压测（两边都测 JSON 网关和 gRPC）；
+- `scripts/smp-test.sh`（多核和调度，31 项，QEMU TCG 上一分多钟）：内核自检在 1 / 2 / 4 个 CPU 上通过（时钟中断、`sleep`、两个不让出的忙循环靠抢占轮流跑、优先级、多核分散、睡眠锁、事件计数），`irq=poll` 不开中断时也通过；akd + smp-a（2 个 CPU、2 个任务槽）+ smp-b（1 个 CPU、2 个任务槽）：Node 报 `cpu` 和 `pods`（任务槽），两个 CPU 密集的 Pod 在 smp-a 上的运行区间重叠、两个 CPU 都忙（报告吞吐比），两个 `runtimeClassName: l2` 的 Pod 和一个 CPU 密集的 Pod 一起跑完，smp-b 上一个死循环的 Pod 跑着时服务型 Pod 3 秒内回答、第二个 Pod 5 秒内跑完、两个 CPU 密集的 Pod 按时间片交替（区间重叠），抢占计数大于 0，PriorityClass 1000 的 Pod 晚开始先跑完（RUN 带 `prio=1` / `prio=3`），`sleep 1500` 睡了约 1.5 秒且只用了几十个燃料，`time` 和宿主机的时钟一致，控制台里有 APIC 定时器、MSI-X 和调度 IPI 的计数，控制面链路是中断驱动的；`AK_SMP_STRICT=1`（KVM）时还要求 2 个 CPU 的吞吐至少是 1.5 倍；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
 ## 9. 路线图
 
-1. 中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。
-2. virtio-vsock 链路；网卡中断代替轮询；内核里的 TLS（现在 `https://` 由控制面代发）。
-3. L2 沙箱：多个 L2 并发（多 vCPU / 多核，先要节点能同时跑多个任务）；给 L2 用 virtio 设备。
+1. ~~中断与定时器（APIC），任务抢占与超时；多核（SMP）每核一个任务槽。~~ 已经做了（见 3 节“中断、多核和调度”）；接下来：线程栈的保护页、把大锁拆细（网络栈、kv、信箱各自的锁）、服务型 Pod 的请求按 Pod 并发、设备中断分到各个 CPU、无时钟空闲、磁盘请求异步化、按时间的 CPU 份额（`requests.cpu`）。
+2. virtio-vsock 链路；内核里的 TLS（现在 `https://` 由控制面代发）。
+3. L2 沙箱：多个 L2 并发（节点已经能同时跑多个任务、也有多核了；还要每个 CPU 打开硬件虚拟化、每个 L2 一份模板外的私有页池和第二层页表）、多 vCPU 的 L2；给 L2 用 virtio 设备。
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 高可用：把新副本的地址告诉节点（WELCOME 里带控制面列表，或者跟随者替节点转发到主副本）；控制器的改动先提交再生效；字段级的增量（现在改一个对象写整个对象）；akv 的 gRPC 接口和 TLS；节点上中止任务（被重排的 Pod 在旧节点上停下来）。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。

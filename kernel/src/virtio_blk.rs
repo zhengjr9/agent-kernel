@@ -1,4 +1,5 @@
-//! virtio-blk 磁盘驱动（legacy 接口，I/O 端口 + 一条 split virtqueue，轮询）。
+//! virtio-blk 磁盘驱动（legacy 接口，I/O 端口 + 一条 split virtqueue；请求完成时来 MSI-X 中断，
+//! 等的线程睡着不占 CPU，没有中断时自旋轮询）。
 //!
 //! QEMU：`-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on`。
 //! 每个请求三个描述符：请求头（类型、扇区号）→ 数据 → 状态字节，一次最多 [`CHUNK`] 字节，
@@ -19,6 +20,9 @@ const QUEUE_NOTIFY: u16 = 0x10;
 const STATUS: u16 = 0x12;
 /// 设备配置区：容量（扇区数，u64）
 const CAPACITY: u16 = 0x14;
+/// 打开 MSI-X 以后（传统接口）：配置变化和队列的 MSI-X 表项号（设备配置区往后挪到 0x18）
+const MSIX_CONFIG: u16 = 0x14;
+const MSIX_QUEUE: u16 = 0x16;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
@@ -65,6 +69,8 @@ pub struct VirtioBlk {
     next_avail: u16,
     last_used: u16,
     pub sectors: u64,
+    /// 请求完成有中断（MSI-X）
+    pub irq: bool,
 }
 
 impl VirtioBlk {
@@ -93,6 +99,13 @@ impl VirtioBlk {
             out32(io + QUEUE_PFN, (mem as u64 >> 12) as u32);
             let lo = in32(io + CAPACITY) as u64;
             let hi = in32(io + CAPACITY + 4) as u64;
+            // 容量读完了才能打开 MSI-X（之后设备配置区的偏移变了）
+            let irq = crate::irq::msix_for(&dev, |e| {
+                outw(io + MSIX_CONFIG, e);
+                outw(io + QUEUE_SEL, 0);
+                outw(io + MSIX_QUEUE, e);
+                inw(io + MSIX_QUEUE) != 0xffff
+            });
             out8(io + STATUS, 1 | 2 | 4);
             Some(VirtioBlk {
                 io,
@@ -102,6 +115,7 @@ impl VirtioBlk {
                 next_avail: 0,
                 last_used: 0,
                 sectors: lo | (hi << 32),
+                irq,
             })
         }
     }
@@ -157,12 +171,23 @@ impl VirtioBlk {
             fence(Ordering::SeqCst);
             outw(self.io + QUEUE_NOTIFY, 0);
             let mut spins: u64 = 0;
+            let sleep = self.irq && crate::sched::started();
+            let deadline = crate::clock::millis() + 30_000;
             loop {
+                // 先记下事件计数再看 used 环：看完到睡下之间来的中断不会丢
+                let seen = crate::rt::EVENT.seq();
                 fence(Ordering::SeqCst);
                 let used = read_volatile(mem.add(self.used_off + 2) as *const u16);
                 if used != self.last_used {
                     self.last_used = used;
                     break;
+                }
+                if sleep {
+                    if crate::clock::millis() > deadline {
+                        return Err("virtio-blk request timed out".into());
+                    }
+                    crate::rt::EVENT.wait(seen, 10);
+                    continue;
                 }
                 spins += 1;
                 if spins > 2_000_000_000 {
