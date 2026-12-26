@@ -479,11 +479,11 @@ fn tool(
     }
 }
 
-fn fs(p: &mut Process, _run: &mut Run, host: &mut dyn Host, n: u64, c: Cred) -> Result<i64, i64> {
+fn fs(p: &mut Process, run: &mut Run, host: &mut dyn Host, n: u64, c: Cred) -> Result<i64, i64> {
     let x = &p.ctx;
     let (a, b, d, e, f, g) = (x.rdi, x.rsi, x.rdx, x.r10, x.r8, x.r9);
     let path = clean(&user_str(p, a, b)?)?;
-    let mounts = _run.spec.mounts;
+    let mounts = run.spec.mounts;
     let local = local_path(mounts, &path);
     let writes = matches!(n, 12 | 14 | 15 | 17 | 18);
     if let Some((full, ro)) = &local {
