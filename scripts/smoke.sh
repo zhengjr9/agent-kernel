@@ -55,17 +55,31 @@ scripts/gen-cert.sh "$ROOT/target/smoke-tls" localhost 127.0.0.1 >/dev/null
 start_akd() {
   ./target/release/akd --api $API --nodes $GW --node-ports 127.0.0.1 --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
     --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" --pod-net 127.0.0.1:27100 \
-    --pod-net-overlay 127.0.0.1:27110 --pod-net-peer 127.0.0.1:27111 --pod-net-vni 42 2>>target/smoke-akd.log &
+    --pod-net-overlay 127.0.0.1:27110 --pod-net-peer 127.0.0.1:27120 --pod-net-vni 42 --pod-net-key "$ROOT/target/smoke-podnet.key" \
+    2>>target/smoke-akd.log &
   AKD=$!
   PIDS+=($AKD)
   sleep 0.5
 }
 : > target/smoke-akd.log
+# 覆盖网络的预共享密钥（两台“宿主机”一样）；“宿主机 C”故意用另一把
+head -c 32 /dev/urandom | base64 > target/smoke-podnet.key
+head -c 32 /dev/urandom | base64 > target/smoke-podnet-wrong.key
 start_akd
 # 跨宿主机的 Pod 网络：“宿主机 A”的交换机在 akd 里（27100，覆盖端口 27110），“宿主机 B”的交换机是单独的
-# ak-podnet（27101，覆盖端口 27111），两台之间经 VXLAN（VNI 42）互联。kernel-1 接 A，kernel-2 接 B，
-# 所以下面所有内核节点之间的 Pod 流量都走覆盖网络
-./target/release/ak-podnet --listen 127.0.0.1:27101 --overlay 127.0.0.1:27111 --peer 127.0.0.1:27110 --vni 42 2>target/smoke-podnet-b.log &
+# ak-podnet（27101，覆盖端口 27111），两台之间经 VXLAN（VNI 42）互联，包用同一把密钥加密。kernel-1 接 A，
+# kernel-2 接 B，所以下面所有内核节点之间的 Pod 流量都走覆盖网络。A 和 B 之间隔着一个记录字节的 UDP 中继
+# （A 把 B 写成 27120，B 把 A 写成 27121），用来检查线上没有明文。“宿主机 C”（27102，覆盖端口 27112）的
+# 交换机用另一把密钥，B 也把它当对等宿主机，用来检查密钥不对的宿主机够不着 Pod。
+: > target/smoke-podnet-wire.bin
+python3 scripts/podnet-probe.py relay --a-side 127.0.0.1:27120 --a-target 127.0.0.1:27110 \
+  --b-side 127.0.0.1:27121 --b-target 127.0.0.1:27111 --capture target/smoke-podnet-wire.bin >/dev/null 2>&1 &
+PIDS+=($!)
+AK_PODNET_STATS_SECS=2 ./target/release/ak-podnet --listen 127.0.0.1:27101 --overlay 127.0.0.1:27111 \
+  --peer 127.0.0.1:27121,127.0.0.1:27112 --vni 42 --key target/smoke-podnet.key 2>target/smoke-podnet-b.log &
+PIDS+=($!)
+AK_PODNET_STATS_SECS=2 ./target/release/ak-podnet --listen 127.0.0.1:27102 --overlay 127.0.0.1:27112 \
+  --peer 127.0.0.1:27111 --vni 42 --key target/smoke-podnet-wrong.key 2>target/smoke-podnet-c.log &
 PIDS+=($!)
 # kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到各自宿主机的交换机；
 # kernel-1 还有一块 virtio-blk 磁盘（hostPath / local 卷）
@@ -336,14 +350,29 @@ wait_for "an allowed client reaches the Service twice (counter keeps state betwe
 wait_for "a client without role=client is denied by the NetworkPolicy" 30 has "denied by NetworkPolicy" $A logs blocked-client
 has "direct over the pod network" $A events && pass "requests between kernel nodes go node to node over the pod network" || fail "no direct route: $($A events | grep service.route)"
 # 这些请求跨过了“两台宿主机”：两边的交换机都经覆盖网络学到了对面节点的 MAC
-grep -q "learned 52:54:00:a4:.* via peer 127.0.0.1:27110" target/smoke-podnet-b.log \
-  && grep -q "\[akd\] learned 52:54:00:a4:.* via peer 127.0.0.1:27111" target/smoke-akd.log \
+grep -q "learned 52:54:00:a4:.* via peer 127.0.0.1:27121" target/smoke-podnet-b.log \
+  && grep -q "\[akd\] learned 52:54:00:a4:.* via peer 127.0.0.1:27120" target/smoke-akd.log \
   && has '"ak.agent/podnet":"l2"' $A get node kernel-2 -o json \
   && pass "kernel-1 (host A switch in akd) and kernel-2 (host B, ak-podnet) talk over the VXLAN overlay" || fail "overlay: $(tail -5 target/smoke-podnet-b.log)"
 podip_on() { for p in $($A get pods | awk '{for(i=1;i<=2;i++) if($i ~ /^counter-/) print $i}'); do $A get pod "$p" -o json | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["status"].get("podIP","")) if j["spec"].get("nodeName")==sys.argv[1] else None' "$1"; done | grep . | head -1 || true; }
 IP2=$(podip_on kernel-2)
 has '"podCIDR":"10\.244\.[0-9]+\.0/24"' $A get node kernel-2 -o json && [[ "$IP2" == 10.244.* ]] \
   && pass "the serving pod on kernel-2 has its own IP from the node's /24" || fail "pod ip: '$IP2' $($A get node kernel-2 -o json)"
+# 覆盖网络是加密的：两边都说了；中继记下的字节里没有 Pod 之间的 HTTP 请求（明文时每个请求都有 “HTTP/1.1” 和来源）
+grep -q "encrypted and authenticated with ChaCha20-Poly1305" target/smoke-podnet-b.log \
+  && grep -q "\[akd\] .*encrypted and authenticated with ChaCha20-Poly1305" target/smoke-akd.log \
+  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "HTTP/1.1" --expect absent --min-bytes 4000 \
+  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "allowed-client" --expect absent --min-bytes 4000 \
+  && pass "pod traffic between the hosts is encrypted: no HTTP request or pod name appears on the wire" || fail "overlay wire: $(python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle HTTP/1.1 --expect absent)"
+# 密钥不对的宿主机 C 上的“节点”问 kernel-2 上 Pod 的 ARP：没人回答（B 认证不过，丢掉并计数）；
+# 同样的 ARP 从宿主机 A（同一把密钥）问，kernel-2 经加密的覆盖网络回答
+python3 scripts/podnet-probe.py arp --node 127.0.0.1:27130 --sw 127.0.0.1:27102 --target "$IP2" --expect no --timeout 4 \
+  && sleep 2.5 && grep -qE "overlay stats.*dropped-auth=[1-9]" target/smoke-podnet-b.log \
+  && grep -q "authentication failed" target/smoke-podnet-b.log \
+  && pass "a host with a different key cannot reach pods: kernel-2 never sees its ARP, host B counts the auth failures" \
+  || fail "wrong key host: $(tail -5 target/smoke-podnet-b.log)"
+python3 scripts/podnet-probe.py arp --node 127.0.0.1:27131 --sw 127.0.0.1:27100 --target "$IP2" --expect yes --timeout 10 \
+  && pass "the same ARP from host A (same key) is answered by kernel-2 across the encrypted overlay" || fail "arp from host A"
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true
 grep -q "denied by NetworkPolicy" target/smoke-podip.out && pass "the receiving node enforces ingress rules on direct pod IP traffic" || fail "pod ip with policy: $(cat target/smoke-podip.out)"
 # 同一个内核节点上两个服务型 Pod 用同一个端口：各有各的 IP，另一个节点按 Pod IP 分别连到它们

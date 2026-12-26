@@ -37,6 +37,8 @@ jobs:
         run: ./scripts/kubectl-test.sh
       - name: smoke test (k8s API on QEMU kernel nodes)
         run: ./scripts/smoke.sh
+      - name: pod network overlay encryption (two switches, a recording relay)
+        run: ./scripts/podnet-crypto-test.sh
       - name: e2e test (hooks, ask, failover)
         run: ./scripts/e2e.sh
       - name: control-plane high availability (3 replicas, leader failover)

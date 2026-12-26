@@ -31,6 +31,7 @@ pub mod netsvc;
 pub mod nodeport;
 pub mod openapi;
 pub mod overlay;
+pub mod overlay_crypto;
 pub mod pb;
 pub mod pdb;
 pub mod persist;

@@ -214,6 +214,8 @@ impl Switch {
 /// 交换机的配置。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 覆盖网络的预共享密钥（None 表示明文 VXLAN，见 `overlay_crypto.rs`）
+    pub key: Option<crate::overlay_crypto::KeySource>,
     /// 本机节点接的 UDP 地址
     pub local: String,
     /// 覆盖端口（对等宿主机发 VXLAN 包到这里）；None 表示只有本机
@@ -239,8 +241,74 @@ pub fn parse_peers(s: &str) -> Result<Vec<SocketAddr>, String> {
         .collect()
 }
 
+/// 限速的日志：同一种原因 10 秒最多打一行。
+struct Throttle {
+    last: HashMap<&'static str, (Option<Instant>, u64)>,
+}
+
+impl Throttle {
+    fn new() -> Throttle {
+        Throttle {
+            last: HashMap::new(),
+        }
+    }
+    fn log(&mut self, name: &str, why: &'static str, msg: std::fmt::Arguments) {
+        let now = Instant::now();
+        let e = self.last.entry(why).or_insert((None, 0));
+        if e.0
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
+        {
+            let more = if e.1 > 0 {
+                format!(" ({} more like this since the last message)", e.1)
+            } else {
+                String::new()
+            };
+            eprintln!("[{name}] {msg}{more}");
+            *e = (Some(now), 0);
+        } else {
+            e.1 += 1;
+        }
+    }
+}
+
+/// 计数日志多久打一次（有变化时）；环境变量 `AK_PODNET_STATS_SECS`，默认 30 秒，0 表示不打。
+fn stats_interval() -> Option<Duration> {
+    let s = std::env::var("AK_PODNET_STATS_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    (s > 0).then(|| Duration::from_secs(s))
+}
+
+/// 一行计数：sent / received 是覆盖端口发出 / 收下的包，dropped-auth / dropped-replay 是认证失败 / 重放，
+/// dropped-other 是别的原因（不是对等宿主机、VNI 不对、不是 VXLAN、帧太短）。
+pub fn stats_line(st: &Stats, c: Option<&crate::overlay_crypto::Counters>) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (auth, replay) = c.map_or((0, 0), |c| {
+        (c.dropped_auth.load(Relaxed), c.dropped_replay.load(Relaxed))
+    });
+    format!(
+        "overlay stats ({}): sent={} received={} dropped-auth={auth} dropped-replay={replay} dropped-other={} local-in={}",
+        if c.is_some() {
+            "chacha20-poly1305"
+        } else {
+            "plaintext"
+        },
+        st.overlay_out,
+        st.overlay_in,
+        st.dropped,
+        st.local_in
+    )
+}
+
 /// 跑交换机（一直跑）。
 pub fn serve(cfg: Config) -> Result<(), String> {
+    use crate::overlay_crypto::{Crypto, Drop, KeySource, Opener, SEALED_TYPE};
+    use std::sync::{Arc, Mutex};
+    let crypto = match &cfg.key {
+        Some(src) => Some(Arc::new(Crypto::new(src.load()?))),
+        None => None,
+    };
     let local = UdpSocket::bind(&cfg.local).map_err(|e| format!("bind {}: {e}", cfg.local))?;
     let overlay = match &cfg.overlay {
         Some(a) => Some(UdpSocket::bind(a).map_err(|e| format!("bind {a}: {e}"))?),
@@ -252,20 +320,64 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         cfg.local,
         match &cfg.overlay {
             Some(a) => format!(
-                ", overlay udp://{a} vni {} peers {:?}",
+                ", overlay udp://{a} vni {} peers {:?}, {}",
                 cfg.vni,
-                cfg.peers.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+                cfg.peers.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                match &crypto {
+                    Some(c) => format!(
+                        "encrypted and authenticated with ChaCha20-Poly1305 ({})",
+                        c.keys().describe()
+                    ),
+                    None => "PLAINTEXT: overlay packets are neither encrypted nor authenticated \
+                             (set --pod-net-key to encrypt)"
+                        .into(),
+                }
             ),
             None => String::new(),
         }
     );
-    let sw = std::sync::Arc::new(std::sync::Mutex::new(Switch::new(
-        cfg.vni,
-        cfg.peers.clone(),
-    )));
-    let local = std::sync::Arc::new(local);
-    let overlay = overlay.map(std::sync::Arc::new);
-    fn send(local: &UdpSocket, overlay: Option<&UdpSocket>, outs: Vec<Out>) {
+    // 密钥文件每 2 秒看一次，内容变了就换上（换密钥不用重启）
+    if let (Some(c), Some(KeySource::File(path))) = (crypto.clone(), cfg.key.clone()) {
+        let name = cfg.name.clone();
+        let src = KeySource::File(path);
+        std::thread::spawn(move || {
+            let mut last = src.read().ok();
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let now = src.read();
+                if now.as_ref().ok() == last.as_ref() {
+                    continue;
+                }
+                match now.and_then(|t| {
+                    crate::overlay_crypto::KeySet::parse(&t)
+                        .map(|k| (t, k))
+                        .map_err(|e| format!("{src:?}: {e}"))
+                }) {
+                    Ok((t, k)) => {
+                        eprintln!("[{name}] pod network keys reloaded: {}", k.describe());
+                        c.set_keys(k);
+                        last = Some(t);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[{name}] pod network key file not reloaded, keeping the old keys: {e}"
+                        );
+                        // 同一个错误只报一次
+                        last = src.read().ok();
+                    }
+                }
+            }
+        });
+    }
+    let sw = Arc::new(Mutex::new(Switch::new(cfg.vni, cfg.peers.clone())));
+    let local = Arc::new(local);
+    let overlay = overlay.map(Arc::new);
+    fn send(
+        local: &UdpSocket,
+        overlay: Option<&UdpSocket>,
+        crypto: Option<&Crypto>,
+        outs: Vec<Out>,
+    ) {
         for o in outs {
             match o {
                 Out::Local(to, f) => {
@@ -273,7 +385,10 @@ pub fn serve(cfg: Config) -> Result<(), String> {
                 }
                 Out::Remote(to, p) => {
                     if let Some(ov) = overlay {
-                        let _ = ov.send_to(&p, to);
+                        let _ = match crypto {
+                            Some(c) => ov.send_to(&c.seal(&p), to),
+                            None => ov.send_to(&p, to),
+                        };
                     }
                 }
             }
@@ -284,20 +399,70 @@ pub fn serve(cfg: Config) -> Result<(), String> {
             eprintln!("[{name}] learned {} {where_}", mac_text(&m));
         }
     }
-    if let Some(ov) = overlay.clone() {
-        let (sw, local, name) = (sw.clone(), local.clone(), cfg.name.clone());
+    if let Some(every) = stats_interval().filter(|_| overlay.is_some()) {
+        let (sw, crypto, name) = (sw.clone(), crypto.clone(), cfg.name.clone());
         std::thread::spawn(move || {
-            let mut buf = [0u8; 2048];
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(every);
+                let line = stats_line(
+                    &sw.lock().unwrap().stats,
+                    crypto.as_ref().map(|c| &c.counters),
+                );
+                if line != last {
+                    eprintln!("[{name}] {line}");
+                    last = line;
+                }
+            }
+        });
+    }
+    if let Some(ov) = overlay.clone() {
+        let (sw, local, name, crypto) =
+            (sw.clone(), local.clone(), cfg.name.clone(), crypto.clone());
+        let mut opener = Opener::new(cfg.peers.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            let mut throttle = Throttle::new();
             loop {
                 let Ok((n, from)) = ov.recv_from(&mut buf) else {
                     continue;
                 };
-                let (outs, learned) =
-                    sw.lock()
-                        .unwrap()
-                        .from_overlay(from, &buf[..n], Instant::now());
+                let pkt = &buf[..n];
+                let opened;
+                let vxlan: &[u8] = match &crypto {
+                    Some(c) => match opener.open(c, from, pkt) {
+                        Ok(v) => {
+                            opened = v;
+                            &opened
+                        }
+                        // 不是对等宿主机：交给交换机去丢（记在 dropped-other 里）
+                        Err(Drop::NotPeer) => pkt,
+                        Err(d) => {
+                            let why = match d {
+                                Drop::Replay => "replay",
+                                Drop::Plaintext => "plaintext",
+                                _ => "auth",
+                            };
+                            throttle.log(
+                                &name,
+                                why,
+                                format_args!("dropped overlay packet from {from}: {}", d.text()),
+                            );
+                            continue;
+                        }
+                    },
+                    None => {
+                        if pkt.first() == Some(&SEALED_TYPE) {
+                            throttle.log(&name, "sealed", format_args!(
+                                "dropped encrypted overlay packet from {from}: this switch has no --pod-net-key"
+                            ));
+                        }
+                        pkt
+                    }
+                };
+                let (outs, learned) = sw.lock().unwrap().from_overlay(from, vxlan, Instant::now());
                 log(&name, learned, format_args!("via peer {from}"));
-                send(&local, Some(&ov), outs);
+                send(&local, Some(&ov), crypto.as_deref(), outs);
             }
         });
     }
@@ -311,7 +476,7 @@ pub fn serve(cfg: Config) -> Result<(), String> {
             .unwrap()
             .from_local(from, &buf[..n], Instant::now());
         log(&cfg.name, learned, format_args!("on local node {from}"));
-        send(&local, overlay.as_deref(), outs);
+        send(&local, overlay.as_deref(), crypto.as_deref(), outs);
     }
 }
 

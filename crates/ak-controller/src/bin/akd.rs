@@ -33,8 +33,14 @@ const HELP: &str = "akd [选项]
                       别的宿主机的交换机（akd 或 ak-podnet）把 VXLAN 包发到这里
   --pod-net-peer LIST 跨宿主机：别的宿主机上交换机的覆盖端口，`10.0.0.2:4789,10.0.0.3:4789`
   --pod-net-vni N     跨宿主机：VXLAN 的 VNI（默认 1，所有宿主机要一样）
+  --pod-net-key FILE  跨宿主机：覆盖网络的预共享密钥文件（所有宿主机要一样；也可用环境变量
+                      AK_PODNET_KEY_FILE，或者把内容直接放进 AK_PODNET_KEY）。有了它，宿主机之间的包用
+                      ChaCha20-Poly1305 加密和认证，不收明文包；没有它覆盖网络是明文。文件里一行一个密钥
+                      （至少 32 字节，`openssl rand -base64 32`），第一行用来发，第二行（可选）也收，
+                      换密钥时用；文件每 2 秒重新读一次，改了马上生效
 环境变量：
-  AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）";
+  AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
+  AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
 
 fn main() {
     let mut nodes = String::from("127.0.0.1:7000");
@@ -61,6 +67,7 @@ fn main() {
     let mut pod_overlay: Option<String> = None;
     let mut pod_peers: Vec<std::net::SocketAddr> = Vec::new();
     let mut pod_vni = ak_controller::overlay::DEFAULT_VNI;
+    let mut pod_key: Option<ak_controller::overlay_crypto::KeySource> = None;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -109,6 +116,11 @@ fn main() {
                 ak_controller::overlay::parse_peers(&val("--pod-net-peer"))
                     .unwrap_or_else(|e| die(&e)),
             ),
+            "--pod-net-key" => {
+                pod_key = Some(ak_controller::overlay_crypto::KeySource::File(
+                    val("--pod-net-key").into(),
+                ))
+            }
             "--pod-net-vni" => {
                 pod_vni = val("--pod-net-vni")
                     .parse()
@@ -264,8 +276,19 @@ fn main() {
     if pod_overlay.is_none() && !pod_peers.is_empty() {
         die("--pod-net-peer needs --pod-net-overlay (the address peers send to)");
     }
+    if pod_key.is_some() && pod_overlay.is_none() {
+        die("--pod-net-key needs --pod-net-overlay (it encrypts the traffic between hosts)");
+    }
+    if pod_key.is_none() && pod_overlay.is_some() {
+        pod_key = ak_controller::overlay_crypto::KeySource::from_env();
+    }
+    // 密钥文件不对时直接报错退出（交换机在后台线程里跑）
+    if let Some(k) = &pod_key {
+        k.load().unwrap_or_else(|e| die(&e));
+    }
     if let Some(addr) = &pod_net {
         let cfg = ak_controller::overlay::Config {
+            key: pod_key.clone(),
             local: addr.clone(),
             overlay: pod_overlay.clone(),
             peers: pod_peers.clone(),
