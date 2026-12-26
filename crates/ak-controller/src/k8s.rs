@@ -1213,7 +1213,7 @@ fn container_status(t: &Task) -> String {
 
 /// 节点上报的标签（用户经 API 加的标签另外记在 `n.user.labels`）。
 pub fn system_node_labels(n: &Node) -> Vec<(String, String)> {
-    vec![
+    let mut v = vec![
         ("kubernetes.io/hostname".into(), n.name.clone()),
         ("kubernetes.io/arch".into(), "amd64".into()),
         ("kubernetes.io/os".into(), "agent-kernel".into()),
@@ -1221,7 +1221,12 @@ pub fn system_node_labels(n: &Node) -> Vec<(String, String)> {
         ("nested".into(), n.nested.to_string()),
         ("virt".into(), n.virt.clone()),
         ("l2".into(), n.l2.clone()),
-    ]
+    ];
+    // Pod 网络的名字（`l2/default` 写成 `l2.default`，标签值里不能有 `/`）：同名的节点之间直连
+    if let Some(p) = &n.podnet {
+        v.push(("ak.agent/podnet".into(), p.replace('/', ".")));
+    }
+    v
 }
 
 /// 节点的全部标签：上报的加上用户加的（同名时用户的为准，hostname 不能改）。

@@ -22,6 +22,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/kernel/target/x86_64-unknown-none/release/ak-kernel /opt/ak/ak-kernel
 COPY scripts/run-node.sh /opt/ak/run-node.sh
+# 跨宿主机 Pod 网络：没有控制面的宿主机上跑 ak-podnet 当这台机器的交换机
+COPY --from=build /src/target/release/ak-podnet /usr/local/bin/
 ENV AK_KERNEL=/opt/ak/ak-kernel AK_LOGDIR=/var/log/ak AK_CONSOLE=stdio
 ENTRYPOINT ["/opt/ak/run-node.sh"]
 # 参数：<节点名> <控制面地址:端口>

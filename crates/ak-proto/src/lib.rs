@@ -32,6 +32,14 @@ use alloc::vec::Vec;
 
 pub const VERSION: &str = "0.1";
 
+/// Pod 网络的名字（`podnet=l2/<名字>` 的后半段）：小写字母、数字和 `-`，最多 32 个字符。
+pub fn valid_net_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// 解析后的一行消息，字段借用自原始行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Msg<'a> {

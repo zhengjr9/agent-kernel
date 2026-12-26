@@ -630,6 +630,8 @@ pub fn start_service_http(
 /// 节点的 Pod 网络地址：`l2` 是内核接的二层网段（10.244.0.0/16，akd 当交换机），`host` 是模拟节点
 /// （127.10.0.0/16）。每个节点一个 /24：节点自己是 `.1`，节点上的 Pod 从 `.2` 到 `.254`（[`alloc_pod_ip`]）。
 pub fn pod_ip(kind: &str, k: u32) -> String {
+    // `l2/<名字>`、`host/<名字>`：名字区分不同的 Pod 网络（宿主机），地址段只看前半段
+    let kind = kind.split('/').next().unwrap_or(kind);
     let (a, b) = if kind == "l2" { (10, 244) } else { (127, 10) };
     format!("{a}.{b}.{}.1", k.clamp(1, 254))
 }
@@ -929,47 +931,6 @@ pub fn pod_ref(s: &State, task: u64) -> String {
         .get(&task)
         .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
         .unwrap_or_default()
-}
-
-/// Pod 网络的二层交换机（`akd --pod-net 127.0.0.1:47100`）：内核节点的第二块网卡用 QEMU 的
-/// `-netdev dgram` 把以太网帧通过 UDP 发到这里，交换机按源 MAC 学习端口，单播转给目的 MAC 所在的节点，
-/// 广播 / 组播 / 还没学到的地址发给所有节点。相当于 CNI 的网桥，所有内核节点在同一个 10.244.0.0/16 网段里。
-pub fn serve_pod_switch(sock: UdpSocket) {
-    use std::collections::HashMap;
-    let mut table: HashMap<[u8; 6], SocketAddr> = HashMap::new();
-    let mut peers: Vec<SocketAddr> = Vec::new();
-    let mut buf = [0u8; 2048];
-    loop {
-        let Ok((n, from)) = sock.recv_from(&mut buf) else {
-            continue;
-        };
-        if n < 14 {
-            continue;
-        }
-        let frame = &buf[..n];
-        let mut src = [0u8; 6];
-        src.copy_from_slice(&frame[6..12]);
-        let mut dst = [0u8; 6];
-        dst.copy_from_slice(&frame[0..6]);
-        table.insert(src, from);
-        if !peers.contains(&from) {
-            peers.push(from);
-        }
-        match table.get(&dst) {
-            Some(to) if dst[0] & 1 == 0 => {
-                if *to != from {
-                    let _ = sock.send_to(frame, to);
-                }
-            }
-            _ => {
-                for p in &peers {
-                    if *p != from {
-                        let _ = sock.send_to(frame, p);
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ------------------------------------------------------------------ HTTPS 出站

@@ -54,20 +54,27 @@ export AK_TOKEN=$ADMIN
 scripts/gen-cert.sh "$ROOT/target/smoke-tls" localhost 127.0.0.1 >/dev/null
 start_akd() {
   ./target/release/akd --api $API --nodes $GW --node-ports 127.0.0.1 --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
-    --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" --pod-net 127.0.0.1:27100 2>>target/smoke-akd.log &
+    --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" --pod-net 127.0.0.1:27100 \
+    --pod-net-overlay 127.0.0.1:27110 --pod-net-peer 127.0.0.1:27111 --pod-net-vni 42 2>>target/smoke-akd.log &
   AKD=$!
   PIDS+=($AKD)
   sleep 0.5
 }
 : > target/smoke-akd.log
 start_akd
-# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到 akd 的二层交换机；
+# 跨宿主机的 Pod 网络：“宿主机 A”的交换机在 akd 里（27100，覆盖端口 27110），“宿主机 B”的交换机是单独的
+# ak-podnet（27101，覆盖端口 27111），两台之间经 VXLAN（VNI 42）互联。kernel-1 接 A，kernel-2 接 B，
+# 所以下面所有内核节点之间的 Pod 流量都走覆盖网络
+./target/release/ak-podnet --listen 127.0.0.1:27101 --overlay 127.0.0.1:27111 --peer 127.0.0.1:27110 --vni 42 2>target/smoke-podnet-b.log &
+PIDS+=($!)
+# kernel-1 用 virtio-net 网卡 + TCP/IP 连控制面，kernel-2 走串口；两个都再接一块 Pod 网卡到各自宿主机的交换机；
 # kernel-1 还有一块 virtio-blk 磁盘（hostPath / local 卷）
 mkdir -p "$ROOT/target/smoke-nodes" && rm -f "$ROOT/target/smoke-nodes/kernel-1.disk"
 for n in kernel-1 kernel-2; do
   NET=0; [[ $n == kernel-1 ]] && NET=1
   DISK=""; [[ $n == kernel-1 ]] && DISK=$ROOT/target/smoke-nodes/kernel-1.disk
-  AK_DISK=$DISK AK_NET=$NET AK_PODNET=127.0.0.1:27100 AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
+  SW=127.0.0.1:27100; [[ $n == kernel-2 ]] && SW=127.0.0.1:27101
+  AK_DISK=$DISK AK_NET=$NET AK_PODNET=$SW AK_NODE_TOKEN=$NODE_TOKEN AK_LOGDIR=$ROOT/target/smoke-nodes ./scripts/run-node.sh $n $GW >/dev/null 2>&1 &
   PIDS+=($!)
 done
 wait_for "2 kernel nodes Ready" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
@@ -328,6 +335,11 @@ wait_for "an allowed client reaches the Service twice (counter keeps state betwe
   has "hit [0-9]+ on kernel-[12] from default/allowed-client \| hit [0-9]+ on kernel-[12] from default/allowed-client" $A logs allowed-client
 wait_for "a client without role=client is denied by the NetworkPolicy" 30 has "denied by NetworkPolicy" $A logs blocked-client
 has "direct over the pod network" $A events && pass "requests between kernel nodes go node to node over the pod network" || fail "no direct route: $($A events | grep service.route)"
+# 这些请求跨过了“两台宿主机”：两边的交换机都经覆盖网络学到了对面节点的 MAC
+grep -q "learned 52:54:00:a4:.* via peer 127.0.0.1:27110" target/smoke-podnet-b.log \
+  && grep -q "\[akd\] learned 52:54:00:a4:.* via peer 127.0.0.1:27111" target/smoke-akd.log \
+  && has '"ak.agent/podnet":"l2"' $A get node kernel-2 -o json \
+  && pass "kernel-1 (host A switch in akd) and kernel-2 (host B, ak-podnet) talk over the VXLAN overlay" || fail "overlay: $(tail -5 target/smoke-podnet-b.log)"
 podip_on() { for p in $($A get pods | awk '{for(i=1;i<=2;i++) if($i ~ /^counter-/) print $i}'); do $A get pod "$p" -o json | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["status"].get("podIP","")) if j["spec"].get("nodeName")==sys.argv[1] else None' "$1"; done | grep . | head -1 || true; }
 IP2=$(podip_on kernel-2)
 has '"podCIDR":"10\.244\.[0-9]+\.0/24"' $A get node kernel-2 -o json && [[ "$IP2" == 10.244.* ]] \
