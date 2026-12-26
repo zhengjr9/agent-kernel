@@ -386,7 +386,7 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         let fwd = {
             let s = st.lock().unwrap();
             match &s.ha {
-                Some(h) if h.raft.role != crate::ha::Role::Leader => Some(h.leader_api()),
+                Some(h) if h.role != crate::ha::Role::Leader => Some(h.leader_api()),
                 _ => None,
             }
         };

@@ -76,6 +76,8 @@ pub struct NodeConfig {
     pub snapshot_count: u64,
     pub cluster_id: u64,
     pub no_sync: bool,
+    /// 副本之间的共享令牌：非空时每条副本连接先发一帧令牌，对不上的连接直接关掉
+    pub peer_token: String,
 }
 
 /// 写请求的结果：状态机的回答和应用后的修订号。
@@ -122,6 +124,12 @@ pub struct Status {
     pub applied: u64,
     pub members: BTreeMap<Id, Member>,
     pub db_keys: usize,
+    /// 压缩到哪一条（之前的日志在快照里）
+    pub snap_index: u64,
+    pub last_index: u64,
+    /// 发给落后副本的完整快照、从主副本收到并装上的快照
+    pub snapshots_sent: u64,
+    pub snapshots_installed: u64,
 }
 
 pub struct WatchMsg {
@@ -193,6 +201,7 @@ pub struct Shared {
 
 struct Transport {
     peers: BTreeMap<Id, SyncSender<Msg>>,
+    token: String,
 }
 
 impl Transport {
@@ -202,9 +211,10 @@ impl Transport {
         }
         let (tx, rx) = mpsc::sync_channel::<Msg>(8192);
         self.peers.insert(id, tx);
+        let token = self.token.clone();
         std::thread::Builder::new()
             .name(format!("peer-{id}"))
-            .spawn(move || peer_sender(addr, rx))
+            .spawn(move || peer_sender(addr, token, rx))
             .ok();
     }
     fn remove(&mut self, id: Id) {
@@ -221,7 +231,18 @@ impl Transport {
 }
 
 /// 一个副本的发送线程：一条持久的 TCP 连接，一次把队列里攒的消息全写出去。
-fn peer_sender(addr: String, rx: Receiver<Msg>) {
+/// 连接的第一帧（有令牌时）：魔数加令牌。
+fn hello(token: &str) -> Vec<u8> {
+    let mut b = HELLO.to_vec();
+    b.extend_from_slice(token.as_bytes());
+    let mut f = (b.len() as u32).to_le_bytes().to_vec();
+    f.extend_from_slice(&b);
+    f
+}
+
+const HELLO: &[u8] = b"AKV-PEER-TOKEN:";
+
+fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
     let mut conn: Option<TcpStream> = None;
     let mut buf = Vec::with_capacity(1 << 20);
     let mut backoff = Instant::now();
@@ -251,10 +272,12 @@ fn peer_sender(addr: String, rx: Receiver<Msg>) {
                 },
                 Duration::from_millis(500),
             ) {
-                Ok(s) => {
+                Ok(mut s) => {
                     let _ = s.set_nodelay(true);
                     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                    conn = Some(s);
+                    if token.is_empty() || s.write_all(&hello(&token)).is_ok() {
+                        conn = Some(s);
+                    }
                 }
                 Err(_) => {
                     backoff = Instant::now() + Duration::from_millis(200);
@@ -271,14 +294,29 @@ fn peer_sender(addr: String, rx: Receiver<Msg>) {
 }
 
 /// 收副本发来的消息，交给事件循环。
-fn peer_listener(l: TcpListener, input: Sender<Input>) {
+fn peer_listener(l: TcpListener, token: String, input: Sender<Input>) {
     for s in l.incoming().flatten() {
         let input = input.clone();
+        let token = token.clone();
         let _ = s.set_nodelay(true);
         std::thread::spawn(move || {
             let mut r = BufReader::with_capacity(1 << 20, s);
             let mut len = [0u8; 4];
             let mut body = Vec::new();
+            if !token.is_empty() {
+                // 先核对令牌（固定时间比较），对不上就断开
+                let want = hello(&token);
+                let mut got = vec![0u8; want.len()];
+                if r.get_mut()
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .is_err()
+                    || r.read_exact(&mut got).is_err()
+                    || got.iter().zip(&want).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0
+                {
+                    return;
+                }
+                let _ = r.get_mut().set_read_timeout(None);
+            }
             loop {
                 if r.read_exact(&mut len).is_err() {
                     return;
@@ -334,6 +372,8 @@ pub struct Node {
     revoking: HashMap<i64, Instant>,
     /// AKV_PROF=1 时每 5 秒打印事件循环的时间花在哪
     prof: Option<Prof>,
+    snaps_sent: u64,
+    snaps_installed: u64,
 }
 
 #[derive(Default)]
@@ -405,11 +445,13 @@ impl Node {
             watchers: std::sync::atomic::AtomicUsize::new(0),
         });
         let l = TcpListener::bind(&cfg.listen_peer)?;
+        let token = cfg.peer_token.clone();
         std::thread::Builder::new()
             .name("peer-listener".into())
-            .spawn(move || peer_listener(l, tx))?;
+            .spawn(move || peer_listener(l, token, tx))?;
         let mut transport = Transport {
             peers: BTreeMap::new(),
+            token: cfg.peer_token.clone(),
         };
         for m in members.values() {
             if m.id != cfg.id {
@@ -445,6 +487,8 @@ impl Node {
             was_leader: false,
             revoking: HashMap::new(),
             prof: std::env::var("AKV_PROF").is_ok().then(Prof::default),
+            snaps_sent: 0,
+            snaps_installed: 0,
             cfg,
         };
         Ok((node, shared))
@@ -702,6 +746,12 @@ impl Node {
         let mut rd = self.raft.ready();
         let t1 = Instant::now();
         // 主副本的复制消息先发（和自己写盘并行）
+        self.snaps_sent += rd
+            .msgs
+            .iter()
+            .chain(&rd.msgs_after_persist)
+            .filter(|m| m.snapshot.is_some())
+            .count() as u64;
         self.transport.send(std::mem::take(&mut rd.msgs));
         let t2 = Instant::now();
         if let Some(s) = &rd.snapshot {
@@ -709,6 +759,7 @@ impl Node {
             let (m, mem) = decode_state(&s.data).map_err(std::io::Error::other)?;
             *self.shared.mvcc.write().unwrap() = m;
             self.set_members(mem);
+            self.snaps_installed += 1;
         }
         self.wal.save(rd.hard_state, &rd.entries)?;
         let t3 = Instant::now();
@@ -920,6 +971,10 @@ impl Node {
         st.role = self.raft.role.name();
         st.commit = self.raft.committed;
         st.applied = self.raft.applied;
+        st.snap_index = self.raft.snap_index;
+        st.last_index = self.raft.last_index();
+        st.snapshots_sent = self.snaps_sent;
+        st.snapshots_installed = self.snaps_installed;
         if st.members.len() != self.members.len()
             || st
                 .members
@@ -1010,8 +1065,23 @@ impl Shared {
         })
     }
 
+    /// 提交一个写请求，不等结果：回答（标签 0）以后从返回的通道里来。
+    /// 同一个线程先后提交的请求按提交的顺序进日志。
+    pub fn propose_async(&self, op: Op) -> Result<Receiver<(u64, WriteResult)>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.input
+            .send(Input::Propose { op, tx, tag: 0 })
+            .map_err(|_| "etcdserver: server stopped".to_string())?;
+        Ok(rx)
+    }
+
     /// 线性一致读的屏障。
     pub fn read_barrier(&self) -> Result<(), String> {
+        self.read_barrier_within(REQUEST_TIMEOUT)
+    }
+
+    /// 线性一致读的屏障，最多等 `timeout`。
+    pub fn read_barrier_within(&self, timeout: Duration) -> Result<(), String> {
         let tag = TAG.with(|t| {
             t.set(t.get() + 1);
             t.get()
@@ -1025,7 +1095,7 @@ impl Shared {
                     tag,
                 })
                 .map_err(|_| "etcdserver: server stopped".to_string())?;
-            wait_tagged(rx, tag, REQUEST_TIMEOUT)
+            wait_tagged(rx, tag, timeout)
                 .unwrap_or_else(|| Err("etcdserver: request timed out".into()))
         })
     }

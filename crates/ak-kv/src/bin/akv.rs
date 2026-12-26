@@ -52,7 +52,7 @@ fn main() {
     }
     let get = |k: &str, d: &str| flags.get(k).cloned().unwrap_or_else(|| d.to_string());
     if flags.contains_key("help") || flags.contains_key("h") {
-        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-retention 100000] [--unsafe-no-fsync]");
+        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-retention 100000] [--peer-token TOKEN] [--unsafe-no-fsync]");
         return;
     }
     let name = get("name", "1");
@@ -88,6 +88,11 @@ fn main() {
         snapshot_count: get("snapshot-count", "100000").parse().unwrap_or(100_000),
         cluster_id: member_id(&get("initial-cluster-token", "akv-cluster")),
         no_sync: flags.contains_key("unsafe-no-fsync"),
+        peer_token: flags
+            .get("peer-token")
+            .cloned()
+            .or_else(|| std::env::var("AKV_PEER_TOKEN").ok())
+            .unwrap_or_default(),
     };
     let retention: i64 = get("auto-compaction-retention", "100000")
         .parse()

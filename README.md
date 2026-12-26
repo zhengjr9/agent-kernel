@@ -30,7 +30,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. |
 | 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `task.exit` and `heartbeat`. Hooks run synchronously in the kernel and can observe or deny. |
 | 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
-| ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA on a persistent Raft log. |
+| ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
@@ -288,7 +288,7 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/smoke.sh` | 145 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/kubectl-test.sh` | 325 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
-| `scripts/ha-test.sh` | Three Raft replicas: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
+| `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
 | `scripts/akv-test.sh` | 32 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, byte-for-byte answers against etcd 3.6.4 |
 | `scripts/akv-bench.sh` | akv against etcd on the same machine |
@@ -297,9 +297,9 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane's HA store is still a Raft log of state deltas; moving it onto akv is next. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group with a fixed set of replicas, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
-**Latest:** akv, an etcd-style store that answers like etcd 3.6.4 and runs 1.7x to 6.5x faster on the same machine, a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
+**Latest:** the control plane's HA now runs on akv (one key per object, each API write one transaction in the log). Before that: akv, an etcd-style store that answers like etcd 3.6.4 and runs 1.7x to 6.5x faster on the same machine, a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
 
 ## License
 

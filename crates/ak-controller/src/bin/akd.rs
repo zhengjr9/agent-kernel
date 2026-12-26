@@ -18,7 +18,8 @@ const HELP: &str = "akd [选项]
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
   --id N              高可用：本副本的编号
-  --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）
+  --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）；
+                      副本之间的 Raft 端口默认是 API 端口加 10000，也可以写成 `1=10.0.0.1:8080@10.0.0.1:2380`
   --ha-token TOKEN    高可用：副本之间互相认证的共享令牌（也可用环境变量 AK_HA_TOKEN）
   --dns ADDR          集群 DNS（UDP，比如 0.0.0.0:5353）：Service 名字解析成 ClusterIP，其他名字转发上游
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
@@ -181,7 +182,7 @@ fn main() {
     if let Some(p) = &peers {
         let peers = ha::parse_peers(p).unwrap_or_else(|e| die(&e));
         let id = ha_id.unwrap_or_else(|| die("--peers needs --id"));
-        if !peers.iter().any(|(i, _)| *i == id) {
+        if !peers.iter().any(|p| p.id == id) {
             die(&format!("--id {id} is not in --peers"));
         }
         let token = ha_token
@@ -191,12 +192,14 @@ fn main() {
             "[akd] high availability: replica {id} of {} (leader is elected by majority)",
             peers.len()
         );
-        st.lock().unwrap().ha = Some(ha::HaState::new(ha::HaConfig {
+        let h = ha::HaState::new(ha::HaConfig {
             id,
             peers,
             token,
             dir: data_dir.clone(),
-        }));
+        })
+        .unwrap_or_else(|e| die(&e));
+        st.lock().unwrap().ha = Some(h);
         // 日志压缩过：先从 Raft 快照恢复已提交的状态（state.json 可能是没提交的）
         ha::boot(&st);
         let st = st.clone();

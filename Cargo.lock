@@ -14,6 +14,7 @@ dependencies = [
 name = "ak-controller"
 version = "0.1.0"
 dependencies = [
+ "ak-kv",
  "ak-proto",
  "ring",
  "rustls",

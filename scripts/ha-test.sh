@@ -108,11 +108,12 @@ done
 wait_for "followers applied the replicated state" 10 bash -c \
   "grep -q '\"mode\"' $D/r$F/state.json"
 REP=$(status "$L")
-DELTAS=$(grep -oE '"deltas":[0-9]+' <<<"$REP" | cut -d: -f2)
-DB=$(grep -oE '"deltaBytes":[0-9]+' <<<"$REP" | cut -d: -f2)
+TXNS=$(grep -oE '"transactions":[0-9]+' <<<"$REP" | cut -d: -f2)
+OPS=$(grep -oE '"operations":[0-9]+' <<<"$REP" | cut -d: -f2)
+OB=$(grep -oE '"operationBytes":[0-9]+' <<<"$REP" | cut -d: -f2)
 SNAPB=$(wc -c < "$D/r$L/state.json")
-[[ ${DELTAS:-0} -gt 0 && $(( DB / DELTAS )) -lt $SNAPB ]] \
-  && pass "the leader replicates changes as deltas ($DELTAS deltas averaging $(( DB / DELTAS )) bytes; a full snapshot is $SNAPB bytes)" \
+[[ ${OPS:-0} -gt 0 && $(( OB / TXNS )) -lt $SNAPB ]] && grep -q '"store":"akv"' <<<"$REP" \
+  && pass "the leader writes per-object operations to akv ($TXNS transactions, $OPS operations, $(( OB / TXNS )) bytes per transaction; the whole state is $SNAPB bytes)" \
   || fail "replication stats: $REP"
 
 echo "== pods in flight during the failover"
@@ -245,7 +246,7 @@ wait_for "the lagging replica installs the leader's snapshot" 30 bash -c "tail -
 wait_for "it applies everything the leader committed" 30 bash -c \
   "c=\$(curl -s http://${API[$NL]}/ha/status | grep -oE '\"commitIndex\":[0-9]+' | cut -d: -f2); a=\$(curl -s http://${API[$LAG]}/ha/status | grep -oE '\"lastApplied\":[0-9]+' | cut -d: -f2); [[ \$a -gt 0 && \$(( c - a )) -le 3 ]]"
 wait_for "its own state has the writes it missed" 15 grep -q 'bulk-150' "$D/r$LAG/state.json"
-[[ $(raft "$NL" fullSnapshots) -gt 0 ]] && pass "the leader sent a snapshot ($(raft "$NL" fullSnapshots) so far)" || fail "no snapshot sent: $(status "$NL")"
+[[ $(raft "$NL" snapshotsSent) -gt 0 ]] && pass "the leader sent a snapshot ($(raft "$NL" snapshotsSent) so far)" || fail "no snapshot sent: $(status "$NL")"
 
 echo "== a leader without a majority refuses writes and steps down"
 NL=$(leader)

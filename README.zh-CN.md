@@ -30,7 +30,7 @@
 | 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到 `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` 上，在内核里同步执行，能观察也能拦截。 |
 | 📜 **AgentScript 沙箱** | 一个小型 Forth 方言。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
-| ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用基于持久化的 Raft 日志。 |
+| ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
@@ -288,7 +288,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/smoke.sh` | 145 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/kubectl-test.sh` | 325 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
-| `scripts/ha-test.sh` | 三个 Raft 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
+| `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
 | `scripts/akv-test.sh` | 3 副本 akv 的 32 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主，以及和 etcd 3.6.4 的逐字节对照 |
 | `scripts/akv-bench.sh` | 同一台机器上 akv 和 etcd 的对照压测 |
@@ -297,9 +297,9 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面的高可用存储现在还是记录状态差异的 Raft 日志，下一步搬到 akv 上；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组、副本集合固定，控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
-**最新进展**：akv 合入了，它是 etcd 风格的存储，回答和 etcd 3.6.4 一样，同一台机器上快 1.7 到 6.5 倍；`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：控制面的高可用搬到了 akv 上（一个对象一个键，每次 API 写入是日志里的一个事务）。在这之前：akv 合入了，它是 etcd 风格的存储，回答和 etcd 3.6.4 一样，同一台机器上快 1.7 到 6.5 倍；`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 
