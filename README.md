@@ -340,7 +340,7 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | Script | What it checks |
 |---|---|
 | `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
-| `scripts/kernel-test.sh` | 39 checks on the kernel itself: memory sizes, frame allocator and paging, user-mode ELF pods with output and exit codes, a process writing kernel memory killed while the node keeps running, syscalls, virtio-rng, ACPI power-off and reboot, crash dumps and crash records, killing QEMU mid-write then remounting, v1 disk migration, directories and permissions through hostPath, and the vsock link where `/dev/vhost-vsock` exists |
+| `scripts/kernel-test.sh` | 40 checks on the kernel itself: memory sizes, frame allocator and paging, user-mode ELF pods with output and exit codes, a process writing kernel memory killed while the node keeps running, syscalls, virtio-rng, ACPI power-off and reboot, crash dumps and crash records, killing QEMU mid-write then remounting, v1 disk migration, directories and permissions through hostPath, and the vsock link where `/dev/vhost-vsock` exists |
 | `scripts/smoke.sh` | 150 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 332 checks with the official `kubectl` against `akd` over HTTPS |

@@ -340,7 +340,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
-| `scripts/kernel-test.sh` | 39 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、ユーザーモード ELF Pod の出力と終了コード、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
+| `scripts/kernel-test.sh` | 40 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、ユーザーモード ELF Pod の出力と終了コード、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
 | `scripts/smoke.sh` | 150 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |

@@ -340,7 +340,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
-| `scripts/kernel-test.sh` | 39 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
+| `scripts/kernel-test.sh` | 40 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
 | `scripts/smoke.sh` | 150 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |

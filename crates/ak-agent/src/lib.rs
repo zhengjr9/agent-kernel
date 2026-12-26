@@ -770,16 +770,19 @@ impl Agent {
             "POWER" => {
                 // 控制面要求关机 / 重启（akctl node poweroff|reboot）：先回一声，再交给平台
                 let action = m.get("action").unwrap_or("off");
-                let r = plat.power(action);
-                let msg = r.as_ref().err().cloned().unwrap_or_default();
-                link.write_str(
-                    &Line::new("POWERED")
+                let reply = |st: &str, msg: &str| {
+                    Line::new("POWERED")
                         .kv("node", &self.info.name)
                         .kv("action", action)
-                        .kv("status", if r.is_ok() { "ok" } else { "err" })
-                        .text("msg", &msg)
-                        .finish(),
-                );
+                        .kv("status", st)
+                        .text("msg", msg)
+                        .finish()
+                };
+                // 成功的话 power() 不会返回：先报告，再关机；真的返回了就是失败
+                link.write_str(&reply("ok", ""));
+                if let Err(e) = plat.power(action) {
+                    link.write_str(&reply("err", &e));
+                }
             }
             "RUN" => {
                 let (Some(id), Some(src)) = (m.get_u64("task"), m.get_text("prog")) else {
