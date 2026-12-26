@@ -7,7 +7,10 @@
 #           AK_PODNET=127.0.0.1:47100 再加一块网卡接到这台宿主机的 Pod 网络交换机（akd --pod-net 或 ak-podnet），
 #           交换机之间经覆盖网络互联时，不同宿主机上的节点也直连；交换机在别的机器上时用 AK_PODNET_LOCAL=本机地址，
 #           AK_PODNET_NAME=名字 给 Pod 网络起名字（默认 l2；名字不同的节点不直连，经控制面转发），
-#           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用。
+#           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用，
+#           AK_CPUS=N 给虚拟机 N 个 CPU（默认 1；内核把它们都启动起来，任务槽默认也是 N），
+#           AK_SLOTS=N 任务槽数（内核命令行 slots=N，默认等于 CPU 数），AK_MEM 内存（默认 256M），
+#           AK_KARGS="…" 追加到内核命令行的参数（比如 irq=poll 关掉中断、apic=xapic 不用 x2APIC）。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
 NAME=${1:?node name}
@@ -65,7 +68,9 @@ if [[ -n "${AK_DISK:-}" ]]; then
   [[ -f "$AK_DISK" ]] || truncate -s "${AK_DISK_SIZE:-64M}" "$AK_DISK"
   DISK=(-drive "file=$AK_DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,disable-modern=on")
 fi
-exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -m 256M -display none -no-reboot \
+[[ -n "${AK_SLOTS:-}" ]] && CMDLINE="$CMDLINE slots=$AK_SLOTS"
+[[ -n "${AK_KARGS:-}" ]] && CMDLINE="$CMDLINE $AK_KARGS"
+exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp "${AK_CPUS:-1}" -m "${AK_MEM:-256M}" -display none -no-reboot \
   -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" "${DISK[@]}" \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel "$KERNEL" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"

@@ -28,6 +28,8 @@ const MAGIC: u32 = 0x336e_c578;
 pub struct BootInfo {
     pub cmdline: String,
     pub ram_bytes: u64,
+    /// ACPI RSDP 的物理地址（0 表示启动信息里没给，见 `acpi.rs`）
+    pub rsdp: u64,
 }
 
 impl BootInfo {
@@ -43,6 +45,7 @@ pub fn parse(paddr: u64) -> BootInfo {
     let mut info = BootInfo {
         cmdline: String::new(),
         ram_bytes: 0,
+        rsdp: 0,
     };
     if paddr == 0 || paddr >= (1 << 30) {
         return info;
@@ -52,6 +55,7 @@ pub fn parse(paddr: u64) -> BootInfo {
         if si.magic != MAGIC {
             return info;
         }
+        info.rsdp = si.rsdp_paddr;
         if si.cmdline_paddr != 0 && si.cmdline_paddr < (1 << 30) {
             let mut p = si.cmdline_paddr as *const u8;
             while *p != 0 && info.cmdline.len() < 1024 {

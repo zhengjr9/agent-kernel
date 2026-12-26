@@ -2021,7 +2021,15 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     n.l2,
                     n.nested,
                     n.hooks,
-                    n.running.map(|t| t.to_string()).unwrap_or("-".into())
+                    if n.running.is_empty() {
+                        "-".to_string()
+                    } else {
+                        n.running
+                            .iter()
+                            .map(|t| t.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
                 );
             }
         }
@@ -5087,7 +5095,8 @@ mod tests {
                 conn: 1,
                 connected: true,
                 last_seen: Instant::now(),
-                running: None,
+                running: Vec::new(),
+                slots: 1,
                 tx: Some(tx),
                 assigned: 0,
                 joined: crate::state::unix_now(),
@@ -5447,7 +5456,7 @@ mod tests {
         // 调用方：节点 a 上的任务 77 发起 call
         {
             let mut s = st.lock().unwrap();
-            s.nodes.get_mut("a").unwrap().running = Some(77);
+            s.nodes.get_mut("a").unwrap().running = vec![77];
             crate::k8s::start_call(&mut s, "default", "echo", "ping", "a", 77).unwrap();
             assert!(crate::k8s::start_call(&mut s, "default", "nope", "x", "a", 77).is_err());
             reconcile(&mut s);

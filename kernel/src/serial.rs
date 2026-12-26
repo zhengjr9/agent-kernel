@@ -52,18 +52,34 @@ impl fmt::Write for Console {
     }
 }
 
+/// 控制台锁：多个 CPU 同时打印时一行不会被拆开。
+static CONSOLE: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+pub fn _print(args: fmt::Arguments) {
+    use fmt::Write;
+    let _g = CONSOLE.lock();
+    let _ = Console.write_fmt(args);
+}
+
+/// panic 时用：本 CPU 可能正拿着控制台锁，拿不到也照样打印。
+pub fn _print_force(args: fmt::Arguments) {
+    use fmt::Write;
+    let g = CONSOLE.try_lock();
+    let _ = Console.write_fmt(args);
+    drop(g);
+}
+
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = write!($crate::serial::Console, $($arg)*);
+        $crate::serial::_print(format_args!($($arg)*));
     }};
 }
 
 #[macro_export]
 macro_rules! println {
     () => { $crate::print!("\n") };
-    ($($arg:tt)*) => {{ $crate::print!($($arg)*); $crate::print!("\n"); }};
+    ($($arg:tt)*) => {{ $crate::serial::_print(format_args!("{}\n", format_args!($($arg)*))); }};
 }
 
 /// 控制面链路（COM2）。

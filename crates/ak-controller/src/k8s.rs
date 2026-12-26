@@ -1304,7 +1304,8 @@ pub fn node_json(n: &Node) -> String {
                     &Obj::new()
                         .s("cpu", &n.cpus.to_string())
                         .s("memory", &format!("{}Mi", n.mem_mb))
-                        .s("pods", "1")
+                        // 任务槽数：能同时跑几个普通 Pod（服务型 Pod 不占槽）
+                        .s("pods", &n.slots.max(1).to_string())
                         .s("ephemeral-storage", &format!("{}Mi", n.disk_mb))
                         .raw_items(
                             n.user
@@ -1320,7 +1321,7 @@ pub fn node_json(n: &Node) -> String {
                     &Obj::new()
                         .s("cpu", &n.cpus.to_string())
                         .s("memory", &format!("{}Mi", n.free_mb))
-                        .s("pods", "1")
+                        .s("pods", &n.slots.max(1).to_string())
                         .raw_items(
                             n.user
                                 .extended
@@ -1374,8 +1375,12 @@ pub fn node_json(n: &Node) -> String {
                 )
                 .raw(
                     "running",
-                    &n.running.map(|t| t.to_string()).unwrap_or("null".into()),
+                    &n.running
+                        .first()
+                        .map(|t| t.to_string())
+                        .unwrap_or("null".into()),
                 )
+                .n("taskSlots", n.slots)
                 .finish(),
         )
         .finish()

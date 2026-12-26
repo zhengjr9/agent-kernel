@@ -27,9 +27,9 @@
 
 | | |
 |---|---|
-| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
+| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。中断驱动（APIC 定时器、IOAPIC、MSI-X）、多核（SMP），有抢占式的优先级调度器：每个 Pod 跑在自己的内核线程里，一个节点默认每个 CPU 同时跑一个 Pod。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到内核里的 `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`，和控制面上的 `admission`、`schedule`。Hook 看得到工具的全部参数，能观察、拒绝或者交给人批准，可以限定在一个命名空间里，可以要求带 HMAC 或 Ed25519 签名；每个判定都记进审计记录。 |
-| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
+| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep`。 |
 | ♻️ **扛得住故障的 Agent** | 记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享，随高可用复制。写了 `checkpoint: true` 的 Pod 丢了节点以后在另一个节点上从最后一次工具调用接着跑，已经做过的调用不会重做。每个 Pod 的工具预算和人工批准把 Agent 管住。 |
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
@@ -74,7 +74,7 @@ sequenceDiagram
 
 ## 整体思路
 
-1. **内核就是节点**。下面没有 Linux，也没有容器运行时。`kernel/` 是裸机 Rust 内核，节点 agent（`crates/ak-agent`）是编进内核的 `no_std` 库。这个 agent 就是 kubelet：注册、心跳、跑 Pod、开端口、处理卷、上报状态，走的是一套很小的行协议（`crates/ak-proto`），串口或 TCP 都行。
+1. **内核就是节点**。下面没有 Linux，也没有容器运行时。`kernel/` 是裸机 Rust 内核，节点 agent（`crates/ak-agent`）是编进内核的 `no_std` 库。这个 agent 就是 kubelet：注册、心跳、跑 Pod、开端口、处理卷、上报状态，走的是一套很小的行协议（`crates/ak-proto`），串口或 TCP 都行。内核把所有 CPU 都启动起来，收时钟和设备中断，可以抢占：每个 Pod 一个内核线程，节点默认每个 CPU 一个任务槽，调度器把 PriorityClass 和 QoS 换算成 CPU 优先级。
 2. **工作负载是程序，不是镜像**。Pod 里跑的是 AgentScript（`crates/ak-vm`），在沙箱解释器里编译和执行。每个工具都要 Pod 规格授予相应的权限，程序用了没授权的工具直接编译失败。燃料限制 CPU，`limits.memory` 限制内存，由虚拟机强制执行（OOMKilled，退出码 137）。
 3. **AI Agent 掌舵内核**。Hook 也是 AgentScript。策略 Agent 可以禁掉 `ask`，审计 Agent 可以记下每一次 `task.exit`，编排 Agent 可以提交后续任务。Hook 在内核里、在关键路径上执行，不是 sidecar。
 4. **用 Rust 重写的 Kubernetes**。`akd`（`crates/ak-controller`）一个二进制里有 API 服务器、调度器、控制器、节点网关、集群 DNS、Ingress 和 Pod 网络交换机，除了 rustls 和 ring 只用 std。它讲的 Kubernetes API（发现文档、OpenAPI v3、常用类型的 protobuf、watch、server-side apply、strategic merge patch）够官方 `kubectl` 原样使用。
@@ -479,7 +479,8 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
-| `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
+| `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG），虚拟机有 2 个 CPU，旁边同时跑调度器自检 |
+| `scripts/smp-test.sh` | 31 项多核内核节点的检查：1、2、4 个 CPU 和关掉中断时的自检，2 个 CPU 的节点上两个 CPU 密集的 Pod 同时跑，L2 Pod 和忙着的 Pod 一起跑，一个 CPU 上有死循环时服务型 Pod 和第二个 Pod 照样及时响应，高优先级的 Pod 先跑完，`sleep` / `time` / `ms`，APIC 定时器、MSI-X 和 IPI 的计数 |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
 | `scripts/akv-bench.sh` | 同一台机器上 akv 和 etcd 的对照压测（gRPC 和 JSON 网关） |
 | `scripts/multicluster-test.sh` | 80 项，不用 QEMU，一个联邦加三个成员集群：加入、副本划分和覆盖、状态汇总、冲突、成员挂掉后的故障转移和恢复、ServiceExport/ServiceImport 和 clusterset DNS、Agent 跨集群的 `call` 和 `http`、网关的双向 TLS（错误的证书被拒绝）、跨集群的 NetworkPolicy、RBAC 和 Hook 的分发、退出 |
@@ -488,7 +489,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 4 到 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
 
 **最新进展**：Agent 运行时长大了。AgentScript 有了浮点、列表、映射、JSON、字符串和正则的词、异常、命名值和标准库；Agent 的记忆搬进了控制面（默认每个 Pod 一份，也堵上了同一节点上的 Pod 能读到彼此的键的漏洞）；Hook 多了模型、结果、内存压力、准入和调度这些点，有了全部参数、身份、命名空间、签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 

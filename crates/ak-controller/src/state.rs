@@ -41,7 +41,10 @@ pub struct Node {
     pub conn: u64,
     pub connected: bool,
     pub last_seen: Instant,
-    pub running: Option<u64>,
+    /// 正在跑的普通 Pod（各占一个任务槽；服务型 Pod 不占槽）
+    pub running: Vec<u64>,
+    /// 任务槽数（HELLO 的 `slots=`，老节点不报时是 1）：节点能同时跑几个普通 Pod
+    pub slots: u32,
     pub tx: Option<Sender<String>>,
     pub assigned: u64,
     /// 节点注册的时间（unix 秒）
@@ -71,7 +74,7 @@ impl Node {
             "Disconnected"
         } else if !self.ready() {
             "NotReady"
-        } else if self.running.is_some() {
+        } else if self.running.len() >= self.slots.max(1) as usize {
             "Busy"
         } else {
             "Ready"
@@ -93,8 +96,24 @@ impl Node {
             .n("hooks", self.hooks)
             .raw(
                 "running",
-                &self.running.map(|t| t.to_string()).unwrap_or("null".into()),
+                &self
+                    .running
+                    .first()
+                    .map(|t| t.to_string())
+                    .unwrap_or("null".into()),
             )
+            .raw(
+                "running_tasks",
+                &format!(
+                    "[{}]",
+                    self.running
+                        .iter()
+                        .map(|t| t.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            )
+            .n("slots", self.slots)
             .n("last_seen_secs", self.last_seen.elapsed().as_secs())
             .s("version", &self.version)
             .finish()
@@ -857,9 +876,7 @@ impl State {
 
     pub fn finish_task(&mut self, node: &str, id: u64, ok: bool, out: String, fuel: u64) {
         if let Some(n) = self.nodes.get_mut(node) {
-            if n.running == Some(id) {
-                n.running = None;
-            }
+            n.running.retain(|&r| r != id);
         }
         let Some(t) = self.tasks.get_mut(&id) else {
             return;
@@ -942,7 +959,7 @@ impl State {
     pub fn adopt_on_register(
         &mut self,
         name: &str,
-        busy: Option<u64>,
+        busy: &[u64],
         serving: &[u64],
         finished: &[u64],
     ) -> Vec<u64> {
@@ -954,7 +971,7 @@ impl State {
             .collect();
         let pod_ip = self.nodes.get(name).and_then(|n| n.pod_ip.clone());
         for id in &mine {
-            let reported = busy == Some(*id) || serving.contains(id);
+            let reported = busy.contains(id) || serving.contains(id);
             if !reported && finished.contains(id) {
                 // 节点说已经跑完了，结果马上重发过来：等结果，别重跑
                 if let Some(t) = self.tasks.get_mut(id) {
@@ -977,7 +994,9 @@ impl State {
             let is_server = self.tasks.get(id).is_some_and(|t| !t.spec.ports.is_empty());
             if !is_server {
                 if let Some(n) = self.nodes.get_mut(name) {
-                    n.running = Some(*id);
+                    if !n.running.contains(id) {
+                        n.running.push(*id);
+                    }
                 }
             }
             if was_adopting {
@@ -1001,7 +1020,7 @@ impl State {
     /// 节点连接断了：它手上的 Pod 先等一会儿（[`RECONNECT_GRACE`]），节点重连并报告还在跑就接着用。
     pub fn node_disconnected(&mut self, name: &str) {
         if let Some(n) = self.nodes.get_mut(name) {
-            n.running = None;
+            n.running.clear();
         }
         let deadline = std::time::Instant::now() + RECONNECT_GRACE;
         let ids: Vec<u64> = self
@@ -1045,8 +1064,12 @@ impl State {
     }
 
     pub fn node_lost(&mut self, name: &str, why: &str) {
-        let running = self.nodes.get_mut(name).and_then(|n| n.running.take());
-        if let Some(id) = running {
+        let running = self
+            .nodes
+            .get_mut(name)
+            .map(|n| std::mem::take(&mut n.running))
+            .unwrap_or_default();
+        for id in running {
             self.requeue(id, &format!("node {name} {why}"));
         }
         // 节点上的服务型 Pod 也要重新调度（attempts 不算，节点掉线不是 Pod 的错）

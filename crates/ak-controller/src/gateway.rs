@@ -254,7 +254,8 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         conn,
         connected: true,
         last_seen: Instant::now(),
-        running: None,
+        running: Vec::new(),
+        slots: m.get_u64("slots").unwrap_or(1).clamp(1, 1024) as u32,
         tx: Some(tx),
         assigned: s.nodes.get(name).map(|n| n.assigned).unwrap_or(0),
         joined: s
@@ -307,7 +308,11 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         crate::storage::disk_cleanup(s, name, &p);
     }
     if fresh && reports {
-        let busy = m.get_u64("busy");
+        // busy= 是逗号分开的任务号（多任务槽的节点同时跑好几个；老节点只报一个）
+        let busy: Vec<u64> = m
+            .get("busy")
+            .map(|v| split_list(v).filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default();
         let serving: Vec<u64> = m
             .get("serving")
             .map(|v| split_list(v).filter_map(|x| x.parse().ok()).collect())
@@ -316,13 +321,13 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .get("finished")
             .map(|v| split_list(v).filter_map(|x| x.parse().ok()).collect())
             .unwrap_or_default();
-        for id in s.adopt_on_register(name, busy, &serving, &finished) {
+        for id in s.adopt_on_register(name, &busy, &serving, &finished) {
             if let Some(n) = s.nodes.get(name) {
                 n.send(Line::new("UNSERVE").num("task", id).finish());
             }
         }
-        // 节点还在跑一个控制面已经不要的任务（删掉了，或者已经在别的节点上重跑）：让它停下
-        if let Some(b) = busy {
+        // 节点还在跑控制面已经不要的任务（删掉了，或者已经在别的节点上重跑）：让它停下
+        for b in busy {
             let wanted = s
                 .tasks
                 .get(&b)

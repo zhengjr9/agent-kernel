@@ -100,6 +100,12 @@ pub enum Tool {
     ChatReset,
     /// `agent` ( goal -- answer ) 让模型驱动：模型可以调用 Pod 声明的工具，直到给出答案，需要 caps=ask
     Agent,
+    /// `sleep` ( ms -- ) 睡指定的毫秒数：任务让出 CPU，不消耗燃料（最多一天）。无需授权
+    Sleep,
+    /// `time` ( -- secs ) 墙上时间，Unix 秒（内核节点按 CMOS 实时时钟算）。无需授权
+    Time,
+    /// `ms` ( -- millis ) 节点开机以来的毫秒数（单调递增，量时间用）。无需授权
+    Ms,
 }
 
 /// 全部工具（文档和测试用）。
@@ -132,6 +138,9 @@ pub const TOOLS: &[Tool] = &[
     Tool::ChatSystem,
     Tool::ChatReset,
     Tool::Agent,
+    Tool::Sleep,
+    Tool::Time,
+    Tool::Ms,
 ];
 
 impl Tool {
@@ -165,6 +174,9 @@ impl Tool {
             Tool::ChatSystem => "chat-sys",
             Tool::ChatReset => "chat-reset",
             Tool::Agent => "agent",
+            Tool::Sleep => "sleep",
+            Tool::Time => "time",
+            Tool::Ms => "ms",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -183,12 +195,14 @@ impl Tool {
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files | Tool::Stdin => None,
             Tool::Key | Tool::TtySet | Tool::TtyGet => None,
             Tool::Chat | Tool::ChatSystem | Tool::ChatReset | Tool::Agent => Some("ask"),
+            Tool::Sleep | Tool::Time | Tool::Ms => None,
         }
     }
     pub fn arity(self) -> usize {
         match self {
             Tool::Node | Tool::Clock | Tool::Stdin | Tool::Key | Tool::TtyGet => 0,
-            Tool::TtySet => 1,
+            Tool::Time | Tool::Ms => 0,
+            Tool::TtySet | Tool::Sleep => 1,
             Tool::KvGet | Tool::KvDel | Tool::KvList | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp | Tool::HistGet => 2,
             Tool::Api | Tool::Http | Tool::HistAdd => 3,

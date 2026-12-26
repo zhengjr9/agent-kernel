@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# 多核、中断和调度测试：真实的 QEMU 内核节点。
+#   内核自检（1 / 2 / 4 个 CPU、关掉中断的轮询模式）→ akd + 两个内核节点：
+#   smp-a 两个 CPU（两个任务槽）、smp-b 一个 CPU 两个任务槽 →
+#   两个 CPU 密集的 Pod 在 smp-a 上同时跑（时间区间重叠、两个 CPU 都忙）并报告加速比 →
+#   smp-b 上一个死循环的 Pod 跑着的时候，第二个 Pod 和一个服务型 Pod 照样及时响应（抢占）→
+#   高优先级的 Pod 后到先完成 → sleep / time / ms 工具 → 控制台里的中断计数（APIC 定时器、MSI-X）。
+# 加速比在 QEMU TCG 下受宿主机空闲 CPU 的限制，只报告；AK_SMP_STRICT=1（KVM）时要求至少 1.5 倍。
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+API=127.0.0.1:21080
+GW=127.0.0.1:21000
+POD=127.0.0.1:21100
+export AK_SERVER=$API
+A=./target/release/akctl
+KERNEL=kernel/target/x86_64-unknown-none/release/ak-kernel
+LOGS=target/smp-nodes
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+N=0
+pass() { N=$((N + 1)); printf '  PASS %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1"; echo "--- akd log"; tail -20 target/smp-akd.log || true; for f in "$LOGS"/*.log; do echo "--- $f"; tail -25 "$f"; done; exit 1; }
+wait_for() {
+  local what=$1 t=$2; shift 2
+  for _ in $(seq 1 $((t * 5))); do
+    if "$@" >/dev/null 2>&1; then pass "$what"; return; fi
+    sleep 0.2
+  done
+  fail "$what"
+}
+has() { local pat=$1 out; shift; out=$("$@" 2>/dev/null) || true; grep -qE -- "$pat" <<<"$out"; }
+ACCEL=(-accel tcg -cpu max)
+if [[ -w /dev/kvm ]]; then ACCEL=(-accel kvm -cpu host); fi
+
+echo "== build"
+cargo build --release -q
+(cd kernel && cargo build --release -q)
+mkdir -p "$LOGS" target/smp
+: > "$LOGS/smp-a.log"
+: > "$LOGS/smp-b.log"
+
+echo "== kernel self-tests (${ACCEL[*]})"
+selftest() { # selftest <CPU 数> <额外的命令行参数> <日志>
+  set +e
+  timeout 120 qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp "$1" -m 256M -display none -no-reboot \
+    -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -kernel $KERNEL -append "node=smp-selftest selftest=1 $2" > "$3" 2>&1
+  local rc=$?
+  set -e
+  return $rc
+}
+for n in 1 2 4; do
+  log=target/smp-selftest-$n.log
+  rc=0; selftest "$n" "" "$log" || rc=$?
+  grep -E '^\[(cpu|smp|sched-test|irq)\]' "$log" | sed 's/^/    /'
+  [[ $rc -eq 33 ]] && grep -q '\[sched-test\] PASS' "$log" && pass "self-test with $n cpu(s): timer interrupts, sleep, preemption, priorities, mutex, events" \
+    || fail "self-test with $n cpu(s) (qemu exit $rc)"
+  grep -q "\[smp\]  $n cpu(s) online" "$log" && pass "$n cpu(s) online (INIT-SIPI-SIPI)" || fail "cpus online with -smp $n"
+  if [[ $n -gt 1 ]]; then
+    grep -q "busy threads ran on $n distinct cpu(s)" "$log" && pass "$n busy threads spread over $n cpus" || fail "smp spread with -smp $n"
+  fi
+done
+rc=0; selftest 2 "irq=poll" target/smp-selftest-poll.log || rc=$?
+[[ $rc -eq 33 ]] && grep -q "apic=off" target/smp-selftest-poll.log && grep -q '\[sched-test\] PASS' target/smp-selftest-poll.log \
+  && pass "irq=poll: no interrupts, cooperative scheduling, self-test still passes" || fail "irq=poll self-test (qemu exit $rc)"
+
+echo "== cluster: akd + smp-a (2 cpus, 2 slots) + smp-b (1 cpu, 2 slots)"
+: > target/smp-akd.log
+./target/release/akd --api $API --nodes $GW --pod-net $POD 2>>target/smp-akd.log &
+PIDS+=($!)
+sleep 0.5
+AK_NET=1 AK_CPUS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
+PIDS+=($!)
+AK_NET=1 AK_CPUS=1 AK_SLOTS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-b $GW >/dev/null 2>&1 &
+PIDS+=($!)
+wait_for "2 kernel nodes Ready" 90 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
+has '"cpu":"2".*"pods":"2"' $A get node smp-a && has '"taskSlots":2' $A get node smp-a \
+  && pass "smp-a reports 2 cpus and 2 task slots" || fail "smp-a node: $($A get node smp-a)"
+has '"cpu":"1".*"pods":"2"' $A get node smp-b && pass "smp-b reports 1 cpu and 2 task slots (slots=2)" || fail "smp-b node: $($A get node smp-b)"
+
+# pod <名字> <节点> <程序> [额外的 spec 行]
+pod() {
+  $A delete pod "$1" >/dev/null 2>&1 || true
+  printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  nodeName: %s\n  fuel: 9900000\n%s  program: %s\n' \
+    "$1" "$2" "${4:-}" "$3" | $A apply -f - >/dev/null
+}
+done_ok() { for p in "$@"; do has '"phase":"Succeeded"' $A get pod "$p" || return 1; done; }
+waitp() { local t=$1; shift; for _ in $(seq 1 $((t * 5))); do done_ok "$@" && return 0; sleep 0.2; done; return 1; }
+# 程序打印开始和结束时节点的毫秒时钟：同一个节点上的 Pod 可以直接比较区间
+W='"ms . 0 3000000 0 do 1 + loop drop ms ."'
+span() { $A logs "$1" | tr -s ' ' | sed 's/ *$//'; }
+
+echo "== two CPU-bound pods on a 2-cpu node run at the same time"
+pod alone smp-a "$W"
+waitp 60 alone || fail "pod alone"
+read -r s0 e0 <<<"$(span alone)"
+T1=$((e0 - s0))
+busy0=$(grep '\[irq\]' $LOGS/smp-a.log | tail -1 | grep -oE 'busy [0-9]+/[0-9]+' | cut -d' ' -f2)
+pod par-1 smp-a "$W"
+pod par-2 smp-a "$W"
+waitp 90 par-1 par-2 || fail "two pods on smp-a"
+read -r s1 e1 <<<"$(span par-1)"
+read -r s2 e2 <<<"$(span par-2)"
+echo "    alone: ${T1} ms; together: par-1 $s1..$e1, par-2 $s2..$e2 (node ms clock)"
+[[ $s1 -lt $e2 && $s2 -lt $e1 ]] && pass "the two pods' run intervals overlap (2 task slots)" || fail "no overlap: $s1..$e1 / $s2..$e2"
+start=$(( s1 < s2 ? s1 : s2 )); end=$(( e1 > e2 ? e1 : e2 ))
+WALL=$((end - start))
+SPEED=$(( (e1 - s1 + e2 - s2) * 100 / (WALL > 0 ? WALL : 1) ))
+SPEED_VS1=$(( 2 * T1 * 100 / (WALL > 0 ? WALL : 1) ))
+echo "    2 pods took ${WALL} ms wall: throughput $((SPEED_VS1 / 100)).$(printf %02d $((SPEED_VS1 % 100)))x of one pod alone"
+sleep 2.5
+busy1=$(grep '\[irq\]' $LOGS/smp-a.log | tail -1 | grep -oE 'busy [0-9]+/[0-9]+' | cut -d' ' -f2)
+echo "    busy ticks per cpu before: $busy0, after: $busy1"
+b0a=${busy0%/*}; b0b=${busy0#*/}; b1a=${busy1%/*}; b1b=${busy1#*/}
+[[ $((b1a - b0a)) -ge 5 && $((b1b - b0b)) -ge 5 ]] && pass "both cpus of smp-a were busy running pods" || fail "cpu busy ticks $busy0 -> $busy1"
+if [[ "${AK_SMP_STRICT:-0}" == 1 ]]; then
+  [[ $SPEED_VS1 -ge 150 ]] && pass "2 cpus: at least 1.5x the throughput of one pod" || fail "speedup only ${SPEED_VS1}%"
+fi
+
+echo "== L2 sandbox pods on a 2-cpu node (pinned to the boot cpu, one at a time) next to a busy pod"
+pod l2-busy smp-a "$W"
+pod l2-a smp-a '"\"l2:\" emit node emit 0 300000 0 do 1 + loop drop"' '  runtimeClassName: l2
+'
+pod l2-b smp-a '"\"l2:\" emit node emit 0 300000 0 do 1 + loop drop"' '  runtimeClassName: l2
+'
+waitp 120 l2-busy l2-a l2-b || fail "L2 pods: $($A get pods)"
+has '^l2:smp-a' $A logs l2-a && has '^l2:smp-a' $A logs l2-b && pass "two runtimeClassName: l2 pods ran in the L2 sandbox next to a CPU-bound pod" \
+  || fail "l2 logs: $($A logs l2-a) / $($A logs l2-b)"
+grep -q "task-[0-9]*" $LOGS/smp-a.log && grep -q "runtime=l2" $LOGS/smp-a.log && pass "L2 tasks started with runtime=l2" || fail "no runtime=l2 in the log"
+
+echo "== preemption on a 1-cpu node: a busy loop does not starve a second pod or a serving pod"
+pod spin smp-b '"0 3000000 0 do 1 + loop ."'
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: echo, labels: {app: echo}}\nspec:\n  nodeName: smp-b\n  containers: [{name: agent, ports: [{containerPort: 8080}]}]\n  program: |\n    "pong" emit\n---\napiVersion: v1\nkind: Service\nmetadata: {name: echo}\nspec:\n  selector: {app: echo}\n  ports: [{port: 80, targetPort: 8080}]\n' \
+  | $A apply -f - >/dev/null
+wait_for "serving pod echo is Running on smp-b" 60 has '"phase":"Running"' $A get pod echo
+# spin 可能已经跑完了：再起一个，确认它在跑的时候测
+pod spin smp-b '"0 3000000 0 do 1 + loop ."'
+wait_for "busy pod spin is Running" 30 has '"phase":"Running"' $A get pod spin
+t0=$(date +%s%N)
+code=$(curl -s -o target/smp/echo.out -w '%{http_code}' "http://$API/api/v1/namespaces/default/services/echo/proxy/")
+t1=$(date +%s%N)
+LAT=$(( (t1 - t0) / 1000000 ))
+running=$(has '"phase":"Running"' $A get pod spin && echo yes || echo no)
+echo "    services/proxy answered $code in ${LAT} ms while spin was running: $running"
+[[ $code == 200 ]] && grep -q pong target/smp/echo.out && [[ $LAT -lt 3000 ]] \
+  && pass "serving pod answers within 3 s while a busy loop runs on the same cpu" || fail "proxy $code in ${LAT} ms"
+pod quick smp-b '"\"quick\" emit"'
+t0=$(date +%s%N)
+waitp 30 quick || fail "quick pod"
+t1=$(date +%s%N)
+QL=$(( (t1 - t0) / 1000000 ))
+echo "    second pod finished in ${QL} ms"
+[[ $QL -lt 5000 ]] && pass "a second pod finishes within 5 s next to the busy loop" || fail "quick took ${QL} ms"
+waitp 90 spin || fail "spin pod"
+pod pre-1 smp-b "$W"
+pod pre-2 smp-b "$W"
+waitp 120 pre-1 pre-2 || fail "two pods on smp-b"
+read -r s1 e1 <<<"$(span pre-1)"
+read -r s2 e2 <<<"$(span pre-2)"
+echo "    on one cpu: pre-1 $s1..$e1, pre-2 $s2..$e2"
+[[ $s1 -lt $e2 && $s2 -lt $e1 ]] && pass "two CPU-bound pods on one cpu are time-sliced (intervals overlap)" || fail "no time slicing: $s1..$e1 / $s2..$e2"
+sleep 2.5
+grep '\[irq\]' $LOGS/smp-b.log | tail -1 | grep -qE 'preemptions=[1-9]' && pass "timer preemptions counted on smp-b" \
+  || fail "no preemptions: $(grep '\[irq\]' $LOGS/smp-b.log | tail -1)"
+
+echo "== priorities: a high-priority pod started later finishes first (1 cpu)"
+for pc in smp-high:1000 smp-low:-10; do
+  curl -s -o /dev/null -X POST -H 'Content-Type: application/json' "http://$API/apis/scheduling.k8s.io/v1/priorityclasses" \
+    -d "{\"apiVersion\":\"scheduling.k8s.io/v1\",\"kind\":\"PriorityClass\",\"metadata\":{\"name\":\"${pc%:*}\"},\"value\":${pc#*:}}"
+done
+has 'smp-high' curl -s "http://$API/apis/scheduling.k8s.io/v1/priorityclasses" || fail "PriorityClass create"
+pod low smp-b "$W" '  priorityClassName: smp-low
+'
+wait_for "low-priority pod is Running" 30 has '"phase":"Running"' $A get pod low
+sleep 0.2
+pod high smp-b "$W" '  priorityClassName: smp-high
+'
+waitp 120 low high || fail "priority pods"
+read -r ls le <<<"$(span low)"
+read -r hs he <<<"$(span high)"
+echo "    low $ls..$le ($((le - ls)) ms), high $hs..$he ($((he - hs)) ms)"
+grep -q "prio=1" $LOGS/smp-b.log && grep -q "prio=3" $LOGS/smp-b.log && pass "RUN carries the cpu priority (prio=1 / prio=3)" || fail "prio in RUN"
+[[ $he -lt $le && $hs -gt $ls ]] && pass "the high-priority pod started later and finished first" || fail "priority order"
+
+echo "== sleep / time / ms"
+pod sleeper smp-b '"ms 1500 sleep ms swap - . time ."'
+waitp 30 sleeper || fail "sleeper"
+read -r slept now <<<"$(span sleeper)"
+host=$(date +%s)
+echo "    slept ${slept} ms, node time $now (host $host), fuel $($A get pod sleeper | grep -oE '"fuelUsed":[0-9]+')"
+[[ $slept -ge 1500 && $slept -lt 4000 ]] && pass "sleep 1500 blocks for ~1.5 s" || fail "slept $slept"
+(( now > host - 600 && now < host + 600 )) && pass "time is the wall clock (CMOS RTC)" || fail "time $now vs $host"
+has '"fuelUsed":[0-9]{1,2}[,}]' $A get pod sleeper && pass "sleeping does not burn fuel" || fail "fuel: $($A get pod sleeper)"
+
+echo "== interrupts"
+sleep 2.5
+last=$(grep '\[irq\]' $LOGS/smp-a.log | tail -1)
+echo "    smp-a: $last"
+grep -qE 'timer=[1-9][0-9]{2,}' <<<"$last" && grep -qE 'msix=[1-9]' <<<"$last" \
+  && pass "smp-a: APIC timer and virtio-net MSI-X interrupts counted" || fail "irq counters: $last"
+grep -q 'control link on virtio-net (MSI-X interrupts)' $LOGS/smp-a.log && pass "control link is interrupt-driven" || fail "link irq"
+grep -qE 'resched_ipi=[1-9]' <<<"$last" && pass "reschedule IPIs between cpus" || fail "no IPIs: $last"
+
+echo "smp test passed ($N checks)"

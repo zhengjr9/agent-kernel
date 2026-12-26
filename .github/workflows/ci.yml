@@ -31,8 +31,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: nested virtualization (QEMU TCG, emulated AMD-V)
+      - name: nested virtualization (QEMU TCG, emulated AMD-V, 2 cpus)
         run: ./scripts/nested-test.sh
+      - name: multi-core kernel nodes, preemption, priorities, interrupts (QEMU TCG, 1/2/4 cpus)
+        run: ./scripts/smp-test.sh
       - name: kubectl compatibility (official kubectl against akd)
         run: ./scripts/kubectl-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
@@ -69,6 +71,7 @@ jobs:
           path: |
             target/*.log
             target/smoke-nodes/
+            target/smp-nodes/
             target/nodes/
             target/quickstart.*/
             target/multicluster.*/
@@ -105,7 +108,7 @@ jobs:
     # GitHub 的机器有时是 AMD EPYC、有时是 Intel Xeon：并行跑几份，尽量两条路径（SVM / VMX）都覆盖到
     name: nested virtualization (KVM ${{ matrix.slot }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +120,9 @@ jobs:
           targets: x86_64-unknown-none
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: kernel -> target
+          workspaces: |
+            . -> target
+            kernel -> target
       - name: install qemu
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
       - name: enable /dev/kvm for the runner user
@@ -134,10 +139,30 @@ jobs:
           echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: boot under KVM, run an L2 guest with VMRUN + nested paging
+      - name: boot under KVM, run an L2 guest with VMRUN + nested paging (2 vCPUs, x2APIC when the host has it)
         env:
           AK_NESTED_REQUIRE_KVM: "1"
         run: ./scripts/nested-test.sh
+      - name: SMP scheduler self-test under KVM (4 vCPUs, xAPIC forced)
+        env:
+          AK_NESTED_REQUIRE_KVM: "1"
+          AK_CPUS: "4"
+          AK_KARGS: apic=xapic
+        run: ./scripts/nested-test.sh
+      - name: build akd and akctl
+        run: cargo build --release --locked
+      - name: multi-core kernel nodes under KVM (2 vCPUs must give at least 1.5x the throughput)
+        env:
+          AK_SMP_STRICT: "1"
+        run: ./scripts/smp-test.sh
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nested-logs-${{ matrix.slot }}
+          path: |
+            target/*.log
+            target/smp-nodes/
 
   images:
     name: image (${{ matrix.target }})

@@ -116,6 +116,11 @@ pub fn init(wait_ms: u64) -> Option<&'static mut Net> {
 }
 
 impl Net {
+    /// 网卡收包有中断（MSI-X）。
+    pub fn irq(&self) -> bool {
+        self.dev.0.irq
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.dev.0.mac
     }
@@ -225,7 +230,8 @@ impl TcpStack for Net {
     }
     fn udp_open(&mut self) -> Result<SocketHandle, String> {
         let mut s = udp_socket();
-        s.bind(self.port()).map_err(|e| format!("udp bind: {e:?}"))?;
+        s.bind(self.port())
+            .map_err(|e| format!("udp bind: {e:?}"))?;
         Ok(self.sockets.add(s))
     }
     fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static> {
