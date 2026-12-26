@@ -33,9 +33,9 @@
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用基于持久化的 Raft 日志。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
-| 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it`、`attach -i`、`logs -f` 都是实时的，程序用 `stdin@` 读输入。 |
+| 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 320 项检查，冒烟测试在 QEMU 内核节点上跑 143 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 325 项检查，冒烟测试在 QEMU 内核节点上跑 145 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -203,6 +203,18 @@ printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
 kubectl port-forward pod/echo 17000:7000 &     # 原始 TCP 也能走 port-forward
 ```
 
+进任何一个跑着的 Pod 开终端。方向键、历史、Tab 都能用，不是内置命令的一行当作 AgentScript 在 Pod 的节点上跑：
+
+```console
+$ kubectl exec -it echo -- sh
+agent-kernel shell on pod default/echo (node sim-a). Type help for commands.
+echo:/$ node emit
+sim-a
+echo:/$ tty@ emit
+120x40
+echo:/$ exit
+```
+
 ## AgentScript 速览
 
 ```forth
@@ -239,8 +251,8 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
-| `scripts/smoke.sh` | 143 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、Pod 网络、原始 TCP、UDP 和 NodePort |
-| `scripts/kubectl-test.sh` | 320 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
+| `scripts/smoke.sh` | 145 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、Pod 网络、原始 TCP、UDP、NodePort 和终端 |
+| `scripts/kubectl-test.sh` | 325 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
 | `scripts/ha-test.sh` | 三个 Raft 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
@@ -249,9 +261,9 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；高可用存储是记录状态差异的 Raft 日志，不是 etcd；`exec -t` 按行工作，不是真正的伪终端。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；高可用存储是记录状态差异的 Raft 日志，不是 etcd；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
-**最新进展**：跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 

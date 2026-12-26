@@ -374,7 +374,8 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             // 实时输出不要了（完整输出在 Pod 里），是否实时发留着（Pod 重跑时接着发）
             if let Some(x) = s.stdio.get_mut(&id) {
                 x.live = String::new();
-                x.input = Vec::new();
+                // 没读走的输入留给 shell（当作下一条命令），Pod 重跑时从空的开始
+                x.left = std::mem::take(&mut x.input);
                 x.waiting = false;
             }
         }
@@ -389,6 +390,27 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 crate::stdio::on_out(s, id, &m.get_text("text").unwrap_or_default());
             }
         }
+        "TTY" => {
+            // 程序的 tty! / tty@：终端在控制面这一侧（exec / attach 的连接上）
+            let Some(id) = m.get_u64("task") else { return };
+            let on_node = s
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.node.as_deref() == Some(node));
+            let l = Line::new("ANSWER").num("task", id);
+            let answer = if !on_node {
+                l.text("error", "task is not running on this node")
+            } else if m.get("op") == Some("set") {
+                match crate::stdio::set_mode(s, id, &m.get_text("mode").unwrap_or_default()) {
+                    Ok(()) => l.text("text", "ok"),
+                    Err(e) => l.text("error", &e),
+                }
+            } else {
+                let t = crate::stdio::tty(s, id);
+                l.text("text", &format!("{}x{}", t.cols, t.rows))
+            };
+            let _ = tx.send(answer.finish());
+        }
         "READ" => {
             // 程序调了 stdin@：有输入就回一行，没有就等
             let Some(id) = m.get_u64("task") else { return };
@@ -397,7 +419,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 .get(&id)
                 .is_some_and(|t| t.node.as_deref() == Some(node));
             if on_node {
-                crate::stdio::on_read(s, id);
+                crate::stdio::on_read(s, id, m.get("mode") == Some("key"));
             } else {
                 let _ = tx.send(
                     Line::new("ANSWER")

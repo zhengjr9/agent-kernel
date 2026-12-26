@@ -2,7 +2,9 @@
 """Drive an interactive command: drive.py [--pty] CMD STEP...
 
 STEP is `>text` (write text plus a newline; `\\r`, `\\x04` escapes are honored),
-`?text` (wait up to 15 s until the output so far contains text) `.` (close stdin) or `!` (stop the command now, exit 0).
+`?text` (wait up to 15 s until the output so far contains text), `~text` (the same, but only
+output after the previous `?`/`~` match counts), `#COLSxROWS` (with --pty: resize the terminal,
+which sends the command SIGWINCH) `.` (close stdin) or `!` (stop the command now, exit 0).
 Prints the whole output on stdout and exits with the command's exit code,
 or 99 if an expectation timed out.
 """
@@ -41,21 +43,35 @@ def unescape(s):
     return s.encode().decode("unicode_escape").encode("latin-1")
 
 code = 0
+mark = 0
 for st in steps:
     if st.startswith(">"):
         data = unescape(st[1:])
         if not use_pty:
             data += b"\n"
         os.write(wfd, data)
-    elif st.startswith("?"):
+    elif st[:1] in "?~":
         want = unescape(st[1:])
+        start = mark if st[0] == "~" else 0
         end = time.time() + 15
-        while want not in out and time.time() < end:
+        while want not in out[start:] and time.time() < end:
             if not pump(0.2):
                 break
-        if want not in out:
+        if want in out[start:]:
+            mark = out.index(want, start) + len(want)
+        else:
             code = 99
-            break
+            if use_pty:
+                os.kill(pid, 15)
+            else:
+                p.kill()
+            sys.stdout.write(out.decode(errors="replace"))
+            sys.stderr.write("drive.py: timed out waiting for %r\n" % want)
+            sys.exit(code)
+    elif st.startswith("#") and use_pty:
+        import fcntl, struct, termios
+        c, r = st[1:].split("x")
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", int(r), int(c), 0, 0))
     elif st == "!":
         if use_pty:
             os.kill(pid, 15)

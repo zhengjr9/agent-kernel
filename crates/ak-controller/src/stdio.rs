@@ -18,10 +18,88 @@ pub struct Stdio {
     pub streaming: bool,
     /// 还没被程序读走的输入
     pub input: Vec<u8>,
+    /// 任务结束时没读走的输入
+    pub left: Vec<u8>,
     /// 输入结束了（客户端关了 stdin）
     pub eof: bool,
     /// 程序在等一行输入（节点发了 READ，还没回）
     pub waiting: bool,
+    /// 等的是按键（`key@`）：有多少字节就回多少，不等换行
+    pub key: bool,
+    /// 程序设的终端模式和 kubectl 报上来的终端大小（见 `pty.rs`）
+    pub tty: Tty,
+}
+
+/// 终端状态：程序用 `tty!` 改模式，kubectl 的 resize 通道改大小。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tty {
+    /// 原始模式：按键原样逐个送给程序，不回显，Ctrl-C 也是按键
+    pub raw: bool,
+    /// 按行编辑时回显
+    pub echo: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for Tty {
+    fn default() -> Tty {
+        Tty {
+            raw: false,
+            echo: true,
+            cols: 80,
+            rows: 24,
+        }
+    }
+}
+
+/// 程序的 `tty!`：`raw` / `cooked` / `echo` / `noecho`。
+pub fn set_mode(s: &mut State, id: u64, mode: &str) -> Result<(), String> {
+    let t = &mut s.stdio.entry(id).or_default().tty;
+    match mode {
+        "raw" => t.raw = true,
+        "cooked" => {
+            t.raw = false;
+            t.echo = true;
+        }
+        "echo" => t.echo = true,
+        "noecho" => t.echo = false,
+        o => {
+            return Err(format!(
+                "tty!: unknown mode {o:?} (raw, cooked, echo, noecho)"
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// kubectl 报上来的终端大小（resize 通道）。
+pub fn resize(s: &mut State, id: u64, cols: u16, rows: u16) {
+    let t = &mut s.stdio.entry(id).or_default().tty;
+    if cols > 0 && rows > 0 {
+        t.cols = cols;
+        t.rows = rows;
+    }
+}
+
+/// 程序没读走的输入（shell 在命令结束时收回来，当作下一条命令；和真终端里提前敲的字一样）。
+pub fn take_input(s: &mut State, id: u64) -> Vec<u8> {
+    s.stdio
+        .get_mut(&id)
+        .map(|x| {
+            let mut v = std::mem::take(&mut x.left);
+            v.append(&mut x.input);
+            v
+        })
+        .unwrap_or_default()
+}
+
+/// 程序正在用 `key@` 等一个按键。
+pub fn wants_key(s: &State, id: u64) -> bool {
+    s.stdio.get(&id).is_some_and(|x| x.waiting && x.key)
+}
+
+pub fn tty(s: &State, id: u64) -> Tty {
+    s.stdio.get(&id).map(|x| x.tty).unwrap_or_default()
 }
 
 /// 实时输出最多攒这么多（再多的部分等 Pod 跑完从完整输出里拿）
@@ -69,14 +147,15 @@ pub fn on_out(s: &mut State, id: u64, text: &str) {
     }
 }
 
-/// 节点上的程序要一行输入（`READ`）。
-pub fn on_read(s: &mut State, id: u64) {
+/// 节点上的程序要一行输入（`READ`），`key` 时要按键（`READ mode=key`）。
+pub fn on_read(s: &mut State, id: u64, key: bool) {
     let wants_input = s.tasks.get(&id).is_some_and(|t| t.spec.stdin);
     let x = s.stdio.entry(id).or_default();
     if !wants_input {
         x.eof = true;
     }
     x.waiting = true;
+    x.key = key;
     pump(s, id);
 }
 
@@ -104,7 +183,17 @@ fn pump(s: &mut State, id: u64) {
     if !x.waiting {
         return;
     }
-    let line = match x.input.iter().position(|b| *b == b'\n') {
+    // 原始模式下回车是 \r
+    let raw = x.tty.raw;
+    let line = match x
+        .input
+        .iter()
+        .position(|b| *b == b'\n' || (raw && *b == b'\r'))
+    {
+        _ if x.key && !x.input.is_empty() => {
+            let n = key_len(&x.input);
+            x.input.drain(..n).collect::<Vec<u8>>()
+        }
         Some(k) => x.input.drain(..=k).collect::<Vec<u8>>(),
         None if x.eof => std::mem::take(&mut x.input),
         None => return,
@@ -123,6 +212,29 @@ fn pump(s: &mut State, id: u64) {
                 .text("text", &text)
                 .finish(),
         );
+    }
+}
+
+/// 一个按键占几个字节：转义序列（方向键之类的 `ESC [ … 字母`、`ESC O 字母`）、`ESC 字符`、
+/// 或者一个 UTF-8 字符。
+pub fn key_len(b: &[u8]) -> usize {
+    match b {
+        [] => 0,
+        [0x1b, b'[' | b'O', rest @ ..] => rest
+            .iter()
+            .position(|c| (0x40..=0x7e).contains(c))
+            .map(|i| i + 3)
+            .unwrap_or(b.len()),
+        [0x1b, c, ..] if *c != 0x1b => 1 + key_len(&b[1..]).max(1),
+        [c, ..] => {
+            let n = match c {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            n.min(b.len())
+        }
     }
 }
 
@@ -153,6 +265,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keys() {
+        assert_eq!(key_len(b"xy"), 1);
+        assert_eq!(key_len(b"\x1b[Ax"), 3);
+        assert_eq!(key_len(b"\x1b[3~"), 4);
+        assert_eq!(key_len(b"\x1bOP"), 3);
+        assert_eq!(key_len("你好".as_bytes()), 3);
+        assert_eq!(key_len(b"\x1bx"), 2);
+        assert_eq!(key_len(b"\x1b"), 1);
+    }
+
+    #[test]
     fn input_lines_answer_waiting_reads() {
         let mut s = State::default();
         let id = s
@@ -171,7 +294,7 @@ mod tests {
             )
             .unwrap();
         // 没有节点也照样记账：先等，再送半行、补全一行
-        on_read(&mut s, id);
+        on_read(&mut s, id, false);
         push(&mut s, id, b"ab");
         assert!(s.stdio[&id].waiting);
         push(&mut s, id, b"c\nde");
@@ -179,10 +302,20 @@ mod tests {
         assert_eq!(s.stdio[&id].input, b"de");
         // 输入结束：剩下的半行，再读就是空的
         close(&mut s, id);
-        on_read(&mut s, id);
+        on_read(&mut s, id, false);
         assert!(s.stdio[&id].input.is_empty() && !s.stdio[&id].waiting);
-        on_read(&mut s, id);
+        on_read(&mut s, id, false);
         assert!(!s.stdio[&id].waiting);
+        // key@：不等换行，有多少给多少
+        s.stdio.get_mut(&id).unwrap().eof = false;
+        on_read(&mut s, id, true);
+        push(&mut s, id, b"\x1b[A");
+        assert!(!s.stdio[&id].waiting && s.stdio[&id].input.is_empty());
+        // 终端模式和大小
+        assert!(set_mode(&mut s, id, "raw").is_ok() && tty(&s, id).raw);
+        assert!(set_mode(&mut s, id, "bogus").is_err());
+        resize(&mut s, id, 120, 40);
+        assert_eq!((tty(&s, id).cols, tty(&s, id).rows), (120, 40));
         // 实时输出攒在 live 里，跑完从完整输出里拿剩下的
         on_out(&mut s, id, "hel");
         assert_eq!(read_out(&s, id, 1).unwrap().0, "el");

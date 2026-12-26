@@ -1340,11 +1340,26 @@ impl Host for TaskHost<'_> {
                     Err(alloc::format!("HTTP {code}: {}", snippet.trim_end()))
                 }
             }
-            Tool::Stdin => {
-                // 控制面有一行就回一行（带换行），输入结束时回空串
-                let line = Line::new("READ").num("task", self.task).finish();
-                self.wait_answer_for(line, STDIN_TIMEOUT_SECS)
+            Tool::Stdin | Tool::Key => {
+                // 控制面有一行就回一行（带换行），输入结束时回空串；key@ 有按键就回
+                let mut line = Line::new("READ").num("task", self.task);
+                if t == Tool::Key {
+                    line = line.kv("mode", "key");
+                }
+                self.wait_answer_for(line.finish(), STDIN_TIMEOUT_SECS)
                     .map(|a| Some(Value::Str(a)))
+            }
+            Tool::TtySet | Tool::TtyGet => {
+                // 终端在控制面那一侧（kubectl 的连接上），模式和大小都问控制面
+                let mut line = Line::new("TTY").num("task", self.task);
+                line = if t == Tool::TtySet {
+                    let mode = args.first().map(|a| a.to_string()).unwrap_or_default();
+                    line.kv("op", "set").text("mode", &mode)
+                } else {
+                    line.kv("op", "size")
+                };
+                let a = self.wait_answer(line.finish())?;
+                Ok((t == Tool::TtyGet).then_some(Value::Str(a)))
             }
             Tool::Tcp | Tool::Udp => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();

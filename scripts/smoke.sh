@@ -543,6 +543,25 @@ out=$(python3 scripts/wsattach.py "$API" "$ADMIN" "/api/v1/namespaces/default/po
 wait_for "logs -f streams the answers and ends when the pod ends" 20 bash -c '! kill -0 $(cat target/smoke-logs-f.pid) 2>/dev/null && grep -q "got beta" target/smoke-logs-f.out && grep -q bye target/smoke-logs-f.out'
 $A delete pod repl >/dev/null 2>&1 || true
 
+echo "== terminal (exec -it POD -- sh) on a kernel node"
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: tty-host}
+spec:
+  nodeName: kernel-2
+  containers: [{name: agent, ports: [{containerPort: 8097}]}]
+  program: '"up" emit'
+POD
+wait_for "the pod for the terminal runs on kernel-2" 60 bash -c "$A get pods | grep -qE 'tty-host .*Running'"
+TTYURL="/api/v1/namespaces/default/pods/tty-host/exec?command=sh&stdin=true&stdout=true&tty=true"
+rc=0; out=$(python3 scripts/wstty.py "$API" "$ADMIN" "$TTYURL" '#100x30' '~$ ' '>node emit\r' '~kernel-2' '~$ ' \
+  '>tty@ emit\r' '~100x30' '~$ ' '>"raw" tty! key@ "[" swap cat "]" cat emit\r' '>z' '~[z]' '~$ ' \
+  '>cat emitX\x7f\x1b[H"q" "r" \r' '~qr' '~$ ' '>exit 2\r') || rc=$?
+[[ $rc == 2 ]] && pass "the terminal on a kernel node: shell prompt, commands run on kernel-2, terminal size, a raw single key, line editing, exit code" \
+  || fail "kernel tty: rc=$rc $(printf '%q' "${out: -500}")"
+$A delete pod tty-host >/dev/null 2>&1 || true
+
 echo "== resources"
 $A apply -f examples/manifests/resources.yaml
 wait_for "limits.memory: the kernel node's VM kills a memory hog (OOMKilled)" 40 has '"reason":"OOMKilled"' $A get pod mem-hog -o json

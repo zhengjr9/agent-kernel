@@ -83,6 +83,14 @@ pub enum Tool {
     /// `stdin@` ( -- line ) 读一行标准输入（`kubectl exec -i` / `attach -i` 送进来的），带着行尾的换行；
     /// 输入结束时是空串。没有接 stdin 的 Pod 直接读到结束。无需授权
     Stdin,
+    /// `key@` ( -- keys ) 读终端送来的按键：终端在原始模式（`"raw" tty!`）时一有按键就返回
+    /// （方向键是 `ESC [ A` 这样的转义序列），普通模式时返回一整行。输入结束时是空串。无需授权
+    Key,
+    /// `tty!` ( mode -- ) 设终端模式：`raw`（按键逐个送来、不回显、Ctrl-C 也作为按键）、
+    /// `cooked`（按行编辑，默认）、`noecho` / `echo`（按行编辑时回不回显，输密码用）。无需授权
+    TtySet,
+    /// `tty@` ( -- size ) 终端大小，`列x行`（比如 `120x40`）；没有终端时是 `80x24`。无需授权
+    TtyGet,
 }
 
 impl Tool {
@@ -105,6 +113,9 @@ impl Tool {
             Tool::FileDel => "file-",
             Tool::Files => "files",
             Tool::Stdin => "stdin@",
+            Tool::Key => "key@",
+            Tool::TtySet => "tty!",
+            Tool::TtyGet => "tty@",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -120,11 +131,13 @@ impl Tool {
             Tool::Tcp => Some("tcp"),
             Tool::Udp => Some("udp"),
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files | Tool::Stdin => None,
+            Tool::Key | Tool::TtySet | Tool::TtyGet => None,
         }
     }
     fn arity(self) -> usize {
         match self {
-            Tool::Node | Tool::Clock | Tool::Stdin => 0,
+            Tool::Node | Tool::Clock | Tool::Stdin | Tool::Key | Tool::TtyGet => 0,
+            Tool::TtySet => 1,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp => 2,
             Tool::Api | Tool::Http => 3,
@@ -151,6 +164,9 @@ impl Tool {
             "file-" => Tool::FileDel,
             "files" => Tool::Files,
             "stdin@" => Tool::Stdin,
+            "key@" => Tool::Key,
+            "tty!" => Tool::TtySet,
+            "tty@" => Tool::TtyGet,
             _ => return None,
         })
     }

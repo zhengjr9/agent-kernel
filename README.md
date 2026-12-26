@@ -33,9 +33,9 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA on a persistent Raft log. |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
-| 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it`, `attach -i` and `logs -f` work live, and programs read input with `stdin@`. |
+| 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
-| 🧪 **Tested against the real thing** | The official `kubectl` runs 320 checks in CI. A smoke test runs 143 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 145 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
 
@@ -203,6 +203,18 @@ printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
 kubectl port-forward pod/echo 17000:7000 &     # raw TCP over port-forward works too
 ```
 
+Open a terminal in any running pod. Arrows, history and Tab work, and anything that is not a built-in runs as AgentScript on the pod's node:
+
+```console
+$ kubectl exec -it echo -- sh
+agent-kernel shell on pod default/echo (node sim-a). Type help for commands.
+echo:/$ node emit
+sim-a
+echo:/$ tty@ emit
+120x40
+echo:/$ exit
+```
+
 ## AgentScript at a glance
 
 ```forth
@@ -239,8 +251,8 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | Script | What it checks |
 |---|---|
 | `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
-| `scripts/smoke.sh` | 143 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the pod network, raw TCP, UDP and NodePort |
-| `scripts/kubectl-test.sh` | 320 checks with the official `kubectl` against `akd` over HTTPS |
+| `scripts/smoke.sh` | 145 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the pod network, raw TCP, UDP, NodePort and the terminal |
+| `scripts/kubectl-test.sh` | 325 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three Raft replicas: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
@@ -249,9 +261,9 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The HA store is a Raft log of state deltas, not etcd. `exec -t` is line-based, not a real pty. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The HA store is a Raft log of state deltas, not etcd. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
-**Latest:** a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
+**Latest:** a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
 
 ## License
 

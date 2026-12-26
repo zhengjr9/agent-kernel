@@ -4,7 +4,7 @@
 //! 控制面在目标 Pod 所在的节点上起一个短命的伴随 Pod（同一个 ServiceAccount、环境变量、
 //! 能力和卷），它的输出边跑边送到 stdout 通道（1，见 `stdio.rs`），失败原因放到 stderr 通道（2），
 //! 最后在状态通道（3）报告成功或 `NonZeroExitCode`，然后删掉伴随 Pod。
-//! `-i` 时：命令里用了 `stdin@` 就把客户端的 stdin（通道 0）一行一行地交给它（交互式）；
+//! `-i` 时：命令里用了 `stdin@` / `key@`（或者带了 `-t`）就把客户端的 stdin（通道 0）一行一行地交给它（交互式）；
 //! 没用时先读完 stdin（v5 的关闭流消息为止），作为环境变量 `STDIN` 给命令。`-t` 时按终端处理：
 //! 控制面回显、按行编辑（退格）、回车交出一行、Ctrl-D 结束输入、Ctrl-C 停下命令，输出写成 `\r\n`。
 //! 客户端断开时伴随 Pod 被删掉（节点上的程序收到 CANCEL 停下）。
@@ -86,7 +86,7 @@ pub fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-fn chan(c: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn chan(c: u8, data: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(data.len() + 1);
     p.push(c);
     p.extend_from_slice(data);
@@ -161,7 +161,8 @@ fn status_ok() -> String {
     r#"{"metadata":{},"status":"Success"}"#.to_string()
 }
 
-fn status_fail(msg: &str) -> String {
+/// 非零退出码（kubectl 用它当自己的退出码，并打印 "command terminated with exit code N"）。
+fn status_exit(msg: &str, code: i64) -> String {
     Obj::new()
         .raw("metadata", "{}")
         .s("status", "Failure")
@@ -169,7 +170,7 @@ fn status_fail(msg: &str) -> String {
         .s("reason", "NonZeroExitCode")
         .raw(
             "details",
-            r#"{"causes":[{"reason":"ExitCode","message":"1"}]}"#,
+            &format!(r#"{{"causes":[{{"reason":"ExitCode","message":"{code}"}}]}}"#),
         )
         .finish()
 }
@@ -240,7 +241,7 @@ fn prepare(
 }
 
 /// 在目标 Pod 的节点上起伴随 Pod。
-fn start(
+pub(crate) fn start(
     st: &Shared,
     ns: &str,
     name: &str,
@@ -332,12 +333,12 @@ fn parse_frame(b: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
 }
 
 /// 不阻塞地读客户端帧：套接字设了短的读超时，超时就返回空。Err 表示客户端断开了。
-struct Frames {
-    buf: Vec<u8>,
+pub(crate) struct Frames {
+    pub(crate) buf: Vec<u8>,
 }
 
 impl Frames {
-    fn poll<S: Read>(&mut self, s: &mut S) -> std::io::Result<Vec<(u8, Vec<u8>)>> {
+    pub(crate) fn poll<S: Read>(&mut self, s: &mut S) -> std::io::Result<Vec<(u8, Vec<u8>)>> {
         let mut tmp = [0u8; 16 * 1024];
         match s.read(&mut tmp) {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -362,10 +363,10 @@ impl Frames {
 }
 
 /// 套接字的读超时改短（会话里要一边等客户端一边送输出），会话结束时改回去。
-struct ShortReads;
+pub(crate) struct ShortReads;
 
 impl ShortReads {
-    fn on() -> ShortReads {
+    pub(crate) fn on() -> ShortReads {
         crate::api::SOCK.with(|c| {
             if let Some(t) = c.borrow().as_ref() {
                 let _ = t.set_read_timeout(Some(POLL));
@@ -405,17 +406,26 @@ enum End {
     Gone,
 }
 
-fn tty_out(s: &str) -> Vec<u8> {
-    let mut o = Vec::with_capacity(s.len() + 8);
-    let mut prev = 0u8;
-    for b in s.bytes() {
-        if b == b'\n' && prev != b'\r' {
-            o.push(b'\r');
-        }
-        o.push(b);
-        prev = b;
+/// 终端跟着程序走：程序设的模式（`tty!`），以及程序在 `key@` 等按键时临时按原始模式送
+/// （已经敲进行里的字直接交给它）。
+pub(crate) fn sync_pty(st: &Shared, id: u64, pty: &mut crate::pty::Pty) {
+    let mut s = st.lock().unwrap();
+    let t = crate::stdio::tty(&s, id);
+    let key = crate::stdio::wants_key(&s, id);
+    pty.raw = t.raw || key;
+    pty.noecho = !t.echo || key;
+    if key && !pty.pending().is_empty() {
+        let p = pty.take_pending();
+        crate::stdio::push(&mut s, id, p.as_bytes());
     }
-    o
+}
+
+/// 通道 4 的终端大小：`{"Width":120,"Height":40}`。
+pub(crate) fn parse_resize(data: &[u8]) -> Option<(u16, u16)> {
+    let j = crate::json::Json::parse(std::str::from_utf8(data).ok()?).ok()?;
+    let w = j.get("Width").and_then(crate::json::Json::u64)?;
+    let h = j.get("Height").and_then(crate::json::Json::u64)?;
+    Some((w.min(1000) as u16, h.min(1000) as u16))
 }
 
 /// 边送 Pod 的输出（通道 1）边把客户端的输入交给 Pod，直到 Pod 跑完或者客户端断开。
@@ -429,7 +439,7 @@ fn session<S: Read + Write>(
     let started = Instant::now();
     let mut frames = Frames { buf: Vec::new() };
     let mut sent = 0usize;
-    let mut line: Vec<u8> = Vec::new();
+    let mut pty = crate::pty::Pty::new();
     let mut last_ping = Instant::now();
     let kill = |why: &str| {
         let mut s = st.lock().unwrap();
@@ -464,39 +474,27 @@ fn session<S: Read + Write>(
                             crate::stdio::push(&mut st.lock().unwrap(), id, data);
                             continue;
                         }
-                        // 终端：本地按行编辑，回车时把这一行交给 Pod
-                        for &b in data {
-                            match b {
-                                b'\r' | b'\n' => {
-                                    echo.extend_from_slice(b"\r\n");
-                                    line.push(b'\n');
-                                    let l = std::mem::take(&mut line);
+                        // 终端：模式跟着程序的 tty! 走；普通模式在这里按行编辑，原始模式按键原样交过去
+                        sync_pty(st, id, &mut pty);
+                        for ev in pty.feed(data, &mut echo) {
+                            match ev {
+                                crate::pty::Ev::Line(l) => {
+                                    let mut l = l.into_bytes();
+                                    l.push(b'\n');
                                     crate::stdio::push(&mut st.lock().unwrap(), id, &l);
                                 }
-                                0x7f | 0x08 => {
-                                    if line.pop().is_some() {
-                                        echo.extend_from_slice(b"\x08 \x08");
-                                    }
+                                crate::pty::Ev::Raw(b) => {
+                                    crate::stdio::push(&mut st.lock().unwrap(), id, &b)
                                 }
-                                0x03 if opt.owned => {
-                                    stream.write_all(&chan(1, b"^C\r\n"))?;
+                                crate::pty::Ev::Intr if opt.owned => {
+                                    stream.write_all(&chan(1, &echo))?;
                                     kill("interrupted (Ctrl-C); exec pod removed");
                                     return Ok(End::Done(false, "interrupted".into()));
                                 }
-                                0x04 => {
-                                    let l = std::mem::take(&mut line);
-                                    let mut s = st.lock().unwrap();
-                                    if l.is_empty() {
-                                        crate::stdio::close(&mut s, id);
-                                    } else {
-                                        crate::stdio::push(&mut s, id, &l);
-                                    }
+                                crate::pty::Ev::Intr => {}
+                                crate::pty::Ev::Eof => {
+                                    crate::stdio::close(&mut st.lock().unwrap(), id)
                                 }
-                                b if b >= 0x20 || b == b'\t' => {
-                                    line.push(b);
-                                    echo.push(b);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -504,7 +502,14 @@ fn session<S: Read + Write>(
                     Some((255, rest)) if rest.first() == Some(&0) && opt.stdin => {
                         crate::stdio::close(&mut st.lock().unwrap(), id)
                     }
-                    // 通道 4 是终端大小（resize），Agent 的输出不按列排版，不用管
+                    // 通道 4：终端大小，程序用 tty@ 读
+                    Some((4, data)) => {
+                        if let Some((w, h)) = parse_resize(data) {
+                            pty.cols = w;
+                            pty.rows = h;
+                            crate::stdio::resize(&mut st.lock().unwrap(), id, w, h);
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -512,6 +517,9 @@ fn session<S: Read + Write>(
         }
         if !echo.is_empty() {
             stream.write_all(&chan(1, &echo))?;
+        }
+        if opt.tty && opt.stdin {
+            sync_pty(st, id, &mut pty);
         }
         // Pod 的新输出
         let r = crate::stdio::read_out(&st.lock().unwrap(), id, sent);
@@ -521,7 +529,9 @@ fn session<S: Read + Write>(
         if !text.is_empty() {
             sent += text.len();
             let bytes = if opt.tty {
-                tty_out(&text)
+                pty.raw = crate::stdio::tty(&st.lock().unwrap(), id).raw;
+                pty.after_output(&text);
+                pty.output(&text)
             } else {
                 text.into_bytes()
             };
@@ -554,15 +564,35 @@ fn session<S: Read + Write>(
 }
 
 /// 会话结束：失败原因（通道 2，终端时放通道 1）、状态（通道 3）、关闭帧。
-fn finish<S: Read + Write>(stream: &mut S, ok: bool, why: &str, tty: bool) -> std::io::Result<()> {
-    if !ok {
+pub(crate) fn finish<S: Read + Write>(
+    stream: &mut S,
+    ok: bool,
+    why: &str,
+    tty: bool,
+) -> std::io::Result<()> {
+    finish_code(stream, if ok { 0 } else { 1 }, why, tty)
+}
+
+/// 会话结束：失败时先送原因（`why` 为空就不送），再送带退出码的状态，然后关闭。
+pub(crate) fn finish_code<S: Read + Write>(
+    stream: &mut S,
+    code: i64,
+    why: &str,
+    tty: bool,
+) -> std::io::Result<()> {
+    let ok = code == 0;
+    if !ok && !why.is_empty() {
         if tty {
             stream.write_all(&chan(1, format!("{why}\r\n").as_bytes()))?;
         } else {
             stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
         }
     }
-    let status = if ok { status_ok() } else { status_fail(why) };
+    let status = if ok {
+        status_ok()
+    } else {
+        status_exit(why, code)
+    };
     stream.write_all(&chan(3, status.as_bytes()))?;
     stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
     stream.flush()?;
@@ -602,6 +632,13 @@ pub fn serve<S: Read + Write>(
     stream.flush()?;
     let want_stdin = query_flag(req, "stdin");
     let tty = query_flag(req, "tty");
+    // kubectl exec -it POD -- sh：控制面上的交互式 shell（见 shell.rs）
+    if command.len() == 1
+        && crate::shell::SHELLS.contains(&command[0].as_str())
+        && (tty || want_stdin)
+    {
+        return crate::shell::run(stream, st, ns, name, tty, want_stdin);
+    }
     if command.first().map(String::as_str) == Some("tar") {
         // kubectl cp：在 Pod 的卷上打包 / 解包
         let stdin = if want_stdin {
@@ -619,8 +656,8 @@ pub fn serve<S: Read + Write>(
         return finish(stream, ok, &why, false);
     }
     let src = command.join(" ");
-    // 交互式：命令自己用 stdin@ 一行一行地读
-    let interactive = want_stdin && src.contains("stdin@");
+    // 交互式：命令自己用 stdin@ 一行一行地读、用 key@ 逐键读；-t 时终端总是交互的
+    let interactive = want_stdin && (tty || src.contains("stdin@") || src.contains("key@"));
     let input = if want_stdin && !interactive {
         Some(String::from_utf8_lossy(&read_stdin_bytes(stream)?).into_owned())
     } else {
@@ -651,6 +688,8 @@ pub fn serve<S: Read + Write>(
     st.lock().unwrap().delete_pod(id);
     match end {
         End::Gone => Ok(()),
+        // Ctrl-C：和 shell 里一样退出码 130
+        End::Done(_, why) if why == "interrupted" => finish_code(stream, 130, "", tty),
         End::Done(ok, why) => finish(stream, ok, &why, tty),
     }
 }
@@ -736,6 +775,8 @@ pub fn serve_attach<S: Read + Write>(
     };
     match session(stream, st, id, &opt)? {
         End::Gone => Ok(()),
+        // Ctrl-C：和 shell 里一样退出码 130
+        End::Done(_, why) if why == "interrupted" => finish_code(stream, 130, "", tty),
         End::Done(ok, why) => finish(stream, ok, &why, tty),
     }
 }

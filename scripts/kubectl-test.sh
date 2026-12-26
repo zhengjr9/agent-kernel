@@ -1228,6 +1228,27 @@ wait_for "Ctrl-C in kubectl exec -it stops the command and removes its exec pod"
 wait_for "an exec waiting for input has its exec pod running" 10 bash -c 'kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec.*Running"'
 kill "$(cat target/exec-hang.pid)" 2>/dev/null || true
 wait_for "a disconnected exec client removes its exec pod" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
+# 真正的终端：exec -it POD -- sh 是一个能交互的 shell（提示符、行编辑、历史、Tab 补全、窗口大小、Ctrl-C、退出码）
+rc=0; out=$(python3 scripts/drive.py --pty "stty cols 90 rows 20; kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>hostn\t\r' '~kubectl-web' '~$ ' '>"wo" "rld" cat emit\r' '~world' '~$ ' \
+  '>\x1b[A\x1b[H"hello " emit \r' '~hello world' '~$ ' '>tty@ emit\r' '~90x20' '~$ ' \
+  '#120x33' '>tty@ emit\r' '~120x33' '~$ ' '>history\r' '~1  hostname\r' '~4  tty@ emit' '~5  history' '~$ ' '>exit 3\r') || rc=$?
+[[ $rc == 3 && $out == *"agent-kernel shell"* ]] \
+  && pass "kubectl exec -it POD -- sh: prompt, Tab completion, Up-arrow history with Home editing, terminal size and resize, exit code" \
+  || fail "exec shell: rc=$rc $(printf '%q' "${out: -600}")"
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>"wa" "it" cat emit stdin@ drop\r' '~wait' '>\x03' '~^C' '~$ ' \
+  '>"p" "w:" cat emit "noecho" tty! stdin@ "got " swap cat emit\r' '~pw:' '>s3cret\r' '~got s3cret' '~$ ' '>\x04') || rc=$?
+[[ $rc == 0 && $out != *"pw:s3cret"* ]] \
+  && pass "in the shell, Ctrl-C stops a running command, tty! noecho hides typed input, Ctrl-D exits" \
+  || fail "shell ctrl-c/noecho: rc=$rc $(printf '%q' "${out: -600}")"
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- '\"K\" \">\" cat emit \"raw\" tty! key@ \"[\" swap cat \"]\" cat emit key@ \"[\" swap cat \"]\" cat emit'" \
+  '~K>' '>q\x1b[A' '~[q][\x1b[A]') || rc=$?
+[[ $rc == 0 ]] && pass "key@ in raw mode reads single keys, an arrow key as one key, with no Enter" || fail "key@: rc=$rc $(printf '%q' "$out")"
+rc=0; out=$(printf 'hostname\n"pi" "ped" cat emit\nexit 4\n' | kubectl exec -i kubectl-web -- sh 2>&1) || rc=$?
+[[ $rc == 4 && $out == *kubectl-web*piped* && $out != *'$ '* ]] \
+  && pass "kubectl exec -i POD -- sh < script runs each piped line, no prompt, exit code from exit" || fail "piped sh: rc=$rc $out"
+wait_for "the shell's command pods are cleaned up" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
 # attach -i 和 logs -f：stdin: true 的 Pod 等 attach 送来的输入，logs -f 实时看到它的输出
 kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1
