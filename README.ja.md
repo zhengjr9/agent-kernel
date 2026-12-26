@@ -1,0 +1,257 @@
+<div align="center">
+
+# agent-kernel
+
+**起動した瞬間からクラスタのノードになる、AI ネイティブなエージェントカーネル**。
+
+kubelet を内蔵し、AI エージェント向けのフックと入れ子仮想化を備えた小さな x86_64 カーネルと、<br/>
+Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼロから書いています。
+
+[![CI](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)
+![Target](https://img.shields.io/badge/target-x86__64--unknown--none-6e40c9)
+![kubectl](https://img.shields.io/badge/kubectl-compatible-326ce5?logo=kubernetes&logoColor=white)
+
+[English](README.md) · [简体中文](README.zh-CN.md) · **日本語**
+
+</div>
+
+---
+
+## なぜ作ったか
+
+いまの AI エージェントは、高く積み上がったスタックの上で動いています。VM、Linux カーネル、コンテナランタイム、kubelet、ときにはサイドカー、その上にやっとエージェント。agent-kernel はこのスタックを取り払います。**カーネルそのものがノード**です。QEMU や KVM で起動し、自分でコントロールプレーンに登録し、サンドボックス化された VM でエージェントを動かします。AI エージェントはカーネルの要所にフックを掛け、あらゆるツール呼び出しを観察し、止めることもできます。コントロールプレーンは Kubernetes API を話すので、公式の `kubectl` がそのまま使えます。エージェントも、ほかのものと同じようにスケジュールできます。
+
+## 特長
+
+| | |
+|---|---|
+| 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。 |
+| 🪝 **AI エージェント向けフック** | `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` にロジックを掛けられます。フックはカーネル内で同期実行され、観察も拒否もできます。 |
+| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
+| ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、高可用性も備えます。 |
+| 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
+| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を、共有の L2 ネットワーク上に割り当てます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
+| 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 305 項目を検査し、スモークテストは QEMU 上のカーネルノードで 138 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+
+## アーキテクチャ
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="agent-kernel のアーキテクチャ：クライアント、akd コントロールプレーン、カーネルノード、シミュレーションノード、Pod ネットワーク" width="100%"/>
+</p>
+
+Pod が `kubectl apply` から動くエージェントになるまで：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as kubectl / akctl
+    participant A as akd API サーバ
+    participant S as スケジューラ
+    participant G as ノードゲートウェイ
+    participant K as ak-kernel（内蔵エージェント）
+    participant V as AgentScript VM
+    participant H as AI エージェントのフック
+    U->>A: Pod / Deployment を apply（YAML）
+    A->>S: 未割り当ての Pod
+    S->>G: ノードに割り当て（フィルタ＋スコア）
+    G->>K: RUN タスク、プログラム、権限、Pod IP
+    K->>H: task.start
+    K->>V: コンパイル（権限検査）、燃料つきで実行
+    V->>K: ツール呼び出し（kv、ask、http、tcp、api など）
+    K->>H: tool.call（拒否できる）
+    K->>G: 結果、出力、サービス状態
+    G->>A: Pod のフェーズ、ログ、イベント
+    A-->>U: watch イベント、kubectl logs
+```
+
+## 全体の考え方
+
+1. **カーネルがノード**です。下に Linux はなく、コンテナランタイムもありません。`kernel/` はベアメタルの Rust カーネルで、ノードエージェント（`crates/ak-agent`）はそこに組み込まれる `no_std` ライブラリです。このエージェントが kubelet で、登録、ハートビート、Pod の実行、ポートの公開、ボリューム、状態の報告を、小さな行プロトコル（`crates/ak-proto`）でシリアルか TCP 越しに行います。
+2. **ワークロードはイメージではなくプログラム**です。Pod は AgentScript（`crates/ak-vm`）で、サンドボックス化されたインタプリタでコンパイル・実行されます。ツールには Pod 仕様で与えた権限が必要で、権限のないツールを使うプログラムはコンパイルに失敗します。燃料が CPU を、`limits.memory` がメモリを制限し、VM が強制します（OOMKilled、終了コード 137）。
+3. **AI エージェントがカーネルを操る**仕組みです。フックも AgentScript です。ポリシーエージェントは `ask` を禁止でき、監査エージェントはすべての `task.exit` を記録でき、オーケストレータは次の仕事を投入できます。フックはサイドカーではなく、カーネルの中、要所の経路上で動きます。
+4. **Rust で書き直した Kubernetes**です。`akd`（`crates/ak-controller`）は API サーバ、スケジューラ、コントローラ、ノードゲートウェイ、クラスタ DNS、Ingress、Pod ネットワークのスイッチを 1 つのバイナリにまとめ、rustls と ring 以外は std だけを使います。ディスカバリ、OpenAPI v3、主要な型の protobuf、watch、server-side apply、strategic merge patch を備え、公式 `kubectl` が手を加えずに使えます。
+5. **入れ子による分離**です。カーネル自身がハイパーバイザなので、`runtimeClassName: l2` の Pod は L2 ゲストで動きます。これはカーネルをコピーオンライトで fork したもので、メモリは独立しています。ツール呼び出しはハイパーコールで L1 に戻るので、フックもポリシーもそのまま効きます。
+6. **本物の Pod ネットワーク**です。カーネルノードは 2 枚目の NIC で `akd` 内の L2 スイッチにつながります。ノードは /24 を持ち、Pod は自分の IP を持つので、同じノードの Pod が同じポートを使えます。カーネルノード間の通信はノード同士で直接行い、別のネットワークにいる Pod の間だけコントロールプレーンが中継します。
+
+## クイックスタート
+
+### 1. 必要なもの
+
+- Rust stable。`rust-toolchain.toml` がバージョンを固定し、`x86_64-unknown-none` ターゲットも入れます。
+- `qemu-system-x86_64`。`/dev/kvm` があればノードは KVM を、なければ TCG を使います。
+- kubectl の節には `openssl` と `kubectl`、例の 1 つに `nc` が要ります。
+
+### 2. ビルド
+
+```bash
+git clone https://github.com/zhengjr9/agent-kernel && cd agent-kernel
+cargo build --release                    # akd、akctl、ak-node-sim
+(cd kernel && cargo build --release)     # kernel/target/x86_64-unknown-none/release/ak-kernel
+```
+
+### 3. カーネルを一度起動する
+
+カーネルは組み込みのセルフテスト（小さな AgentScript プログラム）を実行して終了します。
+
+```bash
+qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -kernel kernel/target/x86_64-unknown-none/release/ak-kernel -append "node=t selftest=1"
+```
+
+### 4. クラスタを起動する
+
+```bash
+# コントロールプレーン：API は 127.0.0.1:8080、ノードゲートウェイは 127.0.0.1:7000
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+# Pod ネットワークにつながる 2 台のカーネルノード（ゲートウェイへはシリアル接続）
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
+
+# QEMU がない？ シミュレーションノードが同じエージェントのコードをホストのプロセスで動かします
+./target/release/ak-node-sim --name sim-a &
+
+./target/release/akctl nodes
+```
+
+カーネルのログは `target/nodes/<ノード名>.log` に出ます。`scripts/run-node.sh` は `AK_NET=1`（virtio-net で TCP 接続）、`AK_DISK=disk.img`（`hostPath` やローカルボリューム用のノードディスク）、`AK_NODE_TOKEN`（ブートストラップトークン）も読みます。
+
+### 5. 最初のエージェントを動かす
+
+```bash
+./target/release/akctl run examples/hello.ak --wait
+./target/release/akctl run examples/memory.ak --caps kv --wait     # ノードローカルの記憶
+
+# AI エージェントにカーネルを見張らせる：ask ツールを禁止し、すべての終了を監査
+./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
+./target/release/akctl hook add task.exit examples/hooks/audit-exit.ak --owner audit-agent
+./target/release/akctl events --follow
+```
+
+`ask` ツールをモデルにつなぐには、`AK_LLM_CMD='モデルのコマンド'` を付けて `akd` を起動します。質問が stdin に渡り、答えを stdout から読みます。
+
+### 6. Kubernetes 風のワークロード
+
+```bash
+A=./target/release/akctl
+$A apply -f examples/manifests/rolling.yaml        # ローリング更新つきの Deployment
+$A apply -f examples/manifests/workloads.yaml      # DaemonSet + StatefulSet + CronJob
+$A apply -f examples/manifests/l2-pod.yaml         # L2 の入れ子ゲストで動くエージェント
+$A apply -f examples/manifests/pod-net.yaml        # サービス Pod、Service、NetworkPolicy
+$A apply -f examples/manifests/pod-net-clients.yaml
+$A get pods
+$A get endpoints
+$A logs allowed-client
+```
+
+## 公式 kubectl を使う
+
+kubectl は HTTPS でしかトークンを送らないので、`akd` に証明書とトークンファイルを渡します。
+
+```bash
+mkdir -p target
+TOKEN=admin-$(openssl rand -hex 8)
+printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
+scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+./target/release/akd --token-file target/tokens.csv \
+  --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
+  --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+export KUBECONFIG=$PWD/target/kubeconfig
+kubectl config set-cluster ak --server=https://127.0.0.1:6443 --certificate-authority=$PWD/target/tls/ca.crt
+kubectl config set-credentials alice --token="$TOKEN"
+kubectl config set-context ak --cluster=ak --user=alice && kubectl config use-context ak
+
+kubectl get nodes
+kubectl apply -f examples/kubectl/deployment.yaml
+kubectl get pods -w
+kubectl explain deployment.spec.strategy
+```
+
+`--token-file` を付けたら akctl にもトークンが要ります：`export AK_TOKEN=$TOKEN`。
+
+ネットワークを少しだけ。`tcp-*` という名前のポートは生のバイトを、`line-*` は行ごとの問答を、`protocol: UDP` はデータグラムを受けます。
+
+```yaml
+# echo.yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: echo, labels: {app: echo}}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: |
+    "echo:" "REQUEST" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: echo}
+spec:
+  type: NodePort
+  selector: {app: echo}
+  ports: [{port: 7, targetPort: 7000, nodePort: 30007}]
+```
+
+```bash
+kubectl apply -f echo.yaml
+printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
+kubectl port-forward pod/echo 17000:7000 &     # 生の TCP も port-forward で通ります
+```
+
+## AgentScript ひとめぐり
+
+```forth
+: sq dup * ;                         \ 語を定義する
+10 0 do i sq . loop                  \ 0 1 4 9 ... 81
+"hello from " node cat emit          \ node は現在のノード名
+"runs" kv@                           \ ノードローカルの記憶              （caps: kv）
+"what next?" ask emit                \ コントロールプレーンのモデルに聞く （caps: ask）
+"TOKEN" env@                         \ 環境変数、ConfigMap、Secret
+"GET" "/api/v1/namespaces/default/pods" "" api   \ Pod の ServiceAccount としてクラスタ API を呼ぶ（caps: api）
+"GET" "http://greeter/hello" "" http emit        \ クラスタ DNS で Service 名に HTTP（caps: http）
+"redis:6379" "PING" tcp emit                     \ 生の TCP：送って書き込み側を閉じ、終わりまで読む（caps: tcp）
+"dns-svc:53" "query" udp emit                    \ UDP データグラムを 1 つ送り、最初の返事を受け取る（caps: udp）
+"/data/a.txt" "hi" file!                         \ マウントしたボリュームに書く
+```
+
+## リポジトリ構成
+
+```
+kernel/                    ベアメタルカーネル（no_std）：ブート、ドライバ、smoltcp、L1 ハイパーバイザ、akfs
+crates/ak-agent            内蔵ノードエージェント（＝kubelet）と AI フックバス（no_std）
+crates/ak-vm               AgentScript のコンパイラとサンドボックスインタプリタ（no_std）
+crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック（no_std）
+crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress
+crates/ak-node-sim         シミュレーションノード：同じエージェントのコードをホストのプロセスで
+examples/                  タスク、フック、akctl と kubectl 用のマニフェスト
+scripts/                   run-node.sh、gen-cert.sh、各テストスイート
+deploy/docker-compose.yml  公開イメージでローカルにクラスタを立てる
+docs/DESIGN.md             完全な設計文書（中国語）。対応済みと未対応の一覧つき
+```
+
+## テストと CI
+
+| スクリプト | 確かめること |
+|---|---|
+| `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
+| `scripts/smoke.sh` | 138 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、Pod ネットワーク、生の TCP、UDP、NodePort を含みます |
+| `scripts/kubectl-test.sh` | 305 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
+| `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
+| `scripts/ha-test.sh` | コントロールプレーン 3 レプリカ：リーダーを落としても自動で切り替わり、データは残ります |
+| `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
+
+`main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller` と `ghcr.io/zhengjr9/agent-kernel/node` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
+
+## 対応範囲
+
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。高可用ストアが複製するのは状態の差分で、etcd ではありません。`exec` にはまだ TTY がありません。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+
+**ロードマップ**：ホストをまたぐ Pod ネットワーク、対話型の `exec`/`attach`、Raft による強い整合性のストレージに取り組んでいます。
+
+## ライセンス
+
+[Apache-2.0](LICENSE)
