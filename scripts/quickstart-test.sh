@@ -25,6 +25,13 @@ if [[ ${1:-} != --inner ]]; then
   for c in qemu-system-x86_64 kubectl openssl nc curl python3 setsid pkill pgrep; do
     command -v "$c" >/dev/null || { echo "missing: $c"; exit 2; }
   done
+  # akv 一节用官方的 etcdctl（etcd 发行包里有）：不在 PATH 上时找 ETCDCTL 或 ETCD_BIN 旁边的
+  if ! command -v etcdctl >/dev/null; then
+    for d in "$(dirname "${ETCDCTL:-/nonexistent/x}")" "$(dirname "${ETCD_BIN:-/nonexistent/x}")" /tmp/etcd-v3.6.4-linux-amd64; do
+      if [[ -x $d/etcdctl ]]; then export PATH=$d:$PATH; break; fi
+    done
+  fi
+  command -v etcdctl >/dev/null || { echo "missing: etcdctl (it comes with an etcd release; or set ETCDCTL=path)"; exit 2; }
 
   # 每条命令的输出放在 target/quickstart.*/ 下（CI 失败时作为日志上传）
   mkdir -p target
@@ -129,7 +136,7 @@ run() {
     "export KUBECONFIG"*) wait_until 30 bash -c "curl -sk https://127.0.0.1:6443/healthz | grep -q ok" ;;
     *"kubectl get nodes"*) wait_until 120 kubectl_ready_nodes ;;
     *"kubectl get pods -w"*) wait_until 90 bash -c "kubectl get pods 2>/dev/null | grep -q kubectl-loop" ;;
-    *"v3/kv/put"*) wait_until 30 bash -c "curl -sf 127.0.0.1:12379/health | grep -q true" ;;
+    *"v3/kv/put"* | "etcdctl "*" put "*) wait_until 30 bash -c "curl -sf 127.0.0.1:12379/health | grep -q true" ;;
   esac
   # 有几条命令按 README 的说法不以 0 退出：自检成功时 QEMU 的退出码是 33，
   # 停掉的 akd 的 wait 是 143（SIGTERM），timeout 停掉的 -w / --follow 是 124
@@ -168,7 +175,8 @@ console_session() {
   python3 scripts/drive.py --pty --plain "$cmd" "${args[@]}" >"$W/out.$N" 2>&1
   local rc=$?
   cat "$W/out.$N"
-  [[ $rc == 0 ]] && pass "the terminal session in the README runs as shown" || fail "terminal session ($cmd) exit $rc"
+  # drive.py 等不到某一行时退出码是 99；别的退出码是 shell 自己的（README 里最后一条 exit 前那次 exit 失败过，所以是 1）
+  [[ $rc != 99 ]] && pass "the terminal session in the README runs as shown" || fail "terminal session ($cmd) exit $rc"
 }
 out_of() { # 第一条含 $1 的命令的输出
   local f
@@ -209,6 +217,7 @@ out_of "wait --for=condition=Ready pod/echo" | grep -q "condition met" && pass "
 out_of "nc -N" | grep -qx "echo:hello" && pass "the NodePort echo answers echo:hello" || fail "nc: $(out_of 'nc -N')"
 wait_until 15 bash -c '[[ $(printf pf | nc -N 127.0.0.1 17000) == echo:pf ]]'
 [[ $(printf 'pf' | nc -N 127.0.0.1 17000 2>/dev/null) == "echo:pf" ]] && pass "port-forward carries raw TCP" || fail "port-forward: $(out_of 'port-forward')"
-out_of "v3/kv/put" | grep -q '"revision"' && pass "akv accepts the put" || fail "akv put: $(out_of v3/kv/put)"
-out_of "v3/kv/range" | grep -q '"value":"YmFy"' && pass "another akv replica reads it back" || fail "akv range: $(out_of v3/kv/range)"
+out_of "put foo bar" | grep -qx "OK" && pass "etcdctl writes to akv over gRPC" || fail "etcdctl put: $(out_of 'put foo bar')"
+[[ "$(out_of 'get foo')" == $'foo\nbar' ]] && pass "etcdctl reads it back from another replica" || fail "etcdctl get: $(out_of 'get foo')"
+out_of "v3/kv/range" | grep -q '"value":"YmFy"' && pass "the JSON gateway on another replica reads it too" || fail "akv range: $(out_of v3/kv/range)"
 echo "$PASSES $FAILS" >"$W/counts"

@@ -36,7 +36,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 325 項目を検査し、スモークテストは QEMU 上のカーネルノードで 148 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -84,7 +84,7 @@ sequenceDiagram
 
 - Rust stable。`rust-toolchain.toml` がバージョンを固定し、`x86_64-unknown-none` ターゲットも入れます。
 - `qemu-system-x86_64`。`/dev/kvm` があればノードは KVM を、なければ TCG を使います。
-- kubectl の節には `openssl` と `kubectl`、例の 1 つに `nc` が要ります。
+- kubectl の節には `openssl` と `kubectl`、例の 1 つに `nc`、akv の節には `etcdctl`（[etcd のリリース](https://github.com/etcd-io/etcd/releases)に必ず入っています）が要ります。
 
 ### 2. ビルド
 
@@ -232,7 +232,7 @@ echo:/$ export WHO=agents; "WHO" env@ emit | grep -c agents && echo found
 1
 found
 echo:/$ sleep 5 &
-[1] 1001
+[1] 1005
 echo:/$ jobs
 [1]+  Running                 sleep 5 &
 echo:/$ exit
@@ -310,10 +310,10 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
-| `scripts/smoke.sh` | 148 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
+| `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
-| `scripts/kubectl-test.sh` | 325 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
-| `scripts/quickstart-test.sh` | 35 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
+| `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
+| `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
@@ -326,7 +326,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 
 agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
-**最新**：コントロールプレーンの高可用が akv の上に移りました（オブジェクトごとに 1 キー、API の書き込み 1 回がログ上の 1 トランザクション）。その前に、etcd 3.6.4 と同じ応答を返し、同じマシンで 1.7〜6.5 倍速い etcd 流のストア akv が入りました。`kubectl exec -it` に本物の端末と組み込みシェルが入りました。ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
+**最新**：5 つの機能が同時に入りました。akv が etcd v3 の gRPC API を話すようになり、公式の etcdctl がそのまま使えます（52 個の出力が etcd 3.6.4 と同一）。同じクライアントで比べると etcd の 1.3〜2.5 倍です。コントロールプレーンの高可用は変更されたオブジェクトだけを記録し（ConfigMap 1000 個で 1 回のコミットが約 5 ms から 0.1 ms 未満に）、レプリカをオンラインで追加・削除できます。ホストをまたぐ Pod 通信は共有鍵で暗号化・認証されます。`exec -it` のシェルにパイプ、変数、ジョブ制御が入りました。クイックスタートのコマンドはすべて CI で実行されます。その前に、コントロールプレーンの高可用の akv への移行、`kubectl exec -it` の本物の端末、ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 
 ## ライセンス
 

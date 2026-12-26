@@ -36,7 +36,7 @@
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 325 项检查，冒烟测试在 QEMU 内核节点上跑 148 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -84,7 +84,7 @@ sequenceDiagram
 
 - Rust stable。`rust-toolchain.toml` 已经固定了版本，也会装上 `x86_64-unknown-none` 目标。
 - `qemu-system-x86_64`。有 `/dev/kvm` 时节点用 KVM，没有就用 TCG。
-- 用 kubectl 那部分需要 `openssl` 和 `kubectl`，有一个例子用到 `nc`。
+- 用 kubectl 那部分需要 `openssl` 和 `kubectl`，有一个例子用到 `nc`，akv 那部分用到 `etcdctl`（每个 [etcd 发行包](https://github.com/etcd-io/etcd/releases)里都有）。
 
 ### 2. 构建
 
@@ -232,7 +232,7 @@ echo:/$ export WHO=agents; "WHO" env@ emit | grep -c agents && echo found
 1
 found
 echo:/$ sleep 5 &
-[1] 1001
+[1] 1005
 echo:/$ jobs
 [1]+  Running                 sleep 5 &
 echo:/$ exit
@@ -310,10 +310,10 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
-| `scripts/smoke.sh` | 148 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
+| `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
-| `scripts/kubectl-test.sh` | 325 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
-| `scripts/quickstart-test.sh` | 35 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
+| `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
+| `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
@@ -326,7 +326,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
-**最新进展**：控制面的高可用搬到了 akv 上（一个对象一个键，每次 API 写入是日志里的一个事务）。在这之前：akv 合入了，它是 etcd 风格的存储，回答和 etcd 3.6.4 一样，同一台机器上快 1.7 到 6.5 倍；`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 

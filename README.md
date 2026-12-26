@@ -36,7 +36,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
-| 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 148 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 149 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
 
@@ -84,7 +84,7 @@ sequenceDiagram
 
 - Rust stable. `rust-toolchain.toml` pins it and adds the `x86_64-unknown-none` target.
 - `qemu-system-x86_64`. With `/dev/kvm` the nodes use KVM; without it they use TCG.
-- `openssl` and `kubectl` for the kubectl part, and `nc` for one example.
+- `openssl` and `kubectl` for the kubectl part, `nc` for one example, and `etcdctl` (it comes with every [etcd release](https://github.com/etcd-io/etcd/releases)) for the akv part.
 
 ### 2. Build
 
@@ -232,7 +232,7 @@ echo:/$ export WHO=agents; "WHO" env@ emit | grep -c agents && echo found
 1
 found
 echo:/$ sleep 5 &
-[1] 1001
+[1] 1005
 echo:/$ jobs
 [1]+  Running                 sleep 5 &
 echo:/$ exit
@@ -310,10 +310,10 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | Script | What it checks |
 |---|---|
 | `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
-| `scripts/smoke.sh` | 148 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
+| `scripts/smoke.sh` | 149 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
-| `scripts/kubectl-test.sh` | 325 checks with the official `kubectl` against `akd` over HTTPS |
-| `scripts/quickstart-test.sh` | 35 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
+| `scripts/kubectl-test.sh` | 332 checks with the official `kubectl` against `akd` over HTTPS |
+| `scripts/quickstart-test.sh` | 36 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
@@ -326,7 +326,7 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
-**Latest:** the control plane's HA now runs on akv (one key per object, each API write one transaction in the log). Before that: akv, an etcd-style store that answers like etcd 3.6.4 and runs 1.7x to 6.5x faster on the same machine, a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
+**Latest:** five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
 
 ## License
 
