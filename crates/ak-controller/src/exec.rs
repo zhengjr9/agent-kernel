@@ -249,6 +249,19 @@ pub(crate) fn start(
     stdin: Option<&str>,
     interactive: bool,
 ) -> Result<u64, String> {
+    start_env(st, ns, name, src, stdin, interactive, &[])
+}
+
+/// 同 [`start`]，另外加上（或覆盖）一些环境变量（shell 里 export 的变量）。
+pub(crate) fn start_env(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    src: &str,
+    stdin: Option<&str>,
+    interactive: bool,
+    env: &[(String, String)],
+) -> Result<u64, String> {
     let mut s = st.lock().unwrap();
     let id = s.find_pod(ns, name).ok_or("pod is gone")?;
     let t = s.tasks.get(&id).ok_or("pod is gone")?;
@@ -260,6 +273,13 @@ pub(crate) fn start(
     spec.udp_ports.clear();
     spec.node = Some(node);
     spec.stdin = interactive;
+    // 后写的同名变量覆盖前面的（和 Pod 规格里 env 覆盖 envFrom 一样）
+    for (k, v) in env {
+        spec.env.push(crate::state::EnvVar::Value {
+            name: k.clone(),
+            value: v.clone(),
+        });
+    }
     if let Some(input) = stdin {
         spec.env.push(crate::state::EnvVar::Value {
             name: "STDIN".into(),
@@ -491,7 +511,8 @@ fn session<S: Read + Write>(
                                     kill("interrupted (Ctrl-C); exec pod removed");
                                     return Ok(End::Done(false, "interrupted".into()));
                                 }
-                                crate::pty::Ev::Intr => {}
+                                // 没有 shell 就没有作业控制：Ctrl-Z 不起作用
+                                crate::pty::Ev::Intr | crate::pty::Ev::Susp => {}
                                 crate::pty::Ev::Eof => {
                                     crate::stdio::close(&mut st.lock().unwrap(), id)
                                 }

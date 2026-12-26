@@ -1084,6 +1084,22 @@ has "^kernel|^sim-a$" kubectl get pv -o jsonpath='{.items[0].spec.nodeAffinity.r
   && pass "kubectl reads the local PV's nodeAffinity (sim-a)" || fail "pv affinity: $(kubectl get pv -o yaml 2>&1 | head -40)"
 has "Bound" kubectl get pvc notes && pass "the local-path PVC is Bound" || fail "pvc notes"
 kubectl delete pod disk-writer >/dev/null; kubectl delete pvc notes >/dev/null
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-hp}
+spec:
+  nodeName: sim-a
+  volumes: [{name: hp, hostPath: {path: /shell, type: DirectoryOrCreate}}]
+  containers: [{name: agent, ports: [{containerPort: 8093}], volumeMounts: [{name: hp, mountPath: /hp}]}]
+  program: '"up" emit'
+POD
+wait_for "a serving pod with a hostPath volume runs on sim-a" 20 has "kubectl-hp +Running" kubectl get pod kubectl-hp
+rc=0; out=$(printf 'echo on-disk > /hp/f.txt\ncat /hp/f.txt | grep -c disk\nls /hp\nrm /hp/f.txt; ls /hp | wc -l\n' | kubectl exec -i kubectl-hp -- sh 2>&1) || rc=$?
+[[ $rc == 0 && $out == $'1\nf.txt\n0' ]] \
+  && pass "the shell's file commands go to the node for a hostPath volume (> cat ls rm as AgentScript on sim-a)" \
+  || fail "shell hostPath: rc=$rc $(printf '%q' "$out")"
+kubectl delete pod kubectl-hp >/dev/null
 wait_for "deleting the PVC removes its files from sim-a's disk" 20 bash -c "[[ -z \$(ls -A target/kubectl-disk-a/local-path 2>/dev/null) ]]"
 
 echo "== CronJob time zones"
@@ -1248,6 +1264,54 @@ rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- '\"K
 rc=0; out=$(printf 'hostname\n"pi" "ped" cat emit\nexit 4\n' | kubectl exec -i kubectl-web -- sh 2>&1) || rc=$?
 [[ $rc == 4 && $out == *kubectl-web*piped* && $out != *'$ '* ]] \
   && pass "kubectl exec -i POD -- sh < script runs each piped line, no prompt, exit code from exit" || fail "piped sh: rc=$rc $out"
+# shell 的管道、列表、变量：export 的变量传给 AgentScript（env@），AgentScript 用 stdin@ / STDIN 读管道
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>X=wor; export G="hi ${X}ld"; echo $G | grep -c hi && echo yes || echo no\r' '~1' '~yes' '~$ ' \
+  ">echo '\$G' \"\$G\"; false; echo \"rc=\$?\"\r" '~$G hi world' '~rc=1' '~$ ' \
+  '>"G" env@ emit | "<" "STDIN" env@ cat ">" cat emit\r' '~<hi world>' '~$ ' \
+  '>echo one two | begin stdin@ dup len 0 = if drop 1 else "got " swap cat emit 0 then until "eof" emit\r' '~got one two' '~eof' '~$ ' \
+  '>"b\\na\\nb\\n" emit | sort | uniq -c | sort -rn\r' '~      2 b' '~      1 a' '~$ ' \
+  '>G=temp-val "G" env@ "[" swap cat "]" cat emit; "G" env@ "(" swap cat ")" cat emit\r' '~[temp-val]' '~(hi world)' '~$ ' \
+  '>exit\r') || rc=$?
+[[ $rc == 0 ]] \
+  && pass "the shell: pipes between AgentScript and built-ins (stdin@, STDIN), && || ; \$?, variables, quoting, export to env@" \
+  || fail "shell pipes/vars: rc=$rc $(printf '%q' "${out: -900}")"
+# 作业控制：后台作业、jobs、后台输出不弄乱正在编辑的行、Done 报告、Ctrl-Z / bg / fg、后台读终端停下、
+# Ctrl-C 只停前台作业、wait、有作业时 exit 先警告
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>sleep 1 && "from" "-bg" cat emit &\r' '~[1] ' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 1 && ' '~$ ' \
+  '>echo half' '~from-bg' '~$ echo half' '>way\r' '~halfway' '~[1]+  Done                    sleep 1 && ' '~$ ' \
+  '>"wa" "it" cat emit stdin@ "got " swap cat emit\r' '~wait' '>\x1a' '~^Z' '~[1]+  Stopped                 "wa" "it"' '~$ ' \
+  '>jobs -l\r' '~ Stopped ' '~$ ' '>bg\r' '~[1]+ "wa" "it"' '~$ ' '>\r' '~[1]+  Stopped (tty input)' '~$ ' \
+  '>fg %1\r' '~stdin@' '>resumed\r' '~got resumed' '~$ ' \
+  '>sleep 30 &\r' '~$ ' '>"x" emit stdin@ drop\r' '~x' '>\x03' '~^C' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 30 &' '~$ ' \
+  '>exit\r' '~There are running jobs.' '~$ ' '>kill %1\r' '~[1]+  Terminated              sleep 30' '~$ ' \
+  '>sleep 1 & wait; echo "waited $?"\r' '~waited 0' '~[1]+  Done                    sleep 1' '~$ ' \
+  '>exit 5\r') || rc=$?
+[[ $rc == 5 ]] \
+  && pass "job control: cmd &, jobs, background output above the edited line, Done at the next prompt, Ctrl-Z, bg, fg, tty input stop, Ctrl-C only the foreground job, wait, exit warns" \
+  || fail "shell jobs: rc=$rc $(printf '%q' "${out: -1200}")"
+# Ctrl-Z 真的让节点上的程序停下：程序一直打印节点的时钟（秒），挂起 3 秒再 fg，打印出来的时钟跳了一下
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>0 begin clock . tty@ drop 1 + dup 3000 = until\r' '~until' '@1.5' '>\x1a' '~Stopped' '~$ ' \
+  '>sleep 3\r' '~$ ' '>fg\r' '~until' '@1.5' '>\x03' '~^C' '~$ ' '>exit 0\r') || rc=$?
+jump=$(python3 - "$out" <<'PY'
+import re, sys
+o = sys.argv[1]
+# 敲的命令、[1]+ Stopped 那一行、fg 显示的命令都以 until 结尾：第一段是挂起前的输出，最后一段是 fg 之后的
+parts = o.split("until\r\n")
+before = parts[1].split("^Z")[0] if len(parts) > 2 else ""
+after = parts[-1].split("^C")[0] if len(parts) > 2 else ""
+nums = [int(x) for x in re.findall(r"\b\d+\b", before + " " + after)]
+print(max([b - a for a, b in zip(nums, nums[1:])] or [0]), len(nums))
+PY
+)
+[[ $rc == 0 && ${jump%% *} -ge 2 ]] \
+  && pass "Ctrl-Z suspends the program on the node (STOP) and fg resumes it (CONT): its clock jumps ($jump)" \
+  || fail "shell stop/cont: rc=$rc jump=$jump $(printf '%q' "${out: -600}")"
+rc=0; out=$(printf 'X=piped\nexport X\n"X" env@ emit | "[" "STDIN" env@ cat "]" cat emit\nfalse || echo "or $?"\n"bg" "-job" cat emit &\nwait\necho end; exit 3\n' | kubectl exec -i kubectl-web -- sh 2>&1) || rc=$?
+[[ $rc == 3 && $out == *"[piped]"*"or 1"*"bg-job"*end* && $out != *'[1]'* ]] \
+  && pass "piped sh: variables, a pipe, || and a background job with wait, no job messages" || fail "piped sh jobs: rc=$rc $out"
 wait_for "the shell's command pods are cleaned up" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
 # attach -i 和 logs -f：stdin: true 的 Pod 等 attach 送来的输入，logs -f 实时看到它的输出
 kubectl apply -f - >/dev/null <<'POD'
@@ -1290,6 +1354,10 @@ kubectl cp target/kubectl-cp/note.txt kubectl-box:/data/note.txt && has "^from m
 kubectl cp kubectl-box:/etc/cfg target/kubectl-cp/cfg >/dev/null 2>&1; [[ $(cat target/kubectl-cp/cfg/mode 2>/dev/null) == fast ]] \
   && pass "kubectl cp a ConfigMap volume directory out of a pod" || fail "cp out: $(ls -R target/kubectl-cp 2>&1)"
 has "read-only file system" kubectl cp target/kubectl-cp/note.txt kubectl-box:/etc/cfg/x && pass "kubectl cp into a ConfigMap volume is refused" || fail "cp ro"
+rc=0; out=$(printf 'cd /data\necho one > s.txt\necho two >> s.txt\n"/data/s.txt" file@ emit | grep -c o\ncat s.txt | wc -l\nls | grep s.txt\ncat /etc/cfg/mode | tee /data/m.txt\n' | kubectl exec -i kubectl-box -- sh 2>&1) || rc=$?
+[[ $rc == 0 && $out == $'2\n2\ns.txt\nfast' ]] && has "^fast" kubectl exec kubectl-box -- '"/data/m.txt" file@ emit' \
+  && pass "the shell's > >> < tee and cat read and write the pod's emptyDir and ConfigMap volumes; AgentScript sees the same files" \
+  || fail "shell files: rc=$rc $(printf '%q' "$out")"
 kubectl delete pod kubectl-box >/dev/null
 kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1

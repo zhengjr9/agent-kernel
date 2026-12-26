@@ -123,6 +123,26 @@ pub fn want_stream(s: &mut State, id: u64) {
     }
 }
 
+/// 作业控制：让节点挂起（`STOP`）或者接着跑（`CONT`）这个任务（shell 里的 Ctrl-Z、`fg`、`bg`）。
+/// 任务已经在节点上跑才发得出去，返回发了没有；还没开始跑的由调用方等它跑起来再发。
+pub fn signal(s: &State, id: u64, verb: &str) -> bool {
+    let Some(t) = s.tasks.get(&id) else {
+        return false;
+    };
+    if t.phase != Phase::Running {
+        return false;
+    }
+    t.node
+        .as_ref()
+        .and_then(|n| s.nodes.get(n))
+        .is_some_and(|n| n.send(ak_proto::Line::new(verb).num("task", id).finish()))
+}
+
+/// 程序在等终端输入（`stdin@` / `key@`）。
+pub fn wants_input(s: &State, id: u64) -> bool {
+    s.stdio.get(&id).is_some_and(|x| x.waiting)
+}
+
 /// RUN 要不要带 `stream=1`。
 pub fn run_streams(s: &State, id: u64) -> bool {
     s.stdio.get(&id).is_some_and(|x| x.streaming) || s.tasks.get(&id).is_some_and(|t| t.spec.stdin)

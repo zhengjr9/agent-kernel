@@ -3,8 +3,9 @@
 
 STEP is `>text` (write text plus a newline; `\\r`, `\\x04` escapes are honored),
 `?text` (wait up to 15 s until the output so far contains text), `~text` (the same, but only
-output after the previous `?`/`~` match counts), `#COLSxROWS` (with --pty: resize the terminal,
-which sends the command SIGWINCH) `.` (close stdin) or `!` (stop the command now, exit 0).
+output after the previous `?`/`~` match counts), `@SECS` (keep reading output for SECS seconds),
+`#COLSxROWS` (with --pty: resize the terminal, which sends the command SIGWINCH) `.` (close stdin)
+or `!` (stop the command now, exit 0).
 Prints the whole output on stdout and exits with the command's exit code,
 or 99 if an expectation timed out.
 """
@@ -68,6 +69,10 @@ for st in steps:
             sys.stdout.write(out.decode(errors="replace"))
             sys.stderr.write("drive.py: timed out waiting for %r\n" % want)
             sys.exit(code)
+    elif st.startswith("@"):
+        end = time.time() + float(st[1:])
+        while time.time() < end and pump(0.05):
+            pass
     elif st.startswith("#") and use_pty:
         import fcntl, struct, termios
         c, r = st[1:].split("x")

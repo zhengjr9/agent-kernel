@@ -47,6 +47,7 @@ pub mod rv;
 pub mod scheduler;
 pub mod serviceaccount;
 pub mod shell;
+pub mod shparse;
 pub mod smp;
 pub mod ssa;
 pub mod state;

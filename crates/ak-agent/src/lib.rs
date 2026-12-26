@@ -1022,6 +1022,7 @@ impl Agent {
                         link,
                         plat,
                         cancelled: false,
+                        stopped: false,
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
                     };
@@ -1254,6 +1255,8 @@ struct TaskHost<'a> {
     plat: &'a mut dyn Platform,
     /// 控制面发了 CANCEL（Pod 被删掉、或者已经在别的节点上重跑）
     cancelled: bool,
+    /// 控制面发了 STOP（终端里按了 Ctrl-Z）还没发 CONT：下一次 tick 停在那里等
+    stopped: bool,
     /// 输出实时送回控制面（`OUT`）：RUN 带 `stream=1`，或者跑着的时候控制面发了 `STREAM`
     /// （有人 attach 或者 `logs -f`）
     stream: bool,
@@ -1269,6 +1272,11 @@ pub const CANCELLED: &str = "cancelled by the control plane";
 
 impl Host for TaskHost<'_> {
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        // 挂起了就停在这个工具调用之前（大部分时间花在等工具的程序，Ctrl-Z 马上生效）
+        self.pause();
+        if let Some(why) = self.cancelled() {
+            return Err(why);
+        }
         let arg0 = args.first().map(|a| a.to_string()).unwrap_or_default();
         let ctx = vec![
             Value::Int(self.task as i64),
@@ -1395,6 +1403,7 @@ impl Host for TaskHost<'_> {
                 self.serve_while_waiting(Some(line));
             }
             self.serve_while_waiting(None);
+            self.pause();
         }
     }
 
@@ -1653,6 +1662,29 @@ impl TaskHost<'_> {
         Some(Ok((code, out)))
     }
 
+    /// 被挂起（STOP）：程序停在这里不往下执行，照常心跳、处理别的消息，直到 CONT 或 CANCEL。
+    /// 在 tick 和每次调工具之前看一次（嵌套运行的不看）。
+    fn pause(&mut self) {
+        if self.depth > 0 {
+            return;
+        }
+        while self.stopped && !self.cancelled {
+            if let Some(line) = self.io.read_line(self.link) {
+                if let Some(m) = Msg::parse(&line) {
+                    if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
+                        self.cancelled = true;
+                        break;
+                    }
+                }
+                self.serve_while_waiting(Some(line));
+                continue;
+            }
+            self.serve_while_waiting(None);
+            self.heartbeat();
+            self.plat.idle();
+        }
+    }
+
     /// 在等待中（等控制面回答、等对方节点回应）照样处理本节点服务型 Pod 的请求：
     /// 从 Pod 网络进来的连接、控制面转来的 INVOKE。别的消息留给主循环。
     fn serve_while_waiting(&mut self, line: Option<String>) {
@@ -1662,6 +1694,11 @@ impl TaskHost<'_> {
                 if m.verb == "STREAM" && m.get_u64("task") == Some(self.task) {
                     // 有人要实时看这个任务的输出：下一次 flush 把到目前为止的都送出去
                     self.stream = true;
+                    handled = true;
+                } else if matches!(m.verb, "STOP" | "CONT") && m.get_u64("task") == Some(self.task)
+                {
+                    // 作业控制（shell 里的 Ctrl-Z / fg / bg）：在等回答的时候收到的，下一次 tick 生效
+                    self.stopped = m.verb == "STOP";
                     handled = true;
                 } else if m.verb == "RESYNC" {
                     // 控制面重启或换了主副本：马上重新注册并报告这个任务还在跑，免得被当成丢了重排
@@ -1808,6 +1845,7 @@ impl TaskHost<'_> {
                     link: self.link,
                     plat: self.plat,
                     cancelled: false,
+                    stopped: false,
                     stream: false,
                     sent: 0,
                 };
@@ -2136,6 +2174,72 @@ mod tests {
         p.feed("CANCEL task=9\n");
         a.poll(&mut p, &mut c);
         assert_eq!(result_of(&p.take(), 10), ("ok".into(), "3 ".into()));
+    }
+
+    /// STOP 挂起正在跑的任务：程序停在下一个 tick，直到 CONT（接着跑完）或 CANCEL（停下）。
+    #[test]
+    fn stop_pauses_a_task_until_cont_or_cancel() {
+        use core::cell::RefCell;
+        use std::rc::Rc;
+        struct L(Rc<RefCell<Q<u8>>>, String);
+        impl Link for L {
+            fn read_byte(&mut self) -> Option<u8> {
+                self.0.borrow_mut().pop_front()
+            }
+            fn write_str(&mut self, s: &str) {
+                self.1.push_str(s)
+            }
+        }
+        // 挂起期间每 idle 一次计一次数；第 50 次时控制面送来 then 这一行
+        struct P {
+            rx: Rc<RefCell<Q<u8>>>,
+            idles: u32,
+            then: &'static str,
+        }
+        impl Platform for P {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn idle(&mut self) {
+                self.idles += 1;
+                if self.idles == 50 {
+                    self.rx.borrow_mut().extend(self.then.bytes());
+                }
+            }
+        }
+        for (then, ok, text) in [
+            ("CONT task=9\n", "ok", "20000 "),
+            ("CANCEL task=9\n", "err", CANCELLED),
+        ] {
+            let rx = Rc::new(RefCell::new(Q::new()));
+            let mut l = L(rx.clone(), String::new());
+            let mut plat = P {
+                rx: rx.clone(),
+                idles: 0,
+                then,
+            };
+            let mut a = agent();
+            rx.borrow_mut().extend(b"WELCOME node=n1\n".iter());
+            a.poll(&mut l, &mut plat);
+            let run = Line::new("RUN")
+                .num("task", 9)
+                .num("fuel", 5_000_000)
+                .text("prog", "0 20000 0 do 1 + loop .")
+                .finish();
+            // 别的任务的 STOP 不影响；这个任务的 STOP 第一次 tick 就看到
+            let feed = format!("{run}STOP task=8\nSTOP task=9\n");
+            rx.borrow_mut().extend(feed.bytes());
+            plat.idles = 0;
+            a.poll(&mut l, &mut plat);
+            let (status, out) = result_of(&l.1, 9);
+            assert_eq!(status, ok, "{}", l.1);
+            assert!(out.contains(text), "{out}");
+            assert!(plat.idles >= 50, "waited while stopped: {}", plat.idles);
+        }
     }
 
     /// 假隔离器：在“另一个环境”里重新编译执行，工具调用照样回到 L1 的 host。

@@ -560,6 +560,14 @@ rc=0; out=$(python3 scripts/wstty.py "$API" "$ADMIN" "$TTYURL" '#100x30' '~$ ' '
   '>cat emitX\x7f\x1b[H"q" "r" \r' '~qr' '~$ ' '>exit 2\r') || rc=$?
 [[ $rc == 2 ]] && pass "the terminal on a kernel node: shell prompt, commands run on kernel-2, terminal size, a raw single key, line editing, exit code" \
   || fail "kernel tty: rc=$rc $(printf '%q' "${out: -500}")"
+# 同一个终端里的管道、export 的变量和作业控制：Ctrl-Z 经串口链路让 kernel-2 上的程序挂起（STOP），fg 接着跑（CONT）
+rc=0; out=$(python3 scripts/wstty.py "$API" "$ADMIN" "$TTYURL" '~$ ' \
+  '>node emit | "[" "STDIN" env@ cat "]" cat emit\r' '~[kernel-2]' '~$ ' \
+  '>export K=val; "K" env@ "<" swap cat ">" cat emit | grep val && echo yes-ok\r' '~<val>' '~yes-ok' '~$ ' \
+  '>"w" "ait" cat emit stdin@ "got " swap cat emit\r' '~wait' '>\x1a' '~Stopped' '~$ ' \
+  '>fg\r' '~stdin@' '>back\r' '~got back' '~$ ' '>exit 4\r') || rc=$?
+[[ $rc == 4 ]] && pass "the shell on a kernel node: a pipe into AgentScript's STDIN, export to env@, Ctrl-Z and fg of a program on kernel-2" \
+  || fail "kernel shell jobs: rc=$rc $(printf '%q' "${out: -500}")"
 $A delete pod tty-host >/dev/null 2>&1 || true
 
 echo "== resources"
