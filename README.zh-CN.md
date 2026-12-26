@@ -122,18 +122,6 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 
 内核日志在 `target/nodes/<节点名>.log`。`scripts/run-node.sh` 还认 `AK_NET=1`（virtio-net 网卡，经 TCP 连控制面）、`AK_DISK=disk.img`（给 `hostPath` 和本地卷用的节点磁盘）和 `AK_NODE_TOKEN`（引导令牌）。
 
-要跨宿主机，在每台宿主机上跑一个交换机（控制面所在的机器用 `akd --pod-net`，别的机器用 `ak-podnet`），把别的宿主机写成对等宿主机。给它们同一个密钥文件，宿主机之间的流量就是加密并认证的；不写 `--pod-net-key` / `--key` 时叠加网络是明文 VXLAN，只按对等宿主机的地址过滤：
-
-```bash
-head -c 32 /dev/urandom | base64 > podnet.key     # 同一个文件拷到每台宿主机
-# 宿主机 A（10.0.0.1，控制面）
-./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
-# 宿主机 B（10.0.0.2）
-./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
-```
-
-密钥文件每 2 秒重新读一次，可以一行一个写两把：用第一把发，两把都收，所以换密钥分三步做、不用重启（见 docs/DESIGN.md 的“覆盖网络的加密和认证”）。密钥是全集群共用的：没有每台宿主机自己的身份，也没有前向保密。
-
 ### 5. 跑第一个 Agent
 
 ```bash
@@ -288,6 +276,20 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 "dns-svc:53" "query" udp emit                    \ 发一个 UDP 数据报，收回第一个回答（caps: udp）
 "/data/a.txt" "hi" file!                         \ 写挂载的卷
 ```
+
+## 跨宿主机的 Pod
+
+要跨宿主机，在每台宿主机上跑一个交换机（控制面所在的机器用 `akd --pod-net`，别的机器用 `ak-podnet`），把别的宿主机写成对等宿主机。给它们同一个密钥文件，宿主机之间的流量就是加密并认证的；不写 `--pod-net-key` / `--key` 时叠加网络是明文 VXLAN，只按对等宿主机的地址过滤：
+
+```bash
+head -c 32 /dev/urandom | base64 > podnet.key     # 同一个文件拷到每台宿主机
+# 宿主机 A（10.0.0.1，控制面）
+./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
+# 宿主机 B（10.0.0.2）
+./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
+```
+
+密钥文件每 2 秒重新读一次，可以一行一个写两把：用第一把发，两把都收，所以换密钥分三步做、不用重启（见 docs/DESIGN.md 的“覆盖网络的加密和认证”）。密钥是全集群共用的：没有每台宿主机自己的身份，也没有前向保密。`scripts/podnet-crypto-test.sh` 和 `scripts/smoke.sh` 在一台机器上跑这种部署。
 
 ## 目录
 

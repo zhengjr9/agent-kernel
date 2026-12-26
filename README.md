@@ -122,18 +122,6 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 
 Kernel logs go to `target/nodes/<name>.log`. `scripts/run-node.sh` also reads `AK_NET=1` (virtio-net and TCP to the control plane), `AK_DISK=disk.img` (a node disk for `hostPath` and local volumes) and `AK_NODE_TOKEN` (a bootstrap token).
 
-To span hosts, run a switch on every host (`akd --pod-net` where the control plane runs, `ak-podnet` elsewhere) and list the other hosts as peers. Give all of them the same key file and the traffic between hosts is encrypted and authenticated; without `--pod-net-key` / `--key` the overlay is plaintext VXLAN and only filtered by peer address:
-
-```bash
-head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every host
-# host A (10.0.0.1, control plane)
-./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
-# host B (10.0.0.2)
-./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
-```
-
-The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy.
-
 ### 5. Run your first agent
 
 ```bash
@@ -288,6 +276,20 @@ With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every r
 "dns-svc:53" "query" udp emit                    \ one UDP datagram out, the first reply back (caps: udp)
 "/data/a.txt" "hi" file!                         \ write to a mounted volume
 ```
+
+## Pods across hosts
+
+To span hosts, run a switch on every host (`akd --pod-net` where the control plane runs, `ak-podnet` elsewhere) and list the other hosts as peers. Give all of them the same key file and the traffic between hosts is encrypted and authenticated; without `--pod-net-key` / `--key` the overlay is plaintext VXLAN and only filtered by peer address:
+
+```bash
+head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every host
+# host A (10.0.0.1, control plane)
+./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
+# host B (10.0.0.2)
+./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
+```
+
+The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy. `scripts/podnet-crypto-test.sh` and `scripts/smoke.sh` run this setup on one machine.
 
 ## Repository layout
 

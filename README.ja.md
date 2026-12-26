@@ -122,18 +122,6 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 
 カーネルのログは `target/nodes/<ノード名>.log` に出ます。`scripts/run-node.sh` は `AK_NET=1`（virtio-net で TCP 接続）、`AK_DISK=disk.img`（`hostPath` やローカルボリューム用のノードディスク）、`AK_NODE_TOKEN`（ブートストラップトークン）も読みます。
 
-ホストをまたぐには、各ホストでスイッチを動かし（コントロールプレーンのあるホストは `akd --pod-net`、ほかは `ak-podnet`）、ほかのホストをピアとして並べます。全ホストに同じ鍵ファイルを渡すとホスト間の通信は暗号化・認証されます。`--pod-net-key` / `--key` がないとオーバーレイは平文の VXLAN で、ピアのアドレスで絞るだけです：
-
-```bash
-head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホストにコピー
-# ホスト A（10.0.0.1、コントロールプレーン）
-./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
-# ホスト B（10.0.0.2）
-./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
-```
-
-鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。
-
 ### 5. 最初のエージェントを動かす
 
 ```bash
@@ -288,6 +276,20 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 "dns-svc:53" "query" udp emit                    \ UDP データグラムを 1 つ送り、最初の返事を受け取る（caps: udp）
 "/data/a.txt" "hi" file!                         \ マウントしたボリュームに書く
 ```
+
+## ホストをまたぐ Pod
+
+ホストをまたぐには、各ホストでスイッチを動かし（コントロールプレーンのあるホストは `akd --pod-net`、ほかは `ak-podnet`）、ほかのホストをピアとして並べます。全ホストに同じ鍵ファイルを渡すとホスト間の通信は暗号化・認証されます。`--pod-net-key` / `--key` がないとオーバーレイは平文の VXLAN で、ピアのアドレスで絞るだけです：
+
+```bash
+head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホストにコピー
+# ホスト A（10.0.0.1、コントロールプレーン）
+./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
+# ホスト B（10.0.0.2）
+./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
+```
+
+鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。`scripts/podnet-crypto-test.sh` と `scripts/smoke.sh` がこの構成を 1 台のマシンで検証します。
 
 ## リポジトリ構成
 
