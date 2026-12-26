@@ -142,7 +142,8 @@ impl VirtioBlk {
                     addr: hdr as u64,
                     len: 16,
                     flags: DESC_NEXT,
-                    next: st as u16,
+                    // 有数据时接数据描述符（1），刷盘时直接接状态（1 也是状态描述符的位置）
+                    next: 1,
                 },
             );
             if len > 0 {
