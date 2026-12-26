@@ -508,7 +508,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/e2e.sh` | フック、ask、カーネルノード上のエージェントループ、権限、燃料、Pod ごとの記憶と共有の記憶、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG）。VM は 2 CPU で、隣でスケジューラの自己テストも動かします |
-| `scripts/smp-test.sh` | マルチ CPU のカーネルノードで 31 項目：1・2・4 CPU と割り込みなしの自己テスト、2 CPU のノードで CPU を食う Pod 2 つが同時に動くこと、忙しい Pod の隣での L2 Pod、1 CPU で無限ループが動いていてもサービス Pod と 2 つ目の Pod がすぐ応えること、高優先度の Pod が先に終わること、`sleep` / `time` / `ms`、APIC タイマ・MSI-X・IPI の回数 |
+| `scripts/smp-test.sh` | マルチ CPU のカーネルノードで 30 項目：1・2・4 CPU と割り込みなしの自己テスト、2 CPU のノードで CPU を食う Pod 2 つが同時に動くこと、忙しい Pod の隣での L2 Pod、1 CPU で無限ループが動いていてもサービス Pod と 2 つ目の Pod がすぐ応えること、高優先度の Pod が先に終わること、`sleep` / `time` / `ms`、APIC タイマ・MSI-X・IPI の回数 |
 | `scripts/akv-test.sh` | 3 レプリカの akv で 61 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、公式 `etcdctl` による gRPC、etcd 3.6.4 との応答と etcdctl 出力の比較 |
 | `scripts/akv-bench.sh` | 同じマシンでの akv と etcd の比較ベンチマーク（gRPC と JSON ゲートウェイ） |
 | `scripts/multicluster-test.sh` | 80 項目、QEMU 不要。フェデレーション 1 つとメンバークラスタ 3 つ：参加、レプリカ分割とオーバーライド、状態の集約、競合、メンバー停止時のフェイルオーバーと復帰、ServiceExport/ServiceImport と clusterset DNS、エージェントからのクラスタをまたぐ `call` と `http`、ゲートウェイの相互 TLS（不正な証明書は拒否）、クラスタをまたぐ NetworkPolicy、RBAC と Hook の配布、離脱 |

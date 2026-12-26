@@ -131,28 +131,54 @@ has '^l2:smp-a' $A logs l2-a && has '^l2:smp-a' $A logs l2-b && pass "two runtim
 [[ $(grep -cE "task [0-9]+: start \(.*runtime=l2" $LOGS/smp-a.log) -ge 2 ]] && pass "L2 tasks started with runtime=l2" || fail "no runtime=l2 in the log"
 
 echo "== preemption on a 1-cpu node: a busy loop does not starve a second pod or a serving pod"
-pod spin smp-b '"0 3000000 0 do 1 + loop ."'
-printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: echo, labels: {app: echo}}\nspec:\n  nodeName: smp-b\n  containers: [{name: agent, ports: [{containerPort: 8080}]}]\n  program: |\n    "pong" emit\n---\napiVersion: v1\nkind: Service\nmetadata: {name: echo}\nspec:\n  selector: {app: echo}\n  ports: [{port: 80, targetPort: 8080}]\n' \
+# 服务 Pod 的回答带上节点的毫秒时钟，忙循环 Pod 打印开始和结束的节点时钟：
+# 同一个节点的时钟可以直接比较，所以能确认回答确实是在忙循环跑着的时候给出的。
+# 忙循环受 fuel 上限约束：KVM 上只跑一两百毫秒，TCG 上几秒，所以不等它变成 Running，
+# 起完马上连着发请求，事后用两边的节点时钟对齐。
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: echo, labels: {app: echo}}\nspec:\n  nodeName: smp-b\n  containers: [{name: agent, ports: [{containerPort: 8080}]}]\n  program: |\n    "pong " emit ms emit\n---\napiVersion: v1\nkind: Service\nmetadata: {name: echo}\nspec:\n  selector: {app: echo}\n  ports: [{port: 80, targetPort: 8080}]\n' \
   | $A apply -f - >/dev/null
 wait_for "serving pod echo is Running on smp-b" 60 has '"phase":"Running"' $A get pod echo
-# spin 可能已经跑完了：再起一个，确认它在跑的时候测
-pod spin smp-b '"0 3000000 0 do 1 + loop ."'
-wait_for "busy pod spin is Running" 30 has '"phase":"Running"' $A get pod spin
-t0=$(date +%s%N)
-code=$(curl -s -o target/smp/echo.out -w '%{http_code}' "http://$API/api/v1/namespaces/default/services/echo/proxy/")
-t1=$(date +%s%N)
-LAT=$(( (t1 - t0) / 1000000 ))
-running=$(has '"phase":"Running"' $A get pod spin && echo yes || echo no)
-echo "    services/proxy answered $code in ${LAT} ms while spin was running: $running"
-[[ $code == 200 ]] && grep -q pong target/smp/echo.out && [[ $LAT -lt 3000 ]] \
-  && pass "serving pod answers within 3 s while a busy loop runs on the same cpu" || fail "proxy $code in ${LAT} ms"
-pod quick smp-b '"\"quick\" emit"'
-t0=$(date +%s%N)
-waitp 30 quick || fail "quick pod"
-t1=$(date +%s%N)
-QL=$(( (t1 - t0) / 1000000 ))
-echo "    second pod finished in ${QL} ms"
-[[ $QL -lt 5000 ]] && pass "a second pod finishes within 5 s next to the busy loop" || fail "quick took ${QL} ms"
+SPIN='"ms . 0 3000000 0 do 1 + loop drop ms ."'
+hits=0 maxlat=0 tries=0
+for attempt in 1 2 3; do
+  pod spin smp-b "$SPIN"
+  : >target/smp/answers
+  for i in $(seq 1 400); do
+    t0=$(date +%s%N)
+    body=$(curl -s --max-time 10 "http://$API/api/v1/namespaces/default/services/echo/proxy/" || true)
+    t1=$(date +%s%N)
+    echo "$(( (t1 - t0) / 1000000 )) $body" >>target/smp/answers
+    if (( i % 5 == 0 )) && has '"phase":"(Succeeded|Failed)"' $A get pod spin; then break; fi
+  done
+  waitp 60 spin || fail "spin pod: $($A get pod spin)"
+  read -r ss se <<<"$(span spin)"
+  tries=$attempt
+  # 落在忙循环区间里的回答
+  read -r hits maxlat <<<"$(awk -v s="$ss" -v e="$se" '$2=="pong" && $3>=s && $3<=e {n++; if ($1>m) m=$1} END {print n+0, m+0}' target/smp/answers)"
+  (( hits > 0 )) && break
+done
+echo "    spin ran $ss..$se (node ms); $hits answer(s) inside it, slowest ${maxlat} ms (attempt $tries)"
+[[ $hits -gt 0 && $maxlat -lt 3000 ]] \
+  && pass "serving pod answers within 3 s while a busy loop runs on the same cpu" \
+  || fail "answers during spin: $hits, slowest ${maxlat} ms; $(head -3 target/smp/answers | tr '\n' ' ')"
+# 第二个 Pod 要在忙循环开始之后起、在它结束之前跑完，才说明同一个 CPU 上它没被饿死
+qok=0
+for attempt in 1 2 3; do
+  pod spin smp-b "$SPIN"
+  for _ in $(seq 1 100); do has '"phase":"Running"' $A get pod spin && break; sleep 0.02; done
+  pod quick smp-b '"ms . \" quick \" emit ms ."'
+  t0=$(date +%s%N)
+  waitp 30 quick || fail "quick pod"
+  t1=$(date +%s%N)
+  QL=$(( (t1 - t0) / 1000000 ))
+  waitp 60 spin || fail "spin pod"
+  read -r ss se <<<"$(span spin)"
+  read -r qs _ qe <<<"$(span quick)"
+  echo "    second pod: $qs..$qe inside spin $ss..$se? (node ms), ${QL} ms wall (attempt $attempt)"
+  if [[ $qs -ge $ss && $qe -le $se ]]; then qok=1; break; fi
+done
+[[ $qok == 1 && $QL -lt 5000 ]] && pass "a second pod starts and finishes while the busy loop is still running (within 5 s)" \
+  || fail "quick $qs..$qe vs spin $ss..$se, ${QL} ms"
 waitp 90 spin || fail "spin pod"
 pod pre-1 smp-b "$W"
 pod pre-2 smp-b "$W"
