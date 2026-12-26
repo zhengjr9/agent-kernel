@@ -50,7 +50,7 @@ mkcert() { # 名字 subject 签发的CA
 }
 mkcert jane "/O=devs/O=qa/CN=jane" ca
 mkcert mallory "/O=system:masters/CN=mallory" rogue
-./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 \
+./target/release/akd --api 127.0.0.1:38080 --nodes $GW --token-file target/kubectl-tokens.csv --dns 127.0.0.1:38053 --node-ports 127.0.0.1 \
   --https $API --tls-cert target/kubectl-tls/server.crt --tls-key target/kubectl-tls/server.key --client-ca $CC/ca.crt --client-ca-key $CC/ca.key \
   --ingress 127.0.0.1:38081 --ingress-https 127.0.0.1:38444 \
   2>target/kubectl-akd.log &
@@ -167,8 +167,30 @@ ext=$(python3 scripts/dnsq.py 127.0.0.1:38053 greeter-alias.default.svc.cluster.
 has "ExternalName service" kubectl get --raw /api/v1/namespaces/default/services/greeter-alias/proxy/ \
   && pass "ExternalName services are not proxied" || fail "extname proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter-alias/proxy/ 2>&1)"
 kubectl delete svc greeter-alias >/dev/null
-has "Unsupported value: \"NodePort\"" kubectl create service nodeport np --tcp=80 \
-  && pass "NodePort services are refused with a clear error" || fail "nodeport: $(kubectl create service nodeport np --tcp=80 2>&1)"
+# NodePort：akd --node-ports 127.0.0.1 在宿主机上开节点端口，转给 Service（这里是按请求起 Pod 的 greeter）
+kubectl create service nodeport greeter-np --tcp=80:8080 --node-port=30080 >/dev/null
+kubectl patch svc greeter-np --type=merge -p '{"spec":{"selector":{"app":"greeter"}}}' >/dev/null
+has "greeter-np +NodePort +10\.96\.[0-9.]+ +80:30080/TCP" kubectl get svc greeter-np \
+  && pass "kubectl create service nodeport; get svc shows PORT(S) 80:30080/TCP" || fail "np get: $(kubectl get svc greeter-np 2>&1)"
+wait_for "curl to 127.0.0.1:30080 reaches the Service's backend agent" 20 has "GET /hi: +\(from sim-[ab]\)" curl -s --noproxy '*' --max-time 10 http://127.0.0.1:30080/hi
+has "provided port is already allocated" bash -c "kubectl create service nodeport np2 --tcp=81 --node-port=30080 2>&1" \
+  && has "not in the valid range" bash -c "kubectl create service nodeport np3 --tcp=82 --node-port=8080 2>&1" \
+  && has "may not be used when .type. is 'ClusterIP'" bash -c "printf 'apiVersion: v1\nkind: Service\nmetadata: {name: np4}\nspec:\n  selector: {a: b}\n  ports: [{port: 1, nodePort: 30099}]\n' | kubectl apply -f - 2>&1" \
+  && pass "node ports must be free, in 30000-32767 and only on NodePort services" || fail "np validation"
+NP=$(kubectl create service nodeport np-auto --tcp=83 -o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null)
+kubectl apply -f - >/dev/null 2>&1 <<'Q'
+apiVersion: v1
+kind: Service
+metadata: {name: np-auto}
+spec:
+  type: NodePort
+  selector: {app: np-auto}
+  ports: [{name: tcp-83, port: 83, protocol: TCP, targetPort: 83}]
+Q
+[[ $NP -ge 30000 && $NP -le 32767 && $(kubectl get svc np-auto -o jsonpath='{.spec.ports[0].nodePort}') == "$NP" ]] \
+  && pass "an omitted nodePort is allocated and kept across kubectl apply" || fail "np auto: $NP $(kubectl get svc np-auto -o jsonpath='{.spec.ports}')"
+kubectl delete svc greeter-np np-auto >/dev/null
+wait_for "deleting the Service closes its node port" 10 bash -c "! curl -s --noproxy '*' --max-time 2 http://127.0.0.1:30080/ >/dev/null 2>&1"
 
 echo "== port-forward"
 cat > target/kubectl-pf.yaml <<'POD'
@@ -881,8 +903,9 @@ apiVersion: v1
 kind: Service
 metadata: {name: tcp-echo}
 spec:
+  type: NodePort
   selector: {app: tcp-echo}
-  ports: [{name: raw, port: 7, targetPort: 7000}]
+  ports: [{name: raw, port: 7, targetPort: 7000, nodePort: 30007}]
 Q
 wait_for "a raw TCP serving pod runs" 20 has "^Running$" kubectl get pod tcp-echo -o jsonpath='{.status.phase}'
 TIP=$(kubectl get pod tcp-echo -o jsonpath='{.status.podIP}')
@@ -899,9 +922,11 @@ while True:
 print(out.decode(), end="")
 PY
 }
+export -f tcpq
 [[ $(tcpq "$TIP" 7000 "hi there" shut) == "echo:hi there" ]] && [[ $(tcpq "$TIP" 7000 "no-fin" keep) == "echo:no-fin" ]] \
   && has '"name":"tcp-echo"' kubectl get pod tcp-echo -o jsonpath='{.spec.containers[0].ports[0]}' \
   && pass "a raw TCP client reaches the pod IP (with and without closing its write side)" || fail "raw tcp: $(tcpq "$TIP" 7000 hi shut 2>&1)"
+wait_for "a raw TCP client reaches the pod through the NodePort 127.0.0.1:30007" 10 bash -c "[[ \$(tcpq 127.0.0.1 30007 via-np shut 2>/dev/null) == echo:via-np ]]"
 kubectl apply -f - >/dev/null <<'Q'
 apiVersion: v1
 kind: Pod

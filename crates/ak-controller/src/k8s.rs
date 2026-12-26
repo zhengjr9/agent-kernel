@@ -251,6 +251,8 @@ pub struct Service {
     /// `type: ExternalName` 的 `spec.externalName`：DNS 里是指向它的 CNAME，没有 ClusterIP 和后端
     pub external_name: Option<String>,
     pub ports: Vec<ServicePort>,
+    /// `type: NodePort`：每个端口在 `--node-ports` 地址上开一个节点端口（见 `nodeport.rs`）
+    pub node_port: bool,
     pub created: u64,
     pub seq: u64,
     pub calls_ok: u64,
@@ -263,6 +265,8 @@ pub struct ServicePort {
     pub port: u64,
     pub target: u64,
     pub protocol: String,
+    /// `nodePort`（30000–32767；0 表示没有）
+    pub node_port: u64,
 }
 
 /// Service 的虚拟 IP 段。
@@ -350,10 +354,17 @@ pub fn parse_service_ports(j: &Json) -> Result<Vec<ServicePort>, String> {
                 .unwrap_or(port),
             _ => port,
         };
+        let node_port = p.get("nodePort").and_then(Json::u64).unwrap_or(0);
+        if node_port != 0 && !crate::nodeport::RANGE.contains(&node_port) {
+            return Err(format!(
+                "spec.ports[{i}].nodePort: Invalid value: {node_port}: provided port is not in the valid range. The range of valid ports is 30000-32767"
+            ));
+        }
         out.push(ServicePort {
             name: p.get("name").and_then(Json::str).unwrap_or("").to_string(),
             port,
             target,
+            node_port,
             protocol: p
                 .get("protocol")
                 .and_then(Json::str)
@@ -370,10 +381,14 @@ pub fn service_ports_json(ports: &[ServicePort]) -> String {
         if !p.name.is_empty() {
             o = o.s("name", &p.name);
         }
-        o.s("protocol", &p.protocol)
+        o = o
+            .s("protocol", &p.protocol)
             .n("port", p.port)
-            .n("targetPort", p.target)
-            .finish()
+            .n("targetPort", p.target);
+        if p.node_port != 0 {
+            o = o.n("nodePort", p.node_port);
+        }
+        o.finish()
     }))
 }
 
@@ -383,7 +398,13 @@ pub fn service_ports_text(ports: &[ServicePort]) -> String {
     }
     ports
         .iter()
-        .map(|p| format!("{}/{}", p.port, p.protocol))
+        .map(|p| {
+            if p.node_port != 0 {
+                format!("{}:{}/{}", p.port, p.node_port, p.protocol)
+            } else {
+                format!("{}/{}", p.port, p.protocol)
+            }
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1464,7 +1485,7 @@ pub fn service_type(j: &Json) -> Result<Option<String>, String> {
         .and_then(Json::str)
         .unwrap_or("ClusterIP");
     match ty {
-        "ClusterIP" => Ok(None),
+        "ClusterIP" | "NodePort" => Ok(None),
         "ExternalName" => {
             let n = j
                 .at(&["spec", "externalName"])
@@ -1487,9 +1508,63 @@ pub fn service_type(j: &Json) -> Result<Option<String>, String> {
             Ok(Some(n))
         }
         other => Err(format!(
-            "spec.type: Unsupported value: {other:?}: supported values: \"ClusterIP\", \"ExternalName\""
+            "spec.type: Unsupported value: {other:?}: supported values: \"ClusterIP\", \"ExternalName\", \"NodePort\""
         )),
     }
+}
+
+/// `spec.type: NodePort`。
+pub fn is_node_port(j: &Json) -> bool {
+    j.at(&["spec", "type"]).and_then(Json::str) == Some("NodePort")
+}
+
+/// 给 NodePort Service 的端口分配节点端口：清单里写了的检查范围和有没有被别的 Service 占着，
+/// 没写的沿用旧对象同一个端口的（kubectl apply 的清单里通常不写），再没有就从 30000 起分一个空的。
+/// 不是 NodePort 时清单里不能写 nodePort。
+pub fn assign_node_ports(
+    s: &State,
+    key: &(String, String),
+    node: bool,
+    ports: &mut [ServicePort],
+    old: Option<&[ServicePort]>,
+) -> Result<(), String> {
+    if !node {
+        if let Some(i) = ports.iter().position(|p| p.node_port != 0) {
+            return Err(format!(
+                "spec.ports[{i}].nodePort: Forbidden: may not be used when `type` is 'ClusterIP'"
+            ));
+        }
+        return Ok(());
+    }
+    let taken = |np: u64, me: &[ServicePort]| {
+        s.services
+            .iter()
+            .any(|(k, v)| k != key && v.ports.iter().any(|p| p.node_port == np))
+            || me.iter().filter(|p| p.node_port == np).count() > 1
+    };
+    for i in 0..ports.len() {
+        if ports[i].node_port == 0 {
+            if let Some(o) = old.and_then(|o| o.iter().find(|o| o.port == ports[i].port)) {
+                ports[i].node_port = o.node_port;
+            }
+        }
+        if ports[i].node_port != 0 && taken(ports[i].node_port, ports) {
+            return Err(format!(
+                "spec.ports[{i}].nodePort: Invalid value: {}: provided port is already allocated",
+                ports[i].node_port
+            ));
+        }
+    }
+    for i in 0..ports.len() {
+        if ports[i].node_port == 0 {
+            let free = crate::nodeport::RANGE
+                .clone()
+                .find(|np| !taken(*np, ports) && !ports.iter().any(|p| p.node_port == *np))
+                .ok_or("no free node port in 30000-32767")?;
+            ports[i].node_port = free;
+        }
+    }
+    Ok(())
 }
 
 /// Service 的后端：模板标签匹配选择器的 Deployment（按名字排序）。
@@ -1533,6 +1608,8 @@ pub fn service_json(s: &State, svc: &Service) -> String {
                     "type",
                     if svc.external_name.is_some() {
                         "ExternalName"
+                    } else if svc.node_port {
+                        "NodePort"
                     } else {
                         "ClusterIP"
                     },

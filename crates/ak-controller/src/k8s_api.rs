@@ -2204,6 +2204,8 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     sv.meta.name,
                     if sv.external_name.is_some() {
                         "ExternalName"
+                    } else if sv.node_port {
+                        "NodePort"
                     } else {
                         "ClusterIP"
                     },
@@ -2610,7 +2612,17 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
             if selector.is_empty() && external_name.is_none() {
                 return Err(fail(400, "BadRequest", "spec.selector is required"));
             }
-            let ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
+            let mut ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
+            let node_port = crate::k8s::is_node_port(j);
+            if node_port && j.at(&["spec", "clusterIP"]).and_then(Json::str) == Some("None") {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "spec.clusterIP: Invalid value: \"None\": may not be set to 'None' for NodePort services",
+                ));
+            }
+            crate::k8s::assign_node_ports(s, &key, node_port, &mut ports, None)
+                .map_err(|e| fail(422, "Invalid", e))?;
             let want = j.at(&["spec", "clusterIP"]).and_then(Json::str);
             let cluster_ip = if external_name.is_some() {
                 if want.is_some_and(|w| !w.is_empty()) {
@@ -2637,6 +2649,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                     cluster_ip,
                     external_name,
                     ports,
+                    node_port,
                     created: now,
                     seq: 0,
                     calls_ok: 0,
@@ -3063,9 +3076,26 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                     ));
                 }
             }
-            if j.at(&["spec", "ports"]).is_some() {
-                sv.ports = crate::k8s::parse_service_ports(j).map_err(e400)?;
+            let node_port = crate::k8s::is_node_port(j);
+            if node_port && sv.cluster_ip.is_none() {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "spec.type: Invalid value: \"NodePort\": a headless service cannot be a NodePort service",
+                ));
             }
+            let mut ports = if j.at(&["spec", "ports"]).is_some() {
+                crate::k8s::parse_service_ports(j).map_err(e400)?
+            } else {
+                sv.ports.clone()
+            };
+            let old = sv.ports.clone();
+            let _ = sv;
+            crate::k8s::assign_node_ports(s, &key, node_port, &mut ports, Some(&old))
+                .map_err(|e| fail(422, "Invalid", e))?;
+            let sv = s.services.get_mut(&key).unwrap();
+            sv.ports = ports;
+            sv.node_port = node_port;
             sv.selector = selector;
             sv.meta.labels = labels;
         }

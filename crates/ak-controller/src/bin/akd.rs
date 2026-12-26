@@ -24,6 +24,7 @@ const HELP: &str = "akd [选项]
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
   --ingress ADDR      Ingress 入口（HTTP，比如 0.0.0.0:8081）：按 Ingress 规则把请求转给 Service
   --ingress-https ADDR Ingress 的 HTTPS 入口：按 SNI 用 Ingress spec.tls 里 Secret 的证书
+  --node-ports IP     NodePort Service 的节点端口开在这个地址上（比如 0.0.0.0；不写就不开）
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
@@ -50,6 +51,7 @@ fn main() {
     let mut dns: Option<String> = None;
     let mut ingress: Option<String> = None;
     let mut ingress_https: Option<String> = None;
+    let mut node_ports: Option<std::net::IpAddr> = None;
     let mut pod_net: Option<String> = None;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
@@ -86,6 +88,13 @@ fn main() {
             "--dns" => dns = Some(val("--dns")),
             "--ingress" => ingress = Some(val("--ingress")),
             "--ingress-https" => ingress_https = Some(val("--ingress-https")),
+            "--node-ports" => {
+                let v = val("--node-ports");
+                node_ports = Some(
+                    v.parse()
+                        .unwrap_or_else(|_| die(&format!("--node-ports {v}: not an IP address"))),
+                );
+            }
             "--pod-net" => pod_net = Some(val("--pod-net")),
             "--dns-upstream" => {
                 let v = val("--dns-upstream");
@@ -171,6 +180,10 @@ fn main() {
         }));
         let st = st.clone();
         thread::spawn(move || ha::run(st));
+    }
+    if let Some(ip) = node_ports {
+        let st = st.clone();
+        thread::spawn(move || ak_controller::nodeport::serve(ip, st));
     }
     if let Some(addr) = &ingress {
         let l = std::net::TcpListener::bind(addr)

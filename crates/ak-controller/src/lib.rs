@@ -28,6 +28,7 @@ pub mod lease;
 pub mod llm;
 pub mod netpol;
 pub mod netsvc;
+pub mod nodeport;
 pub mod openapi;
 pub mod pb;
 pub mod pdb;

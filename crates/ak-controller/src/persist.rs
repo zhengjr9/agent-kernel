@@ -221,6 +221,7 @@ pub fn snapshot(s: &State) -> String {
                     .unwrap_or("null".into()),
             )
             .raw("ports", &crate::k8s::service_ports_json(&v.ports))
+            .b("node_port", v.node_port)
             .n("created", v.created)
             .n("seq", v.seq)
             .n("calls_ok", v.calls_ok)
@@ -970,6 +971,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                         x.get("ports").cloned().unwrap_or(Json::Arr(vec![])),
                     )]),
                 )]))?,
+                node_port: x.get("node_port").and_then(Json::bool).unwrap_or(false),
                 created: u(x, "created"),
                 seq: u(x, "seq"),
                 calls_ok: u(x, "calls_ok"),

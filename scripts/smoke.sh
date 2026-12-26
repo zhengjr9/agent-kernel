@@ -53,7 +53,7 @@ export AK_TOKEN=$ADMIN
 # 给 https:// 出站测试用的网站证书（akd --egress-ca 信任这个 CA）
 scripts/gen-cert.sh "$ROOT/target/smoke-tls" localhost 127.0.0.1 >/dev/null
 start_akd() {
-  ./target/release/akd --api $API --nodes $GW --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
+  ./target/release/akd --api $API --nodes $GW --node-ports 127.0.0.1 --data-dir "$DATA" --token-file "$DATA/tokens.csv" --node-token "$NODE_TOKEN" \
     --dns 127.0.0.1:27053 --egress-ca "$ROOT/target/smoke-tls/ca.crt" --pod-net 127.0.0.1:27100 2>>target/smoke-akd.log &
   AKD=$!
   PIDS+=($AKD)
@@ -358,14 +358,26 @@ apiVersion: v1
 kind: Service
 metadata: {name: raw-echo}
 spec:
+  type: NodePort
   selector: {app: raw-echo}
-  ports: [{name: tcp, port: 7, targetPort: 7000}]
+  ports: [{name: tcp, port: 7, targetPort: 7000, nodePort: 30070}]
 POD
 wait_for "a raw TCP pod serves on kernel-1" 60 bash -c "$A get pods | grep -qE 'raw-echo .*Running'"
 RIP=$($A get pod raw-echo -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"].get("podIP",""))')
 printf '"raw-echo:7" "svc" tcp emit " | " emit "%s:7000" "ip" tcp emit' "$RIP" | $A run - --caps tcp --node kernel-2 --wait > target/smoke-tcp.out 2>&1 || true
 grep -q "raw:svc from default/.* | raw:ip from default/" target/smoke-tcp.out \
   && pass "an agent on kernel-2 reaches a raw TCP pod on kernel-1 by Service name and by pod IP" || fail "tcp: $(cat target/smoke-tcp.out)"
+np_out=$(python3 -c '
+import socket
+s = socket.create_connection(("127.0.0.1", 30070), timeout=20)
+s.sendall(b"from-host"); s.shutdown(socket.SHUT_WR)
+out = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    out += b
+print(out.decode(), end="")' 2>&1 || true)
+[[ "$np_out" == "raw:from-host from " ]] && pass "a host client reaches the kernel pod through NodePort 30070 (raw TCP via the node link)" || fail "nodeport: $np_out"
 $A delete pod raw-echo >/dev/null 2>&1; $A delete service raw-echo >/dev/null 2>&1 || true
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
 $A delete networkpolicy counter-clients
