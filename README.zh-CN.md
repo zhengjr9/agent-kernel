@@ -503,7 +503,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
-| `scripts/agent-runtime-test.sh` | 42 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
+| `scripts/agent-runtime-test.sh` | 43 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
 | `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |

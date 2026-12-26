@@ -503,7 +503,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
 | `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
-| `scripts/agent-runtime-test.sh` | 42 項目、シミュレートノード 2 台：AgentScript の新しい値と `try`/`catch`、Pod ごとの記憶と共有の記憶（コントロールプレーンの再起動後も残る）、署名付き・名前空間付きで全引数を見るフック、admission フック、予算、akctl と `kubectl create --raw` による人の承認、タイムアウト、監査記録、実行中にノードを止められた Pod がもう一方のノードでチェックポイントから再開し POST を一度も繰り返さないこと |
+| `scripts/agent-runtime-test.sh` | 43 項目、シミュレートノード 2 台：AgentScript の新しい値と `try`/`catch`、Pod ごとの記憶と共有の記憶（コントロールプレーンの再起動後も残る）、署名付き・名前空間付きで全引数を見るフック、admission フック、予算、akctl と `kubectl create --raw` による人の承認、タイムアウト、監査記録、実行中にノードを止められた Pod がもう一方のノードでチェックポイントから再開し POST を一度も繰り返さないこと |
 | `scripts/agent-harness-test.sh` | モデル側の 62 項目。ローカルの偽の Anthropic、OpenAI 互換、MCP サーバーを相手に（本物の API にはつながない）：鍵は Secret から取りログに出ない、SSE ストリーミングが `logs -f` に流れる、429 とタイムアウトのリトライ、5xx、予算、レート制限、コンテキストの要約、組み込みツール・ワード・MCP ツールを使うエージェントループ（MCP の並列呼び出し）、モデル主導の呼び出しにも caps・フック・NetworkPolicy が効く、HTTPS、実行記録、`/metrics`、`akctl eval` |
 | `scripts/e2e.sh` | フック、ask、カーネルノード上のエージェントループ、権限、燃料、Pod ごとの記憶と共有の記憶、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |

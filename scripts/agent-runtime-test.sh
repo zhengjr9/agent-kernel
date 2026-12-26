@@ -46,10 +46,12 @@ SECRET=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
 scripts/gen-cert.sh "$D/tls" 127.0.0.1 >/dev/null
 
-# 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数
+# 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数，
+# GET /slow-started 返回开始过几次 /slow
 python3 - "$WEB" > "$D/web.log" 2>&1 <<'PY' &
 import http.server, json, sys, time, threading
 counts = {}
+slow = [0]
 lock = threading.Lock()
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self, b):
@@ -61,7 +63,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.reply("posted " + self.path)
     def do_GET(self):
         if self.path == "/slow":
+            with lock: slow[0] += 1
             time.sleep(2.5); return self.reply("slow")
+        if self.path == "/slow-started":
+            with lock: return self.reply(str(slow[0]))
         with lock: self.reply(json.dumps(counts, sort_keys=True))
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
@@ -268,6 +273,9 @@ wait_for "long-job runs on sim-a" 20 has '"nodeName":"sim-a"' $A get pod long-jo
 start_node sim-b
 wait_for "sim-b joins" 15 has "sim-b +Ready" $A nodes
 wait_for "two steps are posted before the node dies" 30 has '"/step/2": 1' curl -s "http://127.0.0.1:$WEB/stats"
+# 等第二步的 kv! 也做完、节点进了慢 GET 再杀：杀在有副作用的调用中途是“结果未知”（另有单元测试），
+# 这里要测的是恢复后不重做已经做完的调用
+wait_for "the node is inside step 2's slow GET" 30 has '^2$' curl -s "http://127.0.0.1:$WEB/slow-started"
 has "^[0-9]+ +1 +[0-9]+ +sim-a" $A checkpoints && pass "akctl checkpoints shows the latest checkpoint from sim-a" || fail "checkpoints: $($A checkpoints)"
 kill "$PID_sim_a"
 echo "  killed sim-a"

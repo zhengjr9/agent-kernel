@@ -167,6 +167,8 @@ AK_DISK=$DISK AK_MEM=512M AK_LOGDIR=$OUT ./scripts/run-node.sh ktest $GW >/dev/n
 NODE=$!
 PIDS+=($NODE)
 wait_for "kernel node ktest registers" 90 bash -c "$A get nodes | grep -q 'ktest *Ready'"
+# CRASH 紧跟在 WELCOME 之后发出，可能比 NodeReady 晚到一点：等它出现，而不是只看一次
+for _ in $(seq 1 75); do has 'node.crash.*previous boot crashed: CPU exception 14' $A get events && break; sleep 0.2; done
 has 'node.crash.*previous boot crashed: CPU exception 14' $A get events && pass "the node reports the previous boot's kernel crash as an event" \
   || fail "crash event: $($A get events | tail -5)"
 has "null pointer dereference" $A node crash ktest && pass "akctl node crash shows the registers and backtrace" || fail "akctl node crash"
