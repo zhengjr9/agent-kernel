@@ -624,6 +624,10 @@ fn pod_json(_: &u64, t: &Task) -> String {
         .n("attempts", t.attempts)
         .s("output", &t.output)
         .n("fuel_used", t.fuel_used)
+        .raw(
+            "exit_code",
+            &t.exit_code.map(|c| c.to_string()).unwrap_or("null".into()),
+        )
         .s("reason", &t.reason)
         .n("created", t.created)
         .raw("finished", &opt_num(t.finished))
@@ -654,6 +658,7 @@ fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
             attempts: u(p, "attempts") as u32,
             output: p.get("output").and_then(Json::str).unwrap_or("").into(),
             fuel_used: u(p, "fuel_used"),
+            exit_code: p.get("exit_code").and_then(Json::u64).map(|c| c as i32),
             reason: p.get("reason").and_then(Json::str).unwrap_or("").into(),
             created: u(p, "created"),
             finished: opt_u(p, "finished"),

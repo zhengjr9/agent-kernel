@@ -37,6 +37,11 @@ pub(crate) struct Job {
     pub prio: u8,
     /// 治理和可靠性设置（预算、批准、检查点和从哪个检查点接着跑）
     pub opts: TaskOpts,
+    /// 用户态程序（RUN 的 `bin=` 和 `args=`）；None 是 AgentScript 程序
+    pub bin: Option<(String, Vec<String>)>,
+    /// Pod 的身份（securityContext.runAsUser / runAsGroup）
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
@@ -135,6 +140,9 @@ fn worker<L: Link + 'static, P: Platform + 'static>(
     unsafe {
         let exec = run_job(p, rt, &job);
         (*p).agent.task_run = job.run;
+        if job.bin.is_some() {
+            (*p).agent.last_exit = Some(exit_code(&exec));
+        }
         let scope = scope_of(job.id, &job.env);
         (*p).agent
             .finish_task(job.id, exec, Some(&scope), &mut (*p).link, &mut (*p).plat);
@@ -218,8 +226,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         ],
     );
     let mut opts = job.opts.clone();
-    if job.iso.is_some() {
-        // L2 沙箱里的任务不做检查点（虚拟机在 guest 里，状态拿不出来）
+    if job.iso.is_some() || job.bin.is_some() {
+        // L2 沙箱里的任务和用户态程序不做检查点（虚拟机在 guest 里 / 进程的状态拿不出来）
         opts.ckpt = false;
         opts.resume = None;
     }
@@ -235,12 +243,16 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         give_back(iso);
         return failed(format!("denied by hook #{hid} at task.start"));
     }
-    let prog = match ak_vm::compile(&job.src, &caps_ref) {
-        Ok(prog) => prog,
-        Err(e) => {
-            give_back(iso);
-            return failed(format!("compile: {e}"));
-        }
+    // 用户态程序不编译 AgentScript
+    let prog = match &job.bin {
+        Some(_) => None,
+        None => match ak_vm::compile(&job.src, &caps_ref) {
+            Ok(prog) => Some(prog),
+            Err(e) => {
+                give_back(iso);
+                return failed(format!("compile: {e}"));
+            }
+        },
     };
     let lim = Limits {
         fuel: job.fuel,
@@ -293,15 +305,37 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         opts,
         caps: &job.caps,
         src: &job.src,
+        uid: job.uid,
+        gid: job.gid,
     };
-    let exec = match iso.as_mut() {
-        Some(i) => {
+    // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777，都属于 root
+    host.plat.fs_cred(0, 0);
+    for m in &job.local {
+        let mode = if m.prefix.starts_with("/local-path/") {
+            0o777
+        } else {
+            0o755
+        };
+        let _ = host.plat.disk_mkdir(&m.prefix, mode);
+    }
+    let exec = match (&job.bin, prog, iso.as_mut()) {
+        // 用户态程序：运行时执行用户代码时放开大锁（见 `ProcSpec::rt`），系统调用拿着锁处理
+        (Some((path, args)), _, _) => run_binary(
+            (*p).agent.procs.as_deref(),
+            &mut host,
+            path,
+            args.clone(),
+            &caps_ref,
+            &lim,
+        ),
+        (None, _, Some(i)) => {
             rt.unlock();
             let r = i.run(&job.src, &caps_ref, &lim, &mut Released::new(&mut host, rt));
             rt.lock();
             r.unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind())))
         }
-        None => run_vm(&prog, &lim, &mut host, resume.as_deref()),
+        (None, Some(prog), None) => run_vm(&prog, &lim, &mut host, resume.as_deref()),
+        (None, None, None) => failed("nothing to run".into()),
     };
     drop(host);
     give_back(iso);

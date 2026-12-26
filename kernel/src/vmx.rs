@@ -161,8 +161,6 @@ static mut EPT: [Page; 4] = [
     Page([0; 4096]),
     Page([0; 4096]),
 ];
-/// 宿主的 TSS：VM exit 要求宿主 TR 选择子非零，本内核本身不用 TSS
-static mut HOST_TSS: [u8; 104] = [0; 104];
 
 unsafe fn vmwrite(field: u64, v: u64) -> bool {
     let bad: u8;
@@ -345,7 +343,8 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     w(HOST_CR4, read_cr4());
     w(HOST_FS_BASE, rdmsr(IA32_FS_BASE));
     w(HOST_GS_BASE, rdmsr(IA32_GS_BASE));
-    w(HOST_TR_BASE, core::ptr::addr_of!(HOST_TSS) as u64);
+    // VM exit 要求宿主 TR 非零：用内核自己的 TSS（gdt.rs，选择子 0x18）
+    w(HOST_TR_BASE, crate::gdt::tss_addr());
     w(HOST_GDTR_BASE, descriptor_table_base(false));
     w(HOST_IDTR_BASE, descriptor_table_base(true));
     w(HOST_SYSENTER_CS, 0);

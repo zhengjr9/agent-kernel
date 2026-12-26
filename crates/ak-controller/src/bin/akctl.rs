@@ -28,6 +28,8 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   原生命令：
 
   nodes                               列出节点
+  node poweroff|reboot <节点>         让内核节点经 ACPI 关机 / 重启
+  node crash <节点>                   节点内核上次崩溃的记录（寄存器、调用栈）
   tasks                               列出任务
   get <任务ID>                        查看任务详情和输出
   run <文件|-> [--fuel N] [--caps a,b] [--require vmx] [--node 名] [--wait]
@@ -566,6 +568,20 @@ fn main() {
     let cmd: Vec<&str> = args.iter().map(String::as_str).collect();
     match cmd.as_slice() {
         ["nodes", ..] => print!("{}", get("/nodes?format=text")),
+        ["node", act @ ("poweroff" | "reboot"), name] => {
+            let action = if *act == "poweroff" { "off" } else { "reboot" };
+            match http(
+                &server,
+                "POST",
+                &format!("/nodes/{name}/power?action={action}"),
+                "",
+            ) {
+                Ok((202, _)) => println!("node {name}: {act} requested"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["node", "crash", name] => print!("{}", get(&format!("/nodes/{name}/crash"))),
         ["tasks", ..] => print!("{}", get("/tasks?format=text")),
         ["get", id] if id.parse::<u64>().is_ok() => {
             print!("{}", get(&format!("/tasks/{id}?format=text")))

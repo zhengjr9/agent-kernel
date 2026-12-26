@@ -9,8 +9,11 @@
 #           AK_PODNET_NAME=名字 给 Pod 网络起名字（默认 l2；名字不同的节点不直连，经控制面转发），
 #           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用，
 #           AK_CPUS=N 给虚拟机 N 个 CPU（默认 1；内核把它们都启动起来，任务槽默认也是 N），
-#           AK_SLOTS=N 任务槽数（内核命令行 slots=N，默认等于 CPU 数），AK_MEM 内存（默认 256M），
-#           AK_KARGS="…" 追加到内核命令行的参数（比如 irq=poll 关掉中断、apic=xapic 不用 x2APIC）。
+#           AK_SLOTS=N 任务槽数（内核命令行 slots=N，默认等于 CPU 数），AK_MEM=虚拟机内存（默认 256M；内核按 PVH 内存表管理全部内存），
+#           AK_KARGS="…" 追加到内核命令行的参数（比如 irq=poll 关掉中断、apic=xapic 不用 x2APIC），
+#           AK_LINK=vsock 控制面链路走 virtio-vsock（宿主机要有 /dev/vhost-vsock，再跑 scripts/vsock-bridge.py
+#           把 vsock 端口 AK_VSOCK_PORT（默认 7001）转到网关），AK_VSOCK_CID 指定 guest CID（默认按节点名算）。
+# 每个节点都带一个 virtio-rng（内核随机数的种子），关机走 ACPI（akctl node poweroff 让 QEMU 正常退出）。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
 NAME=${1:?node name}
@@ -27,7 +30,13 @@ if [[ -w /dev/kvm ]]; then ACCEL=(-accel kvm -cpu host); fi
 FIRST=${CP%%,*}
 CPHOST=${FIRST%:*}
 CPPORT=${FIRST##*:}
-if [[ "${AK_NET:-0}" == 1 ]]; then
+if [[ "${AK_LINK:-}" == vsock ]]; then
+  # vsock 链路：guest 连宿主机（CID 2）的 AK_VSOCK_PORT，vsock-bridge.py 把它转到网关
+  H=$(printf '%s' "$NAME" | cksum | awk '{print $1}')
+  CID=${AK_VSOCK_CID:-$((1000 + H % 60000))}
+  LINK=(-serial null -device "vhost-vsock-pci,guest-cid=$CID")
+  CMDLINE="node=$NAME vsock=${AK_VSOCK_PORT:-7001}"
+elif [[ "${AK_NET:-0}" == 1 ]]; then
   # 网络模式：virtio-net 网卡接 QEMU user 网络（DHCP 给 10.0.2.15，10.0.2.2 是宿主机），
   # 控制面链路走 TCP（内核命令行 cp=IP:端口[,IP:端口…]），COM2 不接。
   # 多个地址（高可用的多个副本）时，内核连不上或被拒绝就换下一个。
@@ -71,6 +80,6 @@ fi
 [[ -n "${AK_SLOTS:-}" ]] && CMDLINE="$CMDLINE slots=$AK_SLOTS"
 [[ -n "${AK_KARGS:-}" ]] && CMDLINE="$CMDLINE $AK_KARGS"
 exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp "${AK_CPUS:-1}" -m "${AK_MEM:-256M}" -display none -no-reboot \
-  -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" "${DISK[@]}" \
+  -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" "${DISK[@]}" -device virtio-rng-pci \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel "$KERNEL" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"

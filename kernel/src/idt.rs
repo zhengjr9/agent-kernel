@@ -1,10 +1,17 @@
 //! 中断描述符表：256 个向量的汇编桩。
 //!
-//! - 0–31 是 CPU 异常：统一的 Rust 处理函数打印现场后停机（任何异常都留下可读的诊断信息）；
-//! - 32–255 是外部中断和 IPI：`irq_common` 保存全部通用寄存器后调 [`ak_irq`]，按向量分发
+//! - 0–31 是 CPU 异常（`isr_common`）：内核态的异常打印寄存器、缺页原因（含保护页 → 内核栈溢出）、
+//!   按帧指针回溯调用栈，有磁盘时写一份崩溃记录（crash.rs），然后停机；
+//! - 32–255 是外部中断和 IPI（`irq_common`）：保存全部通用寄存器后调 [`ak_irq`]，按向量分发
 //!   （APIC 定时器、调度 IPI、串口、virtio 的 MSI-X，见 `apic.rs` 的向量表），处理完发 EOI，
 //!   需要换线程时在这里调 `sched::preempt`（被打断的线程的现场就留在它自己的栈上，换回来时
-//!   从这里 `iretq` 接着跑）。每个向量收到多少次中断记在 [`COUNTS`] 里。
+//!   从这里 `iretq` 接着跑）。每个向量收到多少次中断记在 [`COUNTS`] 里；
+//! - 从用户态（CS 的 RPL = 3）进来的异常和中断：桩先 `swapgs`（用户态时 GS 基址是用户的，
+//!   内核的每 CPU 数据在 KERNEL_GS_BASE 里），中断照常分发、发 EOI，然后现场存进当前进程的上下文，
+//!   回到进入用户态的那个内核调用点（`process::Process::enter` 返回）。用户进程跑在调度器的内核线程里，
+//!   所以时钟中断打断用户程序以后，那个线程回到内核再决定让不让出 CPU（见 process.rs）。
+//!
+//! 双重错误、NMI 用 IST1，缺页用 IST2（内核栈溢出时还有栈可用），每个 CPU 的 TSS 各有一套，见 gdt.rs。
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,7 +79,12 @@ global_asm!(
     .set i, i + 1
     .endr
 
+    // 栈上（从低到高）：向量、错误码、rip、cs、rflags、rsp、ss；保存完 15 个通用寄存器后 cs 在 [rsp + 18*8]
 irq_common:
+    test qword ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:
     push rax
     push rbx
     push rcx
@@ -89,9 +101,11 @@ irq_common:
     push r14
     push r15
     mov rdi, rsp
+    cld
+    test qword ptr [rsp + 18*8], 3
+    jnz 5f
     mov rbx, rsp
     and rsp, -16
-    cld
     call ak_irq
     mov rsp, rbx
     pop r15
@@ -111,8 +125,20 @@ irq_common:
     pop rax
     add rsp, 16
     iretq
+5:
+    // 用户态被中断：分发完回到进程运行时（不返回）
+    and rsp, -16
+    call ak_user_irq
+6:
+    hlt
+    jmp 6b
 
 isr_common:
+    test qword ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:
+    cld
     push rax
     push rbx
     push rcx
@@ -129,10 +155,18 @@ isr_common:
     push r14
     push r15
     mov rdi, rsp
+    // 从用户态来的：交给进程运行时（不返回，直接回到 enter 的调用者）
+    test qword ptr [rsp + 18*8], 3
+    jnz 5f
+    mov rbx, rsp
     and rsp, -16
     call ak_exception
 4:
     hlt
+    jmp 4b
+5:
+    and rsp, -16
+    call ak_user_trap
     jmp 4b
 
     .section .rodata
@@ -154,31 +188,35 @@ extern "C" {
     static ak_isr_table: [u64; 256];
 }
 
+/// 用户程序的时间片计时器（没有周期时钟中断、`irq=poll` 时才用的 LAPIC 一次性计时器，见 utimer.rs）。
+/// 0xE0–0xEF 是重映射过的 8259 的向量，所以放在 0xF0
+pub const VEC_UTIMER: u8 = 0xF0;
+pub const VEC_SPURIOUS: u8 = crate::apic::VEC_SPURIOUS;
+
 #[repr(C)]
-#[allow(dead_code)]
 pub struct Frame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rbp: u64,
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
-    rcx: u64,
-    rbx: u64,
-    rax: u64,
-    vector: u64,
-    error: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
 const NAMES: [&str; 32] = [
@@ -216,33 +254,30 @@ const NAMES: [&str; 32] = [
     "reserved",
 ];
 
+pub fn name(vector: u64) -> &'static str {
+    match vector as u8 {
+        VEC_UTIMER => "timer",
+        crate::apic::VEC_TIMER => "timer",
+        VEC_SPURIOUS => "spurious interrupt",
+        v => NAMES.get(v as usize).copied().unwrap_or("interrupt"),
+    }
+}
+
+/// 缺页错误码的文字说明。
+pub fn pf_reason(error: u64) -> &'static str {
+    match (error & 1 != 0, error & 2 != 0, error & 16 != 0) {
+        (_, _, true) => "instruction fetch",
+        (false, false, _) => "read of an unmapped address",
+        (false, true, _) => "write to an unmapped address",
+        (true, false, _) => "read of a protected page",
+        (true, true, _) => "write to a read-only or protected page",
+    }
+}
+
+/// 内核态的 CPU 异常：打印、写崩溃记录、停机（见 crash.rs）。
 #[no_mangle]
 extern "C" fn ak_exception(f: &Frame) -> ! {
-    let name = NAMES.get(f.vector as usize).copied().unwrap_or("?");
-    crate::println!(
-        "\n!!! CPU exception {} ({}) error={:#x}",
-        f.vector,
-        name,
-        f.error
-    );
-    crate::println!(
-        "    rip={:#x} rsp={:#x} rflags={:#x} cr2={:#x}",
-        f.rip,
-        f.rsp,
-        f.rflags,
-        unsafe { crate::io::read_cr2() }
-    );
-    crate::println!(
-        "    rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rdi={:#x} rsi={:#x}",
-        f.rax,
-        f.rbx,
-        f.rcx,
-        f.rdx,
-        f.rdi,
-        f.rsi
-    );
-    crate::io::qemu_exit(0x7f);
-    crate::io::halt_forever()
+    crate::crash::exception(f)
 }
 
 #[repr(C, align(16))]
@@ -275,14 +310,14 @@ pub fn set_handler(vector: u8, f: fn(u8)) {
     HANDLERS.lock()[vector as usize] = Some(f);
 }
 
-#[no_mangle]
-extern "C" fn ak_irq(f: &mut Frame) {
-    let v = f.vector as u8;
+/// 按向量分发一个中断（内核态和用户态被打断时都走这里），发 EOI。
+fn dispatch(v: u8) {
     COUNTS[v as usize].fetch_add(1, Ordering::Relaxed);
     match v {
         // APIC 伪中断不发 EOI；8259 已经屏蔽，它的伪中断也不发
-        crate::apic::VEC_SPURIOUS => return,
-        v if v >= crate::apic::VEC_PIC && v < crate::apic::VEC_PIC + 16 => return,
+        VEC_SPURIOUS => {}
+        v if (crate::apic::VEC_PIC..crate::apic::VEC_PIC + 16).contains(&v) => {}
+        VEC_UTIMER => crate::utimer::eoi(),
         crate::apic::VEC_TIMER => {
             crate::apic::eoi();
             crate::sched::timer_tick();
@@ -299,16 +334,44 @@ extern "C" fn ak_irq(f: &mut Frame) {
             crate::apic::eoi();
         }
     }
+}
+
+#[no_mangle]
+extern "C" fn ak_irq(f: &mut Frame) {
+    dispatch(f.vector as u8);
     // 从中断返回前看要不要换线程（时间片用完、更高优先级的线程醒了）
     crate::sched::preempt();
+}
+
+/// 用户态被中断：照常分发，然后回到进程运行时（`Process::enter` 返回 `Trap::Preempt`），
+/// 由那个内核线程决定让不让出 CPU。
+#[no_mangle]
+extern "C" fn ak_user_irq(f: &Frame) -> ! {
+    dispatch(f.vector as u8);
+    crate::process::user_trap(f)
+}
+
+/// 用户态的 CPU 异常：交给进程运行时（杀掉进程），内核照常运行。
+#[no_mangle]
+extern "C" fn ak_user_trap(f: &Frame) -> ! {
+    crate::process::user_trap(f)
 }
 
 pub fn init() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         for (v, &h) in ak_isr_table.iter().enumerate() {
-            // 中断门：present, DPL0, type 0xE；选择子 0x08
-            idt.0[v * 2] = (h & 0xffff) | (0x08 << 16) | (0x8e << 40) | ((h >> 16) & 0xffff) << 48;
+            let ist: u64 = match v {
+                2 | 8 => 1,
+                14 => 2,
+                _ => 0,
+            };
+            // 中断门：present, DPL0, type 0xE；选择子 0x08；IST 在 bit 32..34
+            idt.0[v * 2] = (h & 0xffff)
+                | ((crate::gdt::KCODE as u64) << 16)
+                | (ist << 32)
+                | (0x8e << 40)
+                | ((h >> 16) & 0xffff) << 48;
             idt.0[v * 2 + 1] = h >> 32;
         }
     }

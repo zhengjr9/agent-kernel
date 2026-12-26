@@ -27,7 +27,7 @@
 
 | | |
 |---|---|
-| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。中断驱动（APIC 定时器、IOAPIC、MSI-X）、多核（SMP），有抢占式的优先级调度器：每个 Pod 跑在自己的内核线程里，一个节点默认每个 CPU 同时跑一个 Pod。 |
+| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。中断驱动（APIC 定时器、IOAPIC、MSI-X）、多核（SMP），有抢占式的优先级调度器：每个 Pod 跑在自己的内核线程里，一个节点默认每个 CPU 同时跑一个 Pod。用自己的页表管理虚拟机的全部内存，把静态 ELF 程序作为隔离的 ring 3 进程运行，节点磁盘是带日志和权限的文件系统。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到内核里的 `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`，和控制面上的 `admission`、`schedule`。Hook 看得到工具的全部参数，能观察、拒绝或者交给人批准，可以限定在一个命名空间里，可以要求带 HMAC 或 Ed25519 签名；每个判定都记进审计记录。 |
 | 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep`。 |
 | ♻️ **扛得住故障的 Agent** | 记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享，随高可用复制。写了 `checkpoint: true` 的 Pod 丢了节点以后在另一个节点上从最后一次工具调用接着跑，已经做过的调用不会重做。每个 Pod 的工具预算和人工批准把 Agent 管住。 |
@@ -39,7 +39,7 @@
 | 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。还有每个 Pod 的执行记录、Prometheus 的 `/metrics` 和评测工具。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 150 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -448,14 +448,41 @@ printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadat
 ```
 
 覆盖了：带健康和容量的集群注册、内置资源、自定义资源、RBAC、NetworkPolicy 和 AI Agent Hook 的分发，按名字、标签和 region/zone 分布选集群，副本复制或划分（静态权重、可用容量、聚合），按集群覆盖（程序、镜像、env、标签、JSON Pointer），状态汇总，冲突处理，带优雅驱逐的故障转移（恢复后搬回来或者不搬），ServiceExport/ServiceImport 和集群 DNS，跨集群的 `call` 和 `http`，对其他集群来的调用方做 NetworkPolicy 检查，干净的退出。信任粒度是集群：一个成员的网关为它自己 Pod 的身份担保。联邦控制面没有高可用，成员是推模式、用管理员令牌访问，没有跨集群的 TCP/UDP 和 Pod 之间直连的网络。API、数据路径、故障转移规则和完整的缺失清单见 docs/DESIGN.md 6.6 节。`scripts/multicluster-test.sh` 在一台机器上跑一个联邦和三个成员集群。
+## 内核：内存、用户程序、磁盘、设备
+
+内核管理虚拟机的全部内存：PVH 内存表上的帧分配器、自己的四级页表（内核各段 W^X、每个栈下面有保护页、第 0 页不映射）、从帧分配器扩展的堆。它把静态 ELF 程序作为 ring 3 进程运行（每个进程有自己的地址空间），节点磁盘用带日志、目录和权限的文件系统，开机时找出 virtio-rng、virtio-vsock 和 ACPI。
+
+Pod 可以不写 AgentScript，而是跑一个 ELF 程序：
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: hello-elf}
+spec:
+  binary: /bin/hello                # Pod 某个卷里的路径
+  args: ["exit=7"]
+  securityContext: {runAsUser: 1000}
+  volumes: [{name: bin, hostPath: {path: /opt/bin}}]
+  volumeMounts: [{name: bin, mountPath: /bin, readOnly: true}]
+```
+
+- 程序用 `kernel/user` 里的 `no_std` 运行库编（`cd kernel/user && cargo build --release`，产出静态 PIE）。节点开机前用 `./target/release/akfs put node.img /opt/bin/hello kernel/user/target/x86_64-unknown-none/release/hello --mode 755` 放进节点磁盘镜像，或者 base64 编码后放进 ConfigMap。
+- 程序的输出就是 Pod 的日志，退出码就是容器的 `exitCode`。碰内核内存、解引用空指针、执行特权指令的进程被杀（退出码 139），节点照常运行。CPU 时间（fuel：1 = 10 微秒）和 `limits.memory` 都会强制执行；和内核线程一样被 100 Hz 的 APIC 时钟中断抢占，死循环也停得下来。
+- 系统调用：write（日志）、read（`attach -i` 送来的标准输入）、sleep、yield、扩大内存、时间、随机数、hostPath 和 local 卷上的文件操作（按 `runAsUser` 检查权限），以及 `tool`：调 agent 的工具，权限检查和 AgentScript 一样。
+- 节点磁盘用 akfs v2：目录、属主/组/权限位、元数据日志和数据写时复制，所以写到一半杀掉 QEMU，磁盘也是一致的。老的 akfs v1 磁盘第一次挂载时自动迁移。宿主机上用 `akfs mkfs|put|get|ls|fsck|crash` 操作镜像。
+- 开机找到的设备是节点标签（`ak.agent/dev.virtio-rng`、`ak.agent/dev.acpi` ……），还有 `ak.agent/feat.usermode`。`akctl node poweroff 节点`（或 `reboot`）经 ACPI 关掉虚拟机。`run-node.sh` 设 `AK_LINK=vsock` 时控制面链路走 virtio-vsock（宿主机上跑 `scripts/vsock-bridge.py`），`AK_MEM` 设虚拟机内存。
+- 内核 panic 或出异常时打印寄存器和调用栈，把崩溃记录写进节点磁盘，下次开机作为节点事件报告（`akctl node crash 节点` 查看）。
+
+局限：一个任务一个进程，没有 fork/exec/线程/信号，系统调用编号是内核自己的（不兼容 Linux）；每个进程跑在它的 Pod 的内核线程里、在节点 agent 的大锁外执行，和别的线程一样被抢占；没有 `/dev/vhost-vsock` 的机器上 vsock 链路没跑过。详见 docs/DESIGN.md 的“内存管理”“用户态进程和系统调用”“设备”“文件系统”“崩溃处理”。
 
 ## 目录
 
 ```
-kernel/                    裸机内核（no_std）：启动、驱动、smoltcp、L1 hypervisor、akfs
+kernel/                    裸机内核（no_std）：启动、内存和页表、进程和系统调用、VFS、驱动、smoltcp、L1 hypervisor
+kernel/user/               用户态 ELF Pod 的 no_std 运行库和测试程序
 crates/ak-agent            内置节点 agent，也就是 kubelet，外加 AI Hook 总线（no_std）
 crates/ak-vm               AgentScript 编译器和沙箱解释器（no_std）
-crates/ak-proto            节点和控制面之间的行协议、DNS 编解码（no_std）
+crates/ak-proto            节点和控制面之间的行协议、DNS 编解码、akfs v2 文件系统（no_std），以及宿主机工具 akfs
 crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress、
                            多集群联邦（src/fed/）和多集群服务（src/mcs.rs）
 crates/ak-node-sim         模拟节点：宿主进程里的同一份 agent 代码
@@ -471,6 +498,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | VM、agent、协议和控制器的单元测试，包括模型客户端、SSE 解析、重试、MCP 和 harness |
+| `scripts/kernel-test.sh` | 40 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
@@ -489,9 +517,9 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript 或者由节点内核运行的静态 ELF 程序，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
 
-**最新进展**：Agent 运行时长大了。AgentScript 有了浮点、列表、映射、JSON、字符串和正则的词、异常、命名值和标准库；Agent 的记忆搬进了控制面（默认每个 Pod 一份，也堵上了同一节点上的 Pod 能读到彼此的键的漏洞）；Hook 多了模型、结果、内存压力、准入和调度这些点，有了全部参数、身份、命名空间、签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：这一轮一起合入了 Agent harness、Agent 运行时、多核内核、内核的内存管理和用户态、多集群联邦。`akd` 自己调 Anthropic Messages API 和 OpenAI 兼容的接口，`agent` 让模型驱动一个工具循环，工具调用回到 Pod 所在的节点上执行。AgentScript 有了浮点、列表、映射、JSON、正则、异常、命名值和标准库；Agent 的记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享；Hook 多了模型、结果、内存压力、准入和调度这些点，有了签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。节点内核变成中断驱动（APIC、IOAPIC、MSI-X）、多核，有抢占式的优先级调度器，一个节点同时跑几个 Pod；它用自己的页表管理虚拟机的全部内存，把静态 ELF 程序作为 ring 3 进程运行（和内核线程一样被时钟中断抢占），开机时找到 virtio-rng、virtio-vsock 和 ACPI，节点磁盘换成带目录、权限和日志的 akfs v2。`akd --federation` 把普通资源分发到多个成员集群并做故障转移，Agent 经双向 TLS 网关调别的集群里的 Service。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 

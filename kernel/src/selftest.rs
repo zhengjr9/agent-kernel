@@ -1,235 +1,634 @@
-//! 调度器和中断的自检（`selftest=1` 时启动后跑，结果打到控制台：`[sched-test] 名字 … ok/FAIL`）：
-//! 时钟中断真的在来、`sleep` 不占 CPU 且准时、两个不让出的忙循环线程靠抢占轮流跑、高优先级线程
-//! 拿到大部分 CPU 但低优先级的不会饿死、多核时线程分散到不同 CPU 上并行、睡眠锁和事件计数。
-use crate::{apic, clock, idt, sched};
-use alloc::sync::Arc;
+//! 启动自检（`selftest=1`）：帧分配器、页表、内核堆扩展、用户态进程和系统调用、进程隔离；
+//! 以及 kernel-test.sh 用的文件系统断电测试（`fstest=write|check`）和崩溃记录测试（`crashtest=…`）。
+use crate::process::{Process, Sched, HEAP_BASE};
+use crate::syscall::KernelProcs;
+use ak_agent::{LocalMount, ProcSpec, ProcessRuntime};
+use ak_proto::akfs2::Cred;
+use ak_vm::{Host, Tool, Value};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-fn report(name: &str, ok: bool, detail: alloc::string::String) -> bool {
-    crate::println!(
-        "[sched-test] {name}: {detail} -> {}",
-        if ok { "ok" } else { "FAIL" }
-    );
-    ok
+pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
+pub static EVIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evil"));
+pub static SYSTEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/systest"));
+
+struct Tally {
+    ok: u32,
+    n: u32,
 }
 
-/// 起 `n` 个忙循环线程跑 `ms` 毫秒（不让出、不睡），返回每个线程数到多少、跑在哪些 CPU 上。
-fn busy(n: usize, ms: u64, prio: &[u8], pin: Option<usize>) -> Vec<(u64, u64)> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicUsize::new(0));
-    let counts: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
-    let cpus: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
-    for i in 0..n {
-        let (stop, done, counts, cpus) = (stop.clone(), done.clone(), counts.clone(), cpus.clone());
-        let name = alloc::format!("busy{i}");
-        sched::spawn(&name, prio[i % prio.len()], pin, move || {
-            // 纯计算（不用 pause：TCG 里 pause 会让出 vCPU，量不出真实的并行）
-            let mut x = i as u64 + 1;
-            let mut n = 0u64;
-            let mut seen = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                for _ in 0..2000 {
-                    x = core::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
-                }
-                n += 1;
-                seen |= 1 << sched::this_cpu();
-                if n % 16 == 0 {
-                    counts[i].store(n, Ordering::Relaxed);
-                    cpus[i].fetch_or(seen, Ordering::Relaxed);
-                }
+impl Tally {
+    fn check(&mut self, what: &str, good: bool, detail: &str) {
+        self.n += 1;
+        if good {
+            self.ok += 1;
+        }
+        crate::println!(
+            "[selftest] {} {what}{}{detail}",
+            if good { "ok  " } else { "FAIL" },
+            if detail.is_empty() { "" } else { ": " }
+        );
+    }
+}
+
+/// 用户程序测试用的宿主：node、kv、stdin，别的工具都不可用。
+struct TestHost {
+    kv: BTreeMap<String, String>,
+    stdin: VecDeque<String>,
+}
+
+impl Host for TestHost {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        let a = |i: usize| args.get(i).map(|v| v.to_string()).unwrap_or_default();
+        match t {
+            Tool::Node => Ok(Some(Value::Str("selftest-node".into()))),
+            Tool::KvSet => {
+                self.kv.insert(a(0), a(1));
+                Ok(None)
             }
-            counts[i].store(n, Ordering::Relaxed);
-            cpus[i].fetch_or(seen, Ordering::Relaxed);
+            Tool::KvGet => Ok(Some(Value::Str(
+                self.kv.get(&a(0)).cloned().unwrap_or_default(),
+            ))),
+            Tool::Stdin => Ok(Some(Value::Str(self.stdin.pop_front().unwrap_or_default()))),
+            _ => Err(format!("{} not available", t.name())),
+        }
+    }
+}
+
+struct Case<'a> {
+    name: &'a str,
+    elf: &'a [u8],
+    args: &'a [&'a str],
+    fuel: u64,
+    mem: usize,
+    caps: &'a [&'a str],
+    mounts: &'a [LocalMount],
+    code: i64,
+    want: &'a [&'a str],
+}
+
+fn run_case(t: &mut Tally, c: &Case) {
+    let mut env = BTreeMap::new();
+    env.insert("GREETING".to_string(), "hi".to_string());
+    let mut argv = vec![format!(
+        "/bin/{}",
+        c.name.split([' ', ':']).next().unwrap_or("x")
+    )];
+    argv.extend(c.args.iter().map(|s| s.to_string()));
+    let spec = ProcSpec {
+        elf: c.elf,
+        argv,
+        env: &env,
+        caps: c.caps,
+        fuel: c.fuel,
+        mem: c.mem,
+        mounts: c.mounts,
+        uid: 0,
+        gid: 0,
+        max_out: 64 * 1024,
+        rt: None,
+    };
+    let mut host = TestHost {
+        kv: BTreeMap::new(),
+        stdin: ["line one\n", "line two\n"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    let t0 = crate::clock::millis();
+    let e = KernelProcs::new().run(&spec, &mut host);
+    let ms = crate::clock::millis() - t0;
+    match e {
+        Err(err) => t.check(c.name, false, &err),
+        Ok(e) => {
+            let code = match e.stack.first() {
+                Some(Value::Int(n)) => *n,
+                _ => -1,
+            };
+            let text = format!(
+                "{}{}",
+                e.out,
+                e.result.as_ref().err().cloned().unwrap_or_default()
+            );
+            let missing: Vec<&&str> = c.want.iter().filter(|w| !text.contains(**w)).collect();
+            let good = code == c.code && missing.is_empty();
+            let why = e.result.as_ref().err().cloned().unwrap_or_default();
+            t.check(
+                c.name,
+                good,
+                &if good {
+                    format!(
+                        "exit {code} in {ms} ms{}",
+                        if why.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({why})")
+                        }
+                    )
+                } else {
+                    format!(
+                        "exit {code} (want {}), missing {missing:?}, output {text:?}",
+                        c.code
+                    )
+                },
+            );
+        }
+    }
+}
+
+fn mm_tests(t: &mut Tally) {
+    use crate::mm;
+    let before = mm::free_bytes();
+    let mut v = Vec::new();
+    for _ in 0..512 {
+        match mm::alloc() {
+            Some(pa) => v.push(pa),
+            None => break,
+        }
+    }
+    let (ks, ke) = mm::kernel_image();
+    let all = v.len() == 512
+        && v.iter().all(|pa| {
+            pa % 4096 == 0 && *pa >= 1 << 20 && *pa < mm::top() && !(ks..ke).contains(pa)
+        })
+        && v.iter().all(|pa| !mm::is_free(*pa));
+    let mut u = v.clone();
+    u.sort();
+    u.dedup();
+    t.check(
+        "frame allocator: 512 distinct page-aligned frames outside the kernel image",
+        all && u.len() == 512,
+        "",
+    );
+    for pa in &v {
+        mm::free(*pa);
+    }
+    t.check(
+        "frame allocator: freeing returns every frame",
+        mm::free_bytes() == before,
+        "",
+    );
+    let c = mm::alloc_contig(512);
+    let ok = c.is_some_and(|base| (0..512).all(|i| !mm::is_free(base + i * 4096)));
+    if let Some(base) = c {
+        for i in 0..512 {
+            mm::free(base + i * 4096);
+        }
+    }
+    t.check(
+        "frame allocator: 2 MiB of contiguous frames",
+        ok && mm::free_bytes() == before,
+        "",
+    );
+    // 堆扩展：一次要的比静态区域（32 MiB）还大
+    let grown0 = crate::heap::HEAP.grown();
+    let big: Vec<u8> = vec![0x5a; 40 << 20];
+    let ok = big[0] == 0x5a && big[(40 << 20) - 1] == 0x5a && crate::heap::HEAP.grown() > grown0;
+    t.check(
+        "kernel heap grows from frames past the 32 MiB static arena",
+        ok,
+        &format!("heap {} MiB", crate::heap::HEAP.capacity() >> 20),
+    );
+    drop(big);
+}
+
+fn paging_tests(t: &mut Tally) {
+    use crate::paging::{kernel_translate, AddressSpace, MapErr, NX, PCD, U, USER_BASE, W};
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    static RO: [u8; 8] = *b"readonly";
+    static mut RW: u64 = 1;
+    let text = core::ptr::addr_of!(__text_start) as u64;
+    let ro = core::ptr::addr_of!(RO) as u64;
+    let rw = core::ptr::addr_of!(RW) as u64;
+    let f = |a: u64| kernel_translate(a).map(|x| x.1);
+    let ok = f(text).is_some_and(|x| x & W == 0 && x & NX == 0)
+        && f(ro).is_some_and(|x| x & W == 0 && x & NX != 0)
+        && f(rw).is_some_and(|x| x & W != 0 && x & NX != 0)
+        && f(text).is_some_and(|x| x & U == 0);
+    t.check(
+        "paging: .text RX, .rodata R, .data RW+NX (W^X), all supervisor-only",
+        ok,
+        "",
+    );
+    let guards = crate::paging::guard_pages();
+    t.check(
+        "paging: null page and stack guard pages are unmapped",
+        f(0).is_none() && guards.iter().all(|g| f(*g).is_none()),
+        "",
+    );
+    let top = crate::mm::top();
+    t.check(
+        "paging: all RAM and the LAPIC MMIO page are mapped",
+        f(top - 4096).is_some() && f(0xFEE0_0000).is_some_and(|x| x & PCD != 0),
+        &format!("ram top {top:#x}"),
+    );
+    let _ = core::ptr::addr_of!(__text_end);
+    let before = crate::mm::free_bytes();
+    let ok = (|| {
+        let mut a = AddressSpace::new()?;
+        a.map_new(USER_BASE, W | NX).ok()?;
+        a.map_new(USER_BASE + (1 << 30), 0).ok()?;
+        let (pa, fl) = a.translate(USER_BASE)?;
+        let good = fl & U != 0
+            && fl & W != 0
+            && a.map(0x100000, pa, W) == Err(MapErr::BadAddress)
+            && a.map_new(USER_BASE, 0) == Err(MapErr::Exists)
+            && a.translate(0x100000).is_none();
+        Some(good)
+    })()
+    .unwrap_or(false);
+    t.check(
+        "paging: user address space maps only user addresses and frees its frames",
+        ok && crate::mm::free_bytes() == before,
+        "",
+    );
+}
+
+/// 两个进程同时存在：B 读 A 映射了秘密数据的地址，B 被杀，A 的内存不受影响。
+fn isolation_test(t: &mut Tally) {
+    let before = crate::mm::free_bytes();
+    let grown0 = crate::heap::HEAP.grown();
+    let mut sched = Sched::new();
+    let ok = (|| {
+        let mut a = Process::spawn(HELLO, &["/bin/a"], &[], 16 << 20).ok()?;
+        a.grow(1 << 20).ok()?;
+        let secret = a.grow(4096).ok()?;
+        a.write_user(secret, b"top secret").ok()?;
+        let pid = sched.spawn(a);
+        // task 接口：睡眠的进程不就绪，醒来后又就绪
+        let now = crate::clock::millis();
+        sched.block(pid, now + 5);
+        let blocked = sched.next_ready(0).is_none();
+        sched.wake(now + 10);
+        let woke = sched.next_ready(0) == Some(pid);
+        let addr = format!("{secret:#x}");
+        let c = Case {
+            name: "isolation: process B reads process A's secret page",
+            elf: EVIL,
+            args: &["peek", &addr],
+            fuel: 100_000,
+            mem: 0,
+            caps: &[],
+            mounts: &[],
+            code: 139,
+            want: &["segmentation fault", "unmapped"],
+        };
+        run_case(t, &c);
+        let a = sched.get(pid)?;
+        let intact = a.0.read_user(secret, 10)? == b"top secret"
+            && secret >= HEAP_BASE + (1 << 20)
+            && blocked
+            && woke;
+        a.1 = crate::process::State::Exited(0);
+        sched.remove(pid);
+        Some(intact)
+    })()
+    .unwrap_or(false);
+    let leaked = before as i64
+        - crate::mm::free_bytes() as i64
+        - (crate::heap::HEAP.grown() - grown0) as i64;
+    t.check(
+        "isolation: process A's memory is intact; all process frames are freed",
+        ok && leaked == 0,
+        &format!("leaked {leaked} bytes"),
+    );
+}
+
+pub fn run_all(_boot: &crate::pvh::BootInfo) -> bool {
+    let mut t = Tally { ok: 0, n: 0 };
+    mm_tests(&mut t);
+    paging_tests(&mut t);
+    let _ = crate::vfs::mkdir("/run/selftest", 0o755, Cred::ROOT, true);
+    let mounts = [LocalMount {
+        path: "/work".into(),
+        prefix: "/run/selftest".into(),
+        read_only: false,
+        cap: 0,
+    }];
+    let none: &[LocalMount] = &[];
+    let k = |name, args, code, want| Case {
+        name,
+        elf: EVIL,
+        args,
+        fuel: 100_000,
+        mem: 0,
+        caps: &[],
+        mounts: none,
+        code,
+        want,
+    };
+    let cases = [
+        Case {
+            name: "hello: output, argv, env, exit code",
+            elf: HELLO,
+            args: &["exit=3"],
+            fuel: 100_000,
+            mem: 0,
+            caps: &[],
+            mounts: none,
+            code: 3,
+            want: &[
+                "hello from user mode",
+                "args: /bin/hello exit=3",
+                "env GREETING=hi",
+            ],
+        },
+        Case {
+            name: "hello: stdin",
+            elf: HELLO,
+            args: &["echo"],
+            fuel: 100_000,
+            mem: 0,
+            caps: &[],
+            mounts: none,
+            code: 0,
+            want: &["stdin: line one", "stdin: line two"],
+        },
+        k(
+            "evil kwrite: write to kernel memory",
+            &["kwrite"],
+            139,
+            &["kernel memory"],
+        ),
+        k(
+            "evil kread: read kernel memory",
+            &["kread"],
+            139,
+            &["kernel memory"],
+        ),
+        k(
+            "evil kexec: jump into kernel code",
+            &["kexec"],
+            139,
+            &["instruction fetch"],
+        ),
+        k("evil null: null pointer", &["null"], 139, &["null pointer"]),
+        k(
+            "evil cli: privileged instruction",
+            &["cli"],
+            139,
+            &["general protection"],
+        ),
+        k(
+            "evil hlt: privileged instruction",
+            &["hlt"],
+            139,
+            &["general protection"],
+        ),
+        k("evil io: port I/O", &["io"], 139, &["general protection"]),
+        k("evil msr: rdmsr", &["msr"], 139, &["general protection"]),
+        k(
+            "evil stack: stack overflow",
+            &["stack"],
+            139,
+            &["stack overflow"],
+        ),
+        k(
+            "evil badptr: kernel pointers to syscalls get EFAULT",
+            &["badptr"],
+            0,
+            &["= -14"],
+        ),
+        Case {
+            name: "evil spin: CPU time limit (timer preemption)",
+            fuel: 3000,
+            ..k("", &["spin"], 152, &["CPU time limit exceeded"])
+        },
+        Case {
+            name: "evil bigmem: memory limit",
+            mem: 8 << 20,
+            ..k("", &["bigmem"], 2, &["grow failed after"])
+        },
+        Case {
+            name: "systest: syscalls, tools with caps, VFS files and directories",
+            elf: SYSTEST,
+            args: &["/work"],
+            fuel: 1_000_000,
+            mem: 0,
+            caps: &["kv"],
+            mounts: &mounts,
+            code: 0,
+            want: &["systest: ", " ok"],
+        },
+        Case {
+            name: "not an ELF file",
+            elf: b"#!/bin/sh\necho hi\n",
+            args: &[],
+            fuel: 100_000,
+            mem: 0,
+            caps: &[],
+            mounts: none,
+            code: 126,
+            want: &["not an ELF file"],
+        },
+    ];
+    for c in &cases {
+        run_case(&mut t, c);
+    }
+    isolation_test(&mut t);
+    every_cpu_test(&mut t);
+    crate::println!(
+        "[selftest] memory + user mode: {}/{} pass, {} MiB free",
+        t.ok,
+        t.n,
+        crate::free_mem_bytes() >> 20
+    );
+    t.ok == t.n
+}
+
+/// 在一个内核线程里跑一个用户程序（不经节点 agent），返回退出码。
+fn run_prog(elf: &[u8], argv: &[&str], fuel: u64) -> i64 {
+    let env = BTreeMap::new();
+    let spec = ProcSpec {
+        elf,
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        env: &env,
+        caps: &[],
+        fuel,
+        mem: 0,
+        mounts: &[],
+        uid: 0,
+        gid: 0,
+        max_out: 64 * 1024,
+        rt: None,
+    };
+    let mut host = TestHost {
+        kv: BTreeMap::new(),
+        stdin: VecDeque::new(),
+    };
+    match KernelProcs::new().run(&spec, &mut host) {
+        Ok(e) => match e.stack.first() {
+            Some(Value::Int(n)) => *n,
+            _ => -1,
+        },
+        Err(_) => -1,
+    }
+}
+
+/// 每个 CPU 上同时跑用户程序：每个 CPU 一个绑定的线程，依次跑 hello（退出码 3）、死循环被时钟中断
+/// 打断直到 CPU 时间用完（152）、写内核内存被杀（139）。检查每 CPU 的 GDT/TSS、SYSCALL 的 MSR、
+/// `swapgs` 和陷入后回到正确的线程（线程结束时还在自己的 CPU 上）。
+fn every_cpu_test(t: &mut Tally) {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let n = crate::sched::ncpus();
+    let done = Arc::new(AtomicUsize::new(0));
+    let results: Arc<crate::sync::SpinLock<Vec<String>>> =
+        Arc::new(crate::sync::SpinLock::new(Vec::new()));
+    for c in 0..n {
+        let (done, results) = (done.clone(), results.clone());
+        crate::sched::spawn(&format!("user-cpu{c}"), 1, Some(c), move || {
+            let a = run_prog(HELLO, &["/bin/hello", "exit=3"], 100_000);
+            let b = run_prog(EVIL, &["/bin/evil", "spin"], 3000);
+            let k = run_prog(EVIL, &["/bin/evil", "kwrite"], 100_000);
+            let here = crate::sched::this_cpu();
+            let r = if (a, b, k) == (3, 152, 139) && here == c {
+                String::new()
+            } else {
+                format!("cpu{c}: exits {a}/{b}/{k} (want 3/152/139), ended on cpu{here}")
+            };
+            results.lock().push(r);
             done.fetch_add(1, Ordering::Release);
         });
     }
-    // 测试线程自己（优先级 0）睡着等：忙循环线程不让出也不会挡住它醒来
-    sched::sleep_ms(ms);
-    stop.store(true, Ordering::Relaxed);
-    let deadline = clock::millis() + 5000;
-    while done.load(Ordering::Acquire) < n && clock::millis() < deadline {
-        sched::sleep_ms(5);
+    let deadline = crate::clock::millis() + 20_000;
+    while done.load(Ordering::Acquire) < n && crate::clock::millis() < deadline {
+        crate::sched::sleep_ms(10);
     }
-    (0..n)
-        .map(|i| {
-            (
-                counts[i].load(Ordering::Relaxed),
-                cpus[i].load(Ordering::Relaxed),
-            )
-        })
-        .collect()
+    let r = results.lock();
+    let bad: Vec<&String> = r.iter().filter(|x| !x.is_empty()).collect();
+    t.check(
+        "user processes on every cpu at once",
+        r.len() == n && bad.is_empty(),
+        &format!(
+            "{} of {n} cpu(s) ran hello, a preempted spin and a killed kwrite{}",
+            r.len(),
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(": {bad:?}")
+            }
+        ),
+    );
 }
 
-pub fn run() -> bool {
-    let mut ok = true;
-    let irq = apic::enabled();
-    let ncpus = sched::ncpus();
+// ------------------------------------------------------------------ 文件系统断电测试
 
-    // 1. 时钟中断：100 ms 里每个 CPU 都该来十来次
-    let t0 = idt::count(apic::VEC_TIMER);
-    let start = clock::millis();
-    sched::sleep_ms(100);
-    let slept = clock::millis() - start;
-    let ticks = idt::count(apic::VEC_TIMER) - t0;
-    if irq {
-        ok &= report(
-            "timer interrupts",
-            ticks >= 5,
-            alloc::format!("{ticks} APIC timer interrupts in {slept} ms across {ncpus} cpu(s)"),
-        );
-    }
-    // 2. sleep 准时、不占 CPU（睡的时候本 CPU 在空闲线程里 hlt）
-    let idle0 = sched::cpu(0).idle_ticks.load(Ordering::Relaxed);
-    let start = clock::millis();
-    sched::sleep_ms(50);
-    let took = clock::millis() - start;
-    let idle = sched::cpu(0).idle_ticks.load(Ordering::Relaxed) - idle0;
-    // 上限放得很宽：TCG 下宿主机忙的时候 vCPU 线程会被宿主挂起，时钟中断跟着晚到
-    ok &= report(
-        "sleep",
-        (45..=2000).contains(&took) && (!irq || idle >= 1),
-        alloc::format!("sleep_ms(50) took {took} ms, cpu0 idle for {idle} ticks"),
-    );
-    if !irq {
-        crate::println!("[sched-test] no APIC: skipping preemption tests");
-        crate::println!("[sched-test] {}", if ok { "PASS" } else { "FAIL" });
-        return ok;
-    }
-    // 3. 抢占：两个不让出的忙循环绑在同一个 CPU 上，都要有进展
-    let r = busy(2, 300, &[2], Some(0));
-    ok &= report(
-        "preemption",
-        r.iter().all(|c| c.0 > 0),
-        alloc::format!(
-            "two busy loops pinned to cpu0 counted {} and {}",
-            r[0].0,
-            r[1].0
-        ),
-    );
-    // 4. 优先级：高优先级（1）的忙循环拿到大部分 CPU，低优先级（3）的靠老化还能跑一点
-    let r = busy(2, 600, &[1, 3], Some(0));
-    let (hi, lo) = (r[0].0, r[1].0);
-    ok &= report(
-        "priorities",
-        hi > lo * 2 && lo > 0,
-        alloc::format!("prio 1 counted {hi}, prio 3 counted {lo} on cpu0"),
-    );
-    // 4b. 抢占延迟：cpu0 上有一个不让出的忙循环（优先级 3），优先级 1 的线程反复睡 5 ms，
-    //     量它每次醒来比预定晚多少（时钟是 10 ms 一跳，所以最多晚一跳左右）
-    static LAT_MAX: AtomicU64 = AtomicU64::new(0);
-    static LAT_SUM: AtomicU64 = AtomicU64::new(0);
-    static LAT_DONE: AtomicBool = AtomicBool::new(false);
-    sched::spawn("latency", 1, Some(0), || {
-        for _ in 0..20 {
-            let t = clock::millis();
-            sched::sleep_ms(5);
-            let late = clock::millis().saturating_sub(t + 5);
-            LAT_MAX.fetch_max(late, Ordering::Relaxed);
-            LAT_SUM.fetch_add(late, Ordering::Relaxed);
-        }
-        LAT_DONE.store(true, Ordering::Release);
-    });
-    let _ = busy(1, 400, &[3], Some(0));
-    let deadline = clock::millis() + 5000;
-    while !LAT_DONE.load(Ordering::Acquire) && clock::millis() < deadline {
-        sched::sleep_ms(5);
-    }
-    let (mx, avg) = (
-        LAT_MAX.load(Ordering::Relaxed),
-        LAT_SUM.load(Ordering::Relaxed) / 20,
-    );
-    ok &= report(
-        "preemption latency",
-        LAT_DONE.load(Ordering::Acquire) && mx <= 200,
-        alloc::format!(
-            "prio-1 sleeper next to a busy prio-3 loop on cpu0 woke {avg} ms late on average, {mx} ms at most ({} ms ticks)",
-            sched::TICK_MS
-        ),
-    );
-    // 5. 多核：每个 CPU 一个不绑定的忙循环，要分散到不同的 CPU 上
-    if ncpus > 1 {
-        let one = busy(1, 300, &[2], None)[0].0.max(1);
-        let r = busy(ncpus, 300, &[2], None);
-        let mut used = 0u64;
-        for c in &r {
-            used |= c.1;
-        }
-        let distinct = used.count_ones() as usize;
-        let total: u64 = r.iter().map(|c| c.0).sum();
-        ok &= report(
-            "smp spread",
-            distinct >= ncpus.min(2) && r.iter().all(|c| c.0 > 0),
-            alloc::format!(
-                "{ncpus} busy threads ran on {distinct} distinct cpu(s), steals={}",
-                sched::STEALS.load(Ordering::Relaxed)
-            ),
-        );
-        // 吞吐：N 个线程一起数到的总数和 1 个线程单独数的比（理想是 N；QEMU TCG 下受宿主 CPU 限制）
-        let x100 = total * 100 / one;
-        report(
-            "smp speedup",
-            true,
-            alloc::format!(
-                "1 thread counted {one} in 300 ms, {ncpus} threads counted {total}: {}.{:02}x",
-                x100 / 100,
-                x100 % 100
-            ),
-        );
-    }
-    // 6. 睡眠锁：两个线程各加 2000 次，中间让出 CPU
-    static M: sched::Mutex = sched::Mutex::new();
-    static N: AtomicU64 = AtomicU64::new(0);
-    let finished = Arc::new(AtomicUsize::new(0));
-    for i in 0..2 {
-        let f = finished.clone();
-        sched::spawn(&alloc::format!("mutex{i}"), 2, None, move || {
-            for k in 0..2000 {
-                M.lock();
-                let v = N.load(Ordering::Relaxed);
-                if k % 64 == 0 {
-                    sched::yield_now();
+fn content(i: u64) -> Vec<u8> {
+    let len = (i * 977 % 20_000) as usize;
+    let mut v = format!("v{i} {len}\n").into_bytes();
+    v.extend(core::iter::repeat_n((i % 251) as u8, len));
+    let sum: u64 = v.iter().map(|b| *b as u64).sum();
+    v.extend(format!("\nend {sum}\n").into_bytes());
+    v
+}
+
+fn valid(d: &[u8]) -> Option<u64> {
+    let s = core::str::from_utf8(&d[..d.iter().position(|b| *b == b'\n')?]).ok()?;
+    let i: u64 = s.strip_prefix('v')?.split(' ').next()?.parse().ok()?;
+    (content(i) == d).then_some(i)
+}
+
+/// `fstest=write`：不停地改写一组文件、建删目录（脚本在中途杀掉 QEMU）；
+/// `fstest=check`：开机挂载（必要时重放日志）后做一致性检查，每个文件都必须是某一次完整写入的内容。
+pub fn fs_crash_test(mode: &str, n: u64) -> ! {
+    let Some(root) = crate::vfs::root() else {
+        crate::println!("[fstest] FAIL: no disk");
+        crate::io::qemu_exit(0x11);
+        crate::io::halt_forever()
+    };
+    let c = Cred::ROOT;
+    match mode {
+        "write" => {
+            let _ = root.mkdir("/crash", 0o755, c, true);
+            for i in 0..n {
+                let f = format!("/crash/f{}", i % 8);
+                if let Err(e) = root.write_file(&f, &content(i), c) {
+                    crate::println!("[fstest] write {f}: {e}");
                 }
-                N.store(v + 1, Ordering::Relaxed);
-                M.unlock();
+                if i % 5 == 0 {
+                    let _ = root.mkdir(&format!("/crash/d{i}"), 0o700, c, false);
+                    let _ = root.write_file(&format!("/crash/d{i}/x"), &content(i), c);
+                }
+                if i % 5 == 0 && i >= 10 {
+                    let _ = root.remove(&format!("/crash/d{}/x", i - 10), c);
+                    let _ = root.remove(&format!("/crash/d{}", i - 10), c);
+                }
+                crate::println!("[fstest] wrote {i}");
             }
-            f.fetch_add(1, Ordering::Release);
-        });
+            crate::println!("[fstest] write done");
+            crate::io::qemu_exit(0x10);
+            crate::io::halt_forever()
+        }
+        "ls" => {
+            // 列出整个磁盘（迁移测试用）并做一致性检查
+            for (f, len) in root.walk_files("/").unwrap_or_default() {
+                let st = root.stat(&f, c);
+                let head = root
+                    .read_at(&f, 0, 32, c)
+                    .map(|d| String::from_utf8_lossy(&d).into_owned())
+                    .unwrap_or_default();
+                crate::println!(
+                    "[fstest] {f} {len} bytes mode {:o} uid {}: {head:?}",
+                    st.as_ref().map(|s| s.mode & 0o7777).unwrap_or(0),
+                    st.map(|s| s.uid).unwrap_or(0)
+                );
+            }
+            let fsck = root.check();
+            crate::println!("[fstest] fsck {fsck:?}");
+            crate::println!("[fstest] {}", if fsck.is_ok() { "PASS" } else { "FAIL" });
+            crate::io::qemu_exit(if fsck.is_ok() { 0x10 } else { 0x11 });
+            crate::io::halt_forever()
+        }
+        _ => {
+            let fsck = root.check();
+            let mut good = 0;
+            let mut bad = Vec::new();
+            for (f, _) in root.walk_files("/crash").unwrap_or_default() {
+                match root.read_at(&f, 0, 1 << 20, c).ok().and_then(|d| valid(&d)) {
+                    Some(_) => good += 1,
+                    None => bad.push(f),
+                }
+            }
+            let ok = fsck.is_ok() && bad.is_empty() && good > 0;
+            crate::println!(
+                "[fstest] check: fsck {:?}, {good} file(s) hold a complete version, {} torn: {:?}",
+                fsck,
+                bad.len(),
+                bad
+            );
+            crate::println!("[fstest] {}", if ok { "PASS" } else { "FAIL" });
+            crate::io::qemu_exit(if ok { 0x10 } else { 0x11 });
+            crate::io::halt_forever()
+        }
     }
-    let deadline = clock::millis() + 10_000;
-    while finished.load(Ordering::Acquire) < 2 && clock::millis() < deadline {
-        sched::sleep_ms(5);
+}
+
+#[inline(never)]
+#[allow(unconditional_recursion)]
+fn overflow(n: u64) -> u64 {
+    let pad = [n; 128];
+    core::hint::black_box(&pad);
+    overflow(n + 1) + pad[7]
+}
+
+/// `crashtest=panic|null|stack`：故意让内核崩溃（测崩溃转储和崩溃记录）。
+pub fn crash_test(kind: &str) -> ! {
+    crate::println!("[crashtest] crashing the kernel on purpose: {kind}");
+    match kind {
+        "null" => unsafe {
+            core::ptr::write_volatile(8 as *mut u64, 1);
+        },
+        "stack" => {
+            crate::println!("{}", overflow(0));
+        }
+        _ => {}
     }
-    let n = N.load(Ordering::Relaxed);
-    ok &= report(
-        "mutex",
-        n == 4000,
-        alloc::format!(
-            "counter {n} (want 4000), contended {} times",
-            M.contended.load(Ordering::Relaxed)
-        ),
-    );
-    // 7. 事件计数：一个线程等事件，另一边通知，醒来的延迟
-    static EV: sched::Event = sched::Event::new();
-    static WOKE: AtomicU64 = AtomicU64::new(0);
-    let seen = EV.seq();
-    sched::spawn("waiter", 1, None, move || {
-        EV.wait(seen, 5000);
-        WOKE.store(clock::millis(), Ordering::Release);
-    });
-    sched::sleep_ms(20);
-    let sent = clock::millis();
-    EV.notify();
-    let deadline = sent + 2000;
-    while WOKE.load(Ordering::Acquire) == 0 && clock::millis() < deadline {
-        sched::sleep_ms(1);
-    }
-    let woke = WOKE.load(Ordering::Acquire);
-    ok &= report(
-        "event",
-        woke != 0,
-        alloc::format!("waiter woke {} ms after notify", woke.saturating_sub(sent)),
-    );
-    crate::println!("[sched-test] {}", if ok { "PASS" } else { "FAIL" });
-    ok
+    panic!("crash test requested on the kernel command line ({kind})")
 }

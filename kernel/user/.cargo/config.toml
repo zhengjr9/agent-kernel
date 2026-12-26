@@ -1,0 +1,7 @@
+[build]
+target = "x86_64-unknown-none"
+
+# kernel/.cargo/config.toml 里给内核设了 relocation-model=static；cargo 会把上级目录的数组拼在前面，
+# 这里再写一次 pie 盖掉：用户程序是静态 PIE，内核装载时重定位到用户地址空间（见 kernel/src/elf.rs）
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=pie"]

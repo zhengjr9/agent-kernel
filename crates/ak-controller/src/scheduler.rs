@@ -47,6 +47,10 @@ fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
         && (!spec.require_vmx || n.vmx == "on")
         // runtimeClassName: l2 只能落到 L2 自检通过的节点
         && (spec.runtime.as_deref() != Some("l2") || n.l2 == "pass")
+        // 节点自己报告内存紧张时不再往上放（相当于 kubelet 的 memory-pressure 污点）
+        && !n.mem_pressure
+        // 用户态程序（binary）只能落到内核支持 ring 3 进程的节点
+        && (spec.binary.is_none() || n.features.iter().any(|f| f == "usermode"))
         && (spec.selector.is_empty() || {
             let labels = crate::k8s::node_labels(n);
             spec.selector
@@ -381,6 +385,16 @@ pub fn tick(s: &mut State) -> usize {
         if let Some(r) = &t.spec.runtime {
             line = line.kv("iso", r);
         }
+        // 用户态程序：Pod 里的路径和参数（一行一个）
+        if let Some(b) = &t.spec.binary {
+            line = line.text("bin", b);
+            if !t.spec.args.is_empty() {
+                line = line.text("args", &t.spec.args.join("\n"));
+            }
+        }
+        if let Some((uid, gid)) = t.spec.run_as {
+            line = line.num("uid", uid as u64).num("gid", gid as u64);
+        }
         if !env.is_empty() {
             line = line.text("env", &crate::k8s::env_wire(&env));
         }
@@ -681,6 +695,9 @@ mod tests {
                 pod_ip: None,
                 user: Default::default(),
                 disk_mb: 0,
+                devices: Vec::new(),
+                features: Vec::new(),
+                mem_pressure: false,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
                 free_mb: free,

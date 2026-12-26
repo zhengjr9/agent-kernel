@@ -3,7 +3,8 @@
 //!
 //! QEMU：`-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on`。
 //! 每个请求三个描述符：请求头（类型、扇区号）→ 数据 → 状态字节，一次最多 [`CHUNK`] 字节，
-//! 提交后自旋等设备在 used 环里交回来。上面跑 [`ak_proto::akfs`]，给 `hostPath` / `local` 卷用。
+//! 提交后自旋等设备在 used 环里交回来。上面跑 [`ak_proto::akfs2`]，给 `hostPath` / `local` 卷用。
+//! 协商了 VIRTIO_BLK_F_FLUSH 时 [`BlockDev::flush`] 发刷盘命令（akfs v2 的日志提交点前后各刷一次）。
 use crate::pci::{self, in32, inw, out32, out8, outw};
 use ak_proto::akfs::{BlockDev, SECTOR};
 use alloc::format;
@@ -26,6 +27,9 @@ const MSIX_QUEUE: u16 = 0x16;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
+/// VIRTIO_BLK_F_FLUSH：设备支持刷盘命令（akfs v2 的日志提交点要用）
+const F_FLUSH: u32 = 1 << 9;
 const DESC_NEXT: u16 = 1;
 const DESC_WRITE: u16 = 2;
 /// 一次请求最多 64 KiB
@@ -71,6 +75,8 @@ pub struct VirtioBlk {
     pub sectors: u64,
     /// 请求完成有中断（MSI-X）
     pub irq: bool,
+    /// 设备支持刷盘
+    pub flush: bool,
 }
 
 impl VirtioBlk {
@@ -82,8 +88,8 @@ impl VirtioBlk {
             out8(io + STATUS, 0);
             out8(io + STATUS, 1);
             out8(io + STATUS, 1 | 2);
-            let _ = in32(io + DEV_FEATURES);
-            out32(io + GUEST_FEATURES, 0);
+            let feats = in32(io + DEV_FEATURES);
+            out32(io + GUEST_FEATURES, feats & F_FLUSH);
             outw(io + QUEUE_SEL, 0);
             let size = inw(io + QUEUE_SIZE) as usize;
             if size == 0 || size > QSIZE_MAX {
@@ -116,19 +122,26 @@ impl VirtioBlk {
                 last_used: 0,
                 sectors: lo | (hi << 32),
                 irq,
+                flush: feats & F_FLUSH != 0,
             })
         }
     }
 
     /// 一次请求：`write` 时把 DATA 的前 `len` 字节写到 `lba`，否则从 `lba` 读 `len` 字节到 DATA。
     fn request(&mut self, write: bool, lba: u64, len: usize) -> Result<(), String> {
+        self.request_kind(if write { T_OUT } else { T_IN }, lba, len)
+    }
+
+    /// `kind` 是 T_IN / T_OUT / T_FLUSH；刷盘请求没有数据描述符（`len` = 0）。
+    fn request_kind(&mut self, kind: u32, lba: u64, len: usize) -> Result<(), String> {
+        let write = kind == T_OUT;
         unsafe {
             let mem = core::ptr::addr_of_mut!(QMEM) as *mut u8;
             let hdr = core::ptr::addr_of_mut!(HDR);
             write_volatile(
                 hdr,
                 Hdr {
-                    kind: if write { T_OUT } else { T_IN },
+                    kind,
                     _reserved: 0,
                     sector: lba,
                 },
@@ -136,26 +149,30 @@ impl VirtioBlk {
             let stat = core::ptr::addr_of_mut!(STAT) as *mut u8;
             write_volatile(stat, 0xff);
             let d = mem as *mut Desc;
+            let st = if len == 0 { 1 } else { 2 };
             write_volatile(
                 d,
                 Desc {
                     addr: hdr as u64,
                     len: 16,
                     flags: DESC_NEXT,
+                    // 有数据时接数据描述符（1），刷盘时直接接状态（1 也是状态描述符的位置）
                     next: 1,
                 },
             );
+            if len > 0 {
+                write_volatile(
+                    d.add(1),
+                    Desc {
+                        addr: core::ptr::addr_of!(DATA) as u64,
+                        len: len as u32,
+                        flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
+                        next: 2,
+                    },
+                );
+            }
             write_volatile(
-                d.add(1),
-                Desc {
-                    addr: core::ptr::addr_of!(DATA) as u64,
-                    len: len as u32,
-                    flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
-                    next: 2,
-                },
-            );
-            write_volatile(
-                d.add(2),
+                d.add(st),
                 Desc {
                     addr: stat as u64,
                     len: 1,
@@ -217,6 +234,12 @@ impl BlockDev for VirtioBlk {
                 buf[done..done + n].copy_from_slice(&src.0[..n]);
             }
             done += n;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        if self.flush {
+            self.request_kind(T_FLUSH, 0, 0)?;
         }
         Ok(())
     }

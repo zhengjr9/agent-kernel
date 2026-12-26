@@ -131,7 +131,7 @@ pub fn init_bsp(madt: Option<crate::acpi::Madt>, want_x2: bool) -> bool {
         } else {
             0xfee0_0000
         };
-        if crate::mmio::map(base, 4096).is_err() {
+        if !crate::paging::map_mmio(base, 4096) {
             return false;
         }
         BASE.store(base, Ordering::Relaxed);
@@ -140,7 +140,7 @@ pub fn init_bsp(madt: Option<crate::acpi::Madt>, want_x2: bool) -> bool {
     init_local();
     // IOAPIC：只用第一个（QEMU 和常见虚拟机只有一个，覆盖 GSI 0–23）
     if let Some(&(_, addr, gsi_base)) = m.ioapics.first() {
-        if crate::mmio::map(addr, 4096).is_ok() {
+        if crate::paging::map_mmio(addr, 4096) {
             IOAPIC.store(addr, Ordering::Relaxed);
             IOAPIC_GSI_BASE.store(gsi_base as u64, Ordering::Relaxed);
             let pins = ((ioapic_read(1) >> 16) & 0xff) + 1;

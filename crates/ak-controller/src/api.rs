@@ -823,6 +823,30 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 Resp::json(200, json::arr(s.nodes.values().map(|n| n.to_json())))
             }
         }
+        // 关机 / 重启一个内核节点（节点经 ACPI 让虚拟机断电；QEMU 带 -no-reboot 时重启也会退出）
+        ("POST", ["nodes", name, "power"]) => {
+            let action = req.query.get("action").map(String::as_str).unwrap_or("off");
+            if !["off", "reboot"].contains(&action) {
+                return Resp::err(400, "action must be off or reboot");
+            }
+            let s = st.lock().unwrap();
+            match s.nodes.get(*name) {
+                Some(n) if n.connected => {
+                    n.send(ak_proto::Line::new("POWER").kv("action", action).finish());
+                    Resp::json(202, format!("{{\"node\":{:?},\"power\":{action:?}}}", name))
+                }
+                Some(_) => Resp::err(409, "node is not connected"),
+                None => Resp::err(404, "no such node"),
+            }
+        }
+        // 节点内核最近一次报告的崩溃（寄存器、缺页原因、调用栈）
+        ("GET", ["nodes", name, "crash"]) => {
+            let s = st.lock().unwrap();
+            match s.crash_reports.get(*name) {
+                Some(t) => Resp::text(format!("{t}\n")),
+                None => Resp::err(404, "no crash reported by this node"),
+            }
+        }
         ("GET", ["tasks"]) => {
             let s = st.lock().unwrap();
             if text {

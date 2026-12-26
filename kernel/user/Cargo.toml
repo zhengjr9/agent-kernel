@@ -1,0 +1,19 @@
+[package]
+name = "ak-user"
+description = "ak-kernel 的用户态运行库和测试程序（no_std，静态 PIE，目标 x86_64-unknown-none）"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# 独立的包（和 kernel/ 一样不进根 workspace）
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

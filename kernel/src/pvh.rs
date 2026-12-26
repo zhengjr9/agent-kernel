@@ -25,11 +25,24 @@ struct MemEntry {
 
 const MAGIC: u32 = 0x336e_c578;
 
+/// PVH 内存表里的一项（类型 1 是可用内存，2 保留，3 ACPI 可回收，4 ACPI NVS）。
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u32,
+}
+
 pub struct BootInfo {
     pub cmdline: String,
+    /// 可用内存（类型 1）的总字节数
     pub ram_bytes: u64,
-    /// ACPI RSDP 的物理地址（0 表示启动信息里没给，见 `acpi.rs`）
+    /// 完整的内存表（按地址排序）
+    pub regions: alloc::vec::Vec<Region>,
+    /// ACPI RSDP 的物理地址（0 表示启动方没给）
     pub rsdp: u64,
+    /// `hvm_start_info` 本身的物理地址（帧分配器要避开它所在的页）
+    pub start_info: u64,
 }
 
 impl BootInfo {
@@ -45,7 +58,9 @@ pub fn parse(paddr: u64) -> BootInfo {
     let mut info = BootInfo {
         cmdline: String::new(),
         ram_bytes: 0,
+        regions: alloc::vec::Vec::new(),
         rsdp: 0,
+        start_info: paddr,
     };
     if paddr == 0 || paddr >= (1 << 30) {
         return info;
@@ -67,10 +82,19 @@ pub fn parse(paddr: u64) -> BootInfo {
             let e = si.memmap_paddr as *const MemEntry;
             for i in 0..si.memmap_entries.min(128) as usize {
                 let m = &*e.add(i);
+                if m.size == 0 {
+                    continue;
+                }
                 if m.kind == 1 {
                     info.ram_bytes += m.size;
                 }
+                info.regions.push(Region {
+                    addr: m.addr,
+                    size: m.size,
+                    kind: m.kind,
+                });
             }
+            info.regions.sort_by_key(|r| r.addr);
         }
     }
     info

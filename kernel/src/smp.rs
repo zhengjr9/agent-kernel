@@ -2,9 +2,13 @@
 //!
 //! 实模式跳板（`ak_trampoline_*`）在链接时放在内核映像里，启动 AP 前复制到物理地址 [`TRAMPOLINE`]
 //! （必须在 1 MiB 以下、按页对齐，SIPI 的向量就是页号）。跳板依次：装临时 GDT → 保护模式 →
-//! 开 PAE、用启动处理器的 CR3、EFER.LME → 分页 → 64 位 → 装内核的 GDT 和 IDT → 切到为这个 AP
+//! 开 PAE、用内核自己的页表（`paging.rs` 的 PML4 在内核映像里，4 GiB 以下）、EFER.LME 和 NXE → 分页 →
+//! 64 位 → 装这个 AP 自己的 GDT（每个 CPU 一份，TSS 不能共用，见 `gdt.rs`）→ 切到为这个 AP
 //! 分配的栈 → 调 [`ak_ap_main`]。跳板末尾的数据区（CR3、栈、CPU 编号、入口、GDTR）每启动一个 AP
-//! 前由启动处理器填好。
+//! 前由启动处理器填好。跳板那一页在内核页表里是可执行的（`paging.rs`），帧分配器不分 1 MiB 以下的页。
+//!
+//! AP 进到 Rust 以后：装自己的 GDT 和 TSS → 设 GS 基址（每 CPU 数据）→ IDT → 分页和浮点的控制位
+//! （CR0.WP、CR4 的 SMEP/OSFXSR）→ SYSCALL 的 MSR → 本地 APIC → 进空闲循环。
 use crate::sched;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -148,8 +152,12 @@ static AP_UP: AtomicBool = AtomicBool::new(false);
 extern "C" fn ak_ap_main(cpu: u64) -> ! {
     let c = cpu as usize;
     let apic_id = sched::cpu(c).apic_id;
+    // 跳板装的已经是这个 AP 的 GDT：这里重新装一遍段寄存器、装 TR（会清掉 GS，所以在 set_gs 之前）
+    crate::gdt::load(c);
     sched::set_gs(c, apic_id);
     crate::idt::load();
+    crate::paging::cpu_init();
+    crate::process::init();
     crate::apic::init_local();
     sched::NCPUS.fetch_max(c + 1, Ordering::AcqRel);
     AP_UP.store(true, Ordering::Release);
@@ -175,13 +183,15 @@ pub fn start_aps(max: usize) -> usize {
         core::ptr::copy_nonoverlapping(start as *const u8, TRAMPOLINE as *mut u8, len as usize)
     };
     let data = |off: u64| (TRAMPOLINE + len - off) as *mut u64;
-    let (gdt_base, gdt_limit) = unsafe { crate::sandbox::sgdt() };
     let mut online = 1;
     for apic_id in ids {
         if online >= max.min(sched::MAX_CPUS) {
             break;
         }
         let c = online;
+        // 这个 AP 的 GDT 和 TSS（中转栈、IST 栈从堆上分）
+        crate::gdt::prepare_ap(c);
+        let (gdt_base, gdt_limit) = crate::gdt::gdtr(c);
         // 每个 AP 一块启动栈（之后就是它的空闲线程的栈），永不释放
         let stack = alloc::vec![0u8; AP_STACK].leak();
         let top = (stack.as_ptr() as u64 + AP_STACK as u64) & !15;

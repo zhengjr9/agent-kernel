@@ -1,8 +1,10 @@
 //! PVH 启动入口：QEMU/Firecracker/cloud-hypervisor 都能直接用 `-kernel` 加载这个 ELF。
 //!
 //! 进入时处于 32 位保护模式、未开分页，`ebx` 指向 `hvm_start_info`。
-//! 这里建一张恒等映射前 1 GiB（2 MiB 大页）的页表，打开 PAE + 长模式 + 分页，
+//! 这里建一张恒等映射前 1 GiB（2 MiB 大页）的临时页表，打开 PAE + 长模式 + 分页，
 //! 装载 64 位 GDT，跳到 64 位代码，设置栈后调用 `kmain(start_info)`。
+//! 进了 Rust 之后 `paging::init` 换成内核自己的四级页表（映射全部内存、按段设权限、保护页），
+//! `gdt::init` 换成带 TSS 和用户态段的 GDT。
 use core::arch::global_asm;
 
 global_asm!(
@@ -100,8 +102,32 @@ boot_pdpt:
     .skip 4096
 boot_pd:
     .skip 4096
+    // 每个栈下面留一页保护页：paging.rs 把它们设成不存在，栈溢出变成可诊断的缺页（在 IST 栈上报告）
+    .global boot_stack_guard
+boot_stack_guard:
+    .skip 4096
 boot_stack:
     .skip 256 * 1024
+    .global boot_stack_top
 boot_stack_top:
+    // 双重错误（IST1）、缺页（IST2）各自的栈，用户态进来的其他异常用陷入栈（TSS.RSP0）
+    .global ist_df_guard
+ist_df_guard:
+    .skip 4096
+    .skip 16 * 1024
+    .global ist_df_top
+ist_df_top:
+    .global ist_pf_guard
+ist_pf_guard:
+    .skip 4096
+    .skip 32 * 1024
+    .global ist_pf_top
+ist_pf_top:
+    .global trap_stack_guard
+trap_stack_guard:
+    .skip 4096
+    .skip 64 * 1024
+    .global trap_stack_top
+trap_stack_top:
 "#
 );

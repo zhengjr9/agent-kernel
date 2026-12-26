@@ -8,8 +8,9 @@ fn cmos(reg: u8) -> u8 {
     }
 }
 
-/// CMOS 的日期和时间换成 Unix 秒（世纪按 20xx；QEMU 的 RTC 默认是 UTC）。
-pub fn unix_now() -> u64 {
+/// 读 CMOS 的日期和时间，换成 Unix 秒（世纪寄存器 0x32 不可信时按 20xx；QEMU 的 RTC 默认是 UTC）。
+/// 读 CMOS 比较慢，只在开机时调一次（`clock::init_wall`），之后用 [`unix_now`]。
+pub fn read_unix() -> u64 {
     while cmos(0x0a) & 0x80 != 0 {
         core::hint::spin_loop();
     }
@@ -21,25 +22,31 @@ pub fn unix_now() -> u64 {
             x
         }
     };
-    let (d, mo, y) = (
-        bcd(cmos(0x07)) as u64,
-        bcd(cmos(0x08)) as u64,
-        bcd(cmos(0x09)) as u64,
-    );
-    let secs = time_of_day() as u64;
-    // 公历日期 → 1970-01-01 以来的天数
-    let y = 2000 + y;
-    let (yy, mm) = if mo <= 2 {
-        (y - 1, mo + 9)
-    } else {
-        (y, mo - 3)
+    let day = bcd(cmos(0x07)) as u64;
+    let mon = bcd(cmos(0x08)) as u64;
+    let yy = bcd(cmos(0x09)) as u64;
+    let cent = match bcd(cmos(0x32)) as u64 {
+        c @ 19..=21 => c,
+        _ => 20,
     };
-    let era = yy / 400;
-    let yoe = yy - era * 400;
-    let doy = (153 * mm + 2) / 5 + d - 1;
+    let year = cent * 100 + yy;
+    // 公历日期 → 1970-01-01 以来的天数
+    let (y, m) = if mon <= 2 {
+        (year - 1, mon + 9)
+    } else {
+        (year, mon - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + secs
+    days * 86_400 + time_of_day() as u64
+}
+
+/// 墙上时间（Unix 秒）：开机时刻加上毫秒时钟走过的时间（文件的 mtime、崩溃记录的时间戳、`time` 工具用）。
+pub fn unix_now() -> u64 {
+    crate::clock::unix_secs()
 }
 
 /// 当天已过秒数。

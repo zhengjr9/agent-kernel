@@ -1,9 +1,11 @@
 //! ak-kernel：AI Native Agent 内核。
 //!
-//! 启动流程：PVH 入口 → 长模式 → 串口/异常/堆 → ACPI（MADT）→ 本地 APIC / IOAPIC / APIC 定时器 →
-//! 调度器 → VMX 探测 → 启动其余 CPU（SMP）→ 打开时钟中断 → 设备（中断驱动）→ 内置节点 agent。
-//! 节点 agent 通过 COM2 或网卡连接控制面，注册后接收任务和 AI Agent Hook；每个任务跑在自己的
-//! 内核线程里，几个任务同时跑（任务槽默认等于 CPU 数，命令行 `slots=N` 可以改）。
+//! 启动流程：PVH 入口 → 长模式 → GDT/TSS、每 CPU 数据、串口、异常、堆 → 物理内存（帧分配器）和
+//! 内核自己的四级页表 → SYSCALL → ACPI（MADT）→ 本地 APIC / IOAPIC / APIC 定时器 → 调度器 →
+//! VMX 探测 → 启动其余 CPU（SMP）→ 打开时钟中断 → 设备（中断驱动）、akfs v2 磁盘 → 内置节点 agent。
+//! 节点 agent 通过 COM2、网卡或 virtio-vsock 连接控制面，注册后接收任务和 AI Agent Hook；每个任务
+//! （AgentScript 程序或者 ring 3 的 ELF 程序）跑在自己的内核线程里，几个任务同时跑
+//! （任务槽默认等于 CPU 数，命令行 `slots=N` 可以改）。
 #![no_std]
 #![no_main]
 
@@ -13,46 +15,62 @@ mod acpi;
 mod apic;
 mod boot;
 mod clock;
+mod crash;
+mod elf;
+mod gdt;
 mod heap;
 mod idt;
 mod io;
 mod irq;
 mod l2;
-mod mmio;
+mod mm;
 mod net;
+mod paging;
 mod pci;
 mod podnet;
+mod process;
 mod pvh;
+mod rng;
 mod rt;
 mod rtc;
 mod sandbox;
 mod sched;
+mod schedtest;
 mod selftest;
 #[macro_use]
 mod serial;
 mod smp;
 mod svm;
 mod sync;
+mod syscall;
+mod utimer;
+mod vfs;
 mod virtio_blk;
 mod virtio_net;
+mod virtio_pci;
+mod virtio_rng;
+mod virtio_vsock;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
+use ak_proto::akfs2::{Cred, FsError};
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
-
-/// 节点本地磁盘（virtio-blk 上的 akfs），没有磁盘时是 None。
-static mut DISK: Option<ak_proto::akfs::Fs<virtio_blk::VirtioBlk>> = None;
-
-fn disk() -> Result<&'static mut ak_proto::akfs::Fs<virtio_blk::VirtioBlk>, String> {
-    unsafe { (*core::ptr::addr_of_mut!(DISK)).as_mut() }
-        .ok_or_else(|| String::from("this node has no disk"))
-}
 
 struct KernelPlatform {
     /// 进行中的不阻塞 http 请求
     conns: alloc::vec::Vec<(u32, net::HttpConn)>,
     next_conn: u32,
+    /// 之后的磁盘操作用的身份（agent 按 Pod 的 runAsUser 设置）
+    cred: Cred,
+}
+
+fn disk_err(path: &str, e: FsError) -> String {
+    match e {
+        FsError::Io(m) if m.contains("no disk") => m,
+        e => alloc::format!("{path}: {e}"),
+    }
 }
 
 impl Platform for KernelPlatform {
@@ -66,7 +84,11 @@ impl Platform for KernelPlatform {
         clock::unix_secs()
     }
     fn free_mem_mb(&mut self) -> u64 {
-        ((heap::HEAP_SIZE - heap::HEAP.used()) / (1024 * 1024)) as u64
+        free_mem_bytes() >> 20
+    }
+    fn mem_pressure(&mut self) -> bool {
+        // 空闲内存不到总量的 10%（至少 16 MiB）就算紧张
+        free_mem_bytes() < (mm::total_bytes() / 10).max(16 << 20)
     }
     fn console(&mut self, s: &str) {
         print!("{s}");
@@ -152,21 +174,79 @@ impl Platform for KernelPlatform {
             p.unlisten(ip, port);
         }
     }
+    fn fs_cred(&mut self, uid: u32, gid: u32) {
+        self.cred = Cred { uid, gid };
+    }
     fn disk_read(&mut self, path: &str) -> Result<Option<alloc::vec::Vec<u8>>, String> {
-        disk()?.read(path)
+        match vfs::read_file(path, self.cred) {
+            Ok(d) => Ok(Some(d)),
+            Err(FsError::NotFound) => Ok(None),
+            Err(e) => Err(disk_err(path, e)),
+        }
     }
     fn disk_write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        disk()?.write(path, data)
+        vfs::write_file(path, data, self.cred).map_err(|e| disk_err(path, e))
     }
     fn disk_delete(&mut self, path: &str) -> Result<bool, String> {
-        disk()?.delete(path)
+        match vfs::remove(path, self.cred) {
+            Ok(()) => Ok(true),
+            Err(FsError::NotFound) => Ok(false),
+            Err(e) => Err(disk_err(path, e)),
+        }
     }
     fn disk_list(&mut self, prefix: &str) -> Result<alloc::vec::Vec<(String, u64)>, String> {
-        Ok(disk()?
-            .list(prefix)
-            .into_iter()
-            .map(|(n, l)| (n, l as u64))
-            .collect())
+        // 前缀以 / 结尾时就是这个目录下的所有文件（递归）
+        let dir = match prefix.rfind('/') {
+            Some(0) | None => "/",
+            Some(i) => &prefix[..i],
+        };
+        match vfs::walk_files(dir) {
+            Ok(v) => Ok(v
+                .into_iter()
+                .filter(|(n, _)| n.starts_with(prefix))
+                .collect()),
+            Err(FsError::NotFound) | Err(FsError::NotDir) => Ok(Vec::new()),
+            Err(e) => Err(disk_err(prefix, e)),
+        }
+    }
+    fn disk_mkdir(&mut self, path: &str, mode: u32) -> Result<(), String> {
+        vfs::mkdir(path, mode, Cred::ROOT, true).map_err(|e| disk_err(path, e))
+    }
+    fn disk_readdir(&mut self, path: &str) -> Option<Result<Vec<String>, String>> {
+        Some(
+            vfs::readdir(path, self.cred)
+                .map(|v| {
+                    v.into_iter()
+                        .map(|e| {
+                            if e.dir {
+                                alloc::format!("{}/", e.name)
+                            } else {
+                                e.name
+                            }
+                        })
+                        .collect()
+                })
+                .map_err(|e| disk_err(path, e)),
+        )
+    }
+    fn crash_reported(&mut self) {
+        if let Some(r) = vfs::root() {
+            r.crash_reported();
+        }
+    }
+    fn power(&mut self, action: &str) -> Result<(), String> {
+        // 先让网络栈把“POWERED”那一行送出去
+        let t0 = clock::millis();
+        while clock::millis() - t0 < 300 {
+            if let Some(n) = net::get() {
+                n.poll();
+            }
+        }
+        println!("[acpi] power {action} requested by the control plane");
+        match action {
+            "reboot" => acpi::reboot(),
+            _ => acpi::power_off(),
+        }
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         podnet::get()?.accept()
@@ -181,6 +261,9 @@ impl Platform for KernelPlatform {
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     // GS 基址指向每 CPU 数据（调度器、锁都靠它），所以最先做
+    // 先换上带 TSS 和用户态段的 GDT（重新装段寄存器会清掉 GS 基址），再把 GS 基址指向每 CPU 数据
+    // （调度器、锁、系统调用入口都靠它）
+    gdt::init_bsp();
     sched::set_gs(0, 0);
     serial::init(serial::COM1);
     serial::init(serial::COM2);
@@ -194,6 +277,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     clock::init();
     let boot = pvh::parse(start_info);
     clock::init_wall();
+    // 物理内存：帧分配器管全部可用内存，内核换上自己的四级页表，堆从此可以向帧分配器扩展
+    mm::init(&boot.regions, &[(boot.start_info, boot.start_info + 4096)]);
+    paging::init(&boot.regions);
+    heap::HEAP.enable_growth();
+    process::init();
+    rng::init();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot
@@ -208,10 +297,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         })
         .collect();
     println!("[boot] cmdline: {:?}", shown.join(" "));
+    let (ks, ke) = mm::kernel_image();
     println!(
-        "[boot] ram {} MiB, kernel heap {} MiB",
+        "[mem]  ram {} MiB in {} region(s), {} MiB usable frames, {} MiB free, kernel image {:#x}..{:#x}, heap {} MiB static + growth",
         boot.ram_bytes >> 20,
+        boot.regions.iter().filter(|r| r.kind == 1).count(),
+        mm::total_bytes() >> 20,
+        mm::free_bytes() >> 20,
+        ks,
+        ke,
         heap::HEAP_SIZE >> 20
+    );
+    println!(
+        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages",
+        mm::top().max(4 << 30)
     );
 
     // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），
@@ -232,7 +331,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             per_ms
         );
     } else {
-        println!("[cpu]  acpi={has_acpi} madt_cpus={ncpu_madt} apic=off: polling, cooperative scheduling only");
+        // 没有周期时钟中断：用户程序的时间片靠 LAPIC 的一次性计时器（只在用户态时开着，见 utimer.rs）
+        utimer::init();
+        println!("[cpu]  acpi={has_acpi} madt_cpus={ncpu_madt} apic=off: polling, cooperative scheduling only, user time slices {}",
+            if utimer::available() { "on the one-shot lapic timer" } else { "only at system calls" });
     }
     sched::init_bsp();
     if apic_on {
@@ -358,26 +460,84 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         None => println!("[net]  no network card"),
     }
     let podnet = podnet::init();
-    // 本地磁盘：有 virtio-blk 就挂上 akfs（没有就格式化）
+    // 开机时找到的设备（HELLO 的 dev=，控制面变成节点标签）
+    let mut devices: Vec<String> = Vec::new();
+    if net.is_some() {
+        devices.push("virtio-net".into());
+    }
+    if podnet {
+        devices.push("virtio-net-pod".into());
+    }
+    if apic_on || utimer::available() {
+        devices.push("lapic-timer".into());
+    }
+    match acpi::init_power() {
+        Some(a) => {
+            println!(
+                "[acpi] RSDP rev {} at {:#x}, {} tables, PM1a_CNT {:#x}, S5 SLP_TYP {}/{}, reset {:?}",
+                a.revision, a.rsdp, a.tables, a.pm1a_cnt, a.slp_typa, a.slp_typb, a.reset
+            );
+            devices.push("acpi".into());
+        }
+        None => println!("[acpi] no ACPI tables (power off falls back to isa-debug-exit)"),
+    }
+    match virtio_rng::init() {
+        Some((n, at)) => {
+            println!("[rng]  virtio-rng: {n} bytes of seed (pci {at})");
+            devices.push("virtio-rng".into());
+        }
+        None => println!(
+            "[rng]  no virtio-rng; seeded from {}",
+            rng::sources().join(" + ")
+        ),
+    }
+    if let Some(cid) = virtio_vsock::probe() {
+        println!("[vsock] virtio-vsock, guest cid {cid}");
+        devices.push("virtio-vsock".into());
+    }
+    // 本地磁盘：有 virtio-blk 就挂上 akfs v2（空盘格式化，v1 盘迁移，没做完的事务重放）
     let mut disk_mb = 0;
+    let mut crash = None;
     if let Some(b) = virtio_blk::VirtioBlk::probe() {
-        let (sectors, irq) = (b.sectors, b.irq);
-        match ak_proto::akfs::Fs::mount(b) {
-            Ok(fs) => {
-                let (total, used) = fs.usage();
-                let files = fs.list("/").len();
+        let (sectors, flush, irq) = (b.sectors, b.flush, b.irq);
+        match vfs::mount_disk(b) {
+            Ok(info) => {
+                let root = vfs::root().expect("disk just mounted");
+                let (total, used) = root.usage();
+                let (files, dirs) = root.counts();
                 println!(
-                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {} KiB used, {}",
+                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {dirs} dir(s), {} KiB used (v2, journaled{}), {}",
                     sectors * 512 >> 20,
                     used >> 10,
+                    if flush { ", flush" } else { "" },
                     if irq { "MSI-X interrupts" } else { "polled" }
                 );
+                if info.formatted {
+                    println!("[disk] empty disk: formatted as akfs v2");
+                }
+                if let Some(n) = info.migrated {
+                    println!("[disk] migrated {n} file(s) from an akfs v1 disk to v2");
+                }
+                if info.replayed {
+                    println!("[disk] replayed an unfinished journal transaction");
+                }
+                if let Some((ts, text)) = root.crash_record() {
+                    println!(
+                        "[crash] the previous boot crashed (at unix time {ts}); reporting it to the control plane:"
+                    );
+                    for l in text.lines().take(6) {
+                        println!("[crash]   {l}");
+                    }
+                    crash = Some(text);
+                }
                 disk_mb = (total >> 20).max(1);
-                unsafe { *core::ptr::addr_of_mut!(DISK) = Some(fs) };
+                devices.push("virtio-blk".into());
             }
             Err(e) => println!("[disk] virtio-blk: {e}"),
         }
     }
+    vfs::mount_run();
+    println!("[vfs]  mounts: {}", vfs::describe());
     let ip = net
         .as_ref()
         .and_then(|n| n.ip)
@@ -403,6 +563,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             },
         ),
         disk_mb,
+        devices,
+        features: ["usermode", "elf64", "akfs2", "vfs"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
     };
     match &cp {
         Some(eps) => println!(
@@ -418,13 +583,38 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             info.name
         ),
     }
+    println!(
+        "[dev]  {} ({} MiB free)",
+        info.devices.join(", "),
+        free_mem_bytes() >> 20
+    );
+    if let Some(t) = boot.arg("fstest") {
+        selftest::fs_crash_test(
+            t,
+            boot.arg("fsn").and_then(|n| n.parse().ok()).unwrap_or(200),
+        );
+    }
+    if let Some(t) = boot.arg("crashtest") {
+        selftest::crash_test(t);
+    }
+    if let Some(t) = boot.arg("acpitest") {
+        println!("[acpitest] {t} through ACPI");
+        let r = if t == "reboot" {
+            acpi::reboot()
+        } else {
+            acpi::power_off()
+        };
+        println!("[acpitest] FAIL: {r:?}");
+        io::qemu_exit(0x11);
+    }
     if boot.arg("selftest") == Some("1") {
         if vmtest && l2 != "pass" {
             io::qemu_exit(0x11);
         }
-        selftest(boot.arg("schedtest") != Some("0"));
+        selftest(&boot, boot.arg("schedtest") != Some("0"));
     }
     let mut agent = Agent::new(info);
+    agent.crash = crash;
     if let Some(rt) = runtime {
         agent.isolator = Some(alloc::boxed::Box::new(rt));
     }
@@ -439,9 +629,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "[agent] {} task slot(s); each task runs in its own kernel thread",
         agent.slots
     );
+    agent.procs = Some(alloc::boxed::Box::new(syscall::KernelProcs::new()));
     let plat = KernelPlatform {
         conns: alloc::vec::Vec::new(),
         next_conn: 0,
+        cred: Cred::ROOT,
     };
     // 统计线程：隔一会儿（`stats=秒`，默认 20）在控制台打一行中断和调度的计数
     let every = boot
@@ -456,6 +648,21 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     });
     // 链路和 Pod 网卡都有中断时，等待的线程不用频繁醒来轮询
     let pod_irq = podnet::get().is_none_or(|p| p.irq());
+    let vsock = boot.arg("vsock").map(String::from);
+    if let Some(spec) = &vsock {
+        match virtio_vsock::VsockLink::new(spec) {
+            Some(link) => {
+                println!(
+                    "[agent] control plane on vsock {spec} (guest cid {}, polled)",
+                    link.cid
+                );
+                ak_agent::serve(agent, link, plat, &rt::RT)
+            }
+            None => {
+                println!("[vsock] no usable virtio-vsock device for vsock={spec}, falling back")
+            }
+        }
+    }
     match cp {
         Some(eps) if net::get().is_some() => {
             let link_irq = net::get().is_some_and(|n| n.irq());
@@ -484,10 +691,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
 }
 
-/// 启动自检：调度器和中断的自检（`selftest.rs`），再在内核里直接跑一段 AgentScript，
-/// 然后通过 isa-debug-exit 退出 QEMU。
-fn selftest(sched: bool) -> ! {
-    let sched_ok = !sched || selftest::run();
+/// 启动自检：调度器和中断的自检（`schedtest.rs`，`schedtest=0` 跳过），内存管理、页表、用户态进程和
+/// 系统调用（`selftest.rs`），再在内核里直接跑一段 AgentScript，然后通过 isa-debug-exit 退出 QEMU
+/// （全部通过 0x10，否则 0x11）。
+fn selftest(boot: &pvh::BootInfo, sched: bool) -> ! {
+    let sched_ok = !sched || schedtest::run();
+    let sys_ok = selftest::run_all(boot);
     let src = ": fact dup 1 > if dup 1 - recurse * then ; \"20! = \" emit 20 fact .";
     let e = ak_vm::eval(
         src,
@@ -500,7 +709,7 @@ fn selftest(sched: bool) -> ! {
         "[selftest] {} -> {:?} fuel={}",
         e.out, e.result, e.fuel_used
     );
-    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 " && sched_ok;
+    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 " && sched_ok && sys_ok;
     println!("[irq]  {}", irq::summary());
     println!("[selftest] {}", if ok { "PASS" } else { "FAIL" });
     io::qemu_exit(if ok { 0x10 } else { 0x11 });
@@ -606,12 +815,12 @@ fn report_l2(tag: &str, r: &l2::Report) {
     );
 }
 
+/// 节点的空闲内存：帧分配器里的空闲页加上堆里还没用掉的部分。
+pub fn free_mem_bytes() -> u64 {
+    mm::free_bytes() + (heap::HEAP.capacity() - heap::HEAP.used()) as u64
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    serial::_print_force(format_args!(
-        "\n!!! kernel panic on cpu {}: {info}\n",
-        sched::this_cpu()
-    ));
-    io::qemu_exit(0x7e);
-    io::halt_forever()
+    crash::panic(info)
 }

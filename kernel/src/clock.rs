@@ -66,7 +66,7 @@ static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
 /// 开机时读一次 CMOS 实时时钟的日期和时间，之后墙上时间 = 开机时刻 + TSC 走过的时间。
 pub fn init_wall() {
     BOOT_UNIX.store(
-        crate::rtc::unix_now().saturating_sub(millis() / 1000),
+        crate::rtc::read_unix().saturating_sub(millis() / 1000),
         Ordering::Relaxed,
     );
 }

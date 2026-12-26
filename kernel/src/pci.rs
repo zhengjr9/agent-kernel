@@ -156,7 +156,7 @@ pub fn msix_enable(d: &Dev, vector: u8, dest: u32, n: usize) -> Option<usize> {
         return None;
     }
     let table = base + off;
-    crate::mmio::map(table, (size * 16) as u64).ok()?;
+    crate::paging::map_mmio(table, (size * 16) as u64).then_some(())?;
     // 内存空间访问、总线主控、关掉 INTx
     let cmd = read32(d, 0x04);
     write32(d, 0x04, (cmd & 0xffff) | 0b110 | 1 << 10);

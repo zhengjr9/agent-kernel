@@ -4,8 +4,8 @@
 //!
 //! 调度的单位是内核线程（[`Thread`]）：一块自己的内核栈、保存的现场（切换时只存被调用者保存的
 //! 寄存器和 RFLAGS，栈指针记在 `Thread::rsp`）、优先级、可选的 CPU 绑定。内核目标是软浮点
-//! （x86_64-unknown-none 不用 SSE），所以不用存 FPU/SSE 状态；用户态进程要用浮点时得在
-//! 切换时加上 `fxsave`/`xsave`。
+//! （x86_64-unknown-none 不用 SSE），所以切换线程时不存 FPU/SSE 状态；用户态进程的 FPU/SSE 状态
+//! 由进程自己在进出用户态时 `fxrstor` / `fxsave`（见 process.rs），中间换了线程也不要紧。
 //!
 //! - [`spawn`]`(名字, 优先级, 绑定的 CPU, 闭包)`：建线程放进运行队列，返回线程号；闭包返回线程就退出；
 //! - [`yield_now`]：让出 CPU（还是就绪的，排到同优先级的队尾）；
@@ -16,10 +16,13 @@
 //! - [`Mutex`]：睡眠锁，拿不到就睡（持锁时可以被抢占、可以睡眠）；
 //! - [`exit`]：结束当前线程（栈在切走之后由下一个线程释放）。
 //!
-//! 用户态进程（kernel-mem）接进来的办法：每个进程至少一个内核线程，进入用户态前在线程的内核栈上
-//! 构造 iretq 帧；系统调用和中断从用户态进来时用 TSS.rsp0 切到这个内核栈（每个 CPU 一个 TSS，
-//! 切换线程时更新 rsp0），GS 要 `swapgs`（内核的 GS 基址指向每 CPU 数据，见 [`PerCpu`]）；
-//! 阻塞的系统调用就用上面的 `wait_until` / `Event`。
+//! 用户态进程跑在这些线程里：节点 agent 给每个用户态程序的 Pod 起一个任务线程，线程关中断、
+//! 装上进程的 CR3 和 FPU 状态、在每 CPU 数据（[`PerCpu`]）里记下自己的栈指针和进程的现场，
+//! `swapgs` 以后 `iretq` 进用户态。系统调用（SYSCALL）、异常和中断（包括时钟中断）从用户态进来时
+//! 先 `swapgs`，在每个 CPU 自己的 TSS.rsp0 中转栈上把现场存进进程，然后直接切回那个线程的栈，
+//! 从“进用户态”的调用返回（见 process.rs）。所以用户程序和内核线程一样被同一个时钟中断抢占：
+//! 线程回到内核以后在 [`preempt_point`] 让出 CPU；切换线程时不用改 rsp0。
+//! 阻塞的系统调用（`sleep`、等标准输入）就用上面的 `sleep_ms` / `Event`。
 //!
 //! ## 优先级
 //!
@@ -97,9 +100,16 @@ pub struct Thread {
 }
 
 /// 每个 CPU 的数据，GS 基址指向它（`gs:[0]` 是自己的地址）。
+///
+/// 接着的三个字段给用户态进程的进出内核用（process.rs 的汇编按 [`OFF_USER_KRSP`] 这些偏移经 GS 访问）：
+/// 进用户态的那个内核线程的栈指针、当前进程的寄存器现场、SYSCALL 入口暂存的用户栈指针。
+/// 用户态时 GS 基址是用户的（进出时 `swapgs`），这块数据的地址在 KERNEL_GS_BASE 里。
 #[repr(C)]
 pub struct PerCpu {
     self_ptr: u64,
+    pub user_krsp: u64,
+    pub user_ctx: u64,
+    pub user_scratch: u64,
     pub index: usize,
     pub apic_id: u32,
     pub online: AtomicBool,
@@ -122,6 +132,9 @@ impl PerCpu {
     const fn new() -> PerCpu {
         PerCpu {
             self_ptr: 0,
+            user_krsp: 0,
+            user_ctx: 0,
+            user_scratch: 0,
             index: 0,
             apic_id: 0,
             online: AtomicBool::new(false),
@@ -138,6 +151,10 @@ impl PerCpu {
         }
     }
 }
+
+pub const OFF_USER_KRSP: usize = core::mem::offset_of!(PerCpu, user_krsp);
+pub const OFF_USER_CTX: usize = core::mem::offset_of!(PerCpu, user_ctx);
+pub const OFF_USER_SCRATCH: usize = core::mem::offset_of!(PerCpu, user_scratch);
 
 static mut CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 /// 上线了的 CPU 数
@@ -778,6 +795,20 @@ pub fn preempt() {
         }
     }
     schedule();
+}
+
+/// 线程自己的抢占点（开着中断时调）：要求换线程（时间片用完、更高优先级的线程醒了）就换。
+/// 用户态进程被时钟中断打断、回到它的内核线程以后在这里让出 CPU。
+pub fn preempt_point() {
+    let irq = crate::sync::irq_save();
+    preempt();
+    crate::sync::irq_restore(irq);
+}
+
+/// 当前 CPU 的每 CPU 数据（用户态进程的进出内核用）。
+#[allow(clippy::mut_from_ref)]
+pub fn this_percpu() -> &'static mut PerCpu {
+    cpu_mut(this_cpu())
 }
 
 /// 空闲循环：有就绪的就换过去，没有就开中断 `hlt` 等下一个中断。

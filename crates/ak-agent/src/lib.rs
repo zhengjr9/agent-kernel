@@ -51,6 +51,10 @@ pub trait Platform {
     /// 单调递增的运行秒数。
     fn uptime_secs(&mut self) -> u64;
     fn free_mem_mb(&mut self) -> u64;
+    /// 内存紧张（心跳里 `pressure=1`，控制面据此给节点报 MemoryPressure、不再往这里调度）
+    fn mem_pressure(&mut self) -> bool {
+        false
+    }
     /// 本地控制台日志。
     fn console(&mut self, s: &str);
     /// 没事可做时调用（内核里可以 `pause`）。
@@ -115,6 +119,23 @@ pub trait Platform {
         Err("this node has no disk".into())
     }
     /// 前缀下的文件：(完整路径, 长度)
+    /// 之后的 disk_* 调用以这个身份做权限检查（Pod 的 runAsUser / runAsGroup；内核的 akfs v2 有属主和权限位）。
+    /// 不检查权限的平台什么也不做。
+    fn fs_cred(&mut self, _uid: u32, _gid: u32) {}
+    /// 建目录（含上级目录，root 身份）：hostPath（DirectoryOrCreate）和 local-path 卷的根目录在任务开始前建好。
+    fn disk_mkdir(&mut self, _path: &str, _mode: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// 列一层目录（子目录带 `/`）；None 表示平台没有真正的目录，按 [`Platform::disk_list`] 的前缀推出来。
+    fn disk_readdir(&mut self, _path: &str) -> Option<Result<Vec<String>, String>> {
+        None
+    }
+    /// 上次崩溃的记录已经报告给控制面了（内核在磁盘的崩溃记录块上做个标记）。
+    fn crash_reported(&mut self) {}
+    /// 控制面要求关机（`off`）或重启（`reboot`）。内核经 ACPI 做；不支持的平台返回错误。
+    fn power(&mut self, action: &str) -> Result<(), String> {
+        Err(format!("power {action} is not supported on this node"))
+    }
     fn disk_list(&mut self, _prefix: &str) -> Result<Vec<(String, u64)>, String> {
         Err("this node has no disk".into())
     }
@@ -188,6 +209,39 @@ pub trait Runtime: Sync {
     }
 }
 
+/// 用户态程序（ring 3 进程）的运行时：内核里是 ELF 装载器 + 系统调用（kernel/src/syscall.rs）。
+///
+/// 程序的工具调用（系统调用 `tool`）、标准输入、睡眠时的心跳都经 `host` 回到 agent，
+/// 和 AgentScript 任务走同一套权限检查和 Hook。退出码放在返回的 `Exec::stack[0]`。
+///
+/// 并发模式下几个任务线程同时跑各自的程序，所以 `run` 只拿 `&self`。`host` 是拿着大锁的宿主：
+/// 运行时执行用户代码之前用 [`ProcSpec::rt`] 放开大锁，陷入内核以后再拿回来。
+pub trait ProcessRuntime {
+    fn run(&self, spec: &ProcSpec, host: &mut dyn ak_vm::Host) -> Result<ak_vm::Exec, String>;
+}
+
+/// 一个用户态程序任务。
+pub struct ProcSpec<'a> {
+    /// ELF 映像
+    pub elf: &'a [u8],
+    /// argv（argv[0] 是程序路径）
+    pub argv: Vec<String>,
+    pub env: &'a BTreeMap<String, String>,
+    pub caps: &'a [&'a str],
+    /// CPU 时间预算：1 fuel = 10 微秒 CPU 时间
+    pub fuel: u64,
+    /// 内存上限（字节，0 不限）
+    pub mem: usize,
+    /// 落在节点磁盘上的挂载（文件系统系统调用直接走内核的 VFS）
+    pub mounts: &'a [LocalMount],
+    pub uid: u32,
+    pub gid: u32,
+    /// 输出上限（字节）
+    pub max_out: usize,
+    /// 并发模式的运行时（大锁）：用户代码在锁外执行；None 是单线程模式
+    pub rt: Option<&'static dyn Runtime>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
     pub name: String,
@@ -210,6 +264,10 @@ pub struct NodeInfo {
     pub podnet: Option<&'static str>,
     /// 节点本地磁盘的大小（MiB，0 表示没有）；有磁盘的节点能跑 `hostPath` 和 `local` 卷
     pub disk_mb: u64,
+    /// 开机时找到的设备（HELLO 的 `dev=`，控制面变成节点标签 `ak.agent/dev.<名字>=true`）
+    pub devices: Vec<String>,
+    /// 节点内核的能力（HELLO 的 `feat=`，比如 `usermode`：能跑 ELF 用户程序）
+    pub features: Vec<String>,
 }
 
 /// 落在节点本地磁盘上的挂载（`hostPath`、`local` PV）：Pod 里的挂载路径 → 磁盘上的路径前缀。
@@ -522,6 +580,17 @@ pub struct Agent {
     task_run: u64,
     /// 当前任务落在节点磁盘上的挂载（RUN 的 `local=`）
     task_local: Vec<LocalMount>,
+    /// 用户态程序运行时（内核的 ring 3 进程）；没有时 Pod 的 `binary` 直接失败
+    pub procs: Option<alloc::boxed::Box<dyn ProcessRuntime>>,
+    /// 下一个任务是用户态程序（RUN 的 `bin=`：Pod 里的路径）和它的参数（`args=`）
+    task_bin: Option<(String, Vec<String>)>,
+    /// 下一个任务的身份（RUN 的 `uid=` / `gid=`，来自 Pod 的 securityContext；默认 root）
+    task_uid: u32,
+    task_gid: u32,
+    /// 上次开机内核崩溃的记录：注册后用 `CRASH` 报告一次
+    pub crash: Option<String>,
+    /// 刚跑完的用户态程序的退出码（RESULT 的 `code=`）
+    last_exit: Option<u8>,
     /// 最近发出的 RESULT：重新注册后再发一遍（控制面换了主副本时，旧主副本可能没来得及复制），
     /// 控制面按 Pod 当前的运行次数去重
     recent: VecDeque<String>,
@@ -642,6 +711,12 @@ impl Agent {
             pod_ip: None,
             task_run: 0,
             task_local: Vec::new(),
+            procs: None,
+            task_bin: None,
+            task_uid: 0,
+            task_gid: 0,
+            crash: None,
+            last_exit: None,
             recent: VecDeque::new(),
             task_opts: TaskOpts::default(),
             pressure_at: None,
@@ -701,6 +776,16 @@ impl Agent {
             l.num("disk", self.info.disk_mb)
         } else {
             l
+        };
+        let l = if self.info.devices.is_empty() {
+            l
+        } else {
+            l.kv("dev", &self.info.devices.join(","))
+        };
+        let l = if self.info.features.is_empty() {
+            l
+        } else {
+            l.kv("feat", &self.info.features.join(","))
         };
         // 最近跑完的任务：结果在 WELCOME 之后重发，控制面先别把它们当成丢了
         let finished: Vec<String> = self
@@ -772,12 +857,14 @@ impl Agent {
         if self.registered && now >= self.last_hb + HB_EVERY {
             self.last_hb = now;
             let free = plat.free_mem_mb();
+            let pressure = plat.mem_pressure();
             link.write_str(&heartbeat_line(
                 &self.info.name,
                 self.running.len() as u64,
                 free,
                 self.tasks_done,
                 self.hooks.len() as u64,
+                pressure,
             ));
             self.fire(
                 HookPoint::Heartbeat,
@@ -785,9 +872,10 @@ impl Agent {
                 link,
                 plat,
             );
-            // 节点内存紧张（空闲不到四分之一）：触发 memory.pressure，压力持续时每分钟一次
+            // 节点内存紧张（空闲不到四分之一，或者平台自己报告了压力，即 HB 的 `pressure=1`）：
+            // 触发 memory.pressure，压力持续时每分钟一次
             let total = self.info.mem_mb;
-            if total > 0 && free * 4 < total {
+            if (total > 0 && free * 4 < total) || pressure {
                 if self.pressure_at.is_none_or(|t| now >= t + 60) {
                     self.pressure_at = Some(now);
                     self.fire(
@@ -966,6 +1054,19 @@ impl Agent {
                         self.info.name
                     ));
                 }
+                // 上次开机内核崩溃过：报告一次（控制面记成节点事件），然后在磁盘上标记为已报告
+                if let Some(c) = self.crash.take() {
+                    link.write_str(
+                        &Line::new("CRASH")
+                            .kv("node", &self.info.name)
+                            .text("text", &c)
+                            .finish(),
+                    );
+                    plat.crash_reported();
+                    plat.console(
+                        "[agent] reported the previous kernel crash to the control plane\n",
+                    );
+                }
                 if !self.boot_fired {
                     self.boot_fired = true;
                     let name = self.info.name.clone();
@@ -996,6 +1097,23 @@ impl Agent {
                 }
             }
             "PING" => link.write_str(&Line::new("PONG").kv("node", &self.info.name).finish()),
+            "POWER" => {
+                // 控制面要求关机 / 重启（akctl node poweroff|reboot）：先回一声，再交给平台
+                let action = m.get("action").unwrap_or("off");
+                let reply = |st: &str, msg: &str| {
+                    Line::new("POWERED")
+                        .kv("node", &self.info.name)
+                        .kv("action", action)
+                        .kv("status", st)
+                        .text("msg", msg)
+                        .finish()
+                };
+                // 成功的话 power() 不会返回：先报告，再关机；真的返回了就是失败
+                link.write_str(&reply("ok", ""));
+                if let Err(e) = plat.power(action) {
+                    link.write_str(&reply("err", &e));
+                }
+            }
             "RUN" => {
                 let (Some(id), Some(src)) = (m.get_u64("task"), m.get_text("prog")) else {
                     return;
@@ -1060,9 +1178,20 @@ impl Agent {
                     in_model_tool: false,
                     deferred: VecDeque::new(),
                 };
+                self.task_uid = m.get_u64("uid").unwrap_or(0) as u32;
+                self.task_gid = m.get_u64("gid").unwrap_or(0) as u32;
+                self.task_bin = m.get_text("bin").filter(|b| !b.is_empty()).map(|b| {
+                    let args = m
+                        .get_text("args")
+                        .map(|a| a.lines().map(String::from).collect())
+                        .unwrap_or_default();
+                    (b, args)
+                });
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
                     let port = port as u16;
+                    // 用户态程序还不能当服务型 Pod（每个请求跑一次 AgentScript）
+                    let binary = self.task_bin.take().is_some();
                     let reply = |st: &str, msg: &str| {
                         Line::new("SERVING")
                             .num("task", id)
@@ -1095,6 +1224,13 @@ impl Agent {
                         None if m.get("raw") == Some("1") => Proto::Tcp,
                         None => Proto::Http,
                     };
+                    if binary {
+                        link.write_str(&reply(
+                            "err",
+                            "serving pods (ports) cannot run a user-mode binary yet",
+                        ));
+                        return;
+                    }
                     match plat.listen(&ip, port, proto) {
                         Ok(()) => {
                             plat.console(&format!(
@@ -1141,6 +1277,9 @@ impl Agent {
                         stream: core::mem::take(&mut self.task_stream),
                         prio: m.get_u64("prio").unwrap_or(2).clamp(1, 3) as u8,
                         opts: core::mem::take(&mut self.task_opts),
+                        bin: self.task_bin.take(),
+                        uid: core::mem::take(&mut self.task_uid),
+                        gid: core::mem::take(&mut self.task_gid),
                     };
                     self.start_job(job, plat);
                     return;
@@ -1184,10 +1323,26 @@ impl Agent {
                     return;
                 };
                 let dir = format!("{}/", prefix.trim_end_matches('/'));
+                plat.fs_cred(0, 0);
                 if let Ok(files) = plat.disk_list(&dir) {
                     let n = files.len();
+                    // 有真正目录的磁盘（akfs v2）：文件删完再从深到浅删目录
+                    let mut dirs: Vec<String> = vec![prefix.trim_end_matches('/').to_string()];
                     for (f, _) in files {
                         let _ = plat.disk_delete(&f);
+                        let mut d = f.as_str();
+                        while let Some((parent, _)) = d.rsplit_once('/') {
+                            if parent.len() <= dirs[0].len() {
+                                break;
+                            }
+                            dirs.push(parent.to_string());
+                            d = parent;
+                        }
+                    }
+                    dirs.sort_by_key(|d| core::cmp::Reverse(d.len()));
+                    dirs.dedup();
+                    for d in &dirs {
+                        let _ = plat.disk_delete(d);
                     }
                     plat.console(&format!(
                         "[agent] removed {n} file(s) under {prefix} from the local disk\n"
@@ -1382,7 +1537,11 @@ impl Agent {
             iso.map(|i| format!(", runtime={i}")).unwrap_or_default()
         ));
         let mem = core::mem::take(&mut self.task_mem);
+        let binary = self.task_bin.is_some();
         let exec = self.exec_program(id, fuel, mem, caps, env, iso, src, link, plat);
+        if binary {
+            self.last_exit = Some(exit_code(&exec));
+        }
         let scope = scope_of(id, env);
         self.finish_task(id, exec, Some(&scope), link, plat);
     }
@@ -1413,6 +1572,11 @@ impl Agent {
             },
         };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
+        let bin = self.task_bin.take();
+        let (uid, gid) = (
+            core::mem::take(&mut self.task_uid),
+            core::mem::take(&mut self.task_gid),
+        );
         let scope = scope_of(id, env);
         let ctx = vec![Value::Int(id as i64), Value::Str(src.into())];
         let ev = with(
@@ -1426,8 +1590,8 @@ impl Agent {
             ],
         );
         let mut opts = core::mem::take(&mut self.task_opts);
-        if iso.is_some() {
-            // L2 沙箱里的任务不做检查点（虚拟机在 guest 里，状态拿不出来）
+        if iso.is_some() || bin.is_some() {
+            // L2 沙箱里的任务和用户态程序不做检查点（虚拟机在 guest 里 / 进程的状态拿不出来）
             opts.ckpt = false;
             opts.resume = None;
         }
@@ -1435,7 +1599,12 @@ impl Agent {
         let exec = if let Decision::Deny(hid) | Decision::Approval(hid, _) = start {
             failed(format!("denied by hook #{hid} at task.start"))
         } else {
-            match ak_vm::compile(src, &caps_ref) {
+            // 用户态程序不编译 AgentScript
+            let compiled = match &bin {
+                Some(_) => Ok(None),
+                None => ak_vm::compile(src, &caps_ref).map(Some),
+            };
+            match compiled {
                 Err(e) => failed(format!("compile: {e}")),
                 Ok(p) => {
                     let lim = Limits {
@@ -1458,6 +1627,17 @@ impl Agent {
                     let egress = self.task_egress.take();
                     let hello = self.hello_busy(Some(id));
                     let mounts = core::mem::take(&mut self.task_local);
+                    // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777
+                    // （和 local-path-provisioner 一样，非 root 的 Pod 也能写），都属于 root
+                    plat.fs_cred(0, 0);
+                    for m in &mounts {
+                        let mode = if m.prefix.starts_with("/local-path/") {
+                            0o777
+                        } else {
+                            0o755
+                        };
+                        let _ = plat.disk_mkdir(&m.prefix, mode);
+                    }
                     let mut host = TaskHost {
                         hello: &hello,
                         mounts: &mounts,
@@ -1486,14 +1666,27 @@ impl Agent {
                         src,
                         rt: self.rt,
                         accept: true,
+                        uid,
+                        gid,
                     };
-                    match isolator.as_mut() {
-                        // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
-                        Some(i) => i
-                            .run(src, &caps_ref, &lim, &mut host)
-                            .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
-                        // 并发模式下（分发线程跑服务型 Pod 的请求）程序在大锁外执行
-                        None => run_vm(&p, &lim, &mut host, resume.as_deref()),
+                    match (bin, p) {
+                        (Some((path, args)), _) => run_binary(
+                            self.procs.as_deref(),
+                            &mut host,
+                            &path,
+                            args,
+                            &caps_ref,
+                            &lim,
+                        ),
+                        (None, Some(p)) => match isolator.as_mut() {
+                            // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
+                            Some(i) => i
+                                .run(src, &caps_ref, &lim, &mut host)
+                                .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
+                            // 并发模式下（分发线程跑服务型 Pod 的请求）程序在大锁外执行
+                            None => run_vm(&p, &lim, &mut host, resume.as_deref()),
+                        },
+                        (None, None) => failed("nothing to run".into()),
                     }
                 }
             }
@@ -1525,6 +1718,10 @@ impl Agent {
             .num("task", id)
             .kv("status", status)
             .num("fuel", exec.fuel_used);
+        // 用户态程序的退出码（AgentScript 任务没有：控制面按 ok/err 给 0/1）
+        if let Some(code) = core::mem::take(&mut self.last_exit) {
+            l = l.num("code", code as u64);
+        }
         if self.task_run > 0 {
             l = l.num("run", core::mem::take(&mut self.task_run));
         }
@@ -1681,6 +1878,79 @@ fn scope_of(id: u64, env: &BTreeMap<String, String>) -> Scope {
             .cloned()
             .unwrap_or_else(|| "default".into()),
         pod: env.get("POD_NAME").cloned().unwrap_or_default(),
+    }
+}
+
+/// 跑一个用户态程序任务：先把 ELF 读出来，再交给进程运行时。
+pub(crate) fn run_binary(
+    procs: Option<&dyn ProcessRuntime>,
+    host: &mut TaskHost,
+    path: &str,
+    args: Vec<String>,
+    caps: &[&str],
+    lim: &Limits,
+) -> Exec {
+    let Some(procs) = procs else {
+        return failed("this node cannot run user-mode binaries".into());
+    };
+    let elf = match host.load_binary(path) {
+        Ok(b) => b,
+        Err(e) => return failed(format!("{path}: {e}")),
+    };
+    let mut argv = vec![path.to_string()];
+    argv.extend(args);
+    let (env, mounts, uid, gid) = (host.env, host.mounts, host.uid, host.gid);
+    let spec = ProcSpec {
+        elf: &elf,
+        argv,
+        env,
+        caps,
+        fuel: lim.fuel,
+        mem: lim.max_mem,
+        mounts,
+        uid,
+        gid,
+        max_out: lim.max_out,
+        rt: host.rt,
+    };
+    procs.run(&spec, host).unwrap_or_else(failed)
+}
+
+/// 控制面那边的卷（ConfigMap、Secret、PVC）里是文本：程序要 base64 编码以后放进去；
+/// 内容本身就以 ELF 魔数开头时原样用。
+pub fn decode_binary(text: &[u8]) -> Result<Vec<u8>, String> {
+    if text.starts_with(b"\x7fELF") {
+        return Ok(text.to_vec());
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in text {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("not an ELF file and not base64 text".into()),
+        } as u32;
+        acc = acc << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// 用户态程序的退出码（RESULT 的 `code=`）：运行时放在 `Exec::stack[0]`
+pub(crate) fn exit_code(exec: &Exec) -> u8 {
+    match (&exec.result, exec.stack.first()) {
+        (_, Some(Value::Int(c))) => *c as u8,
+        (Ok(()), _) => 0,
+        (Err(_), _) => 1,
     }
 }
 
@@ -1955,6 +2225,9 @@ struct TaskHost<'a> {
     /// 等待时可以接本节点服务型 Pod 的入站请求。并发模式的任务线程里是 false：分发线程在接，
     /// 而且任务线程里的服务型 Pod 列表（`local`）是开始时拍的快照
     accept: bool,
+    /// Pod 的身份（securityContext.runAsUser / runAsGroup）：节点磁盘上的文件按它检查权限
+    uid: u32,
+    gid: u32,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -2495,13 +2768,21 @@ impl Host for TaskHost<'_> {
     }
 }
 
-fn heartbeat_line(node: &str, busy: u64, free_mb: u64, done: u64, hooks: u64) -> String {
+fn heartbeat_line(
+    node: &str,
+    busy: u64,
+    free_mb: u64,
+    done: u64,
+    hooks: u64,
+    pressure: bool,
+) -> String {
     Line::new("HB")
         .kv("node", node)
         .num("busy", busy)
         .num("free_mb", free_mb)
         .num("done", done)
         .num("hooks", hooks)
+        .num("pressure", pressure as u64)
         .finish()
 }
 
@@ -2979,6 +3260,8 @@ impl TaskHost<'_> {
                     src: &srv.src,
                     rt: self.rt,
                     accept: self.accept,
+                    uid: 0,
+                    gid: 0,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -3002,6 +3285,28 @@ impl TaskHost<'_> {
                 .finish(),
         );
         (code, out)
+    }
+
+    /// 读用户态程序：节点磁盘上的卷（hostPath、local）直接读字节，其他卷经控制面读文本再 base64 解码。
+    fn load_binary(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let p = clean_path(path)?;
+        let m = self
+            .mounts
+            .iter()
+            .filter(|m| p == m.path || p.starts_with(&format!("{}/", m.path)))
+            .max_by_key(|m| m.path.len())
+            .cloned();
+        if let Some(m) = m {
+            let rel = p[m.path.len()..].trim_start_matches('/');
+            let full = format!("{}/{rel}", m.prefix.trim_end_matches('/'));
+            self.plat.fs_cred(self.uid, self.gid);
+            let b = self.plat.disk_read(&full)?.ok_or("no such file")?;
+            return decode_binary(&b);
+        }
+        match self.call(Tool::FileGet, vec![Value::Str(p)])? {
+            Some(Value::Str(t)) => decode_binary(t.as_bytes()),
+            _ => Err("not a file".into()),
+        }
     }
 
     /// file 工具访问落在节点磁盘上的挂载；路径不在这类挂载下时返回 None（交给控制面）。
@@ -3032,6 +3337,7 @@ impl TaskHost<'_> {
         if writing && m.read_only {
             return Some(Err(format!("{path}: read-only file system")));
         }
+        self.plat.fs_cred(self.uid, self.gid);
         Some(match t {
             Tool::FileGet => match self.plat.disk_read(&full) {
                 Ok(Some(b)) => Ok(Some(Value::Str(String::from_utf8_lossy(&b).into_owned()))),
@@ -3048,6 +3354,7 @@ impl TaskHost<'_> {
                         Ok(v) => v.iter().filter(|(n, _)| *n != full).map(|(_, l)| *l).sum(),
                         Err(e) => return Some(Err(e)),
                     };
+                    self.plat.fs_cred(self.uid, self.gid);
                     if used + data.len() as u64 > m.cap {
                         return Some(Err(format!(
                             "{path}: no space left on device (volume capacity {} bytes)",
@@ -3062,6 +3369,13 @@ impl TaskHost<'_> {
                 Ok(false) => Err(format!("{path}: no such file")),
                 Err(e) => Err(e),
             },
+            _ if self.plat.disk_readdir(&full).is_some() => {
+                // 有真正目录的文件系统（akfs v2）：列这一层，子目录带 /
+                self.plat
+                    .disk_readdir(&full)
+                    .unwrap()
+                    .map(|v| Some(Value::Str(v.join("\n"))))
+            }
             _ => {
                 // 只列一层，子目录带 /（和控制面里的卷一样）
                 let dir = format!("{full}/");
@@ -3131,12 +3445,15 @@ impl TaskHost<'_> {
         let now = self.plat.uptime_secs();
         if now >= *self.last_hb + HB_EVERY {
             *self.last_hb = now;
+            let free = self.plat.free_mem_mb();
+            let pressure = self.plat.mem_pressure();
             self.link.write_str(&heartbeat_line(
                 self.node,
                 1,
-                self.plat.free_mem_mb(),
+                free,
                 self.done,
                 self.nhooks,
+                pressure,
             ));
         }
     }
@@ -3453,6 +3770,8 @@ mod tests {
             ip: None,
             podnet: None,
             disk_mb: 0,
+            devices: Vec::new(),
+            features: Vec::new(),
         })
     }
 

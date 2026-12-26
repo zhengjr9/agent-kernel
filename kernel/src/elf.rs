@@ -1,0 +1,233 @@
+//! ELF64 装载器：静态链接的 x86_64 程序（`ET_EXEC`，或者静态 PIE `ET_DYN`）装进一个用户地址空间。
+//!
+//! - `ET_DYN`（Rust 的 x86_64-unknown-none 默认产出静态 PIE）装到 [`LOAD_BASE`]，
+//!   处理 `R_X86_64_RELATIVE`（DT_RELA）和 DT_RELR 重定位；别的重定位类型说明它不是静态程序，拒绝；
+//! - `ET_EXEC` 的所有段必须落在用户地址范围里（`0x80_0000_0000` 以上）：低 512 GiB 是内核的恒等映射，
+//!   链接在 0x400000 这种传统地址上的程序装不进来，报错说明原因；
+//! - 有 `PT_INTERP`（动态链接）的拒绝；段同时可写又可执行的拒绝（W^X）；
+//! - 段的页按 PF_W / PF_X 设权限，文件里的内容复制进去，`.bss` 部分保持清零。
+use crate::paging::{AddressSpace, MapErr, NX, USER_BASE, USER_TOP, W};
+use alloc::format;
+use alloc::string::String;
+
+/// 静态 PIE 的装载基址
+pub const LOAD_BASE: u64 = USER_BASE + 0x0040_0000;
+/// 映像最大 64 MiB
+const MAX_IMAGE: u64 = 64 << 20;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+const R_X86_64_RELATIVE: u32 = 8;
+
+fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+}
+fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+}
+fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+}
+
+#[derive(Clone, Copy)]
+struct Phdr {
+    kind: u32,
+    flags: u32,
+    off: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+pub struct Loaded {
+    pub entry: u64,
+}
+
+/// 写用户内存（经页表查物理页，恒等映射访问）；装载和重定位时用，忽略页的只读属性。
+pub fn poke(asp: &AddressSpace, va: u64, data: &[u8]) -> Result<(), String> {
+    let mut done = 0;
+    while done < data.len() {
+        let a = va + done as u64;
+        let (pa, _) = asp
+            .translate(a)
+            .ok_or_else(|| format!("address {a:#x} is not mapped"))?;
+        let n = (4096 - (a % 4096) as usize).min(data.len() - done);
+        unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+        done += n;
+    }
+    Ok(())
+}
+
+fn peek_u64(asp: &AddressSpace, va: u64) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    for (i, x) in b.iter_mut().enumerate() {
+        let a = va + i as u64;
+        let (pa, _) = asp
+            .translate(a)
+            .ok_or_else(|| format!("address {a:#x} is not mapped"))?;
+        *x = unsafe { (pa as *const u8).read() };
+    }
+    Ok(u64::from_le_bytes(b))
+}
+
+/// 校验并装载（用掉的页记在地址空间的 `pages` 里，内存上限由调用方检查）。
+pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
+    if img.len() < 64 || &img[..4] != b"\x7fELF" {
+        return Err("not an ELF file".into());
+    }
+    if img[4] != 2 || img[5] != 1 {
+        return Err("not a 64-bit little-endian ELF file".into());
+    }
+    let etype = u16_at(img, 16).unwrap_or(0);
+    let machine = u16_at(img, 18).unwrap_or(0);
+    if machine != 62 {
+        return Err(format!("ELF machine {machine} is not x86_64"));
+    }
+    let base = match etype {
+        2 => 0,
+        3 => LOAD_BASE,
+        t => return Err(format!("ELF type {t} is not an executable")),
+    };
+    let entry = u64_at(img, 24).ok_or("truncated ELF header")?;
+    let phoff = u64_at(img, 32).ok_or("truncated ELF header")? as usize;
+    let phentsize = u16_at(img, 54).unwrap_or(0) as usize;
+    let phnum = u16_at(img, 56).unwrap_or(0) as usize;
+    if phentsize < 56 || phnum == 0 || phnum > 64 {
+        return Err("bad program header table".into());
+    }
+    let mut ph = alloc::vec::Vec::new();
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        let p = Phdr {
+            kind: u32_at(img, o).ok_or("truncated program header")?,
+            flags: u32_at(img, o + 4).ok_or("truncated program header")?,
+            off: u64_at(img, o + 8).ok_or("truncated program header")?,
+            vaddr: u64_at(img, o + 16).ok_or("truncated program header")?,
+            filesz: u64_at(img, o + 32).ok_or("truncated program header")?,
+            memsz: u64_at(img, o + 40).ok_or("truncated program header")?,
+        };
+        if p.kind == PT_INTERP {
+            return Err("dynamically linked programs are not supported (link statically)".into());
+        }
+        ph.push(p);
+    }
+    let mut end = 0;
+    for p in ph.iter().filter(|p| p.kind == PT_LOAD) {
+        if p.flags & PF_W != 0 && p.flags & PF_X != 0 {
+            return Err("a segment is both writable and executable (W^X)".into());
+        }
+        let s = base
+            .checked_add(p.vaddr)
+            .ok_or("segment address overflows")?;
+        let e = s.checked_add(p.memsz).ok_or("segment size overflows")?;
+        if p.filesz > p.memsz || p.off.saturating_add(p.filesz) > img.len() as u64 {
+            return Err("segment extends past the end of the file".into());
+        }
+        if s < USER_BASE || e > USER_TOP {
+            return Err(format!(
+                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x}); \
+                 the low 512 GiB is the kernel's identity map: link at 0x8000000000 or build a static PIE"
+            ));
+        }
+        if p.memsz > MAX_IMAGE {
+            return Err("program image is too large".into());
+        }
+        let flags =
+            if p.flags & PF_W != 0 { W } else { 0 } | if p.flags & PF_X != 0 { 0 } else { NX };
+        let mut va = s & !4095;
+        while va < e {
+            match asp.map_new(va, flags) {
+                Ok(_) | Err(MapErr::Exists) => {}
+                Err(MapErr::NoMemory) => return Err("out of memory loading the program".into()),
+                Err(MapErr::BadAddress) => return Err(format!("bad segment address {va:#x}")),
+            }
+            va += 4096;
+        }
+        poke(asp, s, &img[p.off as usize..(p.off + p.filesz) as usize])?;
+        end = end.max(e);
+    }
+    if end == 0 {
+        return Err("no loadable segments".into());
+    }
+    if base != 0 {
+        relocate(img, &ph, base, asp)?;
+    }
+    Ok(Loaded {
+        entry: base + entry,
+    })
+}
+
+/// 静态 PIE 的重定位：只有 RELATIVE（位置无关的地址常量）。
+fn relocate(img: &[u8], ph: &[Phdr], base: u64, asp: &mut AddressSpace) -> Result<(), String> {
+    let Some(dynp) = ph.iter().find(|p| p.kind == PT_DYNAMIC) else {
+        return Ok(());
+    };
+    let (mut rela, mut relasz, mut relaent, mut relr, mut relrsz) = (0, 0, 24, 0, 0);
+    let mut o = dynp.off as usize;
+    let end = (dynp.off + dynp.filesz) as usize;
+    while o + 16 <= end {
+        let tag = u64_at(img, o).ok_or("truncated dynamic section")?;
+        let val = u64_at(img, o + 8).ok_or("truncated dynamic section")?;
+        match tag {
+            DT_NULL => break,
+            DT_RELA => rela = val,
+            DT_RELASZ => relasz = val,
+            DT_RELAENT => relaent = val,
+            DT_RELR => relr = val,
+            DT_RELRSZ => relrsz = val,
+            _ => {}
+        }
+        o += 16;
+    }
+    if relaent < 24 {
+        return Err("bad DT_RELAENT".into());
+    }
+    // 重定位表本身在映像里：按虚拟地址从已经装好的内存里读
+    let mut i = 0;
+    while i + relaent <= relasz {
+        let at = base + rela + i;
+        let off = peek_u64(asp, at)?;
+        let info = peek_u64(asp, at + 8)?;
+        let addend = peek_u64(asp, at + 16)?;
+        if info as u32 != R_X86_64_RELATIVE {
+            return Err(format!(
+                "relocation type {} is not supported (only static programs)",
+                info as u32
+            ));
+        }
+        poke(asp, base + off, &base.wrapping_add(addend).to_le_bytes())?;
+        i += relaent;
+    }
+    // RELR：偶数项是地址，奇数项是后面 63 个字的位图
+    let mut i = 0;
+    let mut next = 0u64;
+    while i + 8 <= relrsz {
+        let e = peek_u64(asp, base + relr + i)?;
+        if e & 1 == 0 {
+            let a = base + e;
+            let v = peek_u64(asp, a)?;
+            poke(asp, a, &v.wrapping_add(base).to_le_bytes())?;
+            next = a + 8;
+        } else {
+            for bit in 1..64 {
+                if e >> bit & 1 != 0 {
+                    let a = next + (bit - 1) * 8;
+                    let v = peek_u64(asp, a)?;
+                    poke(asp, a, &v.wrapping_add(base).to_le_bytes())?;
+                }
+            }
+            next += 63 * 8;
+        }
+        i += 8;
+    }
+    Ok(())
+}

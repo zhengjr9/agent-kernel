@@ -69,8 +69,10 @@ const POD_SPEC: &[&str] = &[
     "tolerations",
     "topologySpreadConstraints",
     "volumes",
-    // akd：工作负载是 AgentScript
+    // akd：工作负载是 AgentScript，或者节点内核上的用户态 ELF 程序（binary + args）
     "program",
+    "binary",
+    "args",
     "caps",
     "fuel",
     "requireVmx",
