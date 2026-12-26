@@ -1,123 +1,257 @@
+<div align="center">
+
 # agent-kernel
 
-用 Rust 从零写的 **AI Native Agent 内核** + 精简集群控制面。
+**An AI-native agent kernel that boots straight into your cluster.**
 
-- **内核即节点**：x86_64 小内核，PVH 直启（QEMU / KVM），开机即注册到集群；kubelet 的能力内置在内核里。
-- **内核为 AI Agent 提供 Hook**：AI Agent 把逻辑挂到 `task.start`、`tool.call`、`task.exit`、`heartbeat`、`boot` 上，在内核里同步执行，可以观察也可以拦截。
-- **沙箱任务**：任务是 AgentScript（小型 Forth 方言），编译期检查权限，燃料计量，可调用 `ask`（问模型）、`kv`（节点记忆）、`notify`（发事件）、`call`（调用另一个 Agent）、`api`（以 Pod 的 ServiceAccount 身份在 RBAC 允许的范围内操作集群）、`http`（经节点网卡发 HTTP 请求）。
-- **网络**：内核带 virtio-net 网卡驱动和 TCP/IP 协议栈（smoltcp），用 DHCP 拿地址，控制面链路可以走 TCP 代替串口（`AK_NET=1 scripts/run-node.sh …`），节点和 Pod 有 IP；集群 DNS（`akd --dns`）把 Service 名字解析成 ClusterIP，Agent 用 `http` 工具按名字访问别的 Agent，`https://` 经控制面出站；节点可以接一块 virtio-blk 磁盘（`AK_DISK=disk.img`），`hostPath`、`local` PV 和 `local-path` 存储类（WaitForFirstConsumer）的数据落在节点自己的磁盘上，重启节点后还在；内核节点可以再接一块 Pod 网卡到控制面提供的二层交换机（`akd --pod-net`，`AK_PODNET=… scripts/run-node.sh …`），节点之间在 10.244.0.0/16 里直连，写了 `ports` 的服务型 Pod 常驻监听，Endpoints 和 NetworkPolicy（入站、出站）都能用；`akd --ingress` / `--ingress-https` 是自带的 Ingress 控制器，按 Ingress 规则把集群外的 HTTP(S) 请求转给 Service。CustomResourceDefinition 也能用：建了 CRD 之后自定义资源有发现文档、schema 校验和默认值、打印列、status / scale 子资源和 watch。
-- **默认集群调度，k8s 核心用 Rust 重写**：`akd` 提供 Kubernetes 同形 API（Node / Namespace / Pod / ConfigMap / Secret / Job / CronJob / Deployment / ReplicaSet / DaemonSet / StatefulSet / Service（带 ClusterIP）/ Endpoints / EndpointSlice / NetworkPolicy / Namespace / ResourceQuota / LimitRange / ServiceAccount / PersistentVolumeClaim / PersistentVolume（含 local）/ StorageClass / Lease / RBAC），支持 YAML 清单、标签选择器、watch、merge PATCH、乐观并发、ConfigMap/Secret 注入、滚动更新和回滚、Service（Agent 之间互相调用）、资源请求和限制（按 CPU/内存调度，内存上限在节点上强制执行）、令牌认证 + RBAC、ServiceAccount 和 JWT 令牌（TokenRequest、受众、绑定 Pod、自动挂进 Pod、TokenReview）、`kubectl --as` 身份伪装、`kubectl exec`（WebSocket）、节点引导令牌、状态持久化、多副本高可用（多数派选主 + 状态复制，主副本挂了自动切换），带 Job、CronJob、Deployment、DaemonSet、StatefulSet 控制器和调度器（过滤 + 打分 + 失败重排），官方 kubectl 可以直接连上来（HTTPS，带 OpenAPI v3 文档，`kubectl apply` / `explain` 直接可用），除 rustls（HTTPS）和 ring（签名）外只用 std。已覆盖和未覆盖的部分见设计文档 6 节。
-- **嵌套虚拟化**：内核作为 L1 hypervisor。AMD 用 VMCB + 嵌套页表、Intel 用 VMCS + EPT，跑起一个内存被隔离的 L2 guest 并处理退出（CI 在真实 KVM 上验证）。Pod 写 `runtimeClassName: l2` 时，节点内核把自己 fork 一份放进 L2 里执行这个 Agent，工具调用经 hypercall 回到 L1 的 Hook。节点上报 `virt` / `l2` 标签，`nodeSelector` 可按虚拟化能力调度。
+A tiny x86_64 kernel with a built-in kubelet, hooks for AI agents and nested virtualization,<br/>
+plus a Kubernetes-shaped control plane, all written from scratch in Rust.
 
-设计细节见 [docs/DESIGN.md](docs/DESIGN.md)。
+[![CI](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)
+![Target](https://img.shields.io/badge/target-x86__64--unknown--none-6e40c9)
+![kubectl](https://img.shields.io/badge/kubectl-compatible-326ce5?logo=kubernetes&logoColor=white)
 
-## 快速开始
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-依赖：Rust stable、`rustup target add x86_64-unknown-none`、`qemu-system-x86_64`。
+</div>
+
+---
+
+## Why
+
+Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container runtime, a kubelet, often a sidecar, and only then the agent. agent-kernel removes the stack. **The kernel is the node.** It boots in QEMU or KVM, registers with the control plane by itself, and runs agent workloads in a sandboxed VM. AI agents hook into the kernel's hot paths to watch or block every tool call. The control plane speaks enough of the Kubernetes API that the official `kubectl` works against it, so you schedule agents the way you already schedule everything else.
+
+## Highlights
+
+| | |
+|---|---|
+| 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. |
+| 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `task.exit` and `heartbeat`. Hooks run synchronously in the kernel and can observe or deny. |
+| 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
+| ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply and HA. |
+| 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
+| 🌐 **Pod network** | One /24 per node and one IP per pod on a shared L2 network. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
+| 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 305 checks in CI. A smoke test runs 138 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="agent-kernel architecture: clients, the akd control plane, kernel nodes, simulated nodes and the pod network" width="100%"/>
+</p>
+
+How a pod goes from `kubectl apply` to a running agent:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as kubectl / akctl
+    participant A as akd API server
+    participant S as scheduler
+    participant G as node gateway
+    participant K as ak-kernel (built-in agent)
+    participant V as AgentScript VM
+    participant H as AI agent hooks
+    U->>A: apply Pod / Deployment (YAML)
+    A->>S: pending pod
+    S->>G: bind to a node (filter + score)
+    G->>K: RUN task, program, caps, pod IP
+    K->>H: task.start
+    K->>V: compile (capability check), run with fuel
+    V->>K: tool call (kv, ask, http, tcp, api, ...)
+    K->>H: tool.call (can deny)
+    K->>G: result, output, serving status
+    G->>A: pod phase, logs, events
+    A-->>U: watch events, kubectl logs
+```
+
+## The design in one page
+
+1. **The kernel is the node.** There is no Linux underneath and no container runtime. `kernel/` is a bare-metal Rust kernel, and the node agent (`crates/ak-agent`) is a `no_std` library compiled into it. That agent is the kubelet. It registers, sends heartbeats, runs pods, serves ports, handles volumes and reports status over a small line protocol (`crates/ak-proto`) on a serial port or TCP.
+2. **Agents are programs, not images.** A workload is AgentScript (`crates/ak-vm`), compiled and run in a sandboxed interpreter. Every tool needs a capability that the pod spec grants, and a program that uses an ungranted tool fails to compile. Fuel caps CPU. `limits.memory` caps memory, and the VM enforces it (OOMKilled, exit code 137).
+3. **AI agents steer the kernel.** Hooks are AgentScript too. A policy agent can block `ask`, an audit agent can record every `task.exit`, and an orchestrator can submit follow-up work. Hooks run in the kernel on the hot path, not in a sidecar.
+4. **Kubernetes, rewritten in Rust.** `akd` (`crates/ak-controller`) is the API server, scheduler, controllers, node gateway, cluster DNS, ingress and pod-network switch in one binary. Apart from rustls and ring it uses only std. It speaks enough of the Kubernetes API (discovery, OpenAPI v3, protobuf for common types, watch, server-side apply, strategic merge patch) for the official `kubectl` to work unmodified.
+5. **Isolation by nesting.** Because the kernel is its own hypervisor, a pod with `runtimeClassName: l2` runs in an L2 guest: a copy-on-write fork of the kernel with its own memory. Tool calls cross back to L1 through hypercalls, so hooks and policy still apply.
+6. **A real pod network.** Kernel nodes get a second NIC that talks to an L2 switch in `akd`. Each node owns a /24 and each pod gets its own IP, so pods on one node can share a port. Traffic between kernel nodes goes node to node. The control plane relays only between pods on different networks.
+
+## Quick start
+
+### 1. Prerequisites
+
+- Rust stable. `rust-toolchain.toml` pins it and adds the `x86_64-unknown-none` target.
+- `qemu-system-x86_64`. With `/dev/kvm` the nodes use KVM; without it they use TCG.
+- `openssl` and `kubectl` for the kubectl part, and `nc` for one example.
+
+### 2. Build
 
 ```bash
-# 构建
-cargo build --release
-(cd kernel && cargo build --release)
+git clone https://github.com/zhengjr9/agent-kernel && cd agent-kernel
+cargo build --release                    # akd, akctl, ak-node-sim
+(cd kernel && cargo build --release)     # kernel/target/x86_64-unknown-none/release/ak-kernel
+```
 
-# 内核自检（在 QEMU 里跑一段 AgentScript 后退出）
+### 3. Boot the kernel once
+
+The kernel runs a built-in self-test (a small AgentScript program) and exits.
+
+```bash
 qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel kernel/target/x86_64-unknown-none/release/ak-kernel -append "node=t selftest=1"
+```
 
-# 启动控制面和两个内核节点
-# （生产用法：akd --data-dir /var/lib/akd --token-file tokens.csv --node-token <令牌>，
-#   节点用 AK_NODE_TOKEN=<令牌> scripts/run-node.sh，akctl 用 AK_TOKEN=<令牌>）
-./target/release/akd &
-./scripts/run-node.sh kernel-1 &
-./scripts/run-node.sh kernel-2 &
+### 4. Start a cluster
+
+```bash
+# control plane: API on 127.0.0.1:8080, node gateway on 127.0.0.1:7000
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+# two kernel nodes on the pod network (serial link to the gateway)
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
+
+# no QEMU? a simulated node runs the same agent code as a host process
+./target/release/ak-node-sim --name sim-a &
 
 ./target/release/akctl nodes
-./target/release/akctl run examples/hello.ak --wait
-./target/release/akctl run examples/memory.ak --caps kv --wait
-AK_LLM_CMD='你的模型命令' ./target/release/akd   # ask 工具的后端：stdin 是问题，stdout 是答案
+```
 
-# AI Agent Hook
+Kernel logs go to `target/nodes/<name>.log`. `scripts/run-node.sh` also reads `AK_NET=1` (virtio-net and TCP to the control plane), `AK_DISK=disk.img` (a node disk for `hostPath` and local volumes) and `AK_NODE_TOKEN` (a bootstrap token).
+
+### 5. Run your first agent
+
+```bash
+./target/release/akctl run examples/hello.ak --wait
+./target/release/akctl run examples/memory.ak --caps kv --wait     # node-local memory
+
+# let AI agents police the kernel: deny the ask tool, audit every exit
 ./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
 ./target/release/akctl hook add task.exit examples/hooks/audit-exit.ak --owner audit-agent
 ./target/release/akctl events --follow
 ```
 
-Kubernetes 风格用法：
+To back the `ask` tool with a model, start `akd` with `AK_LLM_CMD='your-model-command'`. The question arrives on stdin and the answer is read from stdout.
+
+### 6. Kubernetes-style workloads
 
 ```bash
-akctl apply -f examples/manifests/agent-config.yaml # ConfigMap + Secret 注入到 Pod（env@）
-akctl apply -f examples/manifests/rolling.yaml      # Deployment，改模板后滚动更新
-akctl apply -f examples/manifests/workloads.yaml    # DaemonSet + StatefulSet + CronJob
-akctl apply -f examples/manifests/l2-pod.yaml       # 在节点内核的 L2 沙箱里运行的 Agent
-akctl apply -f examples/manifests/volumes.yaml      # PVC + 写文件的 Pod + 每个副本有自己卷的 StatefulSet
-akctl apply -f examples/manifests/http-pod.yaml     # Agent 用 http 工具经节点网卡访问 Web 服务（节点用 AK_NET=1 启动）
-akctl patch deployment greeter -p '{"spec":{"template":{"spec":{"env":[{"name":"VERSION","value":"v2"}]}}}}'
-akctl rollout status deployment greeter
-akctl get pods -l app=greeter -w                    # watch
-akctl apply -f examples/manifests/service.yaml      # Service：一个 Agent 用 call 调用另一个
-akctl apply -f examples/manifests/rbac.yaml         # RBAC：只读用户、AI Agent 角色、命名空间 Role
-akctl apply -f examples/manifests/serviceaccount.yaml  # Agent 用 api 工具以 ServiceAccount 身份读写集群
-akctl create token inspector                        # 给 ServiceAccount 签发令牌（kubectl create token 也行）
-kubectl exec <服务型 Pod> -- '"GREETING" env@ emit'   # 在 Pod 的节点上、用 Pod 的身份和环境跑一段 AgentScript
-akctl auth can-i delete pods --token <bob 的令牌>
-akctl apply -f examples/manifests/job.json         # Job：6 次完成，并行 2
-akctl apply -f examples/manifests/deployment.json  # Deployment：2 个持续运行的 Agent 循环
-akctl get pods
-akctl get jobs
-akctl logs hello
-akctl scale deployment memory-agent --replicas 4
-akctl delete deployment memory-agent
-curl localhost:8080/api/v1/nodes                    # 原始 k8s 风格 JSON
+A=./target/release/akctl
+$A apply -f examples/manifests/rolling.yaml        # Deployment with rolling updates
+$A apply -f examples/manifests/workloads.yaml      # DaemonSet + StatefulSet + CronJob
+$A apply -f examples/manifests/l2-pod.yaml         # an agent inside an L2 nested guest
+$A apply -f examples/manifests/pod-net.yaml        # serving pods, a Service, a NetworkPolicy
+$A apply -f examples/manifests/pod-net-clients.yaml
+$A get pods
+$A get endpoints
+$A logs allowed-client
 ```
 
-测试：
+## Use the official kubectl
+
+kubectl only sends tokens over HTTPS, so give `akd` a certificate and a token file:
 
 ```bash
-./scripts/smoke.sh   # 冒烟：k8s API 全链路跑在 QEMU 内核节点上
-./scripts/e2e.sh     # 端到端：Hook、ask、权限、燃料、VMX 放置、节点掉线重排
-./scripts/nested-test.sh  # 嵌套虚拟化：内核里跑 L2 guest（有 KVM 用 KVM，没有用 TCG 模拟）
-./scripts/kubectl-test.sh # 官方 kubectl 直接操作 akd（需要本机装了 kubectl）
-./scripts/ha-test.sh      # 控制面高可用：3 个副本，杀掉主副本后自动切换
+mkdir -p target
+TOKEN=admin-$(openssl rand -hex 8)
+printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
+scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+./target/release/akd --token-file target/tokens.csv \
+  --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
+  --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+export KUBECONFIG=$PWD/target/kubeconfig
+kubectl config set-cluster ak --server=https://127.0.0.1:6443 --certificate-authority=$PWD/target/tls/ca.crt
+kubectl config set-credentials alice --token="$TOKEN"
+kubectl config set-context ak --cluster=ak --user=alice && kubectl config use-context ak
+
+kubectl get nodes
+kubectl apply -f examples/kubectl/deployment.yaml
+kubectl get pods -w
+kubectl explain deployment.spec.strategy
 ```
 
-容器镜像（GitHub Actions 推送到 GHCR）：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`，本地起集群见 `deploy/docker-compose.yml`。内核镜像在每次 CI 运行的构建产物 `ak-kernel` 里。
+With `--token-file` set, akctl needs the token too: `export AK_TOKEN=$TOKEN`.
 
-## AgentScript 速览
+A taste of the networking. Ports named `tcp-*` take raw bytes, `line-*` answer line by line, and `protocol: UDP` answers datagrams:
+
+```yaml
+# echo.yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: echo, labels: {app: echo}}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: |
+    "echo:" "REQUEST" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: echo}
+spec:
+  type: NodePort
+  selector: {app: echo}
+  ports: [{port: 7, targetPort: 7000, nodePort: 30007}]
+```
+
+```bash
+kubectl apply -f echo.yaml
+printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
+kubectl port-forward pod/echo 17000:7000 &     # raw TCP over port-forward works too
+```
+
+## AgentScript at a glance
 
 ```forth
-\ 注释
-: sq dup * ;                 \ 定义词
-10 0 do i sq . loop          \ 0 1 4 9 ... 81
-"hello " node cat emit       \ 字符串拼接，node 是当前节点名
-"runs" kv@                   \ 读节点记忆（--caps kv）
-"what next?" ask emit        \ 问控制面的模型（--caps ask）
-"step done" notify           \ 发到集群事件流（--caps notify）
-"TOKEN" env@                 \ 读 Pod 环境变量（来自 env / ConfigMap / Secret）
-"echo" "ping" call           \ 调用 Service echo 背后的 Agent（--caps call）
-"GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调用集群 API（--caps api）
-"/data/a.txt" "hi" file!                         \ 写 Pod 挂载的卷（volumes + volumeMounts）
-"/data/a.txt" file@ emit                         \ 读
-"GET" "http://10.0.2.2:8000/" "" http             \ 经节点网卡发 HTTP 请求（--caps http，节点要有网卡）
+: sq dup * ;                         \ define a word
+10 0 do i sq . loop                  \ 0 1 4 9 ... 81
+"hello from " node cat emit          \ node is the current node's name
+"runs" kv@                           \ node-local memory              (caps: kv)
+"what next?" ask emit                \ ask the control plane's model  (caps: ask)
+"TOKEN" env@                         \ env, ConfigMaps, Secrets
+"GET" "/api/v1/namespaces/default/pods" "" api   \ the cluster API as the pod's ServiceAccount (caps: api)
+"GET" "http://greeter/hello" "" http emit        \ HTTP by Service name via cluster DNS (caps: http)
+"redis:6379" "PING" tcp emit                     \ raw TCP: send, half-close, read to the end (caps: tcp)
+"dns-svc:53" "query" udp emit                    \ one UDP datagram out, the first reply back (caps: udp)
+"/data/a.txt" "hi" file!                         \ write to a mounted volume
 ```
 
-## 目录
+## Repository layout
 
 ```
-kernel/                 裸机内核（no_std）
-crates/ak-agent         内置节点 agent + AI Agent Hook 总线（no_std）
-crates/ak-vm            AgentScript 编译器 / 沙箱解释器（no_std）
-crates/ak-proto         节点 ↔ 控制面行协议（no_std）
-crates/ak-controller    akd / akctl（k8s 风格 API、控制器、调度器、网关）
-crates/ak-node-sim      宿主进程里的模拟节点（同一份 agent 代码）
-examples/               任务和 Hook 示例
-examples/manifests/     Pod / Job / Deployment / DaemonSet / StatefulSet / CronJob / Service / RBAC 清单
-scripts/                run-node.sh、smoke.sh、e2e.sh
-.github/workflows/      CI：测试 + 冒烟 + 镜像打包
-Dockerfile              controller / node 两个镜像目标
-docs/DESIGN.md          设计文档
+kernel/                    bare-metal kernel (no_std): boot, drivers, smoltcp, L1 hypervisor, akfs
+crates/ak-agent            built-in node agent = kubelet, plus the AI hook bus (no_std)
+crates/ak-vm               AgentScript compiler and sandboxed interpreter (no_std)
+crates/ak-proto            node <-> control-plane line protocol and DNS codec (no_std)
+crates/ak-controller       akd and akctl: API server, scheduler, controllers, gateway, DNS, ingress
+crates/ak-node-sim         simulated node: the same agent code in a host process
+examples/                  tasks, hooks, and manifests for akctl and kubectl
+scripts/                   run-node.sh, gen-cert.sh and the test suites
+deploy/docker-compose.yml  a local cluster from the published images
+docs/DESIGN.md             the full design (in Chinese), with covered and not-covered lists
 ```
 
-## 现状
+## Testing and CI
 
-v0.1：单核轮询内核，串口或 virtio-net + TCP 链路；控制面状态在内存里（`--data-dir` 时持久化到本地文件，`--peers` 时在多个副本之间复制）。在 QEMU TCG 和 GitHub Actions 的 KVM（AMD 和 Intel，嵌套）上验证通过。路线图见设计文档第 9 节。
+| Script | What it checks |
+|---|---|
+| `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
+| `scripts/smoke.sh` | 138 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the pod network, raw TCP, UDP and NodePort |
+| `scripts/kubectl-test.sh` | 305 checks with the official `kubectl` against `akd` over HTTPS |
+| `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
+| `scripts/ha-test.sh` | Three control-plane replicas: kill the leader, fail over automatically, keep the data |
+| `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
+
+GitHub Actions runs all of them on every push to `main`. It also boots the kernel under real KVM on AMD and Intel runners and runs L2 guests with nested paging. Images are published to GHCR as `ghcr.io/zhengjr9/agent-kernel/controller` and `ghcr.io/zhengjr9/agent-kernel/node`, and each run uploads the kernel image as the `ak-kernel` artifact. `deploy/docker-compose.yml` starts a local cluster from those images.
+
+## Scope
+
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The HA store replicates state diffs and is not etcd. `exec` has no TTY yet. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+
+**Roadmap:** a cross-host pod network, live interactive `exec`/`attach` and Raft-based consistent storage are in progress.
+
+## License
+
+[Apache-2.0](LICENSE)

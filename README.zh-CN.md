@@ -1,0 +1,257 @@
+<div align="center">
+
+# agent-kernel
+
+**开机就是集群节点的 AI Native Agent 内核**。
+
+一个内置 kubelet、给 AI Agent 留了 Hook、支持嵌套虚拟化的 x86_64 小内核，<br/>
+加上一套 Kubernetes 同形的控制面，全部用 Rust 从零写成。
+
+[![CI](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhengjr9/agent-kernel/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)
+![Target](https://img.shields.io/badge/target-x86__64--unknown--none-6e40c9)
+![kubectl](https://img.shields.io/badge/kubectl-compatible-326ce5?logo=kubernetes&logoColor=white)
+
+[English](README.md) · **简体中文** · [日本語](README.ja.md)
+
+</div>
+
+---
+
+## 为什么做它
+
+今天一个 AI Agent 要跑起来，下面压着一整摞东西：虚拟机、Linux 内核、容器运行时、kubelet，常常还有 sidecar，最上面才是 Agent。agent-kernel 把这一摞拿掉了：**内核就是节点**。它在 QEMU 或 KVM 里启动，自己向控制面注册，在沙箱虚拟机里跑 Agent。AI Agent 可以把逻辑挂到内核的关键路径上，看见、也能拦下每一次工具调用。控制面讲的是 Kubernetes 的 API，官方 `kubectl` 直接就能连，调度 Agent 和调度其他东西没什么两样。
+
+## 亮点
+
+| | |
+|---|---|
+| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
+| 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到 `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` 上，在内核里同步执行，能观察也能拦截。 |
+| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
+| ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply 和高可用。 |
+| 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
+| 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP，大家在同一张二层网络上。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
+| 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 305 项检查，冒烟测试在 QEMU 内核节点上跑 138 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+
+## 架构
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="agent-kernel 架构：客户端、akd 控制面、内核节点、模拟节点和 Pod 网络" width="100%"/>
+</p>
+
+一个 Pod 从 `kubectl apply` 到 Agent 跑起来：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as kubectl / akctl
+    participant A as akd API 服务器
+    participant S as 调度器
+    participant G as 节点网关
+    participant K as ak-kernel（内置 agent）
+    participant V as AgentScript 虚拟机
+    participant H as AI Agent 的 Hook
+    U->>A: apply Pod / Deployment（YAML）
+    A->>S: 待调度的 Pod
+    S->>G: 绑定到节点（过滤 + 打分）
+    G->>K: RUN 任务、程序、权限、Pod IP
+    K->>H: task.start
+    K->>V: 编译（检查权限），按燃料运行
+    V->>K: 工具调用（kv、ask、http、tcp、api……）
+    K->>H: tool.call（可以拒绝）
+    K->>G: 结果、输出、服务状态
+    G->>A: Pod 阶段、日志、事件
+    A-->>U: watch 事件、kubectl logs
+```
+
+## 整体思路
+
+1. **内核就是节点**。下面没有 Linux，也没有容器运行时。`kernel/` 是裸机 Rust 内核，节点 agent（`crates/ak-agent`）是编进内核的 `no_std` 库。这个 agent 就是 kubelet：注册、心跳、跑 Pod、开端口、处理卷、上报状态，走的是一套很小的行协议（`crates/ak-proto`），串口或 TCP 都行。
+2. **工作负载是程序，不是镜像**。Pod 里跑的是 AgentScript（`crates/ak-vm`），在沙箱解释器里编译和执行。每个工具都要 Pod 规格授予相应的权限，程序用了没授权的工具直接编译失败。燃料限制 CPU，`limits.memory` 限制内存，由虚拟机强制执行（OOMKilled，退出码 137）。
+3. **AI Agent 掌舵内核**。Hook 也是 AgentScript。策略 Agent 可以禁掉 `ask`，审计 Agent 可以记下每一次 `task.exit`，编排 Agent 可以提交后续任务。Hook 在内核里、在关键路径上执行，不是 sidecar。
+4. **用 Rust 重写的 Kubernetes**。`akd`（`crates/ak-controller`）一个二进制里有 API 服务器、调度器、控制器、节点网关、集群 DNS、Ingress 和 Pod 网络交换机，除了 rustls 和 ring 只用 std。它讲的 Kubernetes API（发现文档、OpenAPI v3、常用类型的 protobuf、watch、server-side apply、strategic merge patch）够官方 `kubectl` 原样使用。
+5. **靠嵌套做隔离**。内核本身就是 hypervisor，所以 `runtimeClassName: l2` 的 Pod 跑在 L2 guest 里：内核写时复制 fork 出来的一份，内存独立。工具调用经 hypercall 回到 L1，Hook 和策略照样生效。
+6. **真正的 Pod 网络**。内核节点多接一块网卡，连到 `akd` 里的二层交换机。每个节点分一个 /24，每个 Pod 有自己的 IP，同一个节点上的 Pod 可以用同一个端口。内核节点之间的流量节点直连，只有两个 Pod 不在同一个网络上时才经控制面转发。
+
+## 快速开始
+
+### 1. 准备
+
+- Rust stable。`rust-toolchain.toml` 已经固定了版本，也会装上 `x86_64-unknown-none` 目标。
+- `qemu-system-x86_64`。有 `/dev/kvm` 时节点用 KVM，没有就用 TCG。
+- 用 kubectl 那部分需要 `openssl` 和 `kubectl`，有一个例子用到 `nc`。
+
+### 2. 构建
+
+```bash
+git clone https://github.com/zhengjr9/agent-kernel && cd agent-kernel
+cargo build --release                    # akd、akctl、ak-node-sim
+(cd kernel && cargo build --release)     # kernel/target/x86_64-unknown-none/release/ak-kernel
+```
+
+### 3. 先启动一次内核
+
+内核跑一段内置的自检程序（一小段 AgentScript）后退出。
+
+```bash
+qemu-system-x86_64 -machine q35 -cpu max -m 256M -display none -serial stdio \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -kernel kernel/target/x86_64-unknown-none/release/ak-kernel -append "node=t selftest=1"
+```
+
+### 4. 起一个集群
+
+```bash
+# 控制面：API 在 127.0.0.1:8080，节点网关在 127.0.0.1:7000
+./target/release/akd --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+# 两个接在 Pod 网络上的内核节点（经串口连网关）
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-1 &
+AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
+
+# 没有 QEMU？模拟节点在宿主进程里跑同一份 agent 代码
+./target/release/ak-node-sim --name sim-a &
+
+./target/release/akctl nodes
+```
+
+内核日志在 `target/nodes/<节点名>.log`。`scripts/run-node.sh` 还认 `AK_NET=1`（virtio-net 网卡，经 TCP 连控制面）、`AK_DISK=disk.img`（给 `hostPath` 和本地卷用的节点磁盘）和 `AK_NODE_TOKEN`（引导令牌）。
+
+### 5. 跑第一个 Agent
+
+```bash
+./target/release/akctl run examples/hello.ak --wait
+./target/release/akctl run examples/memory.ak --caps kv --wait     # 节点本地记忆
+
+# 让 AI Agent 管住内核：禁用 ask 工具，审计每一次退出
+./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
+./target/release/akctl hook add task.exit examples/hooks/audit-exit.ak --owner audit-agent
+./target/release/akctl events --follow
+```
+
+想让 `ask` 工具接上模型，启动 `akd` 时设 `AK_LLM_CMD='你的模型命令'`：问题从 stdin 进去，答案从 stdout 读出来。
+
+### 6. Kubernetes 风格的工作负载
+
+```bash
+A=./target/release/akctl
+$A apply -f examples/manifests/rolling.yaml        # 带滚动更新的 Deployment
+$A apply -f examples/manifests/workloads.yaml      # DaemonSet + StatefulSet + CronJob
+$A apply -f examples/manifests/l2-pod.yaml         # 跑在 L2 嵌套 guest 里的 Agent
+$A apply -f examples/manifests/pod-net.yaml        # 服务型 Pod、Service、NetworkPolicy
+$A apply -f examples/manifests/pod-net-clients.yaml
+$A get pods
+$A get endpoints
+$A logs allowed-client
+```
+
+## 用官方 kubectl
+
+kubectl 只在 HTTPS 上发令牌，所以给 `akd` 一张证书和一个令牌文件：
+
+```bash
+mkdir -p target
+TOKEN=admin-$(openssl rand -hex 8)
+printf '%s,alice,system:masters\n' "$TOKEN" > target/tokens.csv
+scripts/gen-cert.sh target/tls 127.0.0.1 localhost
+
+./target/release/akd --token-file target/tokens.csv \
+  --https 127.0.0.1:6443 --tls-cert target/tls/server.crt --tls-key target/tls/server.key \
+  --dns 127.0.0.1:5353 --pod-net 127.0.0.1:47100 --node-ports 127.0.0.1 &
+
+export KUBECONFIG=$PWD/target/kubeconfig
+kubectl config set-cluster ak --server=https://127.0.0.1:6443 --certificate-authority=$PWD/target/tls/ca.crt
+kubectl config set-credentials alice --token="$TOKEN"
+kubectl config set-context ak --cluster=ak --user=alice && kubectl config use-context ak
+
+kubectl get nodes
+kubectl apply -f examples/kubectl/deployment.yaml
+kubectl get pods -w
+kubectl explain deployment.spec.strategy
+```
+
+开了 `--token-file` 之后 akctl 也要带令牌：`export AK_TOKEN=$TOKEN`。
+
+尝一口网络。端口名 `tcp-*` 收原始字节，`line-*` 按行一问一答，`protocol: UDP` 回数据报：
+
+```yaml
+# echo.yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: echo, labels: {app: echo}}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: |
+    "echo:" "REQUEST" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: echo}
+spec:
+  type: NodePort
+  selector: {app: echo}
+  ports: [{port: 7, targetPort: 7000, nodePort: 30007}]
+```
+
+```bash
+kubectl apply -f echo.yaml
+printf 'hello' | nc -N 127.0.0.1 30007        # echo:hello
+kubectl port-forward pod/echo 17000:7000 &     # 原始 TCP 也能走 port-forward
+```
+
+## AgentScript 速览
+
+```forth
+: sq dup * ;                         \ 定义一个词
+10 0 do i sq . loop                  \ 0 1 4 9 ... 81
+"hello from " node cat emit          \ node 是当前节点名
+"runs" kv@                           \ 节点本地记忆                   （caps: kv）
+"what next?" ask emit                \ 问控制面的模型                 （caps: ask）
+"TOKEN" env@                         \ 环境变量、ConfigMap、Secret
+"GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调集群 API（caps: api）
+"GET" "http://greeter/hello" "" http emit        \ 经集群 DNS 按 Service 名字发 HTTP（caps: http）
+"redis:6379" "PING" tcp emit                     \ 原始 TCP：发出、关掉写方向、读到结尾（caps: tcp）
+"dns-svc:53" "query" udp emit                    \ 发一个 UDP 数据报，收回第一个回答（caps: udp）
+"/data/a.txt" "hi" file!                         \ 写挂载的卷
+```
+
+## 目录
+
+```
+kernel/                    裸机内核（no_std）：启动、驱动、smoltcp、L1 hypervisor、akfs
+crates/ak-agent            内置节点 agent，也就是 kubelet，外加 AI Hook 总线（no_std）
+crates/ak-vm               AgentScript 编译器和沙箱解释器（no_std）
+crates/ak-proto            节点和控制面之间的行协议、DNS 编解码（no_std）
+crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress
+crates/ak-node-sim         模拟节点：宿主进程里的同一份 agent 代码
+examples/                  任务、Hook，以及给 akctl 和 kubectl 的清单
+scripts/                   run-node.sh、gen-cert.sh 和各套测试
+deploy/docker-compose.yml  用发布的镜像在本地起一个集群
+docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清单
+```
+
+## 测试和 CI
+
+| 脚本 | 验证什么 |
+|---|---|
+| `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
+| `scripts/smoke.sh` | 138 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、Pod 网络、原始 TCP、UDP 和 NodePort |
+| `scripts/kubectl-test.sh` | 305 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
+| `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
+| `scripts/ha-test.sh` | 三个控制面副本：杀掉主副本，自动切换，数据还在 |
+| `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
+
+每次推到 `main`，GitHub Actions 都把它们全跑一遍。它还在 AMD 和 Intel 的 runner 上用真实 KVM 启动内核、用嵌套页表跑 L2 guest。镜像发布到 GHCR：`ghcr.io/zhengjr9/agent-kernel/controller` 和 `ghcr.io/zhengjr9/agent-kernel/node`，每次运行还把内核镜像作为 `ak-kernel` 产物上传。`deploy/docker-compose.yml` 用这些镜像在本地起一个集群。
+
+## 范围
+
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；高可用存储复制的是状态差异，不是 etcd；`exec` 还没有 TTY。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+
+**路线图**：跨宿主机的 Pod 网络、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储，正在做。
+
+## 许可证
+
+[Apache-2.0](LICENSE)

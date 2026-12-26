@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 860" width="1200" height="860" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#121a33"/>
+    </linearGradient>
+    <linearGradient id="cp" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#1e2a55"/>
+      <stop offset="1" stop-color="#1a2348"/>
+    </linearGradient>
+    <linearGradient id="kn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b3a3a"/>
+      <stop offset="1" stop-color="#142a2c"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7dd3fc"/>
+      <stop offset="0.5" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#f472b6"/>
+    </linearGradient>
+    <linearGradient id="l2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c1d95"/>
+      <stop offset="1" stop-color="#3b0764"/>
+    </linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#34d399"/>
+    </marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#f472b6"/>
+    </marker>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="860" rx="18" fill="url(#bg)"/>
+  <g opacity="0.07" stroke="#ffffff">
+    <path d="M0 120 H1200 M0 240 H1200 M0 360 H1200 M0 480 H1200 M0 600 H1200 M0 720 H1200"/>
+    <path d="M150 0 V860 M300 0 V860 M450 0 V860 M600 0 V860 M750 0 V860 M900 0 V860 M1050 0 V860"/>
+  </g>
+
+  <text x="40" y="52" font-size="26" font-weight="700" fill="url(#title)">agent-kernel</text>
+  <text x="212" y="52" font-size="15" fill="#94a3b8">an AI-native agent kernel with a built-in kubelet and a Kubernetes-shaped control plane, all in Rust</text>
+
+  <!-- clients -->
+  <g filter="url(#sh)" font-size="13">
+    <rect x="40" y="80" width="250" height="64" rx="12" fill="#172033" stroke="#334155"/>
+    <text x="58" y="106" font-size="15" font-weight="600" fill="#e2e8f0">kubectl</text>
+    <text x="58" y="127" fill="#94a3b8">official client · HTTPS · OpenAPI v3</text>
+
+    <rect x="320" y="80" width="250" height="64" rx="12" fill="#172033" stroke="#334155"/>
+    <text x="338" y="106" font-size="15" font-weight="600" fill="#e2e8f0">akctl</text>
+    <text x="338" y="127" fill="#94a3b8">run · hook · events · k8s verbs</text>
+
+    <rect x="600" y="80" width="270" height="64" rx="12" fill="#2a1a3d" stroke="#7c3aed"/>
+    <text x="618" y="106" font-size="15" font-weight="600" fill="#e9d5ff">AI agents &amp; LLM</text>
+    <text x="618" y="127" fill="#c4b5fd">register hooks · answer ask · watch</text>
+
+    <rect x="900" y="80" width="260" height="64" rx="12" fill="#172033" stroke="#334155"/>
+    <text x="918" y="106" font-size="15" font-weight="600" fill="#e2e8f0">outside traffic</text>
+    <text x="918" y="127" fill="#94a3b8">Ingress (HTTP/S) · NodePort TCP/UDP</text>
+  </g>
+
+  <!-- arrows clients -> akd -->
+  <g stroke="#94a3b8" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M165 144 V196"/>
+    <path d="M445 144 V196"/>
+    <path d="M735 144 V196"/>
+    <path d="M1030 144 V196"/>
+  </g>
+
+  <!-- control plane -->
+  <g filter="url(#sh)">
+    <rect x="40" y="200" width="1120" height="290" rx="16" fill="url(#cp)" stroke="#4f5fa8"/>
+  </g>
+  <rect x="1098" y="214" width="46" height="22" rx="6" fill="#0f172a" stroke="#4f5fa8"/>
+  <text x="1121" y="230" font-size="12" text-anchor="middle" fill="#a5b4fc">×3 HA</text>
+  <text x="62" y="232" font-size="18" font-weight="700" fill="#e0e7ff">akd · control plane</text>
+  <text x="250" y="232" font-size="13" fill="#a5b4fc">std + rustls + ring · state journal · majority leader election · replicated to followers</text>
+
+  <g font-size="13">
+    <rect x="62" y="250" width="260" height="104" rx="10" fill="#0f172a" stroke="#3b4a86"/>
+    <text x="78" y="274" font-size="15" font-weight="600" fill="#e2e8f0">API server</text>
+    <text x="78" y="296" fill="#94a3b8">Kubernetes-shaped REST · watch</text>
+    <text x="78" y="316" fill="#94a3b8">RBAC · ServiceAccounts · JWT · certs</text>
+    <text x="78" y="336" fill="#94a3b8">SSA · strategic merge · CRDs · CEL</text>
+
+    <rect x="338" y="250" width="260" height="104" rx="10" fill="#0f172a" stroke="#3b4a86"/>
+    <text x="354" y="274" font-size="15" font-weight="600" fill="#e2e8f0">Scheduler</text>
+    <text x="354" y="296" fill="#94a3b8">filter + score · requests / limits</text>
+    <text x="354" y="316" fill="#94a3b8">affinity · taints · topology spread</text>
+    <text x="354" y="336" fill="#94a3b8">priority · preemption · PDB-aware</text>
+
+    <rect x="614" y="250" width="260" height="104" rx="10" fill="#0f172a" stroke="#3b4a86"/>
+    <text x="630" y="274" font-size="15" font-weight="600" fill="#e2e8f0">Controllers</text>
+    <text x="630" y="296" fill="#94a3b8">Deployment · ReplicaSet · Job</text>
+    <text x="630" y="316" fill="#94a3b8">CronJob · DaemonSet · StatefulSet</text>
+    <text x="630" y="336" fill="#94a3b8">quota · PVC binding · garbage collection</text>
+
+    <rect x="890" y="250" width="250" height="104" rx="10" fill="#0f172a" stroke="#3b4a86"/>
+    <text x="906" y="274" font-size="15" font-weight="600" fill="#e2e8f0">Cluster networking</text>
+    <text x="906" y="296" fill="#94a3b8">cluster DNS (UDP + TCP)</text>
+    <text x="906" y="316" fill="#94a3b8">ClusterIP · Endpoints · NetworkPolicy</text>
+    <text x="906" y="336" fill="#94a3b8">Ingress · NodePort · port-forward</text>
+
+    <rect x="62" y="370" width="536" height="100" rx="10" fill="#0f172a" stroke="#22c55e" stroke-opacity="0.7"/>
+    <text x="78" y="394" font-size="15" font-weight="600" fill="#bbf7d0">Node gateway</text>
+    <text x="78" y="416" fill="#94a3b8">line protocol over serial or TCP: HELLO · RUN · INVOKE · ANSWER · CANCEL</text>
+    <text x="78" y="436" fill="#94a3b8">bootstrap tokens · heartbeats · reschedule on node loss</text>
+    <text x="78" y="456" fill="#94a3b8">tool calls that need the cluster: ask · api · call · file · https egress</text>
+
+    <rect x="614" y="370" width="526" height="100" rx="10" fill="#0f172a" stroke="#f472b6" stroke-opacity="0.8"/>
+    <text x="630" y="394" font-size="15" font-weight="600" fill="#fbcfe8">Pod network switch</text>
+    <text x="630" y="416" fill="#94a3b8">L2 switch over UDP (akd --pod-net), MAC learning, 10.244.0.0/16</text>
+    <text x="630" y="436" fill="#94a3b8">one /24 per node, one IP per pod · HTTP · raw TCP · line TCP · UDP</text>
+    <text x="630" y="456" fill="#94a3b8">direct node-to-node traffic, control-plane relay across networks</text>
+  </g>
+
+  <!-- links to nodes -->
+  <g stroke-width="1.8" fill="none">
+    <path d="M250 470 V560" stroke="#34d399" marker-end="url(#ag)" marker-start="url(#ag)"/>
+    <path d="M560 470 C 560 520, 700 520, 700 560" stroke="#34d399" marker-end="url(#ag)"/>
+    <path d="M330 470 C 330 520, 980 520, 980 560" stroke="#34d399" stroke-dasharray="5 4" marker-end="url(#ag)"/>
+    <path d="M920 470 V716" stroke="#f472b6" marker-end="url(#ap)" marker-start="url(#ap)"/>
+    <path d="M460 775 H496" stroke="#f472b6" marker-end="url(#ap)" marker-start="url(#ap)"/>
+    <path d="M700 700 V716" stroke="#f472b6" marker-end="url(#ap)"/>
+  </g>
+  <text x="262" y="520" font-size="12" fill="#6ee7b7">serial / TCP link</text>
+  <text x="912" y="496" font-size="12" text-anchor="end" fill="#f9a8d4">pod NICs: virtio-net</text>
+  <text x="912" y="512" font-size="12" text-anchor="end" fill="#f9a8d4">frames over UDP</text>
+
+  <!-- kernel node 1 -->
+  <g filter="url(#sh)">
+    <rect x="40" y="560" width="420" height="270" rx="16" fill="url(#kn)" stroke="#2dd4bf" stroke-opacity="0.7"/>
+  </g>
+  <text x="60" y="590" font-size="17" font-weight="700" fill="#ccfbf1">ak-kernel node</text>
+  <text x="196" y="590" font-size="13" fill="#5eead4">x86_64 · no_std · PVH boot · QEMU / KVM</text>
+  <g font-size="13">
+    <rect x="60" y="604" width="380" height="44" rx="8" fill="#0f2a2a" stroke="#2dd4bf" stroke-opacity="0.5"/>
+    <text x="74" y="624" font-weight="600" fill="#e2e8f0">built-in agent = kubelet</text>
+    <text x="74" y="640" fill="#94a3b8">register · run pods · serve ports · volumes · logs</text>
+    <rect x="60" y="656" width="184" height="58" rx="8" fill="#2a1a3d" stroke="#7c3aed"/>
+    <text x="74" y="678" font-weight="600" fill="#e9d5ff">hook bus</text>
+    <text x="74" y="698" fill="#c4b5fd">boot · task.start · tool.call</text>
+    <rect x="256" y="656" width="184" height="58" rx="8" fill="#0f2a2a" stroke="#2dd4bf" stroke-opacity="0.5"/>
+    <text x="270" y="678" font-weight="600" fill="#e2e8f0">AgentScript VM</text>
+    <text x="270" y="698" fill="#94a3b8">caps · fuel · mem limit</text>
+    <rect x="60" y="722" width="200" height="94" rx="8" fill="#10223a" stroke="#38bdf8" stroke-opacity="0.6"/>
+    <text x="74" y="744" font-weight="600" fill="#bae6fd">L1 hypervisor</text>
+    <text x="74" y="762" fill="#94a3b8">AMD SVM + NPT</text>
+    <text x="74" y="780" fill="#94a3b8">Intel VMX + EPT</text>
+    <rect x="74" y="788" width="172" height="22" rx="6" fill="url(#l2)" stroke="#a78bfa"/>
+    <text x="160" y="804" text-anchor="middle" font-size="12" fill="#ede9fe" font-weight="600">L2 sandbox · kernel fork</text>
+    <rect x="272" y="722" width="168" height="94" rx="8" fill="#0f2a2a" stroke="#2dd4bf" stroke-opacity="0.5"/>
+    <text x="286" y="744" font-weight="600" fill="#e2e8f0">drivers</text>
+    <text x="286" y="764" fill="#94a3b8">virtio-net + smoltcp</text>
+    <text x="286" y="782" fill="#94a3b8">pod NIC · AnyIP</text>
+    <text x="286" y="800" fill="#94a3b8">virtio-blk · akfs</text>
+  </g>
+
+  <!-- kernel node 2 (stacked) -->
+  <g filter="url(#sh)">
+    <rect x="500" y="560" width="400" height="140" rx="16" fill="url(#kn)" stroke="#2dd4bf" stroke-opacity="0.5"/>
+  </g>
+  <text x="520" y="590" font-size="17" font-weight="700" fill="#ccfbf1">more kernel nodes</text>
+  <g font-size="13" fill="#94a3b8">
+    <text x="520" y="616">same kernel image, node=&lt;name&gt; on the command line</text>
+    <text x="520" y="638">labels virt=svm|vmx · l2=pass · nested · disk</text>
+    <text x="520" y="660">pods talk node to node on 10.244.x.y</text>
+    <text x="520" y="682">runtimeClassName: l2 forks the kernel into L2</text>
+  </g>
+
+  <!-- sim node -->
+  <g filter="url(#sh)">
+    <rect x="940" y="560" width="220" height="140" rx="16" fill="#1f2937" stroke="#64748b"/>
+  </g>
+  <text x="960" y="590" font-size="17" font-weight="700" fill="#e5e7eb">ak-node-sim</text>
+  <g font-size="13" fill="#9ca3af">
+    <text x="960" y="616">same agent code in a host</text>
+    <text x="960" y="636">process · 127.10.x.y pod IPs</text>
+    <text x="960" y="656">for tests and dev clusters</text>
+    <text x="960" y="682" fill="#cbd5e1">runs kubectl-test and e2e</text>
+  </g>
+
+  <!-- pod network bar -->
+  <g filter="url(#sh)">
+    <rect x="500" y="720" width="660" height="110" rx="16" fill="#2a1027" stroke="#f472b6" stroke-opacity="0.7"/>
+  </g>
+  <text x="520" y="750" font-size="17" font-weight="700" fill="#fbcfe8">pod network · 10.244.0.0/16</text>
+  <g font-size="13" fill="#f9a8d4">
+    <text x="520" y="776">10.244.1.0/24 → kernel-1 · 10.244.2.0/24 → kernel-2 · one IP per pod</text>
+    <text x="520" y="798">serving pods: HTTP · tcp-* raw TCP · line-* interactive TCP · UDP</text>
+    <text x="520" y="818">agent tools: http · tcp · udp · call · api  — policy-checked per source pod</text>
+  </g>
+</svg>
