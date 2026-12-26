@@ -4,6 +4,8 @@
 //! `requestID`，`port` 是 Pod 的端口）。data 流里是本地连接的原始字节。AgentScript 的服务型 Pod 只接
 //! HTTP/1.1 请求（经节点链路的 `INVOKE`，和 services/proxy 一样），所以这里把 data 流里的字节按
 //! HTTP/1.1 请求拆开，逐个转给 Pod，再把响应写成 HTTP/1.1 写回去；不是 HTTP 的流量在 error 流里报错。
+//! 原始 TCP 的端口（端口名 `tcp` / `tcp-…`）不拆：本地连接关掉写的一半（data 流的 FIN）时，收到的全部
+//! 字节作为一个请求交给 Pod（`INVOKE method=TCP`），输出原样写回，再回 FIN。
 //! 只实现了 port-forward 用到的 SPDY 帧：SYN_STREAM / SYN_REPLY / DATA / RST_STREAM / SETTINGS /
 //! PING / GOAWAY / WINDOW_UPDATE。客户端的头部块用 `inflate.rs` 解（带 SPDY 字典），
 //! 回给客户端的头部块用不压缩的 stored 块。所有本地连接共用一条 WebSocket，请求按到达顺序一个个处理。
@@ -185,6 +187,8 @@ struct Stream {
     port: u16,
     buf: Vec<u8>,
     failed: bool,
+    /// 原始 TCP 的端口：攒到 FIN 再整段转给 Pod
+    raw: bool,
 }
 
 /// 从缓冲区里拆出一个完整的 HTTP/1.1 请求：Ok(Some((方法, 路径, 请求体))) / Ok(None) 还不完整 / Err 不是 HTTP。
@@ -251,6 +255,44 @@ fn reason(code: u16) -> &'static str {
     }
 }
 
+/// 把一段原始字节转给 Pod 的原始 TCP 端口，返回它的输出（出错时是错误说明）。
+fn forward_raw(st: &Shared, ns: &str, name: &str, port: u16, data: &[u8]) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = {
+        let mut s = st.lock().unwrap();
+        let pod = s
+            .find_pod(ns, name)
+            .and_then(|id| s.tasks.get(&id))
+            .map(|t| (t.id, t.phase, t.node.clone()));
+        match pod {
+            Some((id, Phase::Running, Some(node))) => {
+                let hr = crate::netsvc::HttpReq {
+                    method: "TCP".into(),
+                    url: format!("tcp://{name}:{port}"),
+                    body: String::from_utf8_lossy(data).into_owned(),
+                };
+                crate::netsvc::invoke(
+                    &mut s,
+                    id,
+                    &node,
+                    &hr,
+                    "port-forward",
+                    crate::state::Invoke::Waiter(tx),
+                )
+            }
+            Some(_) => Err(format!("pod {name} is not running")),
+            None => Err(format!("pod {name} not found")),
+        }
+    };
+    match started {
+        Err(e) => format!("{e}\n").into_bytes(),
+        Ok(()) => rx
+            .recv_timeout(Duration::from_secs(120))
+            .map(|(_, body)| body.into_bytes())
+            .unwrap_or_else(|_| b"pod did not answer in 120s\n".to_vec()),
+    }
+}
+
 /// 把一个请求转给 Pod，返回写回本地连接的 HTTP/1.1 响应。
 fn forward(
     st: &Shared,
@@ -309,7 +351,10 @@ fn forward(
     .into_bytes()
 }
 
-fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Vec<u16>, crate::api::Resp> {
+/// (Pod 写的端口, 其中原始 TCP 的端口)
+type Ports = (Vec<u16>, Vec<u16>);
+
+fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Ports, crate::api::Resp> {
     use crate::k8s_api::status_err;
     let ws = req
         .header("upgrade")
@@ -345,7 +390,10 @@ fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Vec<u16>, cra
             ),
         ));
     }
-    Ok(t.spec.ports.clone())
+    Ok((
+        t.spec.ports.clone(),
+        t.spec.raw_ports.iter().map(|(p, _)| *p).collect(),
+    ))
 }
 
 pub fn serve<S: Read + Write>(
@@ -355,7 +403,7 @@ pub fn serve<S: Read + Write>(
     ns: &str,
     name: &str,
 ) -> std::io::Result<()> {
-    let ports = match prepare(req, st, ns, name) {
+    let (ports, raw_ports) = match prepare(req, st, ns, name) {
         Ok(p) => p,
         Err(r) => return crate::api::write_resp(stream, &r),
     };
@@ -446,6 +494,7 @@ pub fn serve<S: Read + Write>(
                             port,
                             buf: Vec::new(),
                             failed,
+                            raw: raw_ports.contains(&port),
                         },
                     );
                     if failed {
@@ -491,7 +540,28 @@ pub fn serve<S: Read + Write>(
                     }
                     s.buf.extend_from_slice(&data);
                     let (port, request) = (s.port, s.request.clone());
+                    if s.raw {
+                        if s.buf.len() > 64 * 1024 {
+                            s.failed = true;
+                            let msg = format!(
+                                "error forwarding port {port} to pod {name}: more than 64 KiB before the local connection closed its write side"
+                            );
+                            fail(stream, &streams, &request, id, &msg, &send)?;
+                            continue;
+                        }
+                        if flags & FLAG_FIN == 0 {
+                            continue;
+                        }
+                        let data = std::mem::take(&mut s.buf);
+                        let out = forward_raw(st, ns, name, port, &data);
+                        for chunk in out.chunks(16 * 1024) {
+                            send(stream, data_frame(id, 0, chunk))?;
+                        }
+                    }
                     loop {
+                        if streams.get(&id).is_some_and(|s| s.raw) {
+                            break;
+                        }
                         let Some(s) = streams.get_mut(&id) else { break };
                         match take_http(&mut s.buf) {
                             Ok(Some((m, p, b))) => {

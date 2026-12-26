@@ -217,6 +217,33 @@ kill "$(cat target/kubectl-pf.pid)" 2>/dev/null || true
 has "does not serve port 9999" bash -c '( kubectl port-forward pod/kubectl-pf 38191:9999 2>&1 & p=$!; sleep 2; curl -s --noproxy "*" -m 5 http://127.0.0.1:38191/ >/dev/null; sleep 1; kill $p ) 2>&1' \
   && pass "port-forward to a port the pod does not serve is refused" || fail "pf bad port"
 kubectl delete pod kubectl-pf >/dev/null
+# 原始 TCP 的端口：本地连接关掉写的一半时，收到的字节整段交给 Pod，输出原样写回
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-pf-raw}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-raw, containerPort: 8091}]}]
+  program: |
+    "raw<" "REQUEST" env@ cat ">" cat emit
+POD
+wait_for "the raw port-forward target pod is running" 30 has "^Running$" kubectl get pod kubectl-pf-raw -o jsonpath='{.status.phase}'
+( kubectl port-forward pod/kubectl-pf-raw 38192:8091 > target/kubectl-pf-raw.log 2>&1 & echo $! > target/kubectl-pf-raw.pid )
+wait_for "kubectl port-forward listens on the raw port" 10 grep -q "Forwarding from 127.0.0.1:38192 -> 8091" target/kubectl-pf-raw.log
+pfraw() { python3 -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", 38192), timeout=20)
+s.sendall(sys.argv[1].encode()); s.shutdown(socket.SHUT_WR)
+out = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    out += b
+print(out.decode(), end="")' "$1"; }
+[[ $(pfraw "SSH-2.0-x") == "raw<SSH-2.0-x>" && $(pfraw "second") == "raw<second>" ]] \
+  && pass "kubectl port-forward carries raw TCP to a tcp-named port, one connection after another" || fail "pf raw: $(pfraw x 2>&1) $(cat target/kubectl-pf-raw.log)"
+kill "$(cat target/kubectl-pf-raw.pid)" 2>/dev/null || true
+kubectl delete pod kubectl-pf-raw >/dev/null
 
 echo "== Ingress"
 scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
