@@ -32,11 +32,11 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
-| 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
+| 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
-| 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 145 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 148 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
 
@@ -76,7 +76,7 @@ sequenceDiagram
 3. **AI agents steer the kernel.** Hooks are AgentScript too. A policy agent can block `ask`, an audit agent can record every `task.exit`, and an orchestrator can submit follow-up work. Hooks run in the kernel on the hot path, not in a sidecar.
 4. **Kubernetes, rewritten in Rust.** `akd` (`crates/ak-controller`) is the API server, scheduler, controllers, node gateway, cluster DNS, ingress and pod-network switch in one binary. Apart from rustls and ring it uses only std. It speaks enough of the Kubernetes API (discovery, OpenAPI v3, protobuf for common types, watch, server-side apply, strategic merge patch) for the official `kubectl` to work unmodified.
 5. **Isolation by nesting.** Because the kernel is its own hypervisor, a pod with `runtimeClassName: l2` runs in an L2 guest: a copy-on-write fork of the kernel with its own memory. Tool calls cross back to L1 through hypercalls, so hooks and policy still apply.
-6. **A real pod network.** Kernel nodes get a second NIC that talks to an L2 switch in `akd`. Each node owns a /24 and each pod gets its own IP, so pods on one node can share a port. Traffic between kernel nodes goes node to node. The control plane relays only between pods on different networks.
+6. **A real pod network.** Kernel nodes get a second NIC that talks to an L2 switch in `akd`. Each node owns a /24 and each pod gets its own IP, so pods on one node can share a port. Traffic between kernel nodes goes node to node. The control plane relays only between pods on different networks. Across hosts, per-host switches join into one L2 network over a VXLAN overlay; with a shared key file the overlay is encrypted and authenticated (ChaCha20-Poly1305), without one it is plaintext.
 
 ## Quick start
 
@@ -121,6 +121,18 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 ```
 
 Kernel logs go to `target/nodes/<name>.log`. `scripts/run-node.sh` also reads `AK_NET=1` (virtio-net and TCP to the control plane), `AK_DISK=disk.img` (a node disk for `hostPath` and local volumes) and `AK_NODE_TOKEN` (a bootstrap token).
+
+To span hosts, run a switch on every host (`akd --pod-net` where the control plane runs, `ak-podnet` elsewhere) and list the other hosts as peers. Give all of them the same key file and the traffic between hosts is encrypted and authenticated; without `--pod-net-key` / `--key` the overlay is plaintext VXLAN and only filtered by peer address:
+
+```bash
+head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every host
+# host A (10.0.0.1, control plane)
+./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
+# host B (10.0.0.2)
+./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
+```
+
+The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy.
 
 ### 5. Run your first agent
 
@@ -295,7 +307,8 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | Script | What it checks |
 |---|---|
 | `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
-| `scripts/smoke.sh` | 145 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the pod network, raw TCP, UDP, NodePort and the terminal |
+| `scripts/smoke.sh` | 148 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
+| `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 325 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |

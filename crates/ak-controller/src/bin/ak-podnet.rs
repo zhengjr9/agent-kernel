@@ -8,6 +8,11 @@ const HELP: &str = "ak-podnet [选项]
   --overlay ADDR  覆盖端口（UDP，比如 0.0.0.0:4789），别的宿主机的交换机把 VXLAN 包发到这里
   --peer LIST     别的宿主机上交换机的覆盖端口，`10.0.0.1:4789,10.0.0.3:4789`（可以写几次）
   --vni N         VXLAN 的 VNI（默认 1，所有宿主机要一样）
+  --key FILE      覆盖网络的预共享密钥文件（所有宿主机要一样，和 akd 的 --pod-net-key 一样；也可用环境变量
+                  AK_PODNET_KEY_FILE 或 AK_PODNET_KEY）。有了它宿主机之间的包用 ChaCha20-Poly1305 加密和认证，
+                  不收明文包；没有它是明文。一行一个密钥，第一行用来发，第二行（可选）也收；每 2 秒重新读一次
+环境变量：
+  AK_PODNET_STATS_SECS=N  每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）
 ";
 
 fn die(msg: &str) -> ! {
@@ -21,6 +26,7 @@ fn main() {
         overlay: None,
         peers: Vec::new(),
         vni: overlay::DEFAULT_VNI,
+        key: None,
         name: "ak-podnet".into(),
     };
     let mut args = std::env::args().skip(1);
@@ -35,6 +41,7 @@ fn main() {
             "--peer" => cfg
                 .peers
                 .extend(overlay::parse_peers(&val()).unwrap_or_else(|e| die(&e))),
+            "--key" => cfg.key = Some(ak_controller::overlay_crypto::KeySource::File(val().into())),
             "--vni" => {
                 cfg.vni = val()
                     .parse()
@@ -51,6 +58,12 @@ fn main() {
     }
     if !cfg.peers.is_empty() && cfg.overlay.is_none() {
         die("--peer needs --overlay (the address peers send to)");
+    }
+    if cfg.key.is_some() && cfg.overlay.is_none() {
+        die("--key needs --overlay (it encrypts the traffic between hosts)");
+    }
+    if cfg.key.is_none() && cfg.overlay.is_some() {
+        cfg.key = ak_controller::overlay_crypto::KeySource::from_env();
     }
     if let Err(e) = overlay::serve(cfg) {
         die(&e);

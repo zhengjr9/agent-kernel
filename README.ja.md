@@ -32,11 +32,11 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
 | ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、組み込みの akv で複製される高可用性（オブジェクトごとに 1 キー、etcd 流の Raft）も備えます。 |
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
-| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
+| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。オーバーレイはクラスタ鍵で暗号化・認証されます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 325 項目を検査し、スモークテストは QEMU 上のカーネルノードで 145 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 325 項目を検査し、スモークテストは QEMU 上のカーネルノードで 148 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -76,7 +76,7 @@ sequenceDiagram
 3. **AI エージェントがカーネルを操る**仕組みです。フックも AgentScript です。ポリシーエージェントは `ask` を禁止でき、監査エージェントはすべての `task.exit` を記録でき、オーケストレータは次の仕事を投入できます。フックはサイドカーではなく、カーネルの中、要所の経路上で動きます。
 4. **Rust で書き直した Kubernetes**です。`akd`（`crates/ak-controller`）は API サーバ、スケジューラ、コントローラ、ノードゲートウェイ、クラスタ DNS、Ingress、Pod ネットワークのスイッチを 1 つのバイナリにまとめ、rustls と ring 以外は std だけを使います。ディスカバリ、OpenAPI v3、主要な型の protobuf、watch、server-side apply、strategic merge patch を備え、公式 `kubectl` が手を加えずに使えます。
 5. **入れ子による分離**です。カーネル自身がハイパーバイザなので、`runtimeClassName: l2` の Pod は L2 ゲストで動きます。これはカーネルをコピーオンライトで fork したもので、メモリは独立しています。ツール呼び出しはハイパーコールで L1 に戻るので、フックもポリシーもそのまま効きます。
-6. **本物の Pod ネットワーク**です。カーネルノードは 2 枚目の NIC で `akd` 内の L2 スイッチにつながります。ノードは /24 を持ち、Pod は自分の IP を持つので、同じノードの Pod が同じポートを使えます。カーネルノード間の通信はノード同士で直接行い、別のネットワークにいる Pod の間だけコントロールプレーンが中継します。
+6. **本物の Pod ネットワーク**です。カーネルノードは 2 枚目の NIC で `akd` 内の L2 スイッチにつながります。ノードは /24 を持ち、Pod は自分の IP を持つので、同じノードの Pod が同じポートを使えます。カーネルノード間の通信はノード同士で直接行い、別のネットワークにいる Pod の間だけコントロールプレーンが中継します。ホストをまたぐときは、ホストごとのスイッチが VXLAN オーバーレイで 1 つの L2 ネットワークになります。共通の鍵ファイルを渡すとオーバーレイは暗号化・認証され（ChaCha20-Poly1305）、渡さないと平文です。
 
 ## クイックスタート
 
@@ -121,6 +121,18 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 ```
 
 カーネルのログは `target/nodes/<ノード名>.log` に出ます。`scripts/run-node.sh` は `AK_NET=1`（virtio-net で TCP 接続）、`AK_DISK=disk.img`（`hostPath` やローカルボリューム用のノードディスク）、`AK_NODE_TOKEN`（ブートストラップトークン）も読みます。
+
+ホストをまたぐには、各ホストでスイッチを動かし（コントロールプレーンのあるホストは `akd --pod-net`、ほかは `ak-podnet`）、ほかのホストをピアとして並べます。全ホストに同じ鍵ファイルを渡すとホスト間の通信は暗号化・認証されます。`--pod-net-key` / `--key` がないとオーバーレイは平文の VXLAN で、ピアのアドレスで絞るだけです：
+
+```bash
+head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホストにコピー
+# ホスト A（10.0.0.1、コントロールプレーン）
+./target/release/akd --pod-net 127.0.0.1:47100 --pod-net-overlay 0.0.0.0:4789 --pod-net-peer 10.0.0.2:4789 --pod-net-key podnet.key &
+# ホスト B（10.0.0.2）
+./target/release/ak-podnet --listen 127.0.0.1:47100 --overlay 0.0.0.0:4789 --peer 10.0.0.1:4789 --key podnet.key &
+```
+
+鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。
 
 ### 5. 最初のエージェントを動かす
 
@@ -295,7 +307,8 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
-| `scripts/smoke.sh` | 145 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
+| `scripts/smoke.sh` | 148 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
+| `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 325 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
