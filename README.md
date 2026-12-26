@@ -28,8 +28,9 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | | |
 |---|---|
 | 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. |
-| 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `task.exit` and `heartbeat`. Hooks run synchronously in the kernel and can observe or deny. |
-| 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
+| 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `tool.result`, `model.before`, `model.after`, `task.exit`, `heartbeat` and `memory.pressure` in the kernel, and to `admission` and `schedule` on the control plane. Hooks see every tool argument, can observe, deny or ask a human to approve, and can be scoped to a namespace and required to carry an HMAC or Ed25519 signature. Every decision is kept in an audit log. |
+| 📜 **AgentScript sandbox** | A small Forth dialect with integers, floats, strings, lists and maps, JSON, regex, `try`/`catch`, named values and a standard library. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
+| ♻️ **Agents that survive failures** | Memory lives in the control plane, private to each pod or shared within a namespace, and is replicated with HA. With `checkpoint: true` a pod that loses its node resumes on another node from its last tool call, and calls that already happened are not repeated. Per-pod tool budgets and a human-approval step keep agents in check. |
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
@@ -127,7 +128,7 @@ Kernel logs go to `target/nodes/<name>.log`. `scripts/run-node.sh` also reads `A
 
 ```bash
 ./target/release/akctl run examples/hello.ak --wait
-./target/release/akctl run examples/memory.ak --caps kv --wait     # node-local memory
+./target/release/akctl run examples/memory.ak --caps kv --wait     # memory kept by the control plane, private to this pod
 
 # let AI agents police the kernel: deny the ask tool, audit every exit
 ./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
@@ -268,7 +269,17 @@ With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every r
 : sq dup * ;                         \ define a word
 10 0 do i sq . loop                  \ 0 1 4 9 ... 81
 "hello from " node cat emit          \ node is the current node's name
-"runs" kv@                           \ node-local memory              (caps: kv)
+1.5 2 * .                            \ floats: 3.0
+[ 3 1 2 ] sort >json emit            \ lists and JSON: [1,2,3]
+{ "name" "ada" } "age" 36 put        \ maps are values; put returns a new map
+[ 1 2 3 ] for dup * . next           \ iterate over a list (or a map's keys and values)
+"a,b,c" "," split "-" join emit      \ strings: split join find replace slice upper trim ...
+"id=42" "id=(\\d+)" match 1 get     \ regex captures: "42"
+10 -> n  n n * .                     \ named values (local inside a word)
+try "q" ask emit catch error-msg emit end   \ a failing tool call is an error value you can catch
+"runs" kv@                           \ this pod's memory, kept by the control plane  (caps: kv)
+"@team/plan" kv@                     \ a scope shared in the namespace (spec.agent.memory)
+"chat" "user" "hi" hist+  "chat" 10 hist@   \ conversation history
 "what next?" ask emit                \ ask the control plane's model  (caps: ask)
 "TOKEN" env@                         \ env, ConfigMaps, Secrets
 "GET" "/api/v1/namespaces/default/pods" "" api   \ the cluster API as the pod's ServiceAccount (caps: api)
@@ -276,6 +287,25 @@ With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every r
 "redis:6379" "PING" tcp emit                     \ raw TCP: send, half-close, read to the end (caps: tcp)
 "dns-svc:53" "query" udp emit                    \ one UDP datagram out, the first reply back (caps: udp)
 "/data/a.txt" "hi" file!                         \ write to a mounted volume
+```
+
+Every program starts with a small standard library (`nip tuck -rot 2dup neg abs min max sum first last assert error-msg ...`). Strings are up to 64 KiB by default (`spec.agent.maxString` raises it to 1 MiB). Hooks read the whole event with `event`, and leave `0` to deny or `"approval: why"` to ask a human:
+
+```yaml
+spec:
+  agent:
+    checkpoint: true                 # resume on another node from the last tool call
+    budgets: {ask: 3, "*": 100}      # at most 3 ask calls, 100 tool calls in all
+    approval: [http]                 # every http call waits for: akctl approval approve ID
+    memory: {scope: team}            # share memory with the team's pods in this namespace
+```
+
+```bash
+akctl approval ls                    # pending tool calls (kubectl get --raw /approvals works too)
+akctl approval approve 3 --note ok   # or deny; the decision and who made it go to the audit log
+akctl audit                          # hook denials, approvals, budgets, hook registrations
+akctl memory ls                      # memory scopes; memory get / history / rm
+akctl -n team-a hook add tool.call policy.ak --sign ci:SECRET   # namespaced, signed hook
 ```
 
 ## Pods across hosts
@@ -393,7 +423,8 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 332 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/quickstart-test.sh` | 36 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
-| `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
+| `scripts/agent-runtime-test.sh` | 42 checks on two simulated nodes: the new AgentScript values and `try`/`catch`, per-pod and shared memory that survives a control-plane restart, signed and namespaced hooks with full arguments, the admission hook, budgets, human approval with akctl and `kubectl create --raw`, timeouts, the audit log, and a pod whose node is killed mid-run resuming from its checkpoint on the other node without repeating a POST |
+| `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, per-pod and shared memory, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
 | `scripts/akv-test.sh` | 61 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, the official `etcdctl` over gRPC, and the same answers and etcdctl output as etcd 3.6.4 |
@@ -404,9 +435,9 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. Multi-cluster federation is push mode from one federation control plane without HA, and cross-cluster traffic is limited to `call` and `http` through the gateways. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. Multi-cluster federation is push mode from one federation control plane without HA, and cross-cluster traffic is limited to `call` and `http` through the gateways. Checkpoints do not cover L2-sandboxed or serving pods, and AgentScript has no anonymous words yet, so there is no higher-order `map`/`filter`. docs/DESIGN.md (sections 4 to 6) keeps an honest list of what is covered and what is not.
 
-**Latest:** five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
+**Latest:** the agent runtime grew up. AgentScript has floats, lists, maps, JSON, string and regex words, exceptions, named values and a standard library; agent memory moved into the control plane (private per pod by default, which also closes a hole where pods on one node could read each other's keys); hooks gained model, result, memory-pressure, admission and scheduling points, full arguments, identity, namespaces, signatures, budgets and human approval with an audit log; and pods with `checkpoint: true` resume after rescheduling instead of starting over. Before that, five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
 
 ## License
 

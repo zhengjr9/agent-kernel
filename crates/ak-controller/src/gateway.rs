@@ -286,7 +286,7 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
     let welcome = welcome.finish();
     node.send(welcome);
     // 集群里登记过的 AI Agent Hook 全部下发给新节点（类似 DaemonSet）
-    for h in s.hooks.values() {
+    for h in s.hooks.values().filter(|h| h.on_nodes()) {
         node.send(h.line());
     }
     s.nodes.insert(name.into(), node);
@@ -761,6 +761,44 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             let point = m.get("point").unwrap_or("?").to_string();
             s.event(node, &source, &point, &text);
         }
+        "KV" => {
+            // 任务的记忆：按 Pod 的作用域读写控制面里的存储；写入提交以后才回答
+            let Some(id) = m.get_u64("task") else { return };
+            let l = Line::new("ANSWER").num("task", id);
+            let who = s
+                .tasks
+                .get(&id)
+                .filter(|t| t.node.as_deref() == Some(node) && t.phase == Phase::Running)
+                .map(crate::memory::Who::of);
+            let Some(who) = who else {
+                let _ = tx.send(l.text("error", "task is not running on this node").finish());
+                return;
+            };
+            let op = m.get("op").unwrap_or("get").to_string();
+            let r = crate::memory::handle(
+                s,
+                &who,
+                &op,
+                &m.get_text("key").unwrap_or_default(),
+                &m.get_text("val")
+                    .unwrap_or_else(|| m.get_text("n").unwrap_or_default()),
+                &m.get_text("role").unwrap_or_default(),
+            );
+            let line = match r {
+                Ok(t) => l.text("text", &t).finish(),
+                Err(e) => l.text("error", &e).finish(),
+            };
+            if matches!(op.as_str(), "set" | "del" | "hist-add") {
+                s.send_after_commit(node, line);
+            } else {
+                let _ = tx.send(line);
+            }
+        }
+        "CKPT" => crate::checkpoint::on_ckpt(s, node, m),
+        "BEGIN" => crate::checkpoint::on_begin(s, node, m),
+        "DONE" => crate::checkpoint::on_done(s, node, m),
+        "APPROVE" => crate::governance::on_request(s, node, m),
+        "AUDIT" => crate::governance::on_audit(s, node, m),
         "HOOKED" => {
             let Some(id) = m.get_u64("id") else { return };
             let status = if m.get("status") == Some("ok") {

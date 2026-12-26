@@ -1,0 +1,1114 @@
+//! Agent 的治理：Pod 的 `spec.agent`（预算、要人工批准的工具、检查点、记忆作用域、字符串上限）、
+//! 人工批准流程、审计记录、Hook 签名，以及跑在控制面上的 Hook 点（`admission`、`schedule`）。
+//!
+//! ## 人工批准
+//! 节点上的 Hook 判定“要批准”（栈顶是 `approval…` 字符串），或者 Pod 的 `spec.agent.approval`
+//! 列了这个工具时，节点发 `APPROVE`，任务停在这个工具调用上等。控制面建一条 [`Approval`]
+//! （持久化、随高可用复制），用户用 `POST /approvals/<id>/approve`（或 `deny`）、`akctl approval approve`、
+//! `kubectl create --raw /approvals/<id>/approve -f -` 决定；超时（`approvalTimeoutSeconds`，默认 600 秒）
+//! 算拒绝。决定发回节点，任务接着跑或者这次调用失败（程序能用 `try` 接住）。
+//! 同一个任务同一个调用编号（检查点恢复后重放）的请求只建一条。
+//!
+//! ## 审计
+//! Hook 的拒绝和要批准、批准的决定、预算用完、控制面 Hook 的拒绝、Hook 的注册和卸载都记一条
+//! [`AuditRec`]（持久化、复制，最多保留 [`MAX_AUDIT`] 条），`GET /audit` / `akctl audit` 查看。
+//!
+//! ## Hook 签名
+//! `akd --hook-keys 文件`：一行一个 `名字 hmac-sha256 十六进制密钥` 或 `名字 ed25519 十六进制公钥`。
+//! 注册 Hook 时带 `sig=名字:十六进制签名`，签名覆盖 [`signed_message`]；`--require-signed-hooks`
+//! 时没签名或签名不对的 Hook 不收（也就不会下发到节点）。
+use crate::json::{self, Json, Obj};
+use crate::state::{unix_now, HookReg, ObjRef, State, Task};
+use ak_vm::{Host, Tool, Value};
+
+// ------------------------------------------------------------------ spec.agent
+
+/// `spec.agent.memory`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemOpts {
+    /// 默认作用域换成命名空间里共享的这个名字
+    pub scope: Option<String>,
+    /// 还能用 `@名字/键` 访问的共享作用域
+    pub shared: Vec<String>,
+    pub max_keys: Option<u64>,
+    pub max_bytes: Option<u64>,
+}
+
+/// Pod 的 `spec.agent`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentOpts {
+    pub checkpoint: bool,
+    pub max_string: Option<u64>,
+    pub memory: MemOpts,
+    /// 工具 → 最多调用次数（`*` 是全部工具加起来）
+    pub budgets: Vec<(String, u64)>,
+    /// 调用前要人工批准的工具（`*` 是全部）
+    pub approval: Vec<String>,
+    pub approval_timeout: Option<u64>,
+}
+
+impl AgentOpts {
+    pub fn is_default(&self) -> bool {
+        *self == AgentOpts::default()
+    }
+}
+
+fn valid_scope_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+pub fn parse_agent(spec: &Json) -> Result<AgentOpts, String> {
+    let Some(a) = spec.get("agent") else {
+        return Ok(AgentOpts::default());
+    };
+    let Json::Obj(fields) = a else {
+        return Err("spec.agent must be an object".into());
+    };
+    for (k, _) in fields {
+        if ![
+            "checkpoint",
+            "maxString",
+            "memory",
+            "budgets",
+            "approval",
+            "approvalTimeoutSeconds",
+        ]
+        .contains(&k.as_str())
+        {
+            return Err(format!("spec.agent.{k}: unknown field"));
+        }
+    }
+    let mut o = AgentOpts {
+        checkpoint: a.get("checkpoint").and_then(Json::bool).unwrap_or(false),
+        max_string: a.get("maxString").and_then(Json::u64),
+        approval_timeout: a.get("approvalTimeoutSeconds").and_then(Json::u64),
+        ..AgentOpts::default()
+    };
+    if let Some(n) = o.max_string {
+        if n == 0 || n as usize > ak_vm::MAX_STR_CEILING {
+            return Err(format!(
+                "spec.agent.maxString: must be between 1 and {}",
+                ak_vm::MAX_STR_CEILING
+            ));
+        }
+    }
+    if let Some(m) = a.get("memory") {
+        o.memory.scope = m.get("scope").and_then(Json::str).map(String::from);
+        o.memory.shared = m
+            .get("shared")
+            .and_then(Json::arr)
+            .map(|v| v.iter().filter_map(|x| x.str().map(String::from)).collect())
+            .unwrap_or_default();
+        o.memory.max_keys = m.get("maxKeys").and_then(Json::u64);
+        o.memory.max_bytes = m.get("maxBytes").and_then(Json::u64);
+        for n in o.memory.scope.iter().chain(&o.memory.shared) {
+            if !valid_scope_name(n) {
+                return Err(format!("spec.agent.memory: invalid scope name {n:?}"));
+            }
+        }
+        if o.memory
+            .max_keys
+            .is_some_and(|k| k > crate::memory::CEILING_KEYS)
+            || o.memory
+                .max_bytes
+                .is_some_and(|b| b > crate::memory::CEILING_BYTES)
+        {
+            return Err(format!(
+                "spec.agent.memory: at most {} keys and {} bytes",
+                crate::memory::CEILING_KEYS,
+                crate::memory::CEILING_BYTES
+            ));
+        }
+    }
+    if let Some(Json::Obj(b)) = a.get("budgets") {
+        for (k, v) in b {
+            if k != "*" && Tool::from_word(k).is_none() {
+                return Err(format!("spec.agent.budgets: unknown tool {k:?}"));
+            }
+            let n = v
+                .u64()
+                .ok_or_else(|| format!("spec.agent.budgets.{k}: must be a number"))?;
+            o.budgets.push((k.clone(), n));
+        }
+    }
+    if let Some(v) = a.get("approval").and_then(Json::arr) {
+        for x in v {
+            let t = x.str().ok_or("spec.agent.approval: tool names")?;
+            if t != "*" && Tool::from_word(t).is_none() {
+                return Err(format!("spec.agent.approval: unknown tool {t:?}"));
+            }
+            o.approval.push(t.to_string());
+        }
+    }
+    Ok(o)
+}
+
+/// 原生接口 `POST /tasks` 的查询参数：`checkpoint=1`、`kvscope=名字`、`kvshared=a,b`、
+/// `budget=ask=3,http=5`、`approve=http,api`、`approve_timeout=秒`、`maxstr=字节`
+pub fn agent_from_query(
+    q: &std::collections::HashMap<String, String>,
+) -> Result<AgentOpts, String> {
+    let mut a = Obj::new();
+    if q.get("checkpoint").is_some_and(|v| v == "1" || v == "true") {
+        a = a.b("checkpoint", true);
+    }
+    if let Some(n) = q.get("maxstr") {
+        a = a.raw(
+            "maxString",
+            &n.parse::<u64>()
+                .map_err(|_| "maxstr: a number")?
+                .to_string(),
+        );
+    }
+    let mut mem = Obj::new();
+    if let Some(sc) = q.get("kvscope").filter(|x| !x.is_empty()) {
+        mem = mem.s("scope", sc);
+    }
+    if let Some(sh) = q.get("kvshared").filter(|x| !x.is_empty()) {
+        let v: Vec<String> = sh.split(',').map(String::from).collect();
+        mem = mem.raw("shared", &json::str_arr(&v));
+    }
+    a = a.raw("memory", &mem.finish());
+    if let Some(b) = q.get("budget").filter(|x| !x.is_empty()) {
+        let mut o = Obj::new();
+        for kv in b.split(',') {
+            let (k, v) = kv.split_once('=').ok_or("budget: tool=max,...")?;
+            o = o.raw(
+                k,
+                &v.parse::<u64>()
+                    .map_err(|_| "budget: tool=max,...")?
+                    .to_string(),
+            );
+        }
+        a = a.raw("budgets", &o.finish());
+    }
+    if let Some(ap) = q.get("approve").filter(|x| !x.is_empty()) {
+        let v: Vec<String> = ap.split(',').map(String::from).collect();
+        a = a.raw("approval", &json::str_arr(&v));
+    }
+    if let Some(n) = q.get("approve_timeout") {
+        a = a.raw(
+            "approvalTimeoutSeconds",
+            &n.parse::<u64>()
+                .map_err(|_| "approve_timeout: a number")?
+                .to_string(),
+        );
+    }
+    let spec = Json::parse(&format!("{{\"agent\":{}}}", a.finish())).map_err(|e| e.to_string())?;
+    parse_agent(&spec)
+}
+
+pub fn agent_json(o: &AgentOpts) -> String {
+    let mut b = Obj::new();
+    for (k, v) in &o.budgets {
+        b = b.n(k, *v);
+    }
+    let mut mem = Obj::new()
+        .opt_s("scope", o.memory.scope.as_deref())
+        .raw("shared", &json::str_arr(&o.memory.shared));
+    if let Some(k) = o.memory.max_keys {
+        mem = mem.n("maxKeys", k);
+    }
+    if let Some(k) = o.memory.max_bytes {
+        mem = mem.n("maxBytes", k);
+    }
+    let mut out = Obj::new()
+        .b("checkpoint", o.checkpoint)
+        .raw("memory", &mem.finish())
+        .raw("budgets", &b.finish())
+        .raw("approval", &json::str_arr(&o.approval));
+    if let Some(n) = o.max_string {
+        out = out.n("maxString", n);
+    }
+    if let Some(n) = o.approval_timeout {
+        out = out.n("approvalTimeoutSeconds", n);
+    }
+    out.finish()
+}
+
+/// RUN 里的治理字段
+pub fn run_fields(t: &Task, mut line: ak_proto::Line) -> ak_proto::Line {
+    let a = &t.spec.agent;
+    if let Some(n) = a.max_string {
+        line = line.num("maxstr", n);
+    }
+    if !a.budgets.is_empty() {
+        let b: Vec<String> = a.budgets.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        line = line.text("budget", &b.join(","));
+    }
+    if !a.approval.is_empty() {
+        line = line.text("approve", &a.approval.join(","));
+    }
+    if let Some(n) = a.approval_timeout {
+        line = line.num("approve_timeout", n);
+    }
+    line
+}
+
+// ------------------------------------------------------------------ 审计
+
+pub const MAX_AUDIT: usize = 5000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRec {
+    pub id: u64,
+    pub ts: u64,
+    /// hook.deny / hook.approval / budget / approval.approved / approval.denied / approval.expired /
+    /// admission.deny / hook.add / hook.remove
+    pub kind: String,
+    /// 做决定的人或注册 Hook 的人
+    pub user: String,
+    pub hook: u64,
+    pub pod: String,
+    pub node: String,
+    pub tool: String,
+    pub detail: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn audit(
+    s: &mut State,
+    kind: &str,
+    user: &str,
+    hook: u64,
+    pod: &str,
+    node: &str,
+    tool: &str,
+    detail: &str,
+) {
+    s.next_audit += 1;
+    let id = s.next_audit;
+    s.audit.insert(
+        id,
+        AuditRec {
+            id,
+            ts: unix_now(),
+            kind: kind.into(),
+            user: user.into(),
+            hook,
+            pod: pod.into(),
+            node: node.into(),
+            tool: tool.into(),
+            detail: detail.chars().take(2000).collect(),
+        },
+    );
+    while s.audit.len() > MAX_AUDIT {
+        s.audit.pop_first();
+    }
+}
+
+pub fn audit_json(_: &u64, a: &AuditRec) -> String {
+    Obj::new()
+        .n("id", a.id)
+        .n("ts", a.ts)
+        .s("kind", &a.kind)
+        .s("user", &a.user)
+        .n("hook", a.hook)
+        .s("pod", &a.pod)
+        .s("node", &a.node)
+        .s("tool", &a.tool)
+        .s("detail", &a.detail)
+        .finish()
+}
+
+pub fn restore_audit(s: &mut State, j: &Json) -> Result<(), String> {
+    let g = |k: &str| j.get(k).and_then(Json::str).unwrap_or("").to_string();
+    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
+    let id = n("id");
+    s.audit.insert(
+        id,
+        AuditRec {
+            id,
+            ts: n("ts"),
+            kind: g("kind"),
+            user: g("user"),
+            hook: n("hook"),
+            pod: g("pod"),
+            node: g("node"),
+            tool: g("tool"),
+            detail: g("detail"),
+        },
+    );
+    s.next_audit = s.next_audit.max(id);
+    Ok(())
+}
+
+fn pod_name(s: &State, task: u64) -> String {
+    s.tasks
+        .get(&task)
+        .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
+        .unwrap_or_else(|| format!("task-{task}"))
+}
+
+/// 节点发来的 AUDIT（Hook 的拒绝和要批准、预算用完）
+pub fn on_audit(s: &mut State, node: &str, m: &ak_proto::Msg) {
+    let task = m.get_u64("task").unwrap_or(0);
+    let pod = if task > 0 {
+        pod_name(s, task)
+    } else {
+        String::new()
+    };
+    let kind = m.get("kind").unwrap_or("hook").to_string();
+    let user = m.get_text("user").unwrap_or_default();
+    let hook = m.get_u64("hook").unwrap_or(0);
+    let tool = m.get_text("tool").unwrap_or_default();
+    let detail = m.get_text("detail").unwrap_or_default();
+    audit(s, &kind, &user, hook, &pod, node, &tool, &detail);
+}
+
+// ------------------------------------------------------------------ 人工批准
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    pub id: u64,
+    pub task: u64,
+    pub pod: String,
+    pub ns: String,
+    /// 任务现在在哪个节点上等（重新调度后换成新节点）
+    pub node: String,
+    pub seq: u64,
+    pub tool: String,
+    /// 全部参数（JSON 数组）
+    pub args: String,
+    /// 谁要求批准：`hook:<id>` 或 `policy`
+    pub by: String,
+    pub reason: String,
+    /// pending / approved / denied / expired
+    pub status: String,
+    pub decided_by: String,
+    pub note: String,
+    pub created: u64,
+    pub deadline: u64,
+    pub decided: u64,
+}
+
+pub fn approval_json(_: &u64, a: &Approval) -> String {
+    Obj::new()
+        .n("id", a.id)
+        .n("task", a.task)
+        .s("namespace", &a.ns)
+        .s("pod", &a.pod)
+        .s("node", &a.node)
+        .n("seq", a.seq)
+        .s("tool", &a.tool)
+        .raw(
+            "args",
+            if Json::parse(&a.args).is_ok() {
+                &a.args
+            } else {
+                "[]"
+            },
+        )
+        .s("by", &a.by)
+        .s("reason", &a.reason)
+        .s("status", &a.status)
+        .s("decidedBy", &a.decided_by)
+        .s("note", &a.note)
+        .n("created", a.created)
+        .n("deadline", a.deadline)
+        .n("decided", a.decided)
+        .finish()
+}
+
+pub fn restore_approval(s: &mut State, j: &Json) -> Result<(), String> {
+    let g = |k: &str| j.get(k).and_then(Json::str).unwrap_or("").to_string();
+    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
+    let id = n("id");
+    s.approvals.insert(
+        id,
+        Approval {
+            id,
+            task: n("task"),
+            pod: g("pod"),
+            ns: g("namespace"),
+            node: g("node"),
+            seq: n("seq"),
+            tool: g("tool"),
+            args: j.get("args").map(|a| a.to_string()).unwrap_or("[]".into()),
+            by: g("by"),
+            reason: g("reason"),
+            status: g("status"),
+            decided_by: g("decidedBy"),
+            note: g("note"),
+            created: n("created"),
+            deadline: n("deadline"),
+            decided: n("decided"),
+        },
+    );
+    s.next_approval = s.next_approval.max(id);
+    Ok(())
+}
+
+fn answer_for(a: &Approval) -> ak_proto::Line {
+    let l = ak_proto::Line::new("ANSWER").num("task", a.task);
+    match a.status.as_str() {
+        "approved" => l.text("text", "approved"),
+        "expired" => l.text(
+            "error",
+            &format!(
+                "approval #{} timed out after {}s",
+                a.id,
+                a.deadline.saturating_sub(a.created)
+            ),
+        ),
+        _ => {
+            let mut why = format!("denied by {}", a.decided_by);
+            if !a.note.is_empty() {
+                why.push_str(": ");
+                why.push_str(&a.note);
+            }
+            l.text("error", &why)
+        }
+    }
+}
+
+/// 节点发来的 APPROVE：建一条批准请求（同一个调用已经有了就用那条），决定以后才回答
+pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
+    let Some(task) = m.get_u64("task") else {
+        return;
+    };
+    let seq = m.get_u64("seq").unwrap_or(0);
+    let Some(t) = s.tasks.get(&task) else { return };
+    if t.node.as_deref() != Some(node) {
+        return;
+    }
+    let (ns, pod) = (t.meta.namespace.clone(), t.meta.name.clone());
+    let existing = s
+        .approvals
+        .values()
+        .find(|a| a.task == task && a.seq == seq)
+        .map(|a| a.id);
+    if let Some(id) = existing {
+        let a = s.approvals.get_mut(&id).expect("found above");
+        a.node = node.to_string();
+        if a.status != "pending" {
+            let line = answer_for(a).finish();
+            if let Some(n) = s.nodes.get(node) {
+                n.send(line);
+            }
+        }
+        return;
+    }
+    let timeout = m.get_u64("timeout").unwrap_or(600).clamp(1, 7 * 86_400);
+    s.next_approval += 1;
+    let id = s.next_approval;
+    let now = unix_now();
+    let a = Approval {
+        id,
+        task,
+        pod: pod.clone(),
+        ns: ns.clone(),
+        node: node.to_string(),
+        seq,
+        tool: m.get("tool").unwrap_or("?").to_string(),
+        args: m.get_text("args").unwrap_or_else(|| "[]".into()),
+        by: m.get_text("by").unwrap_or_default(),
+        reason: m.get_text("reason").unwrap_or_default(),
+        status: "pending".into(),
+        decided_by: String::new(),
+        note: String::new(),
+        created: now,
+        deadline: now + timeout,
+        decided: 0,
+    };
+    let msg = format!(
+        "approval #{id} requested: {} wants to call {} ({}{}); approve with: akctl approval approve {id}",
+        format_args!("{ns}/{pod}"),
+        a.tool,
+        a.by,
+        if a.reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", a.reason)
+        }
+    );
+    let detail = format!("approval #{id}: {}", a.reason);
+    let (tool, by) = (a.tool.clone(), a.by.clone());
+    s.approvals.insert(id, a);
+    let obj = s.tasks.get(&task).map(ObjRef::pod);
+    s.event_for(obj, node, "governance", "approval.requested", &msg);
+    let hook = by
+        .strip_prefix("hook:")
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(0);
+    audit(
+        s,
+        "approval.requested",
+        &by,
+        hook,
+        &format!("{ns}/{pod}"),
+        node,
+        &tool,
+        &detail,
+    );
+}
+
+/// 用户的决定
+pub fn decide(
+    s: &mut State,
+    id: u64,
+    approve: bool,
+    user: &str,
+    note: &str,
+) -> Result<String, String> {
+    let a = s
+        .approvals
+        .get(&id)
+        .ok_or_else(|| format!("approval {id} not found"))?;
+    if a.status != "pending" {
+        return Err(format!("approval {id} is already {}", a.status));
+    }
+    let a = s.approvals.get_mut(&id).expect("checked above");
+    a.status = if approve { "approved" } else { "denied" }.into();
+    a.decided_by = user.to_string();
+    a.note = note.to_string();
+    a.decided = unix_now();
+    let a = a.clone();
+    finish(s, &a);
+    Ok(approval_json(&id, &a))
+}
+
+fn finish(s: &mut State, a: &Approval) {
+    let line = answer_for(a).finish();
+    let running = s
+        .tasks
+        .get(&a.task)
+        .is_some_and(|t| t.node.as_deref() == Some(&a.node));
+    if running {
+        s.send_after_commit(&a.node.clone(), line);
+    }
+    let obj = s.tasks.get(&a.task).map(ObjRef::pod);
+    let msg = format!(
+        "approval #{} for {}: {}{}",
+        a.id,
+        a.tool,
+        a.status,
+        if a.decided_by.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", a.decided_by)
+        }
+    );
+    s.event_for(
+        obj,
+        &a.node,
+        "governance",
+        &format!("approval.{}", a.status),
+        &msg,
+    );
+    audit(
+        s,
+        &format!("approval.{}", a.status),
+        &a.decided_by,
+        0,
+        &format!("{}/{}", a.ns, a.pod),
+        &a.node,
+        &a.tool,
+        &format!(
+            "approval #{}{}",
+            a.id,
+            if a.note.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", a.note)
+            }
+        ),
+    );
+}
+
+/// 调度循环里调用：过了期限还没决定的算超时
+pub fn expire(s: &mut State) {
+    let now = unix_now();
+    let late: Vec<u64> = s
+        .approvals
+        .values()
+        .filter(|a| a.status == "pending" && a.deadline <= now)
+        .map(|a| a.id)
+        .collect();
+    for id in late {
+        if let Some(a) = s.approvals.get_mut(&id) {
+            a.status = "expired".into();
+            a.decided = now;
+            let a = a.clone();
+            finish(s, &a);
+        }
+    }
+    // 决定过的保留一天（审计记录另有一份），最多 2000 条
+    let old: Vec<u64> = s
+        .approvals
+        .values()
+        .filter(|a| a.status != "pending" && a.decided + 86_400 < now)
+        .map(|a| a.id)
+        .collect();
+    for id in old {
+        s.approvals.remove(&id);
+    }
+    while s.approvals.len() > 2000 {
+        let Some(id) = s
+            .approvals
+            .values()
+            .find(|a| a.status != "pending")
+            .map(|a| a.id)
+        else {
+            break;
+        };
+        s.approvals.remove(&id);
+    }
+}
+
+// ------------------------------------------------------------------ Hook 签名
+
+#[derive(Debug, Clone)]
+pub enum KeyKind {
+    Hmac(Vec<u8>),
+    Ed25519(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct HookKey {
+    pub name: String,
+    pub kind: KeyKind,
+}
+
+/// `--hook-keys` 文件：`名字 hmac-sha256 十六进制密钥` / `名字 ed25519 十六进制公钥`，`#` 开头是注释
+pub fn parse_keys(text: &str) -> Result<Vec<HookKey>, String> {
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let [name, kind, hex] = f[..] else {
+            return Err(format!("line {}: want 'name kind hex'", i + 1));
+        };
+        let bytes = ak_proto::hex_decode(hex).ok_or_else(|| format!("line {}: bad hex", i + 1))?;
+        let kind = match kind {
+            "hmac-sha256" | "hmac" => KeyKind::Hmac(bytes),
+            "ed25519" if bytes.len() == 32 => KeyKind::Ed25519(bytes),
+            "ed25519" => return Err(format!("line {}: an ed25519 public key is 32 bytes", i + 1)),
+            o => return Err(format!("line {}: unknown key kind {o:?}", i + 1)),
+        };
+        out.push(HookKey {
+            name: name.to_string(),
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// 签名覆盖的内容
+pub fn signed_message(point: &str, ns: &str, owner: &str, caps: &[String], src: &str) -> String {
+    format!(
+        "ak-hook-v1\n{point}\n{ns}\n{owner}\n{}\n{src}",
+        caps.join(",")
+    )
+}
+
+pub fn hmac_sign(key: &[u8], msg: &str) -> String {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ak_proto::hex_encode(ring::hmac::sign(&k, msg.as_bytes()).as_ref())
+}
+
+/// 校验 `名字:十六进制签名`，返回签名用的密钥名
+pub fn verify(keys: &[HookKey], sig: &str, msg: &str) -> Result<String, String> {
+    let (name, hex) = sig
+        .split_once(':')
+        .ok_or("signature must be written key-name:hex")?;
+    let key = keys
+        .iter()
+        .find(|k| k.name == name)
+        .ok_or_else(|| format!("unknown signing key {name:?}"))?;
+    let raw = ak_proto::hex_decode(hex).ok_or("signature is not hex")?;
+    let ok = match &key.kind {
+        KeyKind::Hmac(secret) => {
+            let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+            ring::hmac::verify(&k, msg.as_bytes(), &raw).is_ok()
+        }
+        KeyKind::Ed25519(public) => {
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+                .verify(msg.as_bytes(), &raw)
+                .is_ok()
+        }
+    };
+    if ok {
+        Ok(name.to_string())
+    } else {
+        Err(format!("bad signature for key {name:?}"))
+    }
+}
+
+// ------------------------------------------------------------------ 控制面上的 Hook 点
+
+/// 跑在控制面上的 Hook 点
+pub const CP_POINTS: &[&str] = &["admission", "schedule"];
+
+pub fn is_cp_point(p: &str) -> bool {
+    CP_POINTS.contains(&p)
+}
+
+/// 控制面 Hook 能用的工具：notify（输出成事件）、node（`control-plane`）、clock
+struct CpHost {
+    ev: Value,
+    notes: Vec<String>,
+}
+
+impl Host for CpHost {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        match t {
+            Tool::Node => Ok(Some(Value::str("control-plane"))),
+            Tool::Clock => Ok(Some(Value::Int(unix_now() as i64))),
+            Tool::Notify => {
+                self.notes.push(args[0].to_string());
+                Ok(None)
+            }
+            _ => Err("not available in control-plane hooks".into()),
+        }
+    }
+    fn context(&self) -> Option<Value> {
+        Some(self.ev.clone())
+    }
+}
+
+const CP_LIMITS: ak_vm::Limits = ak_vm::Limits {
+    fuel: 20_000,
+    max_stack: 256,
+    max_rstack: 64,
+    max_out: 4096,
+    max_str: ak_vm::DEFAULT_MAX_STR,
+    max_mem: 1 << 20,
+    max_items: 4096,
+};
+
+/// 控制面 Hook 的程序在注册（或恢复）时编译
+pub fn compile_cp(h: &HookReg) -> Result<ak_vm::Program, String> {
+    let caps: Vec<&str> = h.caps.iter().map(String::as_str).collect();
+    if let Some(bad) = caps.iter().find(|c| **c != "notify") {
+        return Err(format!("cap '{bad}' not allowed in control-plane hooks"));
+    }
+    ak_vm::compile(&h.src, &caps)
+}
+
+/// 跑一个点上的 Hook；第一个拒绝的返回 (Hook id, 输出)。
+fn run_cp(
+    s: &State,
+    point: &str,
+    ns: &str,
+    init: Vec<Value>,
+    ev: Value,
+) -> (Option<(u64, String)>, Vec<(u64, String)>) {
+    let mut out = Vec::new();
+    for h in s.hooks.values().filter(|h| h.point == point) {
+        if h.ns.as_deref().is_some_and(|x| x != ns) {
+            continue;
+        }
+        let Some(p) = &h.prog else { continue };
+        let mut host = CpHost {
+            ev: ev.clone(),
+            notes: Vec::new(),
+        };
+        let e = ak_vm::run(p, init.clone(), &CP_LIMITS, &mut host);
+        let mut text = e.out.clone();
+        for n in host.notes {
+            text.push_str(&n);
+        }
+        if let Err(err) = &e.result {
+            text.push_str(&format!("hook error: {err}"));
+        }
+        if !text.is_empty() {
+            out.push((h.id, text.clone()));
+        }
+        if e.verdict() != ak_vm::Verdict::Allow {
+            return (Some((h.id, text)), out);
+        }
+    }
+    (None, out)
+}
+
+fn has_hooks(s: &State, point: &str) -> bool {
+    s.hooks.values().any(|h| h.point == point)
+}
+
+/// Pod 准入：`admission` Hook，初始栈 ( 命名空间 名字 程序 )，event 里有 caps、labels、owner。
+pub fn admit(
+    s: &mut State,
+    meta: &crate::state::Meta,
+    spec: &crate::state::TaskSpec,
+) -> Result<(), String> {
+    if !has_hooks(s, "admission") {
+        return Ok(());
+    }
+    let ev = Value::map_of(&[
+        ("point", Value::str("admission")),
+        ("namespace", Value::str(&meta.namespace)),
+        ("name", Value::str(&meta.name)),
+        ("program", Value::str(&spec.src)),
+        (
+            "caps",
+            Value::list(spec.caps.iter().map(|c| Value::str(c)).collect()),
+        ),
+        (
+            "labels",
+            Value::map(
+                meta.labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::str(v)))
+                    .collect(),
+            ),
+        ),
+        (
+            "owner",
+            Value::str(
+                &meta
+                    .owner
+                    .as_ref()
+                    .map(|(k, n)| format!("{k}/{n}"))
+                    .unwrap_or_default(),
+            ),
+        ),
+    ]);
+    let init = vec![
+        Value::str(&meta.namespace),
+        Value::str(&meta.name),
+        Value::str(&spec.src),
+    ];
+    let (denied, out) = run_cp(s, "admission", &meta.namespace, init, ev);
+    for (id, text) in out {
+        s.event("control-plane", &format!("hook:{id}"), "admission", &text);
+    }
+    if let Some((id, text)) = denied {
+        let user = s.hooks.get(&id).map(|h| h.user.clone()).unwrap_or_default();
+        audit(
+            s,
+            "admission.deny",
+            &user,
+            id,
+            &format!("{}/{}", meta.namespace, meta.name),
+            "",
+            "",
+            &text,
+        );
+        let why = text.trim();
+        return Err(if why.is_empty() {
+            format!("denied by admission hook #{id}")
+        } else {
+            format!("denied by admission hook #{id}: {why}")
+        });
+    }
+    Ok(())
+}
+
+/// 调度：`schedule` Hook 对每个候选节点判定，初始栈 ( Pod 名 节点名 )。拒绝时返回 Hook id。
+pub fn schedule_check(s: &State, t: &Task, node: &str) -> Option<u64> {
+    if !has_hooks(s, "schedule") {
+        return None;
+    }
+    let labels = s
+        .nodes
+        .get(node)
+        .map(|n| {
+            crate::k8s::node_labels(n)
+                .into_iter()
+                .map(|(k, v)| (k, Value::Str(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ev = Value::map_of(&[
+        ("point", Value::str("schedule")),
+        ("namespace", Value::str(&t.meta.namespace)),
+        ("pod", Value::str(&t.meta.name)),
+        ("node", Value::str(node)),
+        ("nodeLabels", Value::map(labels)),
+        ("program", Value::str(&t.spec.src)),
+        (
+            "caps",
+            Value::list(t.spec.caps.iter().map(|c| Value::str(c)).collect()),
+        ),
+        ("priority", Value::Int(t.spec.priority)),
+    ]);
+    let init = vec![Value::str(&t.meta.name), Value::str(node)];
+    run_cp(s, "schedule", &t.meta.namespace, init, ev)
+        .0
+        .map(|(id, _)| id)
+}
+
+/// 审计列表的 JSON（`since` 之后的）
+pub fn audit_list(s: &State, since: u64) -> String {
+    json::arr(s.audit.range(since + 1..).map(|(k, a)| audit_json(k, a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Meta, TaskSpec};
+
+    #[test]
+    fn spec_agent_round_trip_and_validation() {
+        let j = Json::parse(
+            r#"{"agent":{"checkpoint":true,"maxString":200000,"memory":{"scope":"team","shared":["x"],"maxKeys":10},
+                "budgets":{"ask":3,"*":50},"approval":["http"],"approvalTimeoutSeconds":30}}"#,
+        )
+        .unwrap();
+        let o = parse_agent(&j).unwrap();
+        assert!(o.checkpoint);
+        assert_eq!(
+            o.budgets,
+            vec![("ask".to_string(), 3), ("*".to_string(), 50)]
+        );
+        let back = Json::parse(&format!("{{\"agent\":{}}}", agent_json(&o))).unwrap();
+        assert_eq!(parse_agent(&back).unwrap(), o);
+        for bad in [
+            r#"{"agent":{"budgets":{"nope":1}}}"#,
+            r#"{"agent":{"approval":["rm"]}}"#,
+            r#"{"agent":{"maxString":0}}"#,
+            r#"{"agent":{"memory":{"scope":"a/b"}}}"#,
+            r#"{"agent":{"colour":1}}"#,
+        ] {
+            assert!(parse_agent(&Json::parse(bad).unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn signatures() {
+        let keys = parse_keys("# test keys\nci hmac-sha256 00112233\n").unwrap();
+        let msg = signed_message("tool.call", "", "ci", &[], "1");
+        let sig = format!("ci:{}", hmac_sign(&[0, 0x11, 0x22, 0x33], &msg));
+        assert_eq!(verify(&keys, &sig, &msg).unwrap(), "ci");
+        assert!(verify(&keys, &sig, &(msg.clone() + " ")).is_err());
+        assert!(verify(&keys, "other:00", &msg).is_err());
+        // Ed25519
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        use ring::signature::KeyPair;
+        let line = format!(
+            "ops ed25519 {}",
+            ak_proto::hex_encode(kp.public_key().as_ref())
+        );
+        let keys = parse_keys(&line).unwrap();
+        let sig = format!(
+            "ops:{}",
+            ak_proto::hex_encode(kp.sign(msg.as_bytes()).as_ref())
+        );
+        assert_eq!(verify(&keys, &sig, &msg).unwrap(), "ops");
+        assert!(parse_keys("x ed25519 00").is_err());
+    }
+
+    #[test]
+    fn admission_hook_and_approvals() {
+        let mut s = State::default();
+        let id = s
+            .add_hook_full(crate::state::NewHook {
+                point: "admission".into(),
+                owner: "guard".into(),
+                user: "alice".into(),
+                ns: Some("prod".into()),
+                caps: vec![],
+                src: r#"event "caps" get "http" contains? if "no http in prod" emit 0 else 1 then"#
+                    .into(),
+                signer: None,
+            })
+            .unwrap();
+        let spec = |caps: &[&str]| TaskSpec {
+            src: "1".into(),
+            fuel: 10,
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        };
+        let meta = |ns: &str, n: &str| Meta {
+            name: n.into(),
+            namespace: ns.into(),
+            ..Meta::default()
+        };
+        let e = s
+            .create_pod(meta("prod", "a"), spec(&["http"]))
+            .unwrap_err();
+        assert!(
+            e.contains(&format!("denied by admission hook #{id}: no http in prod")),
+            "{e}"
+        );
+        assert!(s.create_pod(meta("prod", "b"), spec(&["kv"])).is_ok());
+        // 别的命名空间不归这个 Hook 管
+        assert!(s.create_pod(meta("dev", "c"), spec(&["http"])).is_ok());
+        assert_eq!(
+            s.audit
+                .values()
+                .filter(|a| a.kind == "admission.deny")
+                .count(),
+            1
+        );
+        // 批准：节点发 APPROVE，用户决定
+        let task = s.find_pod("prod", "b").unwrap();
+        s.tasks.get_mut(&task).unwrap().node = Some("n1".into());
+        let line = ak_proto::Line::new("APPROVE")
+            .num("task", task)
+            .num("seq", 2)
+            .kv("tool", "http")
+            .text("args", "[\"POST\",\"http://x\",\"{}\"]")
+            .text("by", "policy")
+            .num("timeout", 60)
+            .finish();
+        let m = ak_proto::Msg::parse(&line).unwrap();
+        on_request(&mut s, "n1", &m);
+        on_request(&mut s, "n1", &m);
+        assert_eq!(s.approvals.len(), 1, "same call, one request");
+        let aid = *s.approvals.keys().next().unwrap();
+        decide(&mut s, aid, false, "bob", "not today").unwrap();
+        assert!(decide(&mut s, aid, true, "bob", "").is_err());
+        assert_eq!(s.approvals[&aid].status, "denied");
+        assert!(s
+            .audit
+            .values()
+            .any(|a| a.kind == "approval.denied" && a.user == "bob"));
+        // 超时
+        let line2 = line.replace("seq=2", "seq=3");
+        let m2 = ak_proto::Msg::parse(&line2).unwrap();
+        on_request(&mut s, "n1", &m2);
+        let late = *s.approvals.keys().last().unwrap();
+        s.approvals.get_mut(&late).unwrap().deadline = 1;
+        expire(&mut s);
+        assert_eq!(s.approvals[&late].status, "expired");
+    }
+    #[test]
+    fn schedule_hook_vetoes_nodes() {
+        let mut s = State::default();
+        let id = s
+            .add_hook_full(crate::state::NewHook {
+                point: "schedule".into(),
+                owner: "placement".into(),
+                user: "alice".into(),
+                caps: vec![],
+                src: r#"swap drop "gpu-" starts? not"#.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t = s
+            .create_pod(
+                Meta {
+                    name: "p".into(),
+                    namespace: "default".into(),
+                    ..Meta::default()
+                },
+                TaskSpec {
+                    src: "1".into(),
+                    fuel: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let t = &s.tasks[&t];
+        assert_eq!(schedule_check(&s, t, "gpu-1"), Some(id));
+        assert_eq!(schedule_check(&s, t, "cpu-1"), None);
+        // 编译不过的控制面 Hook 不收；控制面 Hook 不能用 kv
+        let bad = s.add_hook_full(crate::state::NewHook {
+            point: "admission".into(),
+            caps: vec!["kv".into()],
+            src: "1".into(),
+            ..Default::default()
+        });
+        assert!(bad.is_err());
+    }
+}

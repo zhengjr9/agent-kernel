@@ -536,6 +536,56 @@ pub static FIELDS: &[Field] = &[
         restore_binding
     ),
     keyed!("hooks", hooks, key_id, parse_id, hook_json, restore_hook),
+    keyed!(
+        "memory",
+        memory,
+        key_name,
+        parse_name,
+        crate::memory::elem_json,
+        crate::memory::restore_elem
+    ),
+    keyed!(
+        "checkpoints",
+        checkpoints,
+        key_id,
+        parse_id,
+        crate::checkpoint::ckpt_json,
+        crate::checkpoint::restore_ckpt
+    ),
+    keyed!(
+        "journal",
+        journal,
+        key_id,
+        parse_id,
+        crate::checkpoint::journal_json,
+        crate::checkpoint::restore_journal
+    ),
+    keyed!(
+        "approvals",
+        approvals,
+        key_id,
+        parse_id,
+        crate::governance::approval_json,
+        crate::governance::restore_approval
+    ),
+    keyed!(
+        "audit",
+        audit,
+        key_id,
+        parse_id,
+        crate::governance::audit_json,
+        crate::governance::restore_audit
+    ),
+    plain!("next_approval", |s| s.next_approval.to_string(), |s, v| {
+        let top = s.approvals.keys().next_back().copied().unwrap_or(0);
+        s.next_approval = v.u64().unwrap_or(0).max(top);
+        Ok(())
+    }),
+    plain!("next_audit", |s| s.next_audit.to_string(), |s, v| {
+        let top = s.audit.keys().next_back().copied().unwrap_or(0);
+        s.next_audit = v.u64().unwrap_or(0).max(top);
+        Ok(())
+    }),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {
@@ -1065,6 +1115,9 @@ fn hook_json(_: &u64, h: &HookReg) -> String {
         .n("id", h.id)
         .s("point", &h.point)
         .s("owner", &h.owner)
+        .s("user", &h.user)
+        .opt_s("ns", h.ns.as_deref())
+        .opt_s("signer", h.signer.as_deref())
         .raw("caps", &json::str_arr(&h.caps))
         .s("src", &h.src)
         .finish()
@@ -1072,21 +1125,33 @@ fn hook_json(_: &u64, h: &HookReg) -> String {
 
 fn restore_hook(s: &mut State, h: &Json) -> Result<(), String> {
     let id = u(h, "id");
-    s.hooks.insert(
+    let owner: String = h.get("owner").and_then(Json::str).unwrap_or("").into();
+    let mut reg = HookReg {
         id,
-        HookReg {
-            id,
-            point: h.get("point").and_then(Json::str).unwrap_or("").into(),
-            owner: h.get("owner").and_then(Json::str).unwrap_or("").into(),
-            caps: h
-                .get("caps")
-                .and_then(Json::arr)
-                .map(|a| a.iter().filter_map(|c| c.str().map(String::from)).collect())
-                .unwrap_or_default(),
-            src: h.get("src").and_then(Json::str).unwrap_or("").into(),
-            installed: BTreeMap::new(),
-        },
-    );
+        point: h.get("point").and_then(Json::str).unwrap_or("").into(),
+        user: h
+            .get("user")
+            .and_then(Json::str)
+            .map(String::from)
+            .unwrap_or_else(|| owner.clone()),
+        owner,
+        ns: h.get("ns").and_then(Json::str).map(String::from),
+        signer: h.get("signer").and_then(Json::str).map(String::from),
+        caps: h
+            .get("caps")
+            .and_then(Json::arr)
+            .map(|a| a.iter().filter_map(|c| c.str().map(String::from)).collect())
+            .unwrap_or_default(),
+        src: h.get("src").and_then(Json::str).unwrap_or("").into(),
+        installed: BTreeMap::new(),
+        prog: None,
+    };
+    // 控制面上的点：恢复时重新编译
+    if !reg.on_nodes() {
+        reg.prog = crate::governance::compile_cp(&reg).ok();
+        reg.installed.insert("control-plane".into(), "ok".into());
+    }
+    s.hooks.insert(id, reg);
     s.next_hook = s.next_hook.max(id);
     Ok(())
 }

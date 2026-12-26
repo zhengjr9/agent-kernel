@@ -17,6 +17,9 @@ const HELP: &str = "akd [选项]
   --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
+  --hook-keys FILE    校验 Hook 签名的密钥：一行一个 `名字 hmac-sha256 十六进制密钥` 或
+                      `名字 ed25519 十六进制公钥`；注册 Hook 时带 sig=名字:签名（akctl hook add --sign）
+  --require-signed-hooks  只收签名校验通过的 Hook（没签名的拒绝，不会下发到节点）
   --id N              高可用：本副本的编号
   --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）；
                       副本之间的 Raft 端口默认是 API 端口加 10000，也可以写成 `1=10.0.0.1:8080@10.0.0.1:2380`
@@ -80,6 +83,8 @@ fn main() {
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut federation: Option<String> = None;
     let mut fed_gateway: Option<String> = None;
+    let mut hook_keys = Vec::new();
+    let mut require_signed = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -92,6 +97,14 @@ fn main() {
             "--data-dir" => data_dir = Some(val("--data-dir").into()),
             "--token-file" => token_file = Some(val("--token-file").into()),
             "--node-token" => node_token = Some(val("--node-token")),
+            "--hook-keys" => {
+                let f = val("--hook-keys");
+                let text =
+                    std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+                hook_keys = ak_controller::governance::parse_keys(&text)
+                    .unwrap_or_else(|e| die(&format!("{f}: {e}")));
+            }
+            "--require-signed-hooks" => require_signed = true,
             "--https" => https = Some(val("--https")),
             "--tls-cert" => tls_cert = Some(val("--tls-cert").into()),
             "--tls-key" => tls_key = Some(val("--tls-key").into()),
@@ -219,6 +232,20 @@ fn main() {
     }
     if st.lock().unwrap().auth.enabled() {
         auth::bootstrap(&mut st.lock().unwrap());
+    }
+    {
+        let mut s = st.lock().unwrap();
+        if !hook_keys.is_empty() {
+            eprintln!("[akd] {} hook signing key(s) loaded", hook_keys.len());
+        }
+        if require_signed {
+            if hook_keys.is_empty() {
+                die("--require-signed-hooks needs --hook-keys");
+            }
+            eprintln!("[akd] only signed hooks are accepted");
+        }
+        s.hook_keys = hook_keys;
+        s.require_signed_hooks = require_signed;
     }
     if let Some(p) = &peers {
         let peers = ha::parse_peers(p).unwrap_or_else(|e| die(&e));

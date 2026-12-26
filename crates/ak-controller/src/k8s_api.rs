@@ -3278,6 +3278,8 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
             let gone = s.statefulsets.remove(&key);
             if let Some(st) = &gone {
                 cascade_delete(s, ns, "StatefulSet", name);
+                // 有固定身份的副本的记忆跟着 StatefulSet 走
+                crate::memory::on_statefulset_deleted(s, ns, name);
                 crate::revision::remove_owner(s, ns, "StatefulSet", name);
                 // persistentVolumeClaimRetentionPolicy.whenDeleted: Delete
                 if st.delete_claims_on_delete {

@@ -48,6 +48,8 @@ jobs:
         run: ./scripts/podnet-crypto-test.sh
       - name: e2e test (hooks, ask, failover)
         run: ./scripts/e2e.sh
+      - name: agent runtime (memory scopes, signed hooks, approvals, budgets, checkpoint resume)
+        run: ./scripts/agent-runtime-test.sh
       - name: control-plane high availability (3 replicas, leader failover)
         run: ./scripts/ha-test.sh
       - name: multi-cluster federation (a federation and 3 member clusters, no QEMU)
@@ -68,6 +70,7 @@ jobs:
             target/nodes/
             target/quickstart.*/
             target/multicluster.*/
+            target/agent-runtime/*.log
 
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)

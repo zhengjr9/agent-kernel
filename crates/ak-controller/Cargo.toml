@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 ak-proto = { path = "../ak-proto" }
+# 控制面上的 Hook（admission、schedule）也跑 AgentScript
+ak-vm = { path = "../ak-vm" }
 # 高可用：副本之间用 akv（etcd 风格的 Raft + MVCC）复制状态
 ak-kv = { path = "../ak-kv" }
 # ServiceAccount 令牌的 HMAC 签名和随机密钥（rustls 本来就依赖它）

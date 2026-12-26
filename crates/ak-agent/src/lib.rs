@@ -9,16 +9,24 @@
 //! AI Agent 通过控制面把 AgentScript 程序挂到内核的 Hook 点上，
 //! 内核在对应时刻同步执行，程序的初始栈就是事件内容：
 //!
-//! | Hook 点      | 初始栈                         | 能否拦截 |
-//! |--------------|--------------------------------|----------|
-//! | `boot`       | 节点名                         | 否       |
-//! | `task.start` | 任务 id, 程序源码              | 能       |
-//! | `tool.call`  | 任务 id, 工具名, 第一个参数    | 能       |
-//! | `task.exit`  | 任务 id, 状态, 输出            | 否       |
-//! | `heartbeat`  | 运行秒数                       | 否       |
+//! | Hook 点           | 初始栈                         | 能否拦截 |
+//! |-------------------|--------------------------------|----------|
+//! | `boot`            | 节点名                         | 否       |
+//! | `task.start`      | 任务 id, 程序源码              | 能       |
+//! | `tool.call`       | 任务 id, 工具名, 第一个参数    | 能       |
+//! | `tool.result`     | 任务 id, 工具名, 结果或错误    | 否       |
+//! | `model.before`    | 任务 id, 提示词                | 能       |
+//! | `model.after`     | 任务 id, 提示词, 回答          | 能       |
+//! | `task.exit`       | 任务 id, 状态, 输出            | 否       |
+//! | `heartbeat`       | 运行秒数                       | 否       |
+//! | `memory.pressure` | 空闲 MiB, 总 MiB               | 否       |
 //!
-//! 可拦截的 Hook：程序结束时栈顶为假（0 或空串）即拒绝。
-//! Hook 输出的任何文本都会作为 `EVENT` 送回控制面，订阅事件流的 AI Agent 就能看到。
+//! 完整的事件内容（全部工具参数、命名空间、Pod 名……）用 `event` 词取，是一个映射。
+//! 可拦截的 Hook：程序结束时栈顶为假（0 或空串）即拒绝；栈顶是以 `approval` 开头的字符串时
+//! 这次工具调用要人工批准（任务停在这里，等用户经 API / akctl / kubectl 批准或拒绝）。
+//! 带命名空间的 Hook 只看这个命名空间里的任务（节点级的点不触发）。
+//! Hook 输出的任何文本都会作为 `EVENT` 送回控制面，订阅事件流的 AI Agent 就能看到；
+//! 拒绝和要批准的判定另外作为 `AUDIT` 送回，控制面持久化成审计记录。
 #![no_std]
 extern crate alloc;
 
@@ -291,18 +299,28 @@ pub enum HookPoint {
     ToolCall,
     TaskExit,
     Heartbeat,
+    ToolResult,
+    ModelBefore,
+    ModelAfter,
+    MemoryPressure,
 }
+
+/// 节点上的 Hook 点（控制面上还有 `admission` 和 `schedule`，不下发到节点）。
+pub const NODE_HOOK_POINTS: &[HookPoint] = &[
+    HookPoint::Boot,
+    HookPoint::TaskStart,
+    HookPoint::ToolCall,
+    HookPoint::TaskExit,
+    HookPoint::Heartbeat,
+    HookPoint::ToolResult,
+    HookPoint::ModelBefore,
+    HookPoint::ModelAfter,
+    HookPoint::MemoryPressure,
+];
 
 impl HookPoint {
     pub fn parse(s: &str) -> Option<HookPoint> {
-        Some(match s {
-            "boot" => HookPoint::Boot,
-            "task.start" => HookPoint::TaskStart,
-            "tool.call" => HookPoint::ToolCall,
-            "task.exit" => HookPoint::TaskExit,
-            "heartbeat" => HookPoint::Heartbeat,
-            _ => return None,
-        })
+        NODE_HOOK_POINTS.iter().copied().find(|p| p.name() == s)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -311,11 +329,37 @@ impl HookPoint {
             HookPoint::ToolCall => "tool.call",
             HookPoint::TaskExit => "task.exit",
             HookPoint::Heartbeat => "heartbeat",
+            HookPoint::ToolResult => "tool.result",
+            HookPoint::ModelBefore => "model.before",
+            HookPoint::ModelAfter => "model.after",
+            HookPoint::MemoryPressure => "memory.pressure",
         }
     }
     pub fn can_deny(self) -> bool {
-        matches!(self, HookPoint::TaskStart | HookPoint::ToolCall)
+        matches!(
+            self,
+            HookPoint::TaskStart
+                | HookPoint::ToolCall
+                | HookPoint::ModelBefore
+                | HookPoint::ModelAfter
+        )
     }
+    /// 节点级的点：不属于某个任务，带命名空间的 Hook 不触发
+    pub fn node_level(self) -> bool {
+        matches!(
+            self,
+            HookPoint::Boot | HookPoint::Heartbeat | HookPoint::MemoryPressure
+        )
+    }
+}
+
+/// 一次 Hook 判定的结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny(u64),
+    /// 要人工批准：(Hook id, 理由)
+    Approval(u64, String),
 }
 
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
@@ -328,23 +372,70 @@ const HOOK_LIMITS: Limits = Limits {
     max_stack: 256,
     max_rstack: 64,
     max_out: 4096,
-    max_str: 4096,
+    max_str: ak_vm::DEFAULT_MAX_STR,
     max_mem: 0,
+    max_items: 4096,
 };
 const MAX_HOOKS: usize = 64;
 const MAX_FUEL: u64 = 10_000_000;
 const ASK_TIMEOUT_SECS: u64 = 120;
 const HELLO_EVERY: u64 = 3;
 const HB_EVERY: u64 = 5;
-const MAX_LINE: usize = 256 * 1024;
+/// 一行消息的上限：检查点（RUN 的 resume=、CKPT）和大字符串都按十六进制编码，体积翻倍
+const MAX_LINE: usize = 2 * 1024 * 1024;
+/// 检查点的上限（编码前）；更大的不存，任务照常跑，只是不能接着跑
+pub const MAX_CHECKPOINT: usize = 384 * 1024;
+/// 等人工批准的默认时长（秒）
+pub const APPROVAL_TIMEOUT_SECS: u64 = 600;
 
 pub struct Hook {
     pub id: u64,
     pub point: HookPoint,
     pub owner: String,
+    /// 注册这个 Hook 的用户（控制面认证过的身份）
+    pub user: String,
+    /// 只看这个命名空间的任务（None 是全集群）
+    pub ns: Option<String>,
     pub prog: Program,
     pub fires: u64,
     pub denies: u64,
+}
+
+/// 一个任务的治理和可靠性设置（RUN 里带来，来自 Pod 的 `spec.agent`）。
+#[derive(Debug, Clone, Default)]
+pub struct TaskOpts {
+    /// 检查点 + 幂等键（`spec.agent.checkpoint: true`）
+    pub ckpt: bool,
+    /// 字符串上限（0 是默认的 64 KiB）
+    pub max_str: usize,
+    /// 每种工具最多调用多少次（`*` 是全部工具加起来）
+    pub budget: BTreeMap<String, u64>,
+    /// 调用前要人工批准的工具
+    pub approve: Vec<String>,
+    pub approve_timeout: u64,
+    /// 从这个检查点接着跑
+    pub resume: Option<String>,
+    /// 已经调用过的工具次数（检查点恢复时从检查点来）；每次调用的编号，也就是幂等键
+    pub seq: u64,
+    /// 每种工具已经调用的次数（预算按它算，检查点里带着）
+    pub counts: BTreeMap<String, u64>,
+    /// 这是 Pod 的第几次运行（CKPT 带上，控制面按它丢掉旧运行的检查点）
+    pub run: u64,
+}
+
+/// `a=1,b=2` → 映射
+pub fn parse_counts(s: &str) -> BTreeMap<String, u64> {
+    s.split(',')
+        .filter_map(|kv| kv.split_once('='))
+        .filter_map(|(k, v)| Some((k.to_string(), v.parse().ok()?)))
+        .collect()
+}
+
+pub fn counts_wire(c: &BTreeMap<String, u64>) -> String {
+    c.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// 节点 agent 的全部可变状态，按借用需要拆成几块。
@@ -377,6 +468,10 @@ pub struct Agent {
     /// 最近发出的 RESULT：重新注册后再发一遍（控制面换了主副本时，旧主副本可能没来得及复制），
     /// 控制面按 Pod 当前的运行次数去重
     recent: VecDeque<String>,
+    /// 下一个任务的治理和可靠性设置（RUN 的 ckpt= budget= approve= resume= ...）
+    task_opts: TaskOpts,
+    /// 上次触发 memory.pressure 的时间（还在压力下时每分钟最多一次）
+    pressure_at: Option<u64>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -428,6 +523,8 @@ impl Agent {
             task_run: 0,
             task_local: Vec::new(),
             recent: VecDeque::new(),
+            task_opts: TaskOpts::default(),
+            pressure_at: None,
         }
     }
 
@@ -532,6 +629,21 @@ impl Agent {
                 link,
                 plat,
             );
+            // 节点内存紧张（空闲不到四分之一）：触发 memory.pressure，压力持续时每分钟一次
+            let total = self.info.mem_mb;
+            if total > 0 && free * 4 < total {
+                if self.pressure_at.is_none_or(|t| now >= t + 60) {
+                    self.pressure_at = Some(now);
+                    self.fire(
+                        HookPoint::MemoryPressure,
+                        vec![Value::Int(free as i64), Value::Int(total as i64)],
+                        link,
+                        plat,
+                    );
+                }
+            } else {
+                self.pressure_at = None;
+            }
         }
         let mut handled = false;
         while let Some(line) = self.io.next(link) {
@@ -692,6 +804,36 @@ impl Agent {
                     .unwrap_or_default();
                 self.task_egress = m.get_text("egress");
                 self.task_stream = m.get("stream") == Some("1");
+                self.task_opts = TaskOpts {
+                    ckpt: m.get("ckpt") == Some("1"),
+                    max_str: m
+                        .get_u64("maxstr")
+                        .map(|n| (n as usize).min(ak_vm::MAX_STR_CEILING))
+                        .unwrap_or(0),
+                    budget: m
+                        .get_text("budget")
+                        .map(|b| parse_counts(&b))
+                        .unwrap_or_default(),
+                    approve: m
+                        .get_text("approve")
+                        .map(|a| {
+                            a.split(',')
+                                .filter(|x| !x.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    approve_timeout: m
+                        .get_u64("approve_timeout")
+                        .unwrap_or(APPROVAL_TIMEOUT_SECS),
+                    resume: m.get_text("resume").filter(|r| !r.is_empty()),
+                    seq: m.get_u64("seq").unwrap_or(0),
+                    counts: m
+                        .get_text("counts")
+                        .map(|c| parse_counts(&c))
+                        .unwrap_or_default(),
+                    run: m.get_u64("run").unwrap_or(0),
+                };
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
                     let port = port as u16;
@@ -837,11 +979,13 @@ impl Agent {
                     return;
                 };
                 let owner = m.get("owner").unwrap_or("anonymous");
+                let user = m.get_text("user").unwrap_or_else(|| owner.to_string());
+                let ns = m.get("ns").filter(|n| !n.is_empty() && *n != "-");
                 let caps: Vec<&str> = m
                     .get("caps")
                     .map(|c| split_list(c).collect())
                     .unwrap_or_default();
-                let res = self.add_hook(id, point, owner, &caps, &src);
+                let res = self.add_hook_scoped(id, point, owner, &user, ns, &caps, &src);
                 let reply = match &res {
                     Ok(()) => Line::new("HOOKED").num("id", id).kv("status", "ok"),
                     Err(e) => Line::new("HOOKED")
@@ -850,7 +994,7 @@ impl Agent {
                         .text("msg", e),
                 };
                 plat.console(&match &res {
-                    Ok(()) => format!("[hook] #{id} attached at {point} by {owner}\n"),
+                    Ok(()) => format!("[hook] #{id} attached at {point} by {owner} ({user})\n"),
                     Err(e) => format!("[hook] #{id} rejected: {e}\n"),
                 });
                 link.write_str(&reply.finish());
@@ -874,6 +1018,21 @@ impl Agent {
         caps: &[&str],
         src: &str,
     ) -> Result<(), String> {
+        self.add_hook_scoped(id, point, owner, owner, None, caps, src)
+    }
+
+    /// 同上，带上注册者和命名空间。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_hook_scoped(
+        &mut self,
+        id: u64,
+        point: &str,
+        owner: &str,
+        user: &str,
+        ns: Option<&str>,
+        caps: &[&str],
+        src: &str,
+    ) -> Result<(), String> {
         let point =
             HookPoint::parse(point).ok_or_else(|| format!("unknown hook point '{point}'"))?;
         if let Some(bad) = caps.iter().find(|c| !HOOK_CAPS.contains(c)) {
@@ -888,6 +1047,8 @@ impl Agent {
             id,
             point,
             owner: owner.into(),
+            user: user.into(),
+            ns: ns.map(String::from),
             prog,
             fires: 0,
             denies: 0,
@@ -895,15 +1056,39 @@ impl Agent {
         Ok(())
     }
 
+    /// 节点级的点，或者不需要额外事件内容的点
     fn fire(
         &mut self,
         point: HookPoint,
         ctx: Vec<Value>,
         link: &mut dyn Link,
         plat: &mut dyn Platform,
-    ) -> Option<u64> {
+    ) -> Decision {
+        let ev = event_of(point, &self.info.name, None, &ctx);
+        self.fire_in(point, ctx, ev, None, link, plat)
+    }
+
+    fn fire_in(
+        &mut self,
+        point: HookPoint,
+        ctx: Vec<Value>,
+        ev: Value,
+        scope: Option<&Scope>,
+        link: &mut dyn Link,
+        plat: &mut dyn Platform,
+    ) -> Decision {
         let name = self.info.name.clone();
-        fire_hooks(&mut self.hooks, &mut self.kv, &name, point, ctx, link, plat)
+        fire_hooks(
+            &mut self.hooks,
+            &mut self.kv,
+            &name,
+            point,
+            ctx,
+            ev,
+            scope,
+            link,
+            plat,
+        )
     }
 
     pub fn run_task(
@@ -953,7 +1138,8 @@ impl Agent {
         ));
         let mem = core::mem::take(&mut self.task_mem);
         let exec = self.exec_program(id, fuel, mem, caps, env, iso, src, link, plat);
-        self.finish_task(id, exec, link, plat);
+        let scope = scope_of(id, env);
+        self.finish_task(id, exec, Some(&scope), link, plat);
     }
 
     /// 跑一段程序（任务或者服务型 Pod 的一次请求），不发 RESULT。
@@ -982,12 +1168,26 @@ impl Agent {
             },
         };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
-        let exec = if let Some(hid) = self.fire(
-            HookPoint::TaskStart,
-            vec![Value::Int(id as i64), Value::Str(src.into())],
-            link,
-            plat,
-        ) {
+        let scope = scope_of(id, env);
+        let ctx = vec![Value::Int(id as i64), Value::Str(src.into())];
+        let ev = with(
+            event_of(HookPoint::TaskStart, &self.info.name, Some(&scope), &ctx),
+            &[
+                ("program", Value::str(src)),
+                (
+                    "caps",
+                    Value::list(caps.iter().map(|c| Value::str(c)).collect()),
+                ),
+            ],
+        );
+        let mut opts = core::mem::take(&mut self.task_opts);
+        if iso.is_some() {
+            // L2 沙箱里的任务不做检查点（虚拟机在 guest 里，状态拿不出来）
+            opts.ckpt = false;
+            opts.resume = None;
+        }
+        let start = self.fire_in(HookPoint::TaskStart, ctx, ev, Some(&scope), link, plat);
+        let exec = if let Decision::Deny(hid) | Decision::Approval(hid, _) = start {
             failed(format!("denied by hook #{hid} at task.start"))
         } else {
             match ak_vm::compile(src, &caps_ref) {
@@ -996,8 +1196,19 @@ impl Agent {
                     let lim = Limits {
                         fuel,
                         max_mem: mem,
+                        max_str: if opts.max_str > 0 {
+                            opts.max_str
+                        } else {
+                            ak_vm::DEFAULT_MAX_STR
+                        },
                         ..Limits::default()
                     };
+                    let resume = opts.resume.take();
+                    if resume.is_none() {
+                        // 从头跑：编号和计数从零开始
+                        opts.seq = 0;
+                        opts.counts.clear();
+                    }
                     let nhooks = self.hooks.len() as u64;
                     let egress = self.task_egress.take();
                     let hello = self.hello_busy(Some(id));
@@ -1025,13 +1236,36 @@ impl Agent {
                         stopped: false,
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
+                        opts,
                     };
                     match isolator.as_mut() {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
                         Some(i) => i
                             .run(src, &caps_ref, &lim, &mut host)
                             .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
-                        None => ak_vm::run(&p, Vec::new(), &lim, &mut host),
+                        None => match resume {
+                            // 检查点：在别的节点上（或者节点重启后）接着跑，不从头来
+                            Some(state) => match ak_vm::resume(&p, &state, &lim, &mut host) {
+                                Ok(e) => e,
+                                Err(why) => {
+                                    host.plat.console(&format!(
+                                        "[agent] task {id}: cannot resume from the checkpoint ({why}); starting over\n"
+                                    ));
+                                    host.link.write_str(
+                                        &Line::new("EVENT")
+                                            .kv("node", host.node)
+                                            .kv("source", &format!("task:{id}"))
+                                            .kv("point", "checkpoint.discarded")
+                                            .text("text", &why)
+                                            .finish(),
+                                    );
+                                    host.opts.seq = 0;
+                                    host.opts.counts.clear();
+                                    ak_vm::run(&p, Vec::new(), &lim, &mut host)
+                                }
+                            },
+                            None => ak_vm::run(&p, Vec::new(), &lim, &mut host),
+                        },
                     }
                 }
             }
@@ -1046,6 +1280,7 @@ impl Agent {
         &mut self,
         id: u64,
         exec: ak_vm::Exec,
+        scope: Option<&Scope>,
         link: &mut dyn Link,
         plat: &mut dyn Platform,
     ) {
@@ -1071,16 +1306,19 @@ impl Agent {
         while self.recent.len() > 8 {
             self.recent.pop_front();
         }
-        self.fire(
-            HookPoint::TaskExit,
-            vec![
-                Value::Int(id as i64),
-                Value::Str(status.into()),
-                Value::Str(out),
+        let ctx = vec![
+            Value::Int(id as i64),
+            Value::Str(status.into()),
+            Value::Str(out),
+        ];
+        let ev = with(
+            event_of(HookPoint::TaskExit, &self.info.name, scope, &ctx),
+            &[
+                ("status", Value::str(status)),
+                ("fuel", Value::Int(exec.fuel_used as i64)),
             ],
-            link,
-            plat,
         );
+        self.fire_in(HookPoint::TaskExit, ctx, ev, scope, link, plat);
     }
 }
 
@@ -1116,6 +1354,17 @@ pub fn parse_env(s: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn scope_of(id: u64, env: &BTreeMap<String, String>) -> Scope {
+    Scope {
+        task: id,
+        ns: env
+            .get("POD_NAMESPACE")
+            .cloned()
+            .unwrap_or_else(|| "default".into()),
+        pod: env.get("POD_NAME").cloned().unwrap_or_default(),
+    }
+}
+
 fn failed(msg: String) -> Exec {
     Exec {
         result: Err(msg),
@@ -1125,24 +1374,83 @@ fn failed(msg: String) -> Exec {
     }
 }
 
-/// 依次执行某个 Hook 点上的所有 Hook；可拦截点上第一个拒绝的 Hook id 作为返回值。
+/// 任务的身份：带命名空间的 Hook 按它过滤
+pub struct Scope {
+    pub task: u64,
+    pub ns: String,
+    pub pod: String,
+}
+
+/// `event` 词看到的事件内容
+fn event_of(point: HookPoint, node: &str, scope: Option<&Scope>, ctx: &[Value]) -> Value {
+    let mut m = BTreeMap::new();
+    m.insert("point".to_string(), Value::str(point.name()));
+    m.insert("node".to_string(), Value::str(node));
+    if let Some(s) = scope {
+        m.insert("task".to_string(), Value::Int(s.task as i64));
+        m.insert("namespace".to_string(), Value::str(&s.ns));
+        m.insert("pod".to_string(), Value::str(&s.pod));
+    }
+    m.insert("stack".to_string(), Value::list(ctx.to_vec()));
+    Value::map(m)
+}
+
+/// 往事件内容里再加几项
+fn with(ev: Value, extra: &[(&str, Value)]) -> Value {
+    match ev {
+        Value::Map(mut m) => {
+            let mm = alloc::sync::Arc::make_mut(&mut m);
+            for (k, v) in extra {
+                mm.insert((*k).to_string(), v.clone());
+            }
+            Value::Map(m)
+        }
+        other => other,
+    }
+}
+
+/// 依次执行某个 Hook 点上的所有 Hook；可拦截点上第一个拒绝（或要批准）的 Hook 决定结果。
+#[allow(clippy::too_many_arguments)]
 fn fire_hooks(
     hooks: &mut [Hook],
     kv: &mut BTreeMap<String, String>,
     node: &str,
     point: HookPoint,
     ctx: Vec<Value>,
+    ev: Value,
+    scope: Option<&Scope>,
     link: &mut dyn Link,
     plat: &mut dyn Platform,
-) -> Option<u64> {
-    let mut denied = None;
+) -> Decision {
+    let mut decision = Decision::Allow;
+    // 初始栈上的字符串截到 Hook 的上限（完整内容在 event 里）
+    let ctx: Vec<Value> = ctx
+        .into_iter()
+        .map(|v| match v {
+            Value::Str(s) if s.len() > HOOK_LIMITS.max_str => {
+                let mut cut = HOOK_LIMITS.max_str;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                Value::Str(s[..cut].to_string())
+            }
+            v => v,
+        })
+        .collect();
     for h in hooks.iter_mut().filter(|h| h.point == point) {
+        // 带命名空间的 Hook 只看这个命名空间的任务
+        if let Some(ns) = &h.ns {
+            if scope.is_none_or(|s| s.ns != *ns) {
+                continue;
+            }
+        }
         h.fires += 1;
         let mut host = HookHost {
             node,
             kv,
             link: &mut *link,
             source: h.id,
+            ev: &ev,
         };
         let e = ak_vm::run(&h.prog, ctx.clone(), &HOOK_LIMITS, &mut host);
         let mut text = e.out.clone();
@@ -1159,35 +1467,76 @@ fn fire_hooks(
                     .finish(),
             );
         }
-        if point.can_deny() && !e.allows() {
-            h.denies += 1;
-            plat.console(&format!(
-                "[hook] #{} ({}) denied at {}\n",
-                h.id,
-                h.owner,
-                point.name()
-            ));
-            if denied.is_none() {
-                denied = Some(h.id);
+        if !point.can_deny() {
+            continue;
+        }
+        let verdict = e.verdict();
+        if verdict == ak_vm::Verdict::Allow {
+            continue;
+        }
+        let (word, d) = match verdict {
+            ak_vm::Verdict::Approval(why) => ("approval", Decision::Approval(h.id, why)),
+            _ => {
+                h.denies += 1;
+                ("deny", Decision::Deny(h.id))
             }
+        };
+        plat.console(&format!(
+            "[hook] #{} ({}) {} at {}\n",
+            h.id,
+            h.owner,
+            if word == "deny" {
+                "denied"
+            } else {
+                "asked for approval"
+            },
+            point.name()
+        ));
+        // 判定的审计记录：控制面持久化
+        let detail = match &d {
+            Decision::Approval(_, why) => why.clone(),
+            _ => text.clone(),
+        };
+        let tool = ev
+            .as_map()
+            .and_then(|m| m.get("tool"))
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let mut l = Line::new("AUDIT")
+            .kv("kind", &format!("hook.{word}"))
+            .num("hook", h.id)
+            .kv("point", point.name())
+            .text("user", &h.user)
+            .text("tool", &tool)
+            .text("detail", &detail);
+        if let Some(sc) = scope {
+            l = l.num("task", sc.task);
+        }
+        link.write_str(&l.finish());
+        if decision == Decision::Allow
+            || matches!(decision, Decision::Approval(..)) && matches!(d, Decision::Deny(_))
+        {
+            decision = d;
         }
     }
-    denied
+    decision
 }
 
-fn local_tool(
+/// Hook 能用的工具：节点名、时钟、节点本地的 Hook 记忆（不是任务的记忆）、发事件。
+fn hook_tool(
     t: Tool,
     args: &[Value],
     node: &str,
     kv: &mut BTreeMap<String, String>,
     link: &mut dyn Link,
     source: &str,
-) -> Option<Result<Option<Value>, String>> {
-    Some(match t {
+) -> Result<Option<Value>, String> {
+    match t {
         Tool::Node => Ok(Some(Value::Str(node.into()))),
+        Tool::Clock => Ok(Some(Value::Int(0))),
         Tool::KvSet => {
-            if kv.len() >= 1024 {
-                return Some(Err("kv full".into()));
+            if kv.len() >= 1024 && !kv.contains_key(&args[0].to_string()) {
+                return Err("hook memory full (1024 keys)".into());
             }
             kv.insert(args[0].to_string(), args[1].to_string());
             Ok(None)
@@ -1195,6 +1544,19 @@ fn local_tool(
         Tool::KvGet => Ok(Some(Value::Str(
             kv.get(&args[0].to_string()).cloned().unwrap_or_default(),
         ))),
+        Tool::KvDel => {
+            kv.remove(&args[0].to_string());
+            Ok(None)
+        }
+        Tool::KvList => {
+            let p = args[0].to_string();
+            Ok(Some(Value::list(
+                kv.keys()
+                    .filter(|k| k.starts_with(&p))
+                    .map(|k| Value::str(k))
+                    .collect(),
+            )))
+        }
         Tool::Notify => {
             link.write_str(
                 &Line::new("EVENT")
@@ -1206,8 +1568,8 @@ fn local_tool(
             );
             Ok(None)
         }
-        _ => return None,
-    })
+        _ => Err("not available in hooks".into()),
+    }
 }
 
 struct HookHost<'a> {
@@ -1215,16 +1577,16 @@ struct HookHost<'a> {
     kv: &'a mut BTreeMap<String, String>,
     link: &'a mut dyn Link,
     source: u64,
+    ev: &'a Value,
 }
 
 impl Host for HookHost<'_> {
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         let src = format!("hook:{}", self.source);
-        match local_tool(t, &args, self.node, self.kv, self.link, &src) {
-            Some(r) => r,
-            None if t == Tool::Clock => Ok(Some(Value::Int(0))),
-            None => Err("not available in hooks".into()),
-        }
+        hook_tool(t, &args, self.node, self.kv, self.link, &src)
+    }
+    fn context(&self) -> Option<Value> {
+        Some(self.ev.clone())
     }
 }
 
@@ -1248,6 +1610,7 @@ struct TaskHost<'a> {
     done: u64,
     nhooks: u64,
     node: &'a str,
+    /// Hook 的节点本地记忆（任务的记忆在控制面）
     kv: &'a mut BTreeMap<String, String>,
     hooks: &'a mut Vec<Hook>,
     io: &'a mut Io,
@@ -1262,6 +1625,8 @@ struct TaskHost<'a> {
     stream: bool,
     /// 已经送出去的输出长度
     sent: usize,
+    /// 治理和可靠性：预算、要批准的工具、检查点、调用编号
+    opts: TaskOpts,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -1270,45 +1635,277 @@ const STDIN_TIMEOUT_SECS: u64 = 3600;
 /// 被取消的任务的错误信息
 pub const CANCELLED: &str = "cancelled by the control plane";
 
-impl Host for TaskHost<'_> {
-    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
-        // 挂起了就停在这个工具调用之前（大部分时间花在等工具的程序，Ctrl-Z 马上生效）
-        self.pause();
-        if let Some(why) = self.cancelled() {
-            return Err(why);
+/// 工具有没有结果值（检查点恢复时按它还原缓存的结果）
+fn returns_value(t: Tool) -> bool {
+    !matches!(
+        t,
+        Tool::KvSet
+            | Tool::KvDel
+            | Tool::HistAdd
+            | Tool::Notify
+            | Tool::FilePut
+            | Tool::FileDel
+            | Tool::TtySet
+    )
+}
+
+/// 这次调用会不会改变外部世界（`api` / `http` 的 GET、HEAD 不算）
+fn side_effect(t: Tool, args: &[Value]) -> bool {
+    if matches!(t, Tool::Api | Tool::Http) {
+        let m = args
+            .first()
+            .map(|a| a.to_string().to_uppercase())
+            .unwrap_or_default();
+        return !matches!(m.as_str(), "GET" | "HEAD");
+    }
+    t.side_effect()
+}
+
+impl TaskHost<'_> {
+    fn scope(&self) -> Scope {
+        Scope {
+            task: self.task,
+            ns: self
+                .env
+                .get("POD_NAMESPACE")
+                .cloned()
+                .unwrap_or_else(|| "default".into()),
+            pod: self.env.get("POD_NAME").cloned().unwrap_or_default(),
         }
-        let arg0 = args.first().map(|a| a.to_string()).unwrap_or_default();
-        let ctx = vec![
-            Value::Int(self.task as i64),
-            Value::Str(t.name().into()),
-            Value::Str(arg0.clone()),
-        ];
-        if let Some(hid) = fire_hooks(
+    }
+
+    fn fire(&mut self, point: HookPoint, ctx: Vec<Value>, extra: &[(&str, Value)]) -> Decision {
+        if !self.hooks.iter().any(|h| h.point == point) {
+            return Decision::Allow;
+        }
+        let sc = self.scope();
+        let ev = with(event_of(point, self.node, Some(&sc), &ctx), extra);
+        fire_hooks(
             self.hooks,
             self.kv,
             self.node,
-            HookPoint::ToolCall,
+            point,
             ctx,
+            ev,
+            Some(&sc),
             self.link,
             self.plat,
-        ) {
-            return Err(format!("denied by hook #{hid}"));
+        )
+    }
+
+    /// 检查点模式下给发往控制面的请求带上这次调用的编号（幂等键）
+    fn tag(&self, l: Line) -> Line {
+        if self.opts.ckpt {
+            l.num("idem", self.opts.seq)
+        } else {
+            l
         }
+    }
+
+    /// 预算：每种工具（和 `*` 全部工具）最多调用多少次
+    fn charge_budget(&mut self, t: Tool) -> Result<(), String> {
+        for key in [t.name(), "*"] {
+            let used = self.opts.counts.get(key).copied().unwrap_or(0);
+            if let Some(&max) = self.opts.budget.get(key) {
+                if used >= max {
+                    let what = if key == "*" { "tool calls" } else { key };
+                    self.link.write_str(
+                        &Line::new("AUDIT")
+                            .kv("kind", "budget")
+                            .num("task", self.task)
+                            .text("tool", t.name())
+                            .text("detail", &format!("budget of {max} {what} used up"))
+                            .finish(),
+                    );
+                    return Err(format!("budget exceeded: {max} {what} allowed"));
+                }
+            }
+        }
+        for key in [t.name(), "*"] {
+            *self.opts.counts.entry(key.to_string()).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    /// 人工批准：控制面建一条批准请求，任务停在这里等用户批准或拒绝（超时算拒绝）
+    fn approval(&mut self, t: Tool, args: &[Value], by: &str, why: &str) -> Result<(), String> {
+        let line = Line::new("APPROVE")
+            .num("task", self.task)
+            .num("seq", self.opts.seq)
+            .kv("tool", t.name())
+            .text("args", &ak_vm::json::stringify(&Value::list(args.to_vec())))
+            .text("by", by)
+            .text("reason", why)
+            .num("timeout", self.opts.approve_timeout)
+            .finish();
+        self.plat.console(&format!(
+            "[agent] task {}: {} waits for approval ({by})\n",
+            self.task,
+            t.name()
+        ));
+        let r = self.wait_answer_for(line, self.opts.approve_timeout + 30);
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) if e == CANCELLED => Err(e),
+            Err(e) => Err(format!("not approved: {e}")),
+        }
+    }
+
+    /// 检查点模式下有副作用的调用：先问控制面这个编号的调用以前有没有做过
+    /// （恢复之后重放到这里）。没做过返回 None 接着做；做完了返回缓存的结果；做了一半返回错误。
+    fn begin(&mut self, t: Tool) -> Option<Result<Option<Value>, String>> {
+        let line = Line::new("BEGIN")
+            .num("task", self.task)
+            .num("seq", self.opts.seq)
+            .kv("tool", t.name())
+            .finish();
+        match self.wait_answer(line) {
+            Err(e) => Some(Err(e)),
+            Ok(a) if a == "new" => None,
+            Ok(a) => {
+                // "ok\n结果" 或 "err\n错误"
+                let (st, text) = a.split_once('\n').unwrap_or((a.as_str(), ""));
+                self.plat.console(&format!(
+                    "[agent] task {}: call #{} ({}) already done before the restart; using its result\n",
+                    self.task,
+                    self.opts.seq,
+                    t.name()
+                ));
+                Some(if st == "ok" {
+                    Ok(returns_value(t).then(|| Value::str(text)))
+                } else {
+                    Err(text.to_string())
+                })
+            }
+        }
+    }
+
+    /// 有副作用的调用做完了：告诉控制面结果（恢复后重放到这个编号时直接用）
+    fn done(&mut self, r: &Result<Option<Value>, String>) {
+        let (st, text) = match r {
+            Ok(v) => ("ok", v.as_ref().map(|v| v.to_string()).unwrap_or_default()),
+            Err(e) => ("err", e.clone()),
+        };
+        self.link.write_str(
+            &Line::new("DONE")
+                .num("task", self.task)
+                .num("seq", self.opts.seq)
+                .kv("status", st)
+                .text("text", &text)
+                .finish(),
+        );
+    }
+
+    /// 任务的记忆在控制面：按 Pod 的作用域存，持久化、复制
+    fn kv(&mut self, t: Tool, args: &[Value]) -> Result<Option<Value>, String> {
+        let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+        let (op, l) = match t {
+            Tool::KvSet => (
+                "set",
+                Line::new("KV").text("key", &get(0)).text("val", &get(1)),
+            ),
+            Tool::KvGet => ("get", Line::new("KV").text("key", &get(0))),
+            Tool::KvDel => ("del", Line::new("KV").text("key", &get(0))),
+            Tool::KvList => ("list", Line::new("KV").text("key", &get(0))),
+            Tool::HistAdd => (
+                "hist-add",
+                Line::new("KV")
+                    .text("key", &get(0))
+                    .text("role", &get(1))
+                    .text("val", &get(2)),
+            ),
+            _ => (
+                "hist-get",
+                Line::new("KV").text("key", &get(0)).text("n", &get(1)),
+            ),
+        };
+        let line = self.tag(l.num("task", self.task).kv("op", op)).finish();
+        let a = self.wait_answer(line)?;
+        Ok(match t {
+            Tool::KvSet | Tool::KvDel | Tool::HistAdd => None,
+            Tool::KvList | Tool::HistGet => {
+                Some(ak_vm::json::parse(&a).map_err(|e| format!("bad answer: {e}"))?)
+            }
+            _ => Some(Value::Str(a)),
+        })
+    }
+
+    /// 真正执行一个工具
+    fn dispatch(&mut self, t: Tool, args: &[Value]) -> Result<Option<Value>, String> {
         let src = format!("task:{}", self.task);
-        if let Some(r) = local_tool(t, &args, self.node, self.kv, self.link, &src) {
-            return r;
+        match t {
+            Tool::Node => return Ok(Some(Value::Str(self.node.into()))),
+            Tool::KvSet
+            | Tool::KvGet
+            | Tool::KvDel
+            | Tool::KvList
+            | Tool::HistAdd
+            | Tool::HistGet => return self.kv(t, args),
+            Tool::Notify => {
+                let l = Line::new("EVENT")
+                    .kv("node", self.node)
+                    .kv("source", &src)
+                    .kv("point", "notify")
+                    .num("task", self.task);
+                let l = self.tag(l).text("text", &args[0].to_string()).finish();
+                self.link.write_str(&l);
+                return Ok(None);
+            }
+            Tool::Ask => {
+                let prompt = args[0].to_string();
+                match self.fire(
+                    HookPoint::ModelBefore,
+                    vec![Value::Int(self.task as i64), Value::str(&prompt)],
+                    &[("prompt", Value::str(&prompt))],
+                ) {
+                    Decision::Deny(h) => {
+                        return Err(format!("denied by hook #{h} at model.before"))
+                    }
+                    Decision::Approval(h, why) => {
+                        self.approval(t, args, &format!("hook:{h}"), &why)?
+                    }
+                    Decision::Allow => {}
+                }
+                let answer = self.ask(&prompt)?;
+                let ctx = vec![
+                    Value::Int(self.task as i64),
+                    Value::str(&prompt),
+                    Value::str(&answer),
+                ];
+                match self.fire(
+                    HookPoint::ModelAfter,
+                    ctx,
+                    &[
+                        ("prompt", Value::str(&prompt)),
+                        ("answer", Value::str(&answer)),
+                    ],
+                ) {
+                    Decision::Allow => {}
+                    Decision::Deny(h) | Decision::Approval(h, _) => {
+                        return Err(format!("answer withheld by hook #{h} at model.after"))
+                    }
+                }
+                return Ok(Some(Value::Str(answer)));
+            }
+            _ => {}
         }
+        let arg0 = args.first().map(|a| a.to_string()).unwrap_or_default();
+        let _ = &arg0;
         match t {
             Tool::Env => Ok(Some(Value::Str(
-                self.env.get(&arg0).cloned().unwrap_or_default(),
+                self.env
+                    .get(&args.first().map(|a| a.to_string()).unwrap_or_default())
+                    .cloned()
+                    .unwrap_or_default(),
             ))),
             Tool::Clock => Ok(Some(Value::Int(self.plat.uptime_secs() as i64))),
-            Tool::Ask => self.ask(&arg0).map(|a| Some(Value::Str(a))),
+            Tool::Ask => self.ask(&args[0].to_string()).map(|a| Some(Value::Str(a))),
             Tool::Call => {
                 let req = args.get(1).map(|a| a.to_string()).unwrap_or_default();
-                let line = Line::new("CALL")
+                let line = self
+                    .tag(Line::new("CALL"))
                     .num("task", self.task)
-                    .kv("svc", &arg0)
+                    .kv("svc", &args[0].to_string())
                     .text("req", &req)
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
@@ -1326,7 +1923,8 @@ impl Host for TaskHost<'_> {
                     Tool::FileDel => "delete",
                     _ => "list",
                 };
-                let line = Line::new("FILE")
+                let line = self
+                    .tag(Line::new("FILE"))
                     .num("task", self.task)
                     .kv("op", op)
                     .text("path", &get(0))
@@ -1377,7 +1975,8 @@ impl Host for TaskHost<'_> {
             Tool::Api => {
                 // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
-                let line = Line::new("API")
+                let line = self
+                    .tag(Line::new("API"))
                     .num("task", self.task)
                     .kv("method", &get(0).to_uppercase())
                     .text("path", &get(1))
@@ -1387,6 +1986,95 @@ impl Host for TaskHost<'_> {
             }
             _ => Err("unsupported".into()),
         }
+    }
+}
+
+impl Host for TaskHost<'_> {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        // 挂起了就停在这个工具调用之前（大部分时间花在等工具的程序，Ctrl-Z 马上生效）
+        self.pause();
+        if let Some(why) = self.cancelled() {
+            return Err(why);
+        }
+        // 这次调用的编号（检查点恢复后重放时编号一样，控制面按它去重）
+        self.opts.seq += 1;
+        self.charge_budget(t)?;
+        let arg0 = args.first().map(|a| a.to_string()).unwrap_or_default();
+        let ctx = vec![
+            Value::Int(self.task as i64),
+            Value::Str(t.name().into()),
+            Value::Str(arg0),
+        ];
+        let all = Value::list(args.clone());
+        let extra = [
+            ("tool", Value::str(t.name())),
+            ("args", all.clone()),
+            ("seq", Value::Int(self.opts.seq as i64)),
+        ];
+        match self.fire(HookPoint::ToolCall, ctx, &extra) {
+            Decision::Deny(hid) => return Err(format!("denied by hook #{hid}")),
+            Decision::Approval(hid, why) => {
+                self.approval(t, &args, &format!("hook:{hid}"), &why)?
+            }
+            Decision::Allow => {}
+        }
+        if self.opts.approve.iter().any(|a| a == t.name() || a == "*") {
+            self.approval(t, &args, "policy", "spec.agent.approval")?;
+        }
+        let effect = self.opts.ckpt && self.depth == 0 && side_effect(t, &args);
+        if effect {
+            if let Some(r) = self.begin(t) {
+                return r;
+            }
+        }
+        let r = self.dispatch(t, &args);
+        if effect {
+            self.done(&r);
+        }
+        if self.hooks.iter().any(|h| h.point == HookPoint::ToolResult) {
+            let (ok, text) = match &r {
+                Ok(v) => (1, v.clone().unwrap_or(Value::Str(String::new()))),
+                Err(e) => (0, Value::str(e)),
+            };
+            let ctx = vec![
+                Value::Int(self.task as i64),
+                Value::Str(t.name().into()),
+                text.clone(),
+            ];
+            self.fire(
+                HookPoint::ToolResult,
+                ctx,
+                &[
+                    ("tool", Value::str(t.name())),
+                    ("args", all),
+                    ("ok", Value::Int(ok)),
+                    ("result", text),
+                ],
+            );
+        }
+        r
+    }
+    fn wants_checkpoint(&self) -> bool {
+        self.opts.ckpt && self.depth == 0
+    }
+    fn checkpoint(&mut self, state: String) {
+        if state.len() > MAX_CHECKPOINT {
+            self.plat.console(&format!(
+                "[agent] task {}: checkpoint of {} bytes is too large; not saved\n",
+                self.task,
+                state.len()
+            ));
+            return;
+        }
+        self.link.write_str(
+            &Line::new("CKPT")
+                .num("task", self.task)
+                .num("run", self.opts.run)
+                .num("seq", self.opts.seq)
+                .text("counts", &counts_wire(&self.opts.counts))
+                .text("state", &state)
+                .finish(),
+        );
     }
     fn tick(&mut self) {
         self.heartbeat();
@@ -1848,6 +2536,7 @@ impl TaskHost<'_> {
                     stopped: false,
                     stream: false,
                     sent: 0,
+                    opts: TaskOpts::default(),
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -2021,7 +2710,18 @@ impl TaskHost<'_> {
         self.link.write_str(&request);
         let deadline = self.plat.uptime_secs() + timeout;
         loop {
-            if let Some(line) = self.io.read_line(self.link) {
+            // 嵌套运行（等回答时就地处理了本节点服务型 Pod 的请求，那个程序又等它自己的回答）时，
+            // 给这个任务的 ANSWER / CANCEL 可能已经被放进积压里了：先从积压里找
+            let mine = self.io.backlog.iter().position(|l| {
+                Msg::parse(l).is_some_and(|m| {
+                    matches!(m.verb, "ANSWER" | "CANCEL") && m.get_u64("task") == Some(self.task)
+                })
+            });
+            let line = match mine {
+                Some(i) => self.io.backlog.remove(i),
+                None => self.io.read_line(self.link),
+            };
+            if let Some(line) = line {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
                         if let Some(e) = m.get_text("error") {
@@ -2061,17 +2761,71 @@ mod tests {
     use super::*;
     use std::collections::VecDeque as Q;
 
+    /// 节点链路的另一头：记下发出的消息，顺便扮演控制面回答 KV / BEGIN / APPROVE
     #[derive(Default)]
     struct Pipe {
         rx: Q<u8>,
         tx: String,
+        /// 控制面那边的任务记忆
+        store: BTreeMap<String, String>,
+        /// APPROVE 的回答：None 不回答（任务一直等），Some(true) 批准，Some(false) 拒绝
+        approve: Option<bool>,
+        /// BEGIN 的回答：做过了的调用编号 → "ok\n结果"
+        done: BTreeMap<u64, String>,
     }
     impl Link for Pipe {
         fn read_byte(&mut self) -> Option<u8> {
             self.rx.pop_front()
         }
         fn write_str(&mut self, s: &str) {
-            self.tx.push_str(s)
+            self.tx.push_str(s);
+            for l in s.lines() {
+                let Some(m) = Msg::parse(l) else { continue };
+                let task = m.get_u64("task").unwrap_or(0);
+                let ans = Line::new("ANSWER").num("task", task);
+                let reply = match m.verb {
+                    "KV" => {
+                        let key = m.get_text("key").unwrap_or_default();
+                        let text = match m.get("op") {
+                            Some("set") => {
+                                self.store
+                                    .insert(key, m.get_text("val").unwrap_or_default());
+                                String::new()
+                            }
+                            Some("get") => self.store.get(&key).cloned().unwrap_or_default(),
+                            Some("del") => {
+                                self.store.remove(&key);
+                                String::new()
+                            }
+                            Some("list") => ak_vm::json::stringify(&Value::list(
+                                self.store
+                                    .keys()
+                                    .filter(|k| k.starts_with(&key))
+                                    .map(|k| Value::str(k))
+                                    .collect(),
+                            )),
+                            _ => "[]".into(),
+                        };
+                        Some(ans.text("text", &text))
+                    }
+                    "BEGIN" => {
+                        let seq = m.get_u64("seq").unwrap_or(0);
+                        Some(ans.text(
+                            "text",
+                            self.done.get(&seq).map(String::as_str).unwrap_or("new"),
+                        ))
+                    }
+                    "APPROVE" => match self.approve {
+                        Some(true) => Some(ans.text("text", "approved")),
+                        Some(false) => Some(ans.text("error", "denied by alice")),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                if let Some(r) = reply {
+                    self.rx.extend(r.finish().bytes());
+                }
+            }
         }
     }
     impl Pipe {
@@ -2287,7 +3041,9 @@ mod tests {
         p.feed(&run(2));
         a.poll(&mut p, &mut c);
         assert_eq!(result_of(&p.take(), 2), ("ok".into(), "[l2] 7 ".into()));
-        assert_eq!(a.kv.get("k").map(String::as_str), Some("7"));
+        // 任务的记忆在控制面（节点上的 kv 只给 Hook 用）
+        assert_eq!(p.store.get("k").map(String::as_str), Some("7"));
+        assert!(a.kv.is_empty());
         assert!(a.isolator.is_some());
     }
 
@@ -3030,5 +3786,344 @@ mod tests {
         assert!(result_of(&p.take(), 2).1.contains("denied by hook #9"));
         assert!(a.add_hook(10, "tool.call", "x", &["ask"], "1").is_err());
         assert!(a.add_hook(11, "nope", "x", &[], "1").is_err());
+    }
+    fn lines_of<'a>(tx: &'a str, verb: &str) -> Vec<Msg<'a>> {
+        tx.lines()
+            .filter_map(Msg::parse)
+            .filter(|m| m.verb == verb)
+            .collect()
+    }
+
+    fn pod_run(id: u64, ns: &str, caps: &str, prog: &str) -> Line {
+        Line::new("RUN")
+            .num("task", id)
+            .kv("caps", caps)
+            .text("env", &format!("POD_NAMESPACE={ns}\nPOD_NAME=p{id}"))
+            .text("prog", prog)
+    }
+
+    #[test]
+    fn namespaced_hooks_see_full_arguments() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        // team-a 的策略：POST 一律拒绝；看的是第一个参数之外的完整参数（event 的 args）
+        a.add_hook_scoped(
+            1,
+            "tool.call",
+            "policy",
+            "alice",
+            Some("team-a"),
+            &[],
+            r#"event "args" get 1 get "http://evil" starts? not"#,
+        )
+        .unwrap();
+        let prog = r#"try "GET" "http://evil/x" "" http emit catch error-msg emit end"#;
+        p.feed(&pod_run(1, "team-a", "http", prog).finish());
+        p.feed(&pod_run(2, "team-b", "http", prog).finish());
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(result_of(&tx, 1).1.contains("denied by hook #1"), "{tx}");
+        // 别的命名空间的任务这个 Hook 看不见（http 因为没有网络失败，不是被拒绝）
+        let other = result_of(&tx, 2).1;
+        assert!(!other.contains("denied by hook"), "{other}");
+        let audit = lines_of(&tx, "AUDIT");
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].get("kind"), Some("hook.deny"));
+        assert_eq!(audit[0].get_text("user").as_deref(), Some("alice"));
+        assert_eq!(audit[0].get_u64("task"), Some(1));
+    }
+
+    #[test]
+    fn approval_flow_and_budgets() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        a.add_hook(
+            2,
+            "tool.call",
+            "guard",
+            &[],
+            r#"drop swap drop "notify" = if "approval: notifications need a human" else 1 then"#,
+        )
+        .unwrap();
+        p.approve = Some(true);
+        p.feed(&pod_run(1, "default", "notify", r#""hi" notify "sent" emit"#).finish());
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1), ("ok".into(), "sent".into()));
+        let req = lines_of(&tx, "APPROVE");
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].get_text("by").as_deref(), Some("hook:2"));
+        assert_eq!(
+            req[0].get_text("reason").as_deref(),
+            Some("notifications need a human")
+        );
+        assert_eq!(req[0].get_text("args").as_deref(), Some("[\"hi\"]"));
+        // 拒绝：工具调用失败，程序能接住
+        p.approve = Some(false);
+        p.feed(
+            &pod_run(
+                2,
+                "default",
+                "notify",
+                r#"try "hi" notify catch error-msg emit end"#,
+            )
+            .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        assert_eq!(result_of(&p.take(), 2).1, "not approved: denied by alice");
+        // spec.agent.approval 列出的工具（策略，不需要 Hook）
+        a.hooks.clear();
+        p.feed(
+            &pod_run(3, "default", "kv", r#""k" "v" kv! "ok" emit"#)
+                .text("approve", "kv!")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(result_of(&tx, 3)
+            .1
+            .contains("kv!: not approved: denied by alice"));
+        assert_eq!(
+            lines_of(&tx, "APPROVE")[0].get_text("by").as_deref(),
+            Some("policy")
+        );
+        // 预算：kv@ 最多两次
+        p.feed(
+            &pod_run(
+                4,
+                "default",
+                "kv",
+                r#"5 0 do try "k" kv@ drop "." emit catch error-msg emit end loop"#,
+            )
+            .text("budget", "kv@=2")
+            .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 4).1, "..budget exceeded: 2 kv@ allowedbudget exceeded: 2 kv@ allowedbudget exceeded: 2 kv@ allowed");
+        assert!(lines_of(&tx, "AUDIT")
+            .iter()
+            .any(|m| m.get("kind") == Some("budget")));
+    }
+
+    #[test]
+    fn model_and_result_hooks() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        a.add_hook(
+            1,
+            "model.before",
+            "p",
+            &[],
+            r#"swap drop "secret" contains? not"#,
+        )
+        .unwrap();
+        a.add_hook(
+            2,
+            "model.after",
+            "p",
+            &[],
+            r#"-rot 2drop "leak" contains? not"#,
+        )
+        .unwrap();
+        a.add_hook(3, "tool.result", "audit", &[], r#"event "ok" get . emit"#)
+            .unwrap();
+        p.feed(
+            &pod_run(
+                1,
+                "default",
+                "ask",
+                r#"try "the secret" ask catch error-msg emit end"#,
+            )
+            .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(result_of(&tx, 1)
+            .1
+            .contains("denied by hook #1 at model.before"));
+        assert!(!tx.contains("ASK "), "the prompt never left the node");
+        // 回答里有不该出去的内容：model.after 扣下
+        p.feed(
+            &pod_run(
+                2,
+                "default",
+                "ask",
+                r#"try "hello" ask emit catch error-msg emit end"#,
+            )
+            .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 2)
+                .text("text", "a leak")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert!(tx.contains("ASK "));
+        assert_eq!(
+            result_of(&tx, 2).1,
+            "answer withheld by hook #2 at model.after"
+        );
+        let ev: Vec<String> = lines_of(&tx, "EVENT")
+            .iter()
+            .filter_map(|m| m.get_text("text"))
+            .collect();
+        assert!(ev.iter().any(|t| t.starts_with("0 ")), "{ev:?}");
+    }
+
+    #[test]
+    fn checkpoints_and_idempotent_resume() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        let prog = r#"0 -> n 3 0 do "hit" notify n 1 + -> n "k" n kv! loop "n=" emit n ."#;
+        p.feed(
+            &pod_run(1, "default", "kv,notify", prog)
+                .kv("ckpt", "1")
+                .num("run", 1)
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        let ck = lines_of(&tx, "CKPT");
+        assert_eq!(ck.len(), 6, "one checkpoint after every tool call");
+        let seqs: Vec<u64> = ck.iter().map(|m| m.get_u64("seq").unwrap()).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            ck[2].get_text("counts").as_deref(),
+            Some("*=3,kv!=1,notify=2")
+        );
+        // 有副作用的调用先 BEGIN、做完 DONE，请求带幂等键
+        assert_eq!(lines_of(&tx, "BEGIN").len(), 6);
+        assert_eq!(lines_of(&tx, "DONE").len(), 6);
+        assert!(lines_of(&tx, "EVENT")
+            .iter()
+            .all(|m| m.get_u64("idem").is_some()));
+        // 在另一个节点上从第 3 次调用之后的检查点接着跑：第 4 次调用控制面说做过了，用缓存的结果
+        let state = ck[2].get_text("state").unwrap();
+        let (mut b, mut q) = (agent(), Pipe::default());
+        b.registered = true;
+        q.done.insert(4, "ok\n".into());
+        q.feed(
+            &pod_run(1, "default", "kv,notify", prog)
+                .kv("ckpt", "1")
+                .num("run", 2)
+                .num("seq", 3)
+                .text("counts", "*=3,kv!=1,notify=2")
+                .text("resume", &state)
+                .finish(),
+        );
+        b.poll(&mut q, &mut c);
+        let tx = q.take();
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        // 第 4 次（notify）没有再发出去，只有第 6 次的 notify
+        let notes: Vec<u64> = lines_of(&tx, "EVENT")
+            .iter()
+            .filter(|m| m.get("point") == Some("notify"))
+            .filter_map(|m| m.get_u64("idem"))
+            .collect();
+        assert_eq!(notes, [5]);
+        assert_eq!(
+            lines_of(&tx, "CKPT").first().and_then(|m| m.get_u64("seq")),
+            Some(4)
+        );
+        assert_eq!(q.store.get("k").map(String::as_str), Some("3"));
+        // 坏的检查点：从头跑，并且告诉控制面
+        q.feed(
+            &pod_run(9, "default", "", "1 .")
+                .kv("ckpt", "1")
+                .text("resume", "{}")
+                .finish(),
+        );
+        b.poll(&mut q, &mut c);
+        let tx = q.take();
+        assert_eq!(result_of(&tx, 9).1, "1 ");
+        assert!(lines_of(&tx, "EVENT")
+            .iter()
+            .any(|m| m.get("point") == Some("checkpoint.discarded")));
+    }
+    #[test]
+    fn memory_pressure_hook_fires_when_free_memory_is_low() {
+        struct Low(u64, u64);
+        impl Platform for Low {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                self.1
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        a.add_hook(
+            1,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"swap "free " swap cat "/" cat swap cat emit"#,
+        )
+        .unwrap();
+        let mut c = Low(10, 100);
+        a.poll(&mut p, &mut c);
+        assert!(!p.take().contains("free "), "100 of 128 MiB free is fine");
+        c = Low(20, 20);
+        a.poll(&mut p, &mut c);
+        assert!(p
+            .take()
+            .contains(&Line::new("x").text("t", "free 20/128").finish()[2..]));
+        // 一分钟里只触发一次
+        c = Low(30, 20);
+        a.poll(&mut p, &mut c);
+        assert!(!p.take().contains("EVENT"));
+    }
+    #[test]
+    fn answer_arriving_during_a_nested_wait_is_not_lost() {
+        // 外层任务 1 等 call 的回答；这时本节点服务型 Pod 7 的请求进来，它的程序要 kv（等控制面回答）。
+        // 任务 1 的 ANSWER 在 Pod 7 等 kv 的时候到达，不能丢在积压里。
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        a.servers.push(Server {
+            id: 7,
+            proto: Proto::Http,
+            ip: String::new(),
+            port: 8080,
+            fuel: 10_000,
+            mem: 0,
+            caps: vec!["kv".into()],
+            env: BTreeMap::new(),
+            src: r#""n" kv@ emit"#.into(),
+            allow: None,
+            egress: None,
+            local: Vec::new(),
+        });
+        p.store.insert("n".into(), "42".into());
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "call")
+                .text("prog", r#""svc" "x" call emit"#)
+                .finish(),
+        );
+        // 控制面转来的请求先到，然后是任务 1 的回答；Pod 7 的 kv 回答由 Pipe 在它发 KV 时排在后面
+        p.feed(
+            &Line::new("INVOKE")
+                .num("task", 7)
+                .num("call", 1)
+                .kv("method", "GET")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "pong")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1), ("ok".into(), "pong".into()));
+        assert!(tx.contains("INVOKED"));
     }
 }

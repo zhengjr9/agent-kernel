@@ -28,8 +28,9 @@
 | | |
 |---|---|
 | 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
-| 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到 `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` 上，在内核里同步执行，能观察也能拦截。 |
-| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
+| 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到内核里的 `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`，和控制面上的 `admission`、`schedule`。Hook 看得到工具的全部参数，能观察、拒绝或者交给人批准，可以限定在一个命名空间里，可以要求带 HMAC 或 Ed25519 签名；每个判定都记进审计记录。 |
+| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
+| ♻️ **扛得住故障的 Agent** | 记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享，随高可用复制。写了 `checkpoint: true` 的 Pod 丢了节点以后在另一个节点上从最后一次工具调用接着跑，已经做过的调用不会重做。每个 Pod 的工具预算和人工批准把 Agent 管住。 |
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络，用集群密钥加密和认证。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
@@ -127,7 +128,7 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 
 ```bash
 ./target/release/akctl run examples/hello.ak --wait
-./target/release/akctl run examples/memory.ak --caps kv --wait     # 节点本地记忆
+./target/release/akctl run examples/memory.ak --caps kv --wait     # 记忆存在控制面，只属于这个 Pod
 
 # 让 AI Agent 管住内核：禁用 ask 工具，审计每一次退出
 ./target/release/akctl hook add tool.call examples/hooks/no-ask.ak --owner policy-agent
@@ -268,7 +269,17 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 : sq dup * ;                         \ 定义一个词
 10 0 do i sq . loop                  \ 0 1 4 9 ... 81
 "hello from " node cat emit          \ node 是当前节点名
-"runs" kv@                           \ 节点本地记忆                   （caps: kv）
+1.5 2 * .                            \ 浮点：3.0
+[ 3 1 2 ] sort >json emit            \ 列表和 JSON：[1,2,3]
+{ "name" "ada" } "age" 36 put        \ 映射是值，put 返回新的映射
+[ 1 2 3 ] for dup * . next           \ 遍历列表（或映射的键和值）
+"a,b,c" "," split "-" join emit      \ 字符串：split join find replace slice upper trim ...
+"id=42" "id=(\\d+)" match 1 get     \ 正则的分组："42"
+10 -> n  n n * .                     \ 命名值（在词里是局部的）
+try "q" ask emit catch error-msg emit end   \ 工具调用失败是一个能接住的错误值
+"runs" kv@                           \ 这个 Pod 的记忆，存在控制面   （caps: kv）
+"@team/plan" kv@                     \ 命名空间里共享的作用域（spec.agent.memory）
+"chat" "user" "hi" hist+  "chat" 10 hist@   \ 对话历史
 "what next?" ask emit                \ 问控制面的模型                 （caps: ask）
 "TOKEN" env@                         \ 环境变量、ConfigMap、Secret
 "GET" "/api/v1/namespaces/default/pods" "" api   \ 以 Pod 的 ServiceAccount 身份调集群 API（caps: api）
@@ -276,6 +287,25 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 "redis:6379" "PING" tcp emit                     \ 原始 TCP：发出、关掉写方向、读到结尾（caps: tcp）
 "dns-svc:53" "query" udp emit                    \ 发一个 UDP 数据报，收回第一个回答（caps: udp）
 "/data/a.txt" "hi" file!                         \ 写挂载的卷
+```
+
+每个程序前面都载入一小段标准库（`nip tuck -rot 2dup neg abs min max sum first last assert error-msg ...`）。字符串默认最长 64 KiB（`spec.agent.maxString` 能调到 1 MiB）。Hook 用 `event` 读到整个事件，留下 `0` 拒绝，留下 `"approval: 理由"` 交给人批准：
+
+```yaml
+spec:
+  agent:
+    checkpoint: true                 # 换了节点从最后一次工具调用接着跑
+    budgets: {ask: 3, "*": 100}      # ask 最多 3 次，工具调用一共最多 100 次
+    approval: [http]                 # 每次 http 调用都等：akctl approval approve ID
+    memory: {scope: team}            # 和这个命名空间里 team 的 Pod 共享记忆
+```
+
+```bash
+akctl approval ls                    # 等批准的工具调用（kubectl get --raw /approvals 也行）
+akctl approval approve 3 --note ok   # 或者 deny；决定和决定的人记进审计记录
+akctl audit                          # Hook 的拒绝、批准、预算、Hook 的注册
+akctl memory ls                      # 记忆的作用域；memory get / history / rm
+akctl -n team-a hook add tool.call policy.ak --sign ci:SECRET   # 带命名空间、签了名的 Hook
 ```
 
 ## 跨宿主机的 Pod
@@ -393,7 +423,8 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
-| `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
+| `scripts/agent-runtime-test.sh` | 42 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
+| `scripts/e2e.sh` | Hook、ask、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重新调度 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
@@ -404,9 +435,9 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 4 到 6 节如实列着。
 
-**最新进展**：五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：Agent 运行时长大了。AgentScript 有了浮点、列表、映射、JSON、字符串和正则的词、异常、命名值和标准库；Agent 的记忆搬进了控制面（默认每个 Pod 一份，也堵上了同一节点上的 Pod 能读到彼此的键的漏洞）；Hook 多了模型、结果、内存压力、准入和调度这些点，有了全部参数、身份、命名空间、签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 

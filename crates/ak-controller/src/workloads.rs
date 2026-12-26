@@ -526,7 +526,7 @@ pub struct StatefulSet {
     pub template: PodTemplate,
     pub replicas: u64,
     pub created: u64,
-    /// 序号 → 固定的节点（第一次落到哪个节点就一直用它，kv 记忆跟着走）
+    /// 序号 → 固定的节点（第一次落到哪个节点就一直用它；kv 记忆按固定的名字存在控制面里）
     pub sticky: BTreeMap<u64, String>,
     /// 序号 → 已经跑完的次数
     pub runs: BTreeMap<u64, u64>,

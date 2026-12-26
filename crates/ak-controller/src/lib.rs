@@ -13,14 +13,20 @@
 //! - [`storage`]：存储卷（PVC / PV / StorageClass）
 //! - [`fed`]：多集群联邦（`akd --federation`：成员注册、分发、调度、故障转移）
 //! - [`mcs`]：多集群服务的成员一侧（clusterset DNS、跨集群调用、联邦网关）
+//! - [`memory`]：Agent 的记忆（按 Pod / 命名空间分作用域，持久化、复制）和对话历史
+//! - [`governance`]：`spec.agent`、人工批准、审计、Hook 签名、控制面上的 Hook 点
+//! - [`checkpoint`]：检查点和幂等键（Pod 重新调度后接着跑）
+pub mod agent_api;
 pub mod api;
 pub mod auth;
 pub mod cel;
 pub mod certs;
+pub mod checkpoint;
 pub mod crd;
 pub mod exec;
 pub mod fed;
 pub mod gateway;
+pub mod governance;
 pub mod ha;
 pub mod inflate;
 pub mod ingress;
@@ -30,6 +36,7 @@ pub mod k8s_api;
 pub mod lease;
 pub mod llm;
 pub mod mcs;
+pub mod memory;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;

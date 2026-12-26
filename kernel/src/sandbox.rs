@@ -90,61 +90,8 @@ struct Stack([u8; 512 * 1024]);
 static mut STACK: Stack = Stack([0; 512 * 1024]);
 
 // ------------------------------------------------------------------ 编码
-
-fn put_u32(o: &mut Vec<u8>, v: u32) {
-    o.extend_from_slice(&v.to_le_bytes());
-}
-fn put_str(o: &mut Vec<u8>, s: &str) {
-    put_u32(o, s.len() as u32);
-    o.extend_from_slice(s.as_bytes());
-}
-fn put_val(o: &mut Vec<u8>, v: &Value) {
-    match v {
-        Value::Int(n) => {
-            o.push(0);
-            o.extend_from_slice(&n.to_le_bytes());
-        }
-        Value::Str(s) => {
-            o.push(1);
-            put_str(o, s);
-        }
-    }
-}
-
-struct Rd<'a>(&'a [u8]);
-impl Rd<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        if self.0.len() < n {
-            return None;
-        }
-        let (a, b) = self.0.split_at(n);
-        self.0 = b;
-        Some(a)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1).map(|b| b[0])
-    }
-    fn u32(&mut self) -> Option<u32> {
-        self.take(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Option<u64> {
-        self.take(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-    }
-    fn str(&mut self) -> Option<String> {
-        let n = self.u32()? as usize;
-        self.take(n)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-    }
-    fn val(&mut self) -> Option<Value> {
-        match self.u8()? {
-            0 => Some(Value::Int(self.u64()? as i64)),
-            1 => Some(Value::Str(self.str()?)),
-            _ => None,
-        }
-    }
-}
+// 值的二进制编码在 ak-vm 里（整数、字符串、浮点、列表、映射），guest 和 L1 共用
+use ak_vm::wire::{put_str, put_u32, put_val, Rd};
 
 // ------------------------------------------------------------------ guest 侧
 
@@ -207,6 +154,7 @@ extern "C" fn guest_main() -> ! {
         max_out: job.max_out as usize,
         max_str: job.max_str as usize,
         max_mem: job.max_mem as usize,
+        ..Limits::default()
     };
     let e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost);
     let mut o = Vec::new();

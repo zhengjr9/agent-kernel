@@ -162,6 +162,7 @@ fn pod_spec() -> String {
             ("caps", strings("Tool capabilities the program may use: kv, ask, notify, call, api, http.")),
             ("fuel", int("Instruction budget for one run (default 100000).")),
             ("requireVmx", boolean("Only schedule onto nodes with hardware virtualization.")),
+            ("agent", free("Agent runtime settings: checkpoint (resume after rescheduling), maxString, memory {scope, shared, maxKeys, maxBytes}, budgets {tool: max calls}, approval [tools], approvalTimeoutSeconds.")),
             ("nodeName", s("Bind to this node (set by the scheduler once bound).")),
             ("nodeSelector", map("Node labels that must match (virt, l2, nested, vmx, kubernetes.io/hostname, ...).")),
             ("runtimeClassName", s("l2 runs the agent inside an L2 guest of the node kernel.")),

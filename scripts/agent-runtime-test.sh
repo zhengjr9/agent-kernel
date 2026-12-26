@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# Agent 运行时的集成测试：控制面 + 两个模拟节点（不需要 QEMU）。
+# 覆盖：AgentScript 的新值类型和异常；按 Pod 隔离的记忆、命名空间里共享的作用域、记忆在控制面重启后还在；
+#       带身份和命名空间的 Hook、签名校验（只收签名的 Hook）、完整参数、admission Hook；
+#       预算；人工批准（akctl 批准、kubectl create --raw 拒绝、超时）；审计记录；
+#       检查点：任务跑到一半节点被杀掉，Pod 重新调度到另一个节点从检查点接着跑，
+#       已经做过的有副作用的调用（POST）不重做。
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+API=127.0.0.1:21180
+HTTPS=127.0.0.1:21443
+GW=127.0.0.1:21170
+WEB=21190
+D=$ROOT/target/agent-runtime
+A=./target/release/akctl
+export AK_SERVER=$API
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+pass() { printf '  PASS %s\n' "$1"; }
+fail() {
+  printf '  FAIL %s\n' "$1"
+  echo "--- akd log"; tail -30 "$D/akd.log" 2>/dev/null || true
+  for n in sim-a sim-b; do echo "--- $n log"; tail -15 "$D/$n.log" 2>/dev/null || true; done
+  exit 1
+}
+wait_for() {
+  local what=$1 t=$2; shift 2
+  for _ in $(seq 1 $((t * 5))); do
+    if "$@" >/dev/null 2>&1; then pass "$what"; return; fi
+    sleep 0.2
+  done
+  fail "$what"
+}
+has() { local pat=$1 out; shift; out=$("$@" 2>/dev/null) || true; grep -qE -- "$pat" <<<"$out"; }
+phase() { $A get pod "$1" 2>/dev/null | grep -oE '"phase":"[A-Za-z]+"' | head -1 | cut -d'"' -f4; }
+
+cargo build --release -q
+rm -rf "$D" && mkdir -p "$D/data"
+ADMIN=adm-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+BOB=bob-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n%s,bob,system:masters\n' "$ADMIN" "$BOB" > "$D/tokens.csv"
+export AK_TOKEN=$ADMIN
+SECRET=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
+scripts/gen-cert.sh "$D/tls" 127.0.0.1 >/dev/null
+
+# 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数
+python3 - "$WEB" > "$D/web.log" 2>&1 <<'PY' &
+import http.server, json, sys, time, threading
+counts = {}
+lock = threading.Lock()
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, b):
+        b = b.encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0); self.rfile.read(n)
+        with lock: counts[self.path] = counts.get(self.path, 0) + 1
+        self.reply("posted " + self.path)
+    def do_GET(self):
+        if self.path == "/slow":
+            time.sleep(2.5); return self.reply("slow")
+        with lock: self.reply(json.dumps(counts, sort_keys=True))
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+PIDS+=($!)
+
+start_akd() {
+  ./target/release/akd --api $API --nodes $GW --data-dir "$D/data" --token-file "$D/tokens.csv" \
+    --https $HTTPS --tls-cert "$D/tls/server.crt" --tls-key "$D/tls/server.key" \
+    --hook-keys "$D/hook-keys" --require-signed-hooks 2>>"$D/akd.log" &
+  AKD=$!
+  PIDS+=($AKD)
+  wait_for "control plane is up" 10 curl -sf "http://$API/healthz"
+}
+start_node() {
+  ./target/release/ak-node-sim --name "$1" --server $GW 2>>"$D/$1.log" &
+  eval "PID_${1//-/_}=$!"
+  PIDS+=($!)
+}
+start_akd
+start_node sim-a
+wait_for "sim-a joins" 15 has "sim-a +Ready" $A nodes
+
+echo "== AgentScript: floats, lists, maps, JSON, strings, exceptions"
+cat > "$D/lang.ak" <<'EOF'
+{ "name" "agent" "scores" [ 3 1.5 2 ] } -> doc
+doc "scores" get sort >json emit " " emit
+doc "scores" get sum .
+doc >json json> "name" get upper emit " " emit
+"a,b,c" "," split "-" join emit " " emit
+"order #1234 shipped" "#(\\d+)" match 1 get emit " " emit
+EOF
+out=$($A run "$D/lang.ak" --wait 2>&1 || true)
+grep -q '\[1.5,2,3\] 6.5 AGENT a-b-c 1234' <<<"$out" && pass "values, JSON and string words work on a node" || fail "lang: $out"
+out=$(printf '%s\n' 'try "GET" "http://127.0.0.1:1/x" "" http emit catch dup "tool" get emit ": " emit error-msg emit end' | $A run - --caps http --wait 2>&1 || true)
+grep -q "Succeeded" <<<"$out" && grep -q "http: " <<<"$out" && pass "a failing tool call is caught with try/catch and the task succeeds" || fail "try/catch: $out"
+
+echo "== memory: per pod by default, shared scopes on request"
+cat > "$D/mem.yaml" <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: mem-writer}
+spec:
+  caps: [kv]
+  program: |
+    "secret" "only-mine" kv!
+    "ns" "team-value" "@team/k" swap kv!
+    "chat" "user" "hello" hist+ "chat" "assistant" "hi there" hist+
+    "chat" 0 hist@ len . "written" emit
+  agent: {memory: {shared: [team]}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: mem-reader}
+spec:
+  caps: [kv]
+  program: |
+    "[" emit "secret" kv@ emit "] " emit "k" kv@ emit
+  agent: {memory: {scope: team}}
+EOF
+$A apply -f "$D/mem.yaml" >/dev/null
+wait_for "the writer finishes" 20 has "^2 written$" $A logs mem-writer
+wait_for "the reader finishes" 20 has "Succeeded" phase mem-reader
+out=$($A logs mem-reader)
+[[ "$out" == "[] team-value" ]] && pass "another pod cannot read a pod's keys; the shared team scope is visible" || fail "reader: $out"
+has "pod/default/mem-writer" $A memory ls && has "ns/default/team" $A memory ls && pass "akctl memory ls shows both scopes" || fail "memory ls: $($A memory ls)"
+has "assistant: hi there" $A memory history pod/default/mem-writer chat && pass "conversation history is stored" || fail "history"
+
+echo "== hooks: signatures, identity, namespaces, full arguments"
+cat > "$D/no-evil.ak" <<'EOF'
+\ 完整参数：URL 是第二个参数
+event "args" get 1 get "evil" contains? if "no evil hosts" emit 0 else 1 then
+EOF
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -X POST --data-binary @"$D/no-evil.ak" "http://$API/hooks?point=tool.call&owner=policy")
+[[ $code == 403 ]] && pass "an unsigned hook is refused (--require-signed-hooks)" || fail "unsigned hook: HTTP $code"
+out=$($A hook add tool.call "$D/no-evil.ak" --owner policy --sign "ci:00$SECRET" 2>&1 || true)
+grep -q "signature rejected" <<<"$out" && pass "a hook signed with the wrong key is refused" || fail "bad signature: $out"
+$A -n team-a hook add tool.call "$D/no-evil.ak" --owner policy --sign "ci:$SECRET" >/dev/null
+printf '%s\n' 'event "caps" get "udp" contains? if "udp is not allowed" emit 0 else 1 then' > "$D/admission.ak"
+$A hook add admission "$D/admission.ak" --owner gate --sign "ci:$SECRET" >/dev/null
+out=$($A hook ls)
+grep -qE "tool.call +policy +alice +team-a +ci" <<<"$out" && grep -qE "admission +gate +alice" <<<"$out" \
+  && pass "hooks show who registered them, their namespace and signer" || fail "hook ls: $out"
+wait_for "the hook is installed on sim-a" 10 has "sim-a:ok" $A hook ls
+cat > "$D/evil.yaml" <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata: {name: team-a}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: evil-a, namespace: team-a}
+spec:
+  caps: [http]
+  program: |
+    try "GET" "http://evil.example/" "" http emit catch error-msg emit end
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: evil-b}
+spec:
+  caps: [http]
+  program: |
+    try "GET" "http://evil.example/" "" http emit catch error-msg emit end
+EOF
+$A apply -f "$D/evil.yaml" >/dev/null
+wait_for "team-a's pod is denied by the namespaced hook" 20 has "denied by hook" $A -n team-a logs evil-a
+wait_for "the default namespace's pod finishes" 20 has "Succeeded" phase evil-b
+has "denied by hook" $A logs evil-b && fail "the team-a hook must not see the default namespace" || pass "a namespaced hook does not see other namespaces"
+out=$(printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: wants-udp}\nspec:\n  caps: [udp]\n  program: "1 ."\n' | $A apply -f - 2>&1 || true)
+grep -q "denied by admission hook" <<<"$out" && grep -q "udp is not allowed" <<<"$out" && pass "the admission hook on the control plane rejects a pod" || fail "admission: $out"
+
+echo "== budgets"
+printf '%s\n' '4 0 do try "k" kv@ drop "." emit catch error-msg emit cr end loop' > "$D/budget.ak"
+out=$($A run "$D/budget.ak" --caps kv --budget kv@=2 --wait)
+[[ $(grep -c "budget exceeded: 2 kv@ allowed" <<<"$out") == 2 ]] && pass "per-pod budget: the third and fourth kv@ fail" || fail "budget: $out"
+
+echo "== human approval"
+cat > "$D/approve.yaml" <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: needs-ok}
+spec:
+  caps: [notify]
+  program: |
+    "deploying to prod" notify "notified" emit
+  agent: {approval: [notify]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: gets-no}
+spec:
+  caps: [notify]
+  program: |
+    try "rm -rf" notify catch error-msg emit end
+  agent: {approval: [notify]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: times-out}
+spec:
+  caps: [notify]
+  program: |
+    try "late" notify catch error-msg emit end
+  agent: {approval: [notify], approvalTimeoutSeconds: 2}
+EOF
+$A apply -f "$D/approve.yaml" >/dev/null
+# 节点一次跑一个任务：三个 Pod 依次停在批准上
+id_of() { $A approval ls --all | awk -v p="default/$1" '$3==p{print $1}' | head -1; }
+wait_for "needs-ok's tool call waits for approval" 20 bash -c "$A approval ls | grep -q default/needs-ok"
+sleep 1
+[[ $(phase needs-ok) == Running ]] && pass "the pod waits (Running) until someone decides" || fail "needs-ok: $(phase needs-ok)"
+OK_ID=$(id_of needs-ok)
+AK_TOKEN=$BOB $A approval approve "$OK_ID" --note "looks fine" >/dev/null
+wait_for "an approved call goes ahead" 20 has "^notified$" $A logs needs-ok
+wait_for "gets-no waits for approval" 20 bash -c "$A approval ls | grep -q default/gets-no"
+NO_ID=$(id_of gets-no)
+if command -v kubectl >/dev/null || [[ -x /tmp/kbin/kubectl ]]; then
+  K=$(command -v kubectl || echo /tmp/kbin/kubectl)
+  printf '{"note":"not on a Friday"}' > "$D/deny.json"
+  "$K" --server "https://$HTTPS" --certificate-authority "$D/tls/ca.crt" --token "$BOB" \
+    create --raw "/approvals/$NO_ID/deny" -f "$D/deny.json" >/dev/null
+  has "\"status\":\"denied\"" "$K" --server "https://$HTTPS" --certificate-authority "$D/tls/ca.crt" --token "$ADMIN" \
+    get --raw "/approvals/$NO_ID" || fail "kubectl get --raw /approvals"
+  pass "kubectl create --raw denies an approval, kubectl get --raw shows it"
+else
+  AK_TOKEN=$BOB $A approval deny "$NO_ID" --note "not on a Friday" >/dev/null
+fi
+wait_for "a denied call fails and the program catches it" 20 has "not approved: denied by bob: not on a Friday" $A logs gets-no
+wait_for "an approval that nobody answers times out" 30 has "timed out" $A logs times-out
+out=$($A approval ls --all)
+grep -qE "approved +default/needs-ok +notify +policy +bob" <<<"$out" && grep -q expired <<<"$out" \
+  && pass "akctl approval ls shows the decisions and who made them" || fail "approval ls: $out"
+
+echo "== audit"
+out=$($A audit)
+for k in hook.add hook.deny admission.deny budget approval.requested approval.approved approval.denied approval.expired; do
+  grep -q " $k " <<<"$out" || fail "audit has no $k: $out"
+done
+pass "decisions are in the audit log (hook.deny, admission.deny, budget, approvals)"
+
+echo "== checkpoint: node killed mid-run, the pod resumes on another node"
+cat > "$D/ckpt.yaml" <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: long-job}
+spec:
+  caps: [http, kv]
+  fuel: 1000000
+  program: |
+    0 -> k
+    5 0 do
+      k 1 + -> k
+      "POST" "http://127.0.0.1:$WEB/step/" k cat "" http drop
+      "progress" k kv!
+      "GET" "http://127.0.0.1:$WEB/slow" "" http drop
+      "step " emit k . "done on " emit node emit cr
+    loop
+    "finished, progress=" emit "progress" kv@ emit
+  agent: {checkpoint: true}
+EOF
+$A apply -f "$D/ckpt.yaml" >/dev/null
+wait_for "long-job runs on sim-a" 20 has '"nodeName":"sim-a"' $A get pod long-job -o json
+start_node sim-b
+wait_for "sim-b joins" 15 has "sim-b +Ready" $A nodes
+wait_for "two steps are posted before the node dies" 30 has '"/step/2": 1' curl -s "http://127.0.0.1:$WEB/stats"
+has "^[0-9]+ +1 +[0-9]+ +sim-a" $A checkpoints && pass "akctl checkpoints shows the latest checkpoint from sim-a" || fail "checkpoints: $($A checkpoints)"
+kill "$PID_sim_a"
+echo "  killed sim-a"
+wait_for "the pod is rescheduled to sim-b and finishes" 60 has "Succeeded" phase long-job
+out=$($A logs long-job)
+echo "$out" | sed 's/^/    /'
+grep -q "finished, progress=5" <<<"$out" && [[ $(grep -c "^step " <<<"$out") == 5 ]] \
+  && pass "every step appears exactly once" || fail "output: $out"
+grep -q "step 1 done on sim-a" <<<"$out" && grep -q "step 5 done on sim-b" <<<"$out" \
+  && pass "early steps ran on sim-a and the rest on sim-b (resumed, not restarted)" || fail "where: $out"
+stats=$(curl -s "http://127.0.0.1:$WEB/stats")
+[[ "$stats" == '{"/step/1": 1, "/step/2": 1, "/step/3": 1, "/step/4": 1, "/step/5": 1}' ]] \
+  && pass "no side-effecting call was repeated after the resume ($stats)" || fail "posts: $stats"
+TID=$($A get pod long-job | grep -oE '"uid":"pod-[0-9]+"' | grep -oE '[0-9]+' | head -1)
+has '"attempts":2' curl -s -H "Authorization: Bearer $ADMIN" "http://$API/tasks/$TID" \
+  && pass "the pod ran twice (attempts=2)" || fail "attempts"
+grep -q "task .*: start" "$D/sim-b.log" && pass "sim-b's agent started the resumed task" || fail "sim-b log"
+
+echo "== the control plane restarts: memory, approvals and audit are persisted"
+kill "$AKD"; wait "$AKD" 2>/dev/null || true
+start_akd
+has "pod/default/mem-writer" $A memory ls && pass "memory survives a control-plane restart" || fail "memory after restart: $($A memory ls)"
+has "approval.approved" $A audit && pass "audit records survive a restart" || fail "audit after restart"
+has "approved" $A approval ls --all && pass "approvals survive a restart" || fail "approvals after restart"
+$A delete pod mem-writer >/dev/null
+has "pod/default/mem-writer" $A memory ls && fail "a deleted pod's memory must go" || pass "deleting a pod deletes its own memory scope"
+
+echo "all agent runtime checks passed"
