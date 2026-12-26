@@ -2361,7 +2361,12 @@ mod tests {
         p.feed(&call(4, "stdin@", &[]));
         p.feed(&call(5, "mcp:calc/add", &[]));
         p.feed("KEEPALIVE task=9\n");
-        p.feed(&Line::new("ANSWER").num("task", 9).text("text", "fin").finish());
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 9)
+                .text("text", "fin")
+                .finish(),
+        );
         a.poll(&mut p, &mut c);
         let out = p.take();
         let res: Vec<(u64, String, String)> = out
@@ -2388,7 +2393,8 @@ mod tests {
 
     #[test]
     fn definitions_only_keeps_words() {
-        let src = "\\ comment : not-a-def\n: a 1 ; \"x ; y\" . ( : b ; ) : c ( n -- n ) dup * ;\n c .";
+        let src =
+            "\\ comment : not-a-def\n: a 1 ; \"x ; y\" . ( : b ; ) : c ( n -- n ) dup * ;\n c .";
         assert_eq!(definitions_only(src), ": a 1 ;\n: c ( n -- n ) dup * ;\n");
     }
 

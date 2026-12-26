@@ -29,11 +29,12 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 |---|---|
 | 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。 |
 | 🪝 **AI エージェント向けフック** | `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` にロジックを掛けられます。フックはカーネル内で同期実行され、観察も拒否もできます。 |
-| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
+| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
 | ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、組み込みの akv で複製される高可用性（オブジェクトごとに 1 キー、etcd 流の Raft）も備えます。 |
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
 | 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。オーバーレイはクラスタ鍵で暗号化・認証されます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
+| 🤖 **モデル側のエージェント・ハーネス** | `akd` が Anthropic Messages API と OpenAI 互換のエンドポイントに自分でつなぎます（ストリーミング、リトライ、レート制限、トークンと費用の記録、予算）。設定は名前空間ごとの ConfigMap と Secret です。`chat` は会話を保ち、`agent` ではモデルが主導します。モデルのツール呼び出し（組み込みツール、Pod が公開するワード、MCP サーバー）は Pod のノードに戻って実行され、Pod の caps、フック、NetworkPolicy がそのまま効きます。Pod ごとの実行記録、Prometheus の `/metrics`、評価ツールも付いています。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
 | 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
@@ -134,7 +135,7 @@ AK_PODNET=127.0.0.1:47100 ./scripts/run-node.sh kernel-2 &
 ./target/release/akctl events --follow
 ```
 
-`ask` ツールをモデルにつなぐには、`AK_LLM_CMD='モデルのコマンド'` を付けて `akd` を起動します。質問が stdin に渡り、答えを stdout から読みます。
+何も設定しないと `ask` は決定的なモックの答えを返します。本物のモデルを使うには、名前空間に `ak-model` ConfigMap を置くか（[モデルとエージェントループ](#モデルとエージェントループ)を参照）、`AK_LLM_CMD='モデルのコマンド'` を付けて `akd` を起動します。後者では質問が stdin に渡り、答えを stdout から読みます。
 
 ### 6. Kubernetes 風のワークロード
 
@@ -269,6 +270,8 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 "hello from " node cat emit          \ node は現在のノード名
 "runs" kv@                           \ ノードローカルの記憶              （caps: kv）
 "what next?" ask emit                \ コントロールプレーンのモデルに聞く （caps: ask）
+"c" "hi, I am Ada" chat drop "c" "who am I?" chat emit   \ akd が覚えている会話（caps: ask）
+"tidy up the kv store" agent emit    \ モデルが主導し、Pod が提供するツールを呼ぶ（caps: ask）
 "TOKEN" env@                         \ 環境変数、ConfigMap、Secret
 "GET" "/api/v1/namespaces/default/pods" "" api   \ Pod の ServiceAccount としてクラスタ API を呼ぶ（caps: api）
 "GET" "http://greeter/hello" "" http emit        \ クラスタ DNS で Service 名に HTTP（caps: http）
@@ -276,6 +279,55 @@ curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 "dns-svc:53" "query" udp emit                    \ UDP データグラムを 1 つ送り、最初の返事を受け取る（caps: udp）
 "/data/a.txt" "hi" file!                         \ マウントしたボリュームに書く
 ```
+
+## モデルとエージェントループ
+
+モデルにつなぐのは `akd` で、カーネルは直接つなぎません。Pod の `ask`、`chat`、`agent` はノードのリンクを通ってコントロールプレーンに届き、鍵はコントロールプレーンに留まります。名前空間に `ak-model` ConfigMap を置き（`ak-system/ak-model` がクラスタの既定）、鍵は Secret に入れます：
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-model}
+data:
+  provider: anthropic                 # anthropic | openai（互換サーバーなら何でも）| cmd | mock
+  model: claude-sonnet-4-5
+  apiKeySecret: model-key/apiKey      # 同じ名前空間の Secret 名/キー
+  maxTokens: "1024"
+  stream: "true"                      # SSE。テキストは Pod のライブ出力に流れる
+  retries: "3"                        # 429、5xx、タイムアウト。指数バックオフ、Retry-After に従う
+  rateLimitPerMinute: "30"
+  priceInputPerMTok: "3"              # 100 万トークンあたりの米ドル。費用の計算に使う
+  priceOutputPerMTok: "15"
+  budgetUSD: "5"                      # 名前空間ごと。podBudgetUSD / podBudgetTokens は Pod ごと
+  contextTokens: "16000"
+  contextStrategy: summarize          # 古いターンを捨てるか、要約する
+  tools: kv,file,notify               # モデルが呼べる組み込みツール
+```
+
+Pod はアノテーションでモデルに使わせるものを決めます（上限は小さくできるだけで、接続先や鍵は変えられません）：
+
+```yaml
+metadata:
+  annotations:
+    model.ak.dev/words: "triple(n): multiplies n by three"   # ツールとして公開する AgentScript のワード
+    model.ak.dev/mcp: "docs=http://mcp.internal:8080/mcp"    # MCP サーバー（Streamable HTTP）
+spec:
+  caps: [ask, kv, http]
+  program: |
+    : triple ( n -- 3n ) num 3 * ;
+    "Store 14 under key n, triple it and report the result." agent emit
+```
+
+`agent` はツールを function 定義としてモデルに送り、モデルが答えるか、`maxSteps` に達するか、予算が尽きるまでループします。ツール呼び出しはそれぞれ Pod のノードに戻り（`TOOLCALL`）、ノードのエージェントが Pod の caps をもう一度確かめ、プログラム自身の呼び出しと同じ経路で実行するので、`tool.call` フック、NetworkPolicy、ボリュームのマウントがそのまま効きます。MCP サーバーのツールはノードで許可を取ってから `akd` が呼び出し、モデルが一度に複数頼めば並列に実行します。各ステップは Pod の実行記録に残ります：
+
+```bash
+akctl transcript agent-loop          # モデル呼び出し、ツール呼び出し、トークン、費用、所要時間。実行ごとにトレース ID
+akctl usage                          # 名前空間と Pod ごとの呼び出し回数、トークン、費用
+curl -s 127.0.0.1:8080/metrics       # Prometheus：リクエスト、エラー、リトライ、トークン、費用、所要時間、ツール呼び出し
+akctl eval examples/evals/agent.eval # エージェントのタスクを並べて採点（モックでも動く）
+```
+
+制限：会話、実行記録、使用量、予算は `akd` のメモリにだけあり、再起動するとゼロからです。呼び出し前のトークン数は推定です。MCP は Streamable HTTP だけです。ノード上のツール呼び出しは 1 つずつ実行します。全体の一覧は docs/DESIGN.md の「模型与 Agent harness」にあります。`examples/manifests/model-config.yaml` と `examples/manifests/agent-loop.yaml` はそのまま apply できます。
 
 ## ホストをまたぐ Pod
 
@@ -311,12 +363,13 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 
 | スクリプト | 確かめること |
 |---|---|
-| `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
+| `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト（モデルのクライアント、SSE の解析、リトライ、MCP、ハーネスを含む） |
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
 | `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
-| `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
+| `scripts/agent-harness-test.sh` | モデル側の 62 項目。ローカルの偽の Anthropic、OpenAI 互換、MCP サーバーを相手に（本物の API にはつながない）：鍵は Secret から取りログに出ない、SSE ストリーミングが `logs -f` に流れる、429 とタイムアウトのリトライ、5xx、予算、レート制限、コンテキストの要約、組み込みツール・ワード・MCP ツールを使うエージェントループ（MCP の並列呼び出し）、モデル主導の呼び出しにも caps・フック・NetworkPolicy が効く、HTTPS、実行記録、`/metrics`、`akctl eval` |
+| `scripts/e2e.sh` | フック、ask、カーネルノード上のエージェントループ、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
 | `scripts/akv-test.sh` | 3 レプリカの akv で 61 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、公式 `etcdctl` による gRPC、etcd 3.6.4 との応答と etcdctl 出力の比較 |
@@ -326,7 +379,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。モデル側のハーネスは会話、実行記録、予算を `akd` のメモリにだけ持ちます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
 **最新**：5 つの機能が同時に入りました。akv が etcd v3 の gRPC API を話すようになり、公式の etcdctl がそのまま使えます（52 個の出力が etcd 3.6.4 と同一）。同じクライアントで比べると etcd の 1.3〜2.5 倍です。コントロールプレーンの高可用は変更されたオブジェクトだけを記録し（ConfigMap 1000 個で 1 回のコミットが約 5 ms から 0.1 ms 未満に）、レプリカをオンラインで追加・削除できます。ホストをまたぐ Pod 通信は共有鍵で暗号化・認証されます。`exec -it` のシェルにパイプ、変数、ジョブ制御が入りました。クイックスタートのコマンドはすべて CI で実行されます。その前に、コントロールプレーンの高可用の akv への移行、`kubectl exec -it` の本物の端末、ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 

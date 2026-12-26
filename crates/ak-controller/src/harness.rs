@@ -649,7 +649,9 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
                 ))
                 .or_default() += 1;
             g.inflight.remove(&key);
-            g.agents.remove(&pod.id);
+            if verb == "AGENT" {
+                g.agents.remove(&pod.id);
+            }
         }
         let mut s = step(
             &pod,
@@ -841,8 +843,17 @@ fn run_chat(
 
 // ------------------------------------------------------------------ 工具
 
-/// 内置工具：(给模型的名字, AgentScript 的工具词, 需要的权限, 参数, 说明)
-pub const BUILTIN: &[(&str, &str, Option<&str>, &[&str], &str)] = &[
+/// 内置工具的一行：(给模型的名字, AgentScript 的工具词, 需要的权限, 参数, 说明)
+pub type Builtin = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static [&'static str],
+    &'static str,
+);
+
+/// 模型可以调用的内置工具
+pub const BUILTIN: &[Builtin] = &[
     ("kv_get", "kv@", Some("kv"), &["key"], "Read a value from the node's key-value memory. Returns an empty string when the key is not set."),
     ("kv_set", "kv!", Some("kv"), &["key", "value"], "Store a value in the node's key-value memory."),
     ("notify", "notify", Some("notify"), &["text"], "Post an event to the cluster event stream."),
@@ -1110,6 +1121,10 @@ fn run_agent(
         .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM.to_string());
     let mut msgs = vec![Message::user(goal)];
     for n in 1..=cfg.max_steps {
+        // Pod 被删掉或者重排了：不再调模型
+        if !alive(st, pod) {
+            return Err("the pod is no longer running".into());
+        }
         let dropped = trim_agent(Some(&system), &mut msgs, cfg.context_tokens);
         if dropped > 0 {
             record(

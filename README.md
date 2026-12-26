@@ -29,11 +29,12 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 |---|---|
 | 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. |
 | 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `task.exit` and `heartbeat`. Hooks run synchronously in the kernel and can observe or deny. |
-| 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
+| 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `chat`, `agent`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
+| 🤖 **A model-side agent harness** | `akd` talks to the Anthropic Messages API and OpenAI-compatible endpoints itself (streaming, retries, rate limits, token and cost accounting, budgets), configured per namespace from a ConfigMap and a Secret. `chat` keeps conversations, and `agent` lets the model drive: its tool calls (builtin tools, words the pod exports, MCP servers) run back on the pod's node under the pod's caps, hooks and NetworkPolicy. Per-pod transcripts, Prometheus `/metrics` and an eval runner come with it. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
 | 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 149 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
@@ -134,7 +135,7 @@ Kernel logs go to `target/nodes/<name>.log`. `scripts/run-node.sh` also reads `A
 ./target/release/akctl events --follow
 ```
 
-To back the `ask` tool with a model, start `akd` with `AK_LLM_CMD='your-model-command'`. The question arrives on stdin and the answer is read from stdout.
+Without any configuration `ask` answers with a deterministic mock. To use a real model, put an `ak-model` ConfigMap in the namespace (see [Models and the agent loop](#models-and-the-agent-loop)), or start `akd` with `AK_LLM_CMD='your-model-command'`: the question arrives on stdin and the answer is read from stdout.
 
 ### 6. Kubernetes-style workloads
 
@@ -269,6 +270,8 @@ With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every r
 "hello from " node cat emit          \ node is the current node's name
 "runs" kv@                           \ node-local memory              (caps: kv)
 "what next?" ask emit                \ ask the control plane's model  (caps: ask)
+"c" "hi, I am Ada" chat drop "c" "who am I?" chat emit   \ a conversation kept by akd (caps: ask)
+"tidy up the kv store" agent emit    \ the model drives, calling the tools the pod offers (caps: ask)
 "TOKEN" env@                         \ env, ConfigMaps, Secrets
 "GET" "/api/v1/namespaces/default/pods" "" api   \ the cluster API as the pod's ServiceAccount (caps: api)
 "GET" "http://greeter/hello" "" http emit        \ HTTP by Service name via cluster DNS (caps: http)
@@ -276,6 +279,55 @@ With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every r
 "dns-svc:53" "query" udp emit                    \ one UDP datagram out, the first reply back (caps: udp)
 "/data/a.txt" "hi" file!                         \ write to a mounted volume
 ```
+
+## Models and the agent loop
+
+The model is reached from `akd`, never from the kernel: a pod's `ask`, `chat` and `agent` go over the node link, and keys stay in the control plane. Configure a namespace with an `ak-model` ConfigMap (`ak-system/ak-model` is the cluster default) and keep the key in a Secret:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-model}
+data:
+  provider: anthropic                 # anthropic | openai (any compatible server) | cmd | mock
+  model: claude-sonnet-4-5
+  apiKeySecret: model-key/apiKey      # Secret name/key in the same namespace
+  maxTokens: "1024"
+  stream: "true"                      # SSE; text streams into the pod's live output
+  retries: "3"                        # 429, 5xx and timeouts, with backoff and Retry-After
+  rateLimitPerMinute: "30"
+  priceInputPerMTok: "3"              # USD per million tokens, for cost accounting
+  priceOutputPerMTok: "15"
+  budgetUSD: "5"                      # per namespace; podBudgetUSD / podBudgetTokens per pod
+  contextTokens: "16000"
+  contextStrategy: summarize          # trim the oldest turns, or summarize them
+  tools: kv,file,notify               # builtin tools the model may call
+```
+
+A pod picks what the model may use with annotations (they can narrow limits, not raise them or change the endpoint):
+
+```yaml
+metadata:
+  annotations:
+    model.ak.dev/words: "triple(n): multiplies n by three"   # AgentScript words exported as tools
+    model.ak.dev/mcp: "docs=http://mcp.internal:8080/mcp"    # MCP servers (streamable HTTP)
+spec:
+  caps: [ask, kv, http]
+  program: |
+    : triple ( n -- 3n ) num 3 * ;
+    "Store 14 under key n, triple it and report the result." agent emit
+```
+
+`agent` sends the tools to the model as function definitions and loops until the model answers, `maxSteps` is reached or the budget runs out. Each tool call goes back to the pod's node (`TOOLCALL`), where the agent checks the pod's caps again and runs it through the usual path, so `tool.call` hooks, NetworkPolicy and volume mounts apply; calls to MCP servers are authorized on the node and sent by `akd`, in parallel when the model asks for several. Every step lands in the pod's transcript:
+
+```bash
+akctl transcript agent-loop          # model calls, tool calls, tokens, cost, latency, one trace id per run
+akctl usage                          # calls, tokens and cost per namespace and pod
+curl -s 127.0.0.1:8080/metrics       # Prometheus: requests, errors, retries, tokens, cost, latency, tool calls
+akctl eval examples/evals/agent.eval # run a set of agent tasks and score them (works with the mock)
+```
+
+Limits: conversations, transcripts, usage and budgets live in `akd`'s memory and start over when it restarts; token counts before a call are estimates; MCP is streamable HTTP only; tool calls on a node run one at a time. See "模型与 Agent harness" in docs/DESIGN.md for the full list. `examples/manifests/model-config.yaml` and `examples/manifests/agent-loop.yaml` are ready to apply.
 
 ## Pods across hosts
 
@@ -311,12 +363,13 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 
 | Script | What it checks |
 |---|---|
-| `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
+| `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller, including the model clients, SSE parsing, retries, MCP and the harness |
 | `scripts/smoke.sh` | 149 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 332 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/quickstart-test.sh` | 36 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
-| `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
+| `scripts/agent-harness-test.sh` | 62 checks on the model side against local fake Anthropic, OpenAI-compatible and MCP servers (no real API): keys from Secrets and never logged, SSE streaming into `logs -f`, 429/timeout retries, 5xx, budgets, rate limits, context summarizing, the agent loop with builtin, word and MCP tools (parallel MCP calls), caps, hooks and NetworkPolicy on model-driven calls, HTTPS, transcripts, `/metrics`, `akctl eval` |
+| `scripts/e2e.sh` | Hooks, ask, the agent loop on a kernel node, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
 | `scripts/akv-test.sh` | 61 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, the official `etcdctl` over gRPC, and the same answers and etcdctl output as etcd 3.6.4 |
@@ -326,7 +379,7 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. The model-side harness keeps conversations, transcripts and budgets in `akd`'s memory only. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
 **Latest:** five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
 
