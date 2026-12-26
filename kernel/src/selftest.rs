@@ -260,6 +260,12 @@ fn isolation_test(t: &mut Tally) {
         let secret = a.grow(4096).ok()?;
         a.write_user(secret, b"top secret").ok()?;
         let pid = sched.spawn(a);
+        // task 接口：睡眠的进程不就绪，醒来后又就绪
+        let now = crate::clock::millis();
+        sched.block(pid, now + 5);
+        let blocked = sched.next_ready(0).is_none();
+        sched.wake(now + 10);
+        let woke = sched.next_ready(0) == Some(pid);
         let addr = format!("{secret:#x}");
         let c = Case {
             name: "isolation: process B reads process A's secret page",
@@ -274,7 +280,11 @@ fn isolation_test(t: &mut Tally) {
         };
         run_case(t, &c);
         let a = sched.get(pid)?;
-        let intact = a.0.read_user(secret, 10)? == b"top secret" && secret >= HEAP_BASE + (1 << 20);
+        let intact = a.0.read_user(secret, 10)? == b"top secret"
+            && secret >= HEAP_BASE + (1 << 20)
+            && blocked
+            && woke;
+        a.1 = crate::process::State::Exited(0);
         sched.remove(pid);
         Some(intact)
     })()
@@ -476,6 +486,26 @@ pub fn fs_crash_test(mode: &str, n: u64) -> ! {
             }
             crate::println!("[fstest] write done");
             crate::io::qemu_exit(0x10);
+            crate::io::halt_forever()
+        }
+        "ls" => {
+            // 列出整个磁盘（迁移测试用）并做一致性检查
+            for (f, len) in root.walk_files("/").unwrap_or_default() {
+                let st = root.stat(&f, c);
+                let head = root
+                    .read_at(&f, 0, 32, c)
+                    .map(|d| String::from_utf8_lossy(&d).into_owned())
+                    .unwrap_or_default();
+                crate::println!(
+                    "[fstest] {f} {len} bytes mode {:o} uid {}: {head:?}",
+                    st.as_ref().map(|s| s.mode & 0o7777).unwrap_or(0),
+                    st.map(|s| s.uid).unwrap_or(0)
+                );
+            }
+            let fsck = root.check();
+            crate::println!("[fstest] fsck {fsck:?}");
+            crate::println!("[fstest] {}", if fsck.is_ok() { "PASS" } else { "FAIL" });
+            crate::io::qemu_exit(if fsck.is_ok() { 0x10 } else { 0x11 });
             crate::io::halt_forever()
         }
         _ => {

@@ -108,7 +108,8 @@ struct Desc {
 impl Transport {
     /// 找 modern 设备：设备号 0x1040 + virtio 设备类型（或者 transitional 的老设备号），第 `nth` 个。
     pub fn find(modern_id: u16, transitional_id: u16, nth: usize) -> Option<Transport> {
-        let d = pci::find_nth(0x1af4, modern_id, nth).or_else(|| pci::find_nth(0x1af4, transitional_id, nth))?;
+        let d = pci::find_nth(0x1af4, modern_id, nth)
+            .or_else(|| pci::find_nth(0x1af4, transitional_id, nth))?;
         // 状态寄存器 bit 4：有能力表
         if (pci::read32(&d, 0x04) >> 16) & 0x10 == 0 {
             return None;
@@ -218,6 +219,16 @@ impl Transport {
             last_used: 0,
             free: (0..size).rev().collect(),
         })
+    }
+
+    /// PCI 位置（总线:设备.功能），启动日志用
+    pub fn bdf(&self) -> alloc::string::String {
+        alloc::format!(
+            "{:02x}:{:02x}.{}",
+            self.dev.bus,
+            self.dev.dev,
+            self.dev.func
+        )
     }
 
     pub fn driver_ok(&mut self) {

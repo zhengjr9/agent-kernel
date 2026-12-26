@@ -45,6 +45,14 @@ pub struct UserCtx {
 
 const TRAP_SYSCALL: u64 = 0x100;
 
+// 下面汇编里直接写的选择子（iretq 回用户态的 SS = 0x33、CS = 0x3b，回内核后数据段 0x10）要和 gdt.rs 一致
+const _: () = assert!(
+    crate::gdt::UDATA == 0x33
+        && crate::gdt::UCODE == 0x3b
+        && crate::gdt::KDATA == 0x10
+        && crate::gdt::TSS_SEL == 0x18
+);
+
 global_asm!(
     r#"
     .section .text

@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod acpi_pm;
 mod boot;
 mod clock;
 mod crash;
@@ -21,7 +22,6 @@ mod net;
 mod paging;
 mod pci;
 mod podnet;
-mod acpi_pm;
 mod process;
 mod pvh;
 mod rng;
@@ -394,11 +394,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         None => println!("[acpi] no ACPI tables (power off falls back to isa-debug-exit)"),
     }
     match virtio_rng::init() {
-        Some(n) => {
-            println!("[rng]  virtio-rng: {n} bytes of seed");
+        Some((n, at)) => {
+            println!("[rng]  virtio-rng: {n} bytes of seed (pci {at})");
             devices.push("virtio-rng".into());
         }
-        None => println!("[rng]  no virtio-rng; seeded from {}", rng::sources().join(" + ")),
+        None => println!(
+            "[rng]  no virtio-rng; seeded from {}",
+            rng::sources().join(" + ")
+        ),
     }
     if let Some(cid) = virtio_vsock::probe() {
         println!("[vsock] virtio-vsock, guest cid {cid}");
@@ -538,12 +541,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     if let Some(spec) = &vsock {
         match virtio_vsock::VsockLink::new(spec) {
             Some(mut link) => {
-                println!("[agent] control plane on vsock {spec} (guest cid {})", link.cid);
+                println!(
+                    "[agent] control plane on vsock {spec} (guest cid {})",
+                    link.cid
+                );
                 loop {
                     agent.poll(&mut link, &mut plat);
                 }
             }
-            None => println!("[vsock] no usable virtio-vsock device for vsock={spec}, falling back"),
+            None => {
+                println!("[vsock] no usable virtio-vsock device for vsock={spec}, falling back")
+            }
         }
     }
     match cp {

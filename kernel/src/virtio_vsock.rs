@@ -157,7 +157,11 @@ impl VsockLink {
         let n = HDR + data.len();
         unsafe {
             core::ptr::copy_nonoverlapping(h.as_ptr(), self.tx_buf as *mut u8, HDR);
-            core::ptr::copy_nonoverlapping(data.as_ptr(), (self.tx_buf + HDR as u64) as *mut u8, data.len());
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                (self.tx_buf + HDR as u64) as *mut u8,
+                data.len(),
+            );
         }
         if self.tx.push(&[(self.tx_buf, n as u32, false)]).is_none() {
             return false;
@@ -199,7 +203,8 @@ impl VsockLink {
             let Some(&(_, buf)) = self.rx_bufs.iter().find(|(h, _)| *h == head) else {
                 continue;
             };
-            let pkt = unsafe { core::slice::from_raw_parts(buf as *const u8, (len as usize).min(RXBUF)) };
+            let pkt =
+                unsafe { core::slice::from_raw_parts(buf as *const u8, (len as usize).min(RXBUF)) };
             if pkt.len() >= HDR {
                 self.packet(pkt);
             }
@@ -227,7 +232,10 @@ impl VsockLink {
             St::Connected => {
                 // 对方还剩多少接收缓冲区
                 while !self.out.is_empty() {
-                    let room = self.peer_alloc.wrapping_sub(self.tx_cnt.wrapping_sub(self.peer_fwd)) as usize;
+                    let room = self
+                        .peer_alloc
+                        .wrapping_sub(self.tx_cnt.wrapping_sub(self.peer_fwd))
+                        as usize;
                     if room == 0 {
                         self.send(OP_CREDIT_REQUEST, &[]);
                         break;

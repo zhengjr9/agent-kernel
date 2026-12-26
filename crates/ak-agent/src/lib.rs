@@ -921,8 +921,23 @@ impl Agent {
                 plat.fs_cred(0, 0);
                 if let Ok(files) = plat.disk_list(&dir) {
                     let n = files.len();
+                    // 有真正目录的磁盘（akfs v2）：文件删完再从深到浅删目录
+                    let mut dirs: Vec<String> = vec![prefix.trim_end_matches('/').to_string()];
                     for (f, _) in files {
                         let _ = plat.disk_delete(&f);
+                        let mut d = f.as_str();
+                        while let Some((parent, _)) = d.rsplit_once('/') {
+                            if parent.len() <= dirs[0].len() {
+                                break;
+                            }
+                            dirs.push(parent.to_string());
+                            d = parent;
+                        }
+                    }
+                    dirs.sort_by_key(|d| core::cmp::Reverse(d.len()));
+                    dirs.dedup();
+                    for d in &dirs {
+                        let _ = plat.disk_delete(d);
                     }
                     plat.console(&format!(
                         "[agent] removed {n} file(s) under {prefix} from the local disk\n"

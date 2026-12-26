@@ -505,7 +505,12 @@ fn main() {
         ["nodes", ..] => print!("{}", get("/nodes?format=text")),
         ["node", act @ ("poweroff" | "reboot"), name] => {
             let action = if *act == "poweroff" { "off" } else { "reboot" };
-            match http(&server, "POST", &format!("/nodes/{name}/power?action={action}"), "") {
+            match http(
+                &server,
+                "POST",
+                &format!("/nodes/{name}/power?action={action}"),
+                "",
+            ) {
                 Ok((202, _)) => println!("node {name}: {act} requested"),
                 Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
                 Err(e) => die(&e),

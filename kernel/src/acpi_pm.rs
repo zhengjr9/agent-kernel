@@ -33,7 +33,9 @@ pub fn get() -> Option<Acpi> {
 }
 
 fn sum(p: u64, n: usize) -> u8 {
-    (0..n).fold(0u8, |a, i| a.wrapping_add(unsafe { ((p + i as u64) as *const u8).read() }))
+    (0..n).fold(0u8, |a, i| {
+        a.wrapping_add(unsafe { ((p + i as u64) as *const u8).read() })
+    })
 }
 fn rd8(p: u64) -> u8 {
     unsafe { (p as *const u8).read_unaligned() }
@@ -50,11 +52,16 @@ fn sig(p: u64) -> [u8; 4] {
 
 /// 物理地址能不能直接访问（恒等映射覆盖了 4 GiB 以下和全部内存）
 fn ok(p: u64, len: u64) -> bool {
-    p != 0 && crate::paging::kernel_translate(p).is_some() && crate::paging::kernel_translate(p + len - 1).is_some()
+    p != 0
+        && crate::paging::kernel_translate(p).is_some()
+        && crate::paging::kernel_translate(p + len - 1).is_some()
 }
 
 fn find_rsdp(hint: u64) -> Option<u64> {
-    if hint != 0 && ok(hint, 20) && unsafe { (hint as *const [u8; 8]).read_unaligned() } == *b"RSD PTR " {
+    if hint != 0
+        && ok(hint, 20)
+        && unsafe { (hint as *const [u8; 8]).read_unaligned() } == *b"RSD PTR "
+    {
         return Some(hint);
     }
     let mut p = 0xE0000;

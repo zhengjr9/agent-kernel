@@ -37,9 +37,10 @@ fn read(r: &mut Rng, out: &mut [u8]) -> usize {
     }
 }
 
-/// 找设备、取种子；返回取到的字节数（没有设备时 None）。
-pub fn init() -> Option<usize> {
+/// 找设备、取种子；返回 (取到的字节数, PCI 位置)（没有设备时 None）。
+pub fn init() -> Option<(usize, alloc::string::String)> {
     let mut t = Transport::find(0x1044, 0x1005, 0)?;
+    let at = t.bdf();
     t.negotiate(0)?;
     let q = t.queue(0, 16)?;
     t.driver_ok();
@@ -57,7 +58,7 @@ pub fn init() -> Option<usize> {
         crate::rng::seed_hw(&seed[..got], "virtio-rng");
     }
     unsafe { *core::ptr::addr_of_mut!(DEV) = Some(r) };
-    Some(got)
+    Some((got, at))
 }
 
 /// 再从设备补一点熵（启动用户进程时调用）。

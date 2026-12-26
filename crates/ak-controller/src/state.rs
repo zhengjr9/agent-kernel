@@ -276,7 +276,10 @@ impl Task {
             .n("fuel_used", self.fuel_used)
             .raw(
                 "exit_code",
-                &self.exit_code.map(|c| c.to_string()).unwrap_or("null".into()),
+                &self
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or("null".into()),
             )
             .raw("caps", &json::str_arr(&self.spec.caps))
             .b("require_vmx", self.spec.require_vmx)

@@ -50,8 +50,6 @@ struct Phdr {
 
 pub struct Loaded {
     pub entry: u64,
-    /// 映像占用的最高地址（堆从更高的地方开始，这里只用于诊断）
-    pub end: u64,
 }
 
 /// 写用户内存（经页表查物理页，恒等映射访问）；装载和重定位时用，忽略页的只读属性。
@@ -165,7 +163,6 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
     }
     Ok(Loaded {
         entry: base + entry,
-        end,
     })
 }
 

@@ -359,7 +359,9 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             // 节点内核上次开机崩溃了（panic 或内核态 CPU 异常），这次开机从磁盘的崩溃记录里读出来报告
             let text = m.get_text("text").unwrap_or_default();
             let text = text.trim();
-            eprintln!("[gateway] node {node} reported a kernel crash on its previous boot:\n{text}");
+            eprintln!(
+                "[gateway] node {node} reported a kernel crash on its previous boot:\n{text}"
+            );
             let first = text
                 .lines()
                 .find(|l| !l.trim().is_empty())
