@@ -196,6 +196,8 @@ impl Host for GuestHost {
 
 /// L2 guest 的入口（64 位长模式，栈是 guest 自己那份 `STACK`）。
 extern "C" fn guest_main() -> ! {
+    // guest 只看得到 [0, 64 MiB)：只用内核映像里的静态堆，不碰 L1 扩展出去的页
+    crate::heap::HEAP.arena_only();
     let job = unsafe { &*core::ptr::addr_of!(JOB) };
     let src = core::str::from_utf8(&job.src[..job.src_len as usize]).unwrap_or("");
     let caps_s = core::str::from_utf8(&job.caps[..job.caps_len as usize]).unwrap_or("");
@@ -485,14 +487,29 @@ impl L2Runtime {
         if end > GUEST_SIZE || end > GUEST_BASE {
             return Err("kernel image too large for the L2 window".into());
         }
+        // 模板和私有页池是固定的物理区间：从帧分配器整段拿走（开机早期分配都从高地址来，这里一定空着）
+        if !crate::mm::reserve(GUEST_BASE, GUEST_SIZE + POOL_SIZE) {
+            return Err(format!(
+                "physical memory {}..{} MiB is already in use",
+                GUEST_BASE >> 20,
+                (POOL_BASE + POOL_SIZE) >> 20
+            ));
+        }
         unsafe {
             // 模板：开机时的内核映像（地址不变），之后不再改
             core::ptr::write_bytes(GUEST_BASE as *mut u8, 0, GUEST_SIZE as usize);
-            core::ptr::copy_nonoverlapping(
-                start as *const u8,
-                (GUEST_BASE + start) as *mut u8,
-                (end - start) as usize,
-            );
+            // 逐页复制，跳过没映射的页（栈下面的保护页，内容本来就是 0）
+            let mut pa = start;
+            while pa < end {
+                if crate::paging::kernel_translate(pa).is_some() {
+                    core::ptr::copy_nonoverlapping(
+                        pa as *const u8,
+                        (GUEST_BASE + pa) as *mut u8,
+                        4096,
+                    );
+                }
+                pa += 4096;
+            }
             // guest 页表（模板里那份内核页表）预先置上 A/D 位，guest 不用在运行中回写页表项
             let cr3 = crate::io::read_cr3() & !0xFFF;
             premark(cr3, 4);

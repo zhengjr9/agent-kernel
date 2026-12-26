@@ -9,19 +9,27 @@ extern crate alloc;
 
 mod boot;
 mod clock;
+mod crash;
+mod elf;
+mod gdt;
 mod heap;
 mod idt;
 mod io;
 mod l2;
+mod mm;
 mod net;
+mod paging;
 mod pci;
 mod podnet;
+mod process;
 mod pvh;
 mod rtc;
 mod sandbox;
 #[macro_use]
 mod serial;
 mod svm;
+mod utimer;
+mod vfs;
 mod virtio_blk;
 mod virtio_net;
 mod vmx;
@@ -50,7 +58,7 @@ impl Platform for KernelPlatform {
         self.uptime.secs()
     }
     fn free_mem_mb(&mut self) -> u64 {
-        ((heap::HEAP_SIZE - heap::HEAP.used()) / (1024 * 1024)) as u64
+        free_mem_bytes() >> 20
     }
     fn console(&mut self, s: &str) {
         print!("{s}");
@@ -168,10 +176,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "ak-kernel {} — AI Native Agent kernel (x86_64)",
         env!("CARGO_PKG_VERSION")
     );
+    gdt::init();
     idt::init();
     heap::HEAP.init();
     clock::init();
     let boot = pvh::parse(start_info);
+    // 物理内存：帧分配器管全部可用内存，内核换上自己的四级页表，堆从此可以向帧分配器扩展
+    mm::init(&boot.regions, &[(boot.start_info, boot.start_info + 4096)]);
+    paging::init(&boot.regions);
+    heap::HEAP.enable_growth();
+    process::init();
+    utimer::init();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot
@@ -186,10 +201,21 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         })
         .collect();
     println!("[boot] cmdline: {:?}", shown.join(" "));
+    let (ks, ke) = mm::kernel_image();
     println!(
-        "[boot] ram {} MiB, kernel heap {} MiB",
+        "[mem]  ram {} MiB in {} region(s), {} MiB usable frames, {} MiB free, kernel image {:#x}..{:#x}, heap {} MiB static + growth",
         boot.ram_bytes >> 20,
+        boot.regions.iter().filter(|r| r.kind == 1).count(),
+        mm::total_bytes() >> 20,
+        mm::free_bytes() >> 20,
+        ks,
+        ke,
         heap::HEAP_SIZE >> 20
+    );
+    println!(
+        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages, lapic timer {} ticks/ms",
+        mm::top().max(4 << 30),
+        utimer::ticks_per_ms()
     );
 
     let v = vmx::probe_and_enable();
@@ -314,10 +340,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         ip,
         // Pod 网络的名字（`podnet=NAME`）：接在同一个交换机、或者经覆盖网络互联的交换机上的节点用同一个名字
         // （默认就是 `l2`）；不同名字的节点不直连，经控制面转发
-        podnet: podnet.then(|| match boot.arg("podnet").filter(|n| ak_proto::valid_net_name(n)) {
-            Some(n) => &*alloc::boxed::Box::leak(alloc::format!("l2/{n}").into_boxed_str()),
-            None => "l2",
-        }),
+        podnet: podnet.then(
+            || match boot.arg("podnet").filter(|n| ak_proto::valid_net_name(n)) {
+                Some(n) => &*alloc::boxed::Box::leak(alloc::format!("l2/{n}").into_boxed_str()),
+                None => "l2",
+            },
+        ),
         disk_mb,
     };
     match &cp {
@@ -484,9 +512,12 @@ fn report_l2(tag: &str, r: &l2::Report) {
     );
 }
 
+/// 节点的空闲内存：帧分配器里的空闲页加上堆里还没用掉的部分。
+pub fn free_mem_bytes() -> u64 {
+    mm::free_bytes() + (heap::HEAP.capacity() - heap::HEAP.used()) as u64
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("\n!!! kernel panic: {info}");
-    io::qemu_exit(0x7e);
-    io::halt_forever()
+    crash::panic(info)
 }

@@ -14,8 +14,6 @@
 //! 和上联网卡一样单核轮询。
 use crate::clock;
 use crate::net::{now, Rx, TcpStack, Tx};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium};
-use smoltcp::time::Instant;
 use crate::println;
 use crate::virtio_net::{is_pod_mac, VirtioNet};
 use ak_agent::{Incoming, Proto};
@@ -24,7 +22,9 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, Ipv4Address};
 
 const BUF: usize = 16 * 1024;
@@ -51,7 +51,8 @@ impl Device for PodDev {
         loop {
             let frame = self.nic.recv(|f| f.to_vec())?;
             // ARP 请求（以太类型 0x0806，操作 1）：目标地址不是本节点的就丢掉
-            let arp_req = frame.len() >= 42 && frame[12..14] == [0x08, 0x06] && frame[20..22] == [0, 1];
+            let arp_req =
+                frame.len() >= 42 && frame[12..14] == [0x08, 0x06] && frame[20..22] == [0, 1];
             if arp_req && !self.mine.iter().any(|a| frame[38..42] == a[..]) {
                 continue;
             }
@@ -194,7 +195,10 @@ impl PodNet {
         self.dev.mine.retain(|x| *x != o);
         self.dev.mine.insert(0, o);
         self.announced = 0;
-        println!("[pod]  pod ip {a}/16, pods in {}.{}.{}.0/24", o[0], o[1], o[2]);
+        println!(
+            "[pod]  pod ip {a}/16, pods in {}.{}.{}.0/24",
+            o[0], o[1], o[2]
+        );
         self.poll();
     }
 
@@ -271,7 +275,11 @@ impl PodNet {
     pub fn listen(&mut self, ip: &str, port: u16, proto: Proto) -> Result<(), String> {
         let a = self.pod_addr(ip)?;
         if proto == Proto::Udp {
-            if !self.udp_listeners.iter().any(|(x, p, _)| *x == a && *p == port) {
+            if !self
+                .udp_listeners
+                .iter()
+                .any(|(x, p, _)| *x == a && *p == port)
+            {
                 let mut s = crate::net::udp_socket();
                 s.bind(smoltcp::wire::IpListenEndpoint {
                     addr: Some(a.into()),
@@ -547,7 +555,10 @@ impl PodNet {
         if let Some(i) = self.udp_peers.iter().position(|(id, _, _)| *id == conn) {
             let (_, h, peer) = self.udp_peers.remove(i);
             let data = &body.as_bytes()[..body.len().min(1400)];
-            let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(data, peer);
+            let _ = self
+                .sockets
+                .get_mut::<udp::Socket>(h)
+                .send_slice(data, peer);
             self.poll();
             return;
         }
