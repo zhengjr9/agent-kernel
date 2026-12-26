@@ -447,6 +447,21 @@ pub fn check_service(s: &State, caller: u64, ns: &str, svc: &str) -> Result<(), 
     check(s, &src, &dst, service_port(s, ns, svc)).map_err(|e| format!("service {ns}/{svc}: {e}"))
 }
 
+/// 别的成员集群经联邦网关调用这个 Service（多集群服务，见 `mcs.rs`）：调用方是对方集群里同名命名空间
+/// （命名空间相同性，KEP-1645）中带这些标签的 Pod，身份由对方网关的证书担保。只检查这边的入站策略。
+pub fn check_service_from(s: &State, src: &End, ns: &str, svc: &str) -> Result<(), String> {
+    let Some(dst) = backend_end(s, ns, svc) else {
+        return Ok(());
+    };
+    let port = service_port(s, ns, svc);
+    if !ingress_allowed(s, src, &dst, port) {
+        return Err(format!(
+            "service {ns}/{svc}: ingress on port {port} denied by NetworkPolicy"
+        ));
+    }
+    Ok(())
+}
+
 /// 集群外的客户端经 `services/proxy` 访问。
 pub fn check_proxy(s: &State, ns: &str, svc: &str) -> Result<(), String> {
     let Some(dst) = backend_end(s, ns, svc) else {

@@ -34,6 +34,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
 | 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。オーバーレイはクラスタ鍵で暗号化・認証されます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
+| 🌍 **マルチクラスタフェデレーション** | `akd --federation` は PropagationPolicy と OverridePolicy で普通のリソースをメンバークラスタに配ります（レプリカ分割、region 分散、フェイルオーバーと復帰）。Multi-Cluster Services API により、エージェントは相互 TLS のゲートウェイを通して別クラスタの Service を `clusterset.local` の名前で `call` できます。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
 | 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
@@ -291,6 +292,81 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホ�
 
 鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。`scripts/podnet-crypto-test.sh` と `scripts/smoke.sh` がこの構成を 1 台のマシンで検証します。
 
+## マルチクラスタフェデレーション
+
+`akd --federation NAME` で akd はフェデレーションのコントロールプレーンになります。Karmada と Kubernetes の Multi-Cluster Services API（KEP-1645）にならったものです。akd の API、RBAC、watch、永続化はそのままで、ノードもワークロードコントローラも動かしません。普通のリソースを `PropagationPolicy` と一緒にここへ送ると、フェデレーションがメンバークラスタでそれを作成・更新・削除し、状態を集約し、障害が起きたクラスタからレプリカを移します。
+
+```bash
+# 普通の akd クラスタ 3 つ（それぞれフェデレーションゲートウェイ付き）とフェデレーションのコントロールプレーン
+for i in 1 2 3; do
+  ./target/release/akd --api 127.0.0.1:19${i}80 --nodes 127.0.0.1:19${i}70 --dns 127.0.0.1:19${i}53 \
+    --fed-gateway 127.0.0.1:19${i}43 --pod-index-base ${i}0 --data-dir /tmp/member$i &
+  ./target/release/ak-node-sim --name m$i-a --server 127.0.0.1:19${i}70 &
+done
+./target/release/akd --federation fed --api 127.0.0.1:19080 --data-dir /tmp/fed &
+sleep 1
+export AK_SERVER=127.0.0.1:19080
+./target/release/akctl fed join m1 --cluster-server http://127.0.0.1:19180 --gateway 127.0.0.1:19143 --labels region=ap
+./target/release/akctl fed join m2 --cluster-server http://127.0.0.1:19280 --gateway 127.0.0.1:19243 --labels region=ap
+./target/release/akctl fed join m3 --cluster-server http://127.0.0.1:19380 --gateway 127.0.0.1:19343 --labels region=eu
+./target/release/akctl fed clusters
+```
+
+```yaml
+# web-fed.yaml：8 レプリカを 4/2/2 に分け、eu クラスタでは挨拶を変え、障害が 30 秒続いたら移す
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  replicas: 8
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      env: [{name: GREETING, value: hello}]
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: '"GREETING" env@ emit " from " emit node emit'
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: PropagationPolicy
+metadata: {name: web}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  placement:
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      weightPreference:
+        staticWeightList:
+        - {targetCluster: {clusterNames: [m1]}, weight: 2}
+        - {targetCluster: {clusterNames: [m2, m3]}, weight: 1}
+  failover: {tolerationSeconds: 30, purgeMode: Graciously, recovery: Return}
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: OverridePolicy
+metadata: {name: web-eu}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  overrideRules:
+  - targetCluster: {labelSelector: {matchLabels: {region: eu}}}
+    overriders:
+      envOverrider: [{operator: replace, value: [{name: GREETING, value: hallo}]}]
+```
+
+```bash
+./target/release/akctl apply -f web-fed.yaml && sleep 3
+./target/release/akctl fed bindings          # web-deployment  m1:4,m2:2,m3:2  8/8
+./target/release/akctl get deployments       # フェデレーション側の Deployment は全体の READY 数を表示
+```
+
+あるメンバーからエクスポートした Service には、ほかのメンバーから `clusterset.local` の名前でアクセスできます。Pod ネットワークはクラスタごとのままです。呼び出し側の akd がリクエストを相互 TLS でエクスポート側クラスタのフェデレーションゲートウェイへ送ります。ゲートウェイの証明書は、各メンバーが参加したときにフェデレーション CA が発行します。
+
+```bash
+printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadata: {name: greeter}\n' \
+  | ./target/release/akctl --server 127.0.0.1:19180 apply -f -     # m1 から greeter をエクスポート
+# m3 では "greeter.default.svc.clusterset.local" "hi" call emit が ServiceImport の IP に解決され m1 で実行される
+```
+
+対応しているもの：健全性と容量つきのクラスタ登録、組み込みリソース・カスタムリソース・RBAC・NetworkPolicy・AI エージェント Hook の配布、名前・ラベル・region/zone 分散による配置、レプリカの複製または分割（静的な重み、空き容量、集約）、クラスタごとのオーバーライド（プログラム、イメージ、env、ラベル、JSON Pointer）、状態の集約、競合の扱い、グレースフルな退避つきのフェイルオーバー（回復後に戻すか戻さないか選べる）、ServiceExport/ServiceImport とクラスタ DNS、クラスタをまたぐ `call` と `http`、他クラスタからの呼び出し元に対する NetworkPolicy のチェック、きれいな離脱。信頼の単位はクラスタです。メンバーのゲートウェイが自分の Pod の身元を保証します。フェデレーションのコントロールプレーンは高可用ではなく、メンバーへは管理者トークンを使うプッシュ型でアクセスし、クラスタをまたぐ TCP/UDP や Pod 同士の直接のネットワークはありません。API、データパス、フェイルオーバーの規則、足りないものの一覧は docs/DESIGN.md の 6.6 節にあります。`scripts/multicluster-test.sh` は 1 台のマシンでフェデレーションとメンバークラスタ 3 つを動かします。
+
 ## リポジトリ構成
 
 ```
@@ -298,7 +374,8 @@ kernel/                    ベアメタルカーネル（no_std）：ブート�
 crates/ak-agent            内蔵ノードエージェント（＝kubelet）と AI フックバス（no_std）
 crates/ak-vm               AgentScript のコンパイラとサンドボックスインタプリタ（no_std）
 crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック（no_std）
-crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress
+crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress、
+                           マルチクラスタフェデレーション（src/fed/）とマルチクラスタサービス（src/mcs.rs）
 crates/ak-node-sim         シミュレーションノード：同じエージェントのコードをホストのプロセスで
 crates/ak-kv               akv：etcd 流の複製ストア（Raft、MVCC、WAL）と akv-bench
 examples/                  タスク、フック、akctl と kubectl 用のマニフェスト
@@ -321,12 +398,13 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
 | `scripts/akv-test.sh` | 3 レプリカの akv で 61 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、公式 `etcdctl` による gRPC、etcd 3.6.4 との応答と etcdctl 出力の比較 |
 | `scripts/akv-bench.sh` | 同じマシンでの akv と etcd の比較ベンチマーク（gRPC と JSON ゲートウェイ） |
+| `scripts/multicluster-test.sh` | 80 項目、QEMU 不要。フェデレーション 1 つとメンバークラスタ 3 つ：参加、レプリカ分割とオーバーライド、状態の集約、競合、メンバー停止時のフェイルオーバーと復帰、ServiceExport/ServiceImport と clusterset DNS、エージェントからのクラスタをまたぐ `call` と `http`、ゲートウェイの相互 TLS（不正な証明書は拒否）、クラスタをまたぐ NetworkPolicy、RBAC と Hook の配布、離脱 |
 
 `main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`、`ghcr.io/zhengjr9/agent-kernel/akv` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。マルチクラスタフェデレーションは高可用でない 1 つのコントロールプレーンからのプッシュ型で、クラスタをまたぐ通信はゲートウェイ経由の `call` と `http` だけです。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
 **最新**：5 つの機能が同時に入りました。akv が etcd v3 の gRPC API を話すようになり、公式の etcdctl がそのまま使えます（52 個の出力が etcd 3.6.4 と同一）。同じクライアントで比べると etcd の 1.3〜2.5 倍です。コントロールプレーンの高可用は変更されたオブジェクトだけを記録し（ConfigMap 1000 個で 1 回のコミットが約 5 ms から 0.1 ms 未満に）、レプリカをオンラインで追加・削除できます。ホストをまたぐ Pod 通信は共有鍵で暗号化・認証されます。`exec -it` のシェルにパイプ、変数、ジョブ制御が入りました。クイックスタートのコマンドはすべて CI で実行されます。その前に、コントロールプレーンの高可用の akv への移行、`kubectl exec -it` の本物の端末、ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 

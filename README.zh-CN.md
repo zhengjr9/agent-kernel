@@ -34,6 +34,7 @@
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络，用集群密钥加密和认证。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
+| 🌍 **多集群联邦** | `akd --federation` 用 PropagationPolicy 和 OverridePolicy 把普通资源分发到多个成员集群（副本划分、按 region 分布、故障转移和恢复后搬回），多集群服务 API 让 Agent 按 `clusterset.local` 名字经双向 TLS 网关 `call` 别的集群里的 Service。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
 | 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
@@ -291,6 +292,81 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同一个文件拷到每台�
 
 密钥文件每 2 秒重新读一次，可以一行一个写两把：用第一把发，两把都收，所以换密钥分三步做、不用重启（见 docs/DESIGN.md 的“覆盖网络的加密和认证”）。密钥是全集群共用的：没有每台宿主机自己的身份，也没有前向保密。`scripts/podnet-crypto-test.sh` 和 `scripts/smoke.sh` 在一台机器上跑这种部署。
 
+## 多集群联邦
+
+`akd --federation NAME` 把 akd 变成联邦控制面，照 Karmada 和 Kubernetes 的多集群服务 API（KEP-1645）来做。它保留 akd 的 API、RBAC、watch 和持久化，但不接节点、不跑工作负载控制器：普通的资源连同一条 `PropagationPolicy` 提交到这里，联邦在成员集群里建、改、删这些对象，把状态汇总回来，某个集群坏了就把它的副本挪走。
+
+```bash
+# 三个普通的 akd 集群（各带一个联邦网关）和一个联邦控制面
+for i in 1 2 3; do
+  ./target/release/akd --api 127.0.0.1:19${i}80 --nodes 127.0.0.1:19${i}70 --dns 127.0.0.1:19${i}53 \
+    --fed-gateway 127.0.0.1:19${i}43 --pod-index-base ${i}0 --data-dir /tmp/member$i &
+  ./target/release/ak-node-sim --name m$i-a --server 127.0.0.1:19${i}70 &
+done
+./target/release/akd --federation fed --api 127.0.0.1:19080 --data-dir /tmp/fed &
+sleep 1
+export AK_SERVER=127.0.0.1:19080
+./target/release/akctl fed join m1 --cluster-server http://127.0.0.1:19180 --gateway 127.0.0.1:19143 --labels region=ap
+./target/release/akctl fed join m2 --cluster-server http://127.0.0.1:19280 --gateway 127.0.0.1:19243 --labels region=ap
+./target/release/akctl fed join m3 --cluster-server http://127.0.0.1:19380 --gateway 127.0.0.1:19343 --labels region=eu
+./target/release/akctl fed clusters
+```
+
+```yaml
+# web-fed.yaml：8 个副本按 4/2/2 分，eu 集群里换一句问候，集群坏了 30 秒后副本挪走
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  replicas: 8
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      env: [{name: GREETING, value: hello}]
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: '"GREETING" env@ emit " from " emit node emit'
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: PropagationPolicy
+metadata: {name: web}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  placement:
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      weightPreference:
+        staticWeightList:
+        - {targetCluster: {clusterNames: [m1]}, weight: 2}
+        - {targetCluster: {clusterNames: [m2, m3]}, weight: 1}
+  failover: {tolerationSeconds: 30, purgeMode: Graciously, recovery: Return}
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: OverridePolicy
+metadata: {name: web-eu}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  overrideRules:
+  - targetCluster: {labelSelector: {matchLabels: {region: eu}}}
+    overriders:
+      envOverrider: [{operator: replace, value: [{name: GREETING, value: hallo}]}]
+```
+
+```bash
+./target/release/akctl apply -f web-fed.yaml && sleep 3
+./target/release/akctl fed bindings          # web-deployment  m1:4,m2:2,m3:2  8/8
+./target/release/akctl get deployments       # 联邦里的 Deployment 显示全局的 READY 数
+```
+
+从一个成员导出的 Service，在别的成员里可以按 `clusterset.local` 名字访问。Pod 网络还是每个集群自己的：调用方的 akd 把请求经双向 TLS 送到导出集群的联邦网关，网关证书是每个成员加入时联邦 CA 签发的。
+
+```bash
+printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadata: {name: greeter}\n' \
+  | ./target/release/akctl --server 127.0.0.1:19180 apply -f -     # 从 m1 导出 greeter
+# m3 里：“greeter.default.svc.clusterset.local” "hi" call emit   解析成 ServiceImport 的 IP，在 m1 里执行
+```
+
+覆盖了：带健康和容量的集群注册、内置资源、自定义资源、RBAC、NetworkPolicy 和 AI Agent Hook 的分发，按名字、标签和 region/zone 分布选集群，副本复制或划分（静态权重、可用容量、聚合），按集群覆盖（程序、镜像、env、标签、JSON Pointer），状态汇总，冲突处理，带优雅驱逐的故障转移（恢复后搬回来或者不搬），ServiceExport/ServiceImport 和集群 DNS，跨集群的 `call` 和 `http`，对其他集群来的调用方做 NetworkPolicy 检查，干净的退出。信任粒度是集群：一个成员的网关为它自己 Pod 的身份担保。联邦控制面没有高可用，成员是推模式、用管理员令牌访问，没有跨集群的 TCP/UDP 和 Pod 之间直连的网络。API、数据路径、故障转移规则和完整的缺失清单见 docs/DESIGN.md 6.6 节。`scripts/multicluster-test.sh` 在一台机器上跑一个联邦和三个成员集群。
+
 ## 目录
 
 ```
@@ -298,7 +374,8 @@ kernel/                    裸机内核（no_std）：启动、驱动、smoltcp�
 crates/ak-agent            内置节点 agent，也就是 kubelet，外加 AI Hook 总线（no_std）
 crates/ak-vm               AgentScript 编译器和沙箱解释器（no_std）
 crates/ak-proto            节点和控制面之间的行协议、DNS 编解码（no_std）
-crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress
+crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress、
+                           多集群联邦（src/fed/）和多集群服务（src/mcs.rs）
 crates/ak-node-sim         模拟节点：宿主进程里的同一份 agent 代码
 crates/ak-kv               akv：etcd 风格的复制存储（Raft、MVCC、WAL）和 akv-bench
 examples/                  任务、Hook，以及给 akctl 和 kubectl 的清单
@@ -321,12 +398,13 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
 | `scripts/akv-bench.sh` | 同一台机器上 akv 和 etcd 的对照压测（gRPC 和 JSON 网关） |
+| `scripts/multicluster-test.sh` | 80 项，不用 QEMU，一个联邦加三个成员集群：加入、副本划分和覆盖、状态汇总、冲突、成员挂掉后的故障转移和恢复、ServiceExport/ServiceImport 和 clusterset DNS、Agent 跨集群的 `call` 和 `http`、网关的双向 TLS（错误的证书被拒绝）、跨集群的 NetworkPolicy、RBAC 和 Hook 的分发、退出 |
 
 每次推到 `main`，GitHub Actions 都把它们全跑一遍。它还在 AMD 和 Intel 的 runner 上用真实 KVM 启动内核、用嵌套页表跑 L2 guest。镜像发布到 GHCR：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node` 和 `ghcr.io/zhengjr9/agent-kernel/akv`，每次运行还把内核镜像作为 `ak-kernel` 产物上传。`deploy/docker-compose.yml` 用这些镜像在本地起一个集群。
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
 **最新进展**：五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 

@@ -271,7 +271,8 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
     let mut node = node;
     // Pod 网络：每个节点一个编号（持久化），地址是 10.244.<编号>.1（内核的二层网段）或 127.10.<编号>.1（模拟节点）
     if let Some(kind) = node.podnet.clone() {
-        let next = s.pod_index.values().max().copied().unwrap_or(0) + 1;
+        let base = crate::netsvc::POD_INDEX_BASE.load(std::sync::atomic::Ordering::Relaxed);
+        let next = (s.pod_index.values().max().copied().unwrap_or(0) + 1).max(base);
         let k = *s.pod_index.entry(name.to_string()).or_insert(next);
         node.pod_ip = Some(crate::netsvc::pod_ip(&kind, k));
     }
@@ -434,6 +435,27 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 return;
             };
             let req = m.get_text("req").unwrap_or_default();
+            // 多集群服务：`<svc>.<ns>.svc.clusterset.local`（见 mcs.rs）
+            if let Some((ns, svc)) = crate::mcs::parse_name(svc) {
+                let r = crate::mcs::route(
+                    s,
+                    node,
+                    id,
+                    &ns,
+                    &svc,
+                    crate::mcs::Mode::Call(req),
+                    tx.clone(),
+                );
+                if let Err(e) = r {
+                    let _ = tx.send(
+                        Line::new("ANSWER")
+                            .num("task", id)
+                            .text("error", &e)
+                            .finish(),
+                    );
+                }
+                return;
+            }
             // 调用方任务所在的命名空间决定能看到哪些 Service
             let ns = s
                 .tasks
@@ -476,6 +498,34 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             match m.get("mode") {
                 Some("service") => {
                     let ip = m.get("ip").unwrap_or("");
+                    // clusterset 虚拟 IP（ServiceImport，见 mcs.rs）
+                    if !s
+                        .services
+                        .values()
+                        .any(|v| v.cluster_ip.as_deref() == Some(ip))
+                    {
+                        if let Some((ns, svc)) = crate::mcs::import_by_ip(s, ip) {
+                            s.event(
+                                node,
+                                &format!("task:{id}"),
+                                "service.http",
+                                &format!("{} {} -> {ns}/{svc} (clusterset)", req.method, req.url),
+                            );
+                            let r = crate::mcs::route(
+                                s,
+                                node,
+                                id,
+                                &ns,
+                                &svc,
+                                crate::mcs::Mode::Http(req),
+                                tx.clone(),
+                            );
+                            if let Err(e) = r {
+                                reply(tx, Err(e));
+                            }
+                            return;
+                        }
+                    }
                     let port = crate::netsvc::port_of(&req.url);
                     let source = crate::netsvc::pod_ref(s, id);
                     let r = crate::netsvc::service_by_ip(s, ip, port).and_then(|(ns, svc)| {
