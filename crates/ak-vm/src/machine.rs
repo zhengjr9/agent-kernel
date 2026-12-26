@@ -1,0 +1,532 @@
+//! 解释器：栈、调用帧、循环、异常处理和燃料。
+use crate::value::value_size;
+use crate::words;
+use crate::{Exec, Host, Limits, Op, Program, Tool, Value, OOM, TICK_EVERY};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// 执行中出的错：`try` 能接住的（值是错误映射），和接不住的（燃料、内存、取消）。
+pub(crate) enum Fault {
+    Catch(Value),
+    Fatal(String),
+}
+
+impl From<String> for Fault {
+    fn from(s: String) -> Fault {
+        Fault::Catch(Value::error("vm", &s))
+    }
+}
+impl From<&str> for Fault {
+    fn from(s: &str) -> Fault {
+        Fault::Catch(Value::error("vm", s))
+    }
+}
+
+pub(crate) type R<T> = Result<T, Fault>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Frame {
+    pub ret: usize,
+    /// 这一层命名值在 `locals` 里的起点
+    pub base: usize,
+    /// 进入时循环栈、异常栈的深度：返回时截回去（`exit` 跳出循环或 try 块）
+    pub loops: usize,
+    pub tries: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LoopF {
+    Count {
+        i: i64,
+        lim: i64,
+    },
+    /// `for`：容器和下标（映射按键遍历，键的快照在 keys 里）
+    Each {
+        coll: Value,
+        keys: Option<Vec<String>>,
+        idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TryF {
+    pub handler: usize,
+    pub sp: usize,
+    pub frames: usize,
+    pub loops: usize,
+    pub marks: usize,
+    pub locals: usize,
+}
+
+pub(crate) struct M<'a> {
+    pub stack: Vec<Value>,
+    pub frames: Vec<Frame>,
+    pub locals: Vec<Value>,
+    pub globals: Vec<Value>,
+    pub loops: Vec<LoopF>,
+    pub tries: Vec<TryF>,
+    /// `[` / `{` 记下的栈位置（true 是映射）
+    pub marks: Vec<(usize, bool)>,
+    pub out: String,
+    pub pc: usize,
+    pub fuel_used: u64,
+    pub lim: &'a Limits,
+    pub mem: usize,
+    /// 已经调用过的工具次数（检查点里有，宿主据此给每次调用编号）
+    pub calls: u64,
+}
+
+impl<'a> M<'a> {
+    pub fn new(p: &Program, lim: &'a Limits) -> M<'a> {
+        M {
+            stack: Vec::new(),
+            frames: Vec::new(),
+            locals: Vec::new(),
+            globals: alloc::vec![Value::Int(0); p.nglobals],
+            loops: Vec::new(),
+            tries: Vec::new(),
+            marks: Vec::new(),
+            out: String::new(),
+            pc: p.entry,
+            fuel_used: 0,
+            lim,
+            mem: p.nglobals * 16,
+            calls: 0,
+        }
+    }
+
+    pub fn init(&mut self, init: Vec<Value>) -> Result<(), String> {
+        for v in init {
+            if let Err(f) = self.push(v) {
+                return Err(fault_message(f));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self, result: Result<(), String>) -> Exec {
+        Exec {
+            result,
+            out: self.out,
+            fuel_used: self.fuel_used,
+            stack: self.stack,
+        }
+    }
+
+    // ------------------------------------------------------------ 栈和内存
+
+    pub fn charge(&mut self, n: usize) -> R<()> {
+        self.mem += n;
+        if self.lim.max_mem > 0 && self.mem + self.out.len() > self.lim.max_mem {
+            return Err(Fault::Fatal(OOM.into()));
+        }
+        Ok(())
+    }
+    pub fn uncharge(&mut self, v: &Value) {
+        self.mem = self.mem.saturating_sub(value_size(v));
+    }
+    /// 新值要满足的上限：字符串长度、容器大小
+    pub fn check(&self, v: &Value) -> R<()> {
+        match v {
+            Value::Str(s) if s.len() > self.lim.max_str => Err("string too long".into()),
+            Value::List(l) if l.len() > self.lim.max_items => Err("list too long".into()),
+            Value::Map(m) if m.len() > self.lim.max_items => Err("map too large".into()),
+            _ => Ok(()),
+        }
+    }
+    pub fn push(&mut self, v: Value) -> R<()> {
+        if self.stack.len() >= self.lim.max_stack {
+            return Err("stack overflow".into());
+        }
+        self.check(&v)?;
+        self.charge(value_size(&v))?;
+        self.stack.push(v);
+        Ok(())
+    }
+    pub fn pop(&mut self) -> R<Value> {
+        let v = self.stack.pop().ok_or("stack underflow")?;
+        self.uncharge(&v);
+        Ok(v)
+    }
+    pub fn pop_int(&mut self) -> R<i64> {
+        match self.pop()? {
+            Value::Int(n) => Ok(n),
+            v => Err(format!("expected integer, got {}", v.type_name()).into()),
+        }
+    }
+    pub fn pop_str(&mut self) -> R<String> {
+        match self.pop()? {
+            Value::Str(s) => Ok(s),
+            v => Err(format!("expected string, got {}", v.type_name()).into()),
+        }
+    }
+    pub fn need(&self, n: usize) -> R<()> {
+        if self.stack.len() < n {
+            return Err("stack underflow".into());
+        }
+        Ok(())
+    }
+    pub fn write(&mut self, s: &str) -> R<()> {
+        if self.out.len() + s.len() > self.lim.max_out {
+            return Err("output limit exceeded".into());
+        }
+        self.out.push_str(s);
+        self.charge(0)
+    }
+    /// 按处理的数据量多扣燃料（大字符串、大容器上的操作）
+    pub fn burn(&mut self, units: usize) -> R<()> {
+        self.fuel_used += (units / 64) as u64;
+        if self.fuel_used > self.lim.fuel {
+            return Err(Fault::Fatal("out of fuel".into()));
+        }
+        Ok(())
+    }
+
+    fn truncate_stack(&mut self, n: usize) {
+        while self.stack.len() > n {
+            if let Some(v) = self.stack.pop() {
+                self.uncharge(&v);
+            }
+        }
+    }
+    fn truncate_locals(&mut self, n: usize) {
+        while self.locals.len() > n {
+            if let Some(v) = self.locals.pop() {
+                self.uncharge(&v);
+            }
+        }
+    }
+    fn truncate_loops(&mut self, n: usize) {
+        while self.loops.len() > n {
+            if let Some(LoopF::Each { coll, .. }) = self.loops.pop() {
+                self.uncharge(&coll);
+            }
+        }
+    }
+
+    fn set_slot(&mut self, global: bool, i: usize, v: Value) -> R<()> {
+        self.charge(value_size(&v))?;
+        let slot = if global {
+            self.globals.get_mut(i)
+        } else {
+            let base = self.frames.last().map(|f| f.base).unwrap_or(0);
+            self.locals.get_mut(base + i)
+        };
+        let slot = slot.ok_or("bad variable slot")?;
+        let old = core::mem::replace(slot, v);
+        self.uncharge(&old);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 主循环
+
+    pub fn exec(&mut self, p: &Program, host: &mut dyn Host) -> Result<(), String> {
+        loop {
+            match self.steps(p, host) {
+                Ok(()) => return Ok(()),
+                Err(Fault::Fatal(e)) => return Err(e),
+                Err(Fault::Catch(v)) => match self.tries.pop() {
+                    Some(t) => {
+                        // 回到 try 时的样子，错误值放在栈顶，跳到 catch
+                        self.truncate_stack(t.sp);
+                        self.frames.truncate(t.frames);
+                        self.truncate_locals(t.locals);
+                        self.truncate_loops(t.loops);
+                        self.marks.truncate(t.marks);
+                        self.pc = t.handler;
+                        if let Err(f) = self.push(v) {
+                            return Err(fault_message(f));
+                        }
+                    }
+                    None => return Err(fault_message(Fault::Catch(v))),
+                },
+            }
+        }
+    }
+
+    fn steps(&mut self, p: &Program, host: &mut dyn Host) -> R<()> {
+        loop {
+            let op = p.code.get(self.pc).ok_or("pc out of range")?;
+            self.fuel_used += if matches!(op, Op::Tool(_)) {
+                TOOL_FUEL
+            } else {
+                1
+            };
+            if self.fuel_used > self.lim.fuel {
+                return Err(Fault::Fatal("out of fuel".into()));
+            }
+            if self.fuel_used % TICK_EVERY == 0 {
+                host.flush(&self.out);
+                host.tick();
+                if let Some(why) = host.cancelled() {
+                    return Err(Fault::Fatal(why));
+                }
+            }
+            self.pc += 1;
+            match op {
+                Op::Lit(v) => self.push(v.clone())?,
+                Op::B(b) => words::apply(*b, self, host)?,
+                Op::Jz(t) => {
+                    if !self.pop()?.truthy() {
+                        self.pc = *t;
+                    }
+                }
+                Op::Jmp(t) => self.pc = *t,
+                Op::Call(t) => {
+                    if self.frames.len() >= self.lim.max_rstack {
+                        return Err("call depth exceeded".into());
+                    }
+                    self.frames.push(Frame {
+                        ret: self.pc,
+                        base: self.locals.len(),
+                        loops: self.loops.len(),
+                        tries: self.tries.len(),
+                    });
+                    self.pc = *t;
+                }
+                Op::Enter(n) => {
+                    self.charge(16 * n)?;
+                    for _ in 0..*n {
+                        self.locals.push(Value::Int(0));
+                    }
+                }
+                Op::Ret => {
+                    let f = self.frames.pop().ok_or("return stack underflow")?;
+                    self.truncate_locals(f.base);
+                    self.truncate_loops(f.loops);
+                    self.tries.truncate(f.tries);
+                    self.pc = f.ret;
+                }
+                Op::LGet(i) | Op::GGet(i) => {
+                    let v = if matches!(op, Op::GGet(_)) {
+                        self.globals.get(*i)
+                    } else {
+                        let base = self.frames.last().map(|f| f.base).unwrap_or(0);
+                        self.locals.get(base + i)
+                    };
+                    let v = v.cloned().ok_or("bad variable slot")?;
+                    self.push(v)?
+                }
+                Op::LSet(i) | Op::GSet(i) => {
+                    let v = self.pop()?;
+                    self.set_slot(matches!(op, Op::GSet(_)), *i, v)?
+                }
+                Op::Do(exit) => {
+                    let start = self.pop_int()?;
+                    let limit = self.pop_int()?;
+                    if self.loops.len() >= self.lim.max_rstack {
+                        return Err("loop depth exceeded".into());
+                    }
+                    if start >= limit {
+                        self.pc = *exit;
+                    } else {
+                        self.loops.push(LoopF::Count {
+                            i: start,
+                            lim: limit,
+                        });
+                    }
+                }
+                Op::Loop(body) => match self.loops.last_mut() {
+                    Some(LoopF::Count { i, lim }) => {
+                        *i += 1;
+                        if *i < *lim {
+                            self.pc = *body;
+                        } else {
+                            self.loops.pop();
+                        }
+                    }
+                    _ => return Err("'loop' without 'do'".into()),
+                },
+                Op::I => {
+                    let i = match self.loops.last().ok_or("'i' outside loop")? {
+                        LoopF::Count { i, .. } => *i,
+                        LoopF::Each { idx, .. } => *idx as i64,
+                    };
+                    self.push(Value::Int(i))?
+                }
+                Op::For(exit) => {
+                    let coll = self.pop()?;
+                    if self.loops.len() >= self.lim.max_rstack {
+                        return Err("loop depth exceeded".into());
+                    }
+                    let (coll, keys) = match coll {
+                        Value::List(_) => (coll, None),
+                        Value::Map(ref m) => {
+                            let keys: Vec<String> = m.items().keys().cloned().collect();
+                            (coll, Some(keys))
+                        }
+                        Value::Str(s) => (
+                            Value::list(s.chars().map(|c| Value::Str(c.to_string())).collect()),
+                            None,
+                        ),
+                        other => {
+                            return Err(format!(
+                                "'for' needs a list, map or string, got {}",
+                                other.type_name()
+                            )
+                            .into())
+                        }
+                    };
+                    let n = match &keys {
+                        Some(k) => k.len(),
+                        None => coll.as_list().map(|l| l.len()).unwrap_or(0),
+                    };
+                    if n == 0 {
+                        self.pc = *exit;
+                    } else {
+                        self.charge(value_size(&coll))?;
+                        self.loops.push(LoopF::Each { coll, keys, idx: 0 });
+                        self.push_item()?;
+                    }
+                }
+                Op::Next(body) => {
+                    let more = match self.loops.last_mut() {
+                        Some(LoopF::Each { coll, keys, idx }) => {
+                            *idx += 1;
+                            let n = match keys {
+                                Some(k) => k.len(),
+                                None => coll.as_list().map(|l| l.len()).unwrap_or(0),
+                            };
+                            *idx < n
+                        }
+                        _ => return Err("'next' without 'for'".into()),
+                    };
+                    if more {
+                        self.pc = *body;
+                        self.push_item()?;
+                    } else {
+                        let n = self.loops.len() - 1;
+                        self.truncate_loops(n);
+                    }
+                }
+                Op::Try(h) => {
+                    if self.tries.len() >= self.lim.max_rstack {
+                        return Err("try depth exceeded".into());
+                    }
+                    self.tries.push(TryF {
+                        handler: *h,
+                        sp: self.stack.len(),
+                        frames: self.frames.len(),
+                        loops: self.loops.len(),
+                        marks: self.marks.len(),
+                        locals: self.locals.len(),
+                    });
+                }
+                Op::EndTry => {
+                    self.tries.pop();
+                }
+                Op::Mark(map) => {
+                    if self.marks.len() >= self.lim.max_rstack {
+                        return Err("too many nested '[' / '{'".into());
+                    }
+                    self.marks.push((self.stack.len(), *map))
+                }
+                Op::MkList | Op::MkMap => {
+                    let want_map = matches!(op, Op::MkMap);
+                    let (at, is_map) = self.marks.pop().ok_or(if want_map {
+                        "'}' without '{'"
+                    } else {
+                        "']' without '['"
+                    })?;
+                    if is_map != want_map {
+                        return Err("mismatched brackets".into());
+                    }
+                    if at > self.stack.len() {
+                        return Err("stack underflow inside brackets".into());
+                    }
+                    let items = self.stack.split_off(at);
+                    for v in &items {
+                        self.mem = self.mem.saturating_sub(value_size(v));
+                    }
+                    let v = if want_map {
+                        if items.len() % 2 != 0 {
+                            return Err("'{ }' needs key value pairs".into());
+                        }
+                        let mut m = alloc::collections::BTreeMap::new();
+                        let mut it = items.into_iter();
+                        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                            m.insert(k.to_string(), v);
+                        }
+                        Value::map(m)
+                    } else {
+                        Value::list(items)
+                    };
+                    self.push(v)?
+                }
+                Op::Tool(t) => self.tool(*t, p, host)?,
+                Op::Halt => return Ok(()),
+            }
+        }
+    }
+
+    /// `for` 当前这一项压栈：列表是元素，映射是键和值
+    fn push_item(&mut self) -> R<()> {
+        let (a, b) = match self.loops.last() {
+            Some(LoopF::Each { coll, keys, idx }) => match (coll, keys) {
+                (Value::Map(m), Some(k)) => {
+                    let key = k[*idx].clone();
+                    let v = m.get(&key).cloned().unwrap_or(Value::Int(0));
+                    (Value::Str(key), Some(v))
+                }
+                (Value::List(l), _) => (l.items()[*idx].clone(), None),
+                _ => return Err("bad loop".into()),
+            },
+            _ => return Err("bad loop".into()),
+        };
+        self.push(a)?;
+        if let Some(b) = b {
+            self.push(b)?;
+        }
+        Ok(())
+    }
+
+    fn tool(&mut self, t: Tool, p: &Program, host: &mut dyn Host) -> R<()> {
+        let n = t.arity();
+        self.need(n)?;
+        let args = self.stack.split_off(self.stack.len() - n);
+        for a in &args {
+            self.mem = self.mem.saturating_sub(value_size(a));
+        }
+        // 工具可能要等（stdin、网络、模型）：先把已有的输出交给宿主
+        host.flush(&self.out);
+        self.calls += 1;
+        match host.call(t, args) {
+            Ok(Some(v)) => self.push(v)?,
+            Ok(None) => {}
+            Err(e) => {
+                if let Some(why) = host.cancelled() {
+                    return Err(Fault::Fatal(why));
+                }
+                let mut err = Value::error("tool", &e);
+                if let Value::Map(m) = &mut err {
+                    alloc::sync::Arc::make_mut(m).insert("tool".into(), Value::str(t.name()));
+                }
+                return Err(Fault::Catch(err));
+            }
+        }
+        if host.wants_checkpoint() {
+            host.checkpoint(crate::snapshot::save(p, self));
+        }
+        Ok(())
+    }
+}
+
+const TOOL_FUEL: u64 = 10;
+
+/// 没接住的错误变成任务的错误信息（和以前的格式一样：工具错误是 `工具: 原因`）。
+pub(crate) fn fault_message(f: Fault) -> String {
+    match f {
+        Fault::Fatal(s) => s,
+        Fault::Catch(v) => {
+            let m = v.as_map();
+            let get = |k: &str| m.and_then(|m| m.get(k)).map(|x| x.to_string());
+            match (get("kind").as_deref(), get("error"), get("tool")) {
+                (Some("tool"), Some(e), Some(t)) => format!("{t}: {e}"),
+                (Some("vm"), Some(e), _) => e,
+                (_, Some(e), _) if v.is_error() => format!("uncaught error: {e}"),
+                _ => format!("uncaught error: {v}"),
+            }
+        }
+    }
+}

@@ -1,48 +1,41 @@
 //! AgentScript —— 内核内置的沙箱虚拟机。
 //!
 //! 语言是一个很小的 Forth 方言：编译成字节码后在内核里解释执行，
-//! 每条指令消耗燃料（fuel），栈深、调用深度、输出和字符串长度都有上限，
+//! 每条指令消耗燃料（fuel），栈深、调用深度、输出、字符串长度、容器大小和内存都有上限，
 //! 任务只能调用它被授予（caps）的工具。任务和 AI Agent 的 Hook 都跑在这里。
 //!
 //! ```text
-//! : sq dup * ;            \ 定义词
-//! 5 sq .                  \ 输出 25
-//! 10 0 do i . loop        \ 计数循环
-//! "hello" " world" cat .  \ 字符串
-//! "plan?" ask .           \ 调用 ask 工具（需要 caps=ask）
+//! : sq dup * ;                      \ 定义词
+//! 5 sq .                            \ 输出 25
+//! 10 0 do i . loop                  \ 计数循环
+//! "hello" " world" cat .            \ 字符串
+//! 1.5 2 * .                         \ 浮点：3.0
+//! [ 1 2 3 ] for dup * . next        \ 列表和遍历
+//! { "a" 1 } "b" 2 put >json .       \ 映射和 JSON：{"a":1,"b":2}
+//! 10 -> n  n n * .                  \ 命名值
+//! try "q" ask . catch "error" get . end   \ 异常
+//! "plan?" ask .                     \ 调用 ask 工具（需要 caps=ask）
 //! ```
+//!
+//! 值是不可变的（列表和映射写时复制）。每个程序都会先载入一小段标准库（见 [`PRELUDE`]）。
+//! 运行中的状态可以在工具调用之后存成检查点（[`Host::checkpoint`]），之后用 [`resume`] 接着跑。
 #![no_std]
 extern crate alloc;
+
+pub mod json;
+mod machine;
+pub mod regex;
+mod snapshot;
+mod value;
+pub mod wire;
+mod words;
+
+pub use value::{value_size, List, Map, Value};
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    Int(i64),
-    Str(String),
-}
-
-impl Value {
-    pub fn truthy(&self) -> bool {
-        match self {
-            Value::Int(n) => *n != 0,
-            Value::Str(s) => !s.is_empty(),
-        }
-    }
-}
-
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::Int(n) => write!(f, "{n}"),
-            Value::Str(s) => f.write_str(s),
-        }
-    }
-}
 
 /// 宿主（内核 / 模拟节点）提供给脚本的工具。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +44,18 @@ pub enum Tool {
     Node,
     /// `clock` ( -- secs ) 节点运行秒数，无需授权
     Clock,
-    /// `kv!` ( key val -- ) 写节点本地记忆，需要 caps=kv
+    /// `kv!` ( key val -- ) 写 Pod 的记忆（控制面持久化、复制），需要 caps=kv
     KvSet,
-    /// `kv@` ( key -- val ) 读节点本地记忆，需要 caps=kv
+    /// `kv@` ( key -- val ) 读 Pod 的记忆（没有这个键时是空串），需要 caps=kv
     KvGet,
+    /// `kv-` ( key -- ) 删一个键，需要 caps=kv
+    KvDel,
+    /// `kvs` ( prefix -- keys ) 列出以 prefix 开头的键（列表），需要 caps=kv
+    KvList,
+    /// `hist+` ( conversation role text -- ) 往一段对话历史末尾加一条消息，需要 caps=kv
+    HistAdd,
+    /// `hist@` ( conversation n -- messages ) 最近 n 条消息（`{"role","text","ts"}` 的列表，n 为 0 时全部），需要 caps=kv
+    HistGet,
     /// `ask` ( prompt -- answer ) 向控制面的模型/Agent 提问，需要 caps=ask
     Ask,
     /// `notify` ( text -- ) 往集群事件流发一条事件，需要 caps=notify
@@ -93,6 +94,34 @@ pub enum Tool {
     TtyGet,
 }
 
+/// 全部工具（文档和测试用）。
+pub const TOOLS: &[Tool] = &[
+    Tool::Node,
+    Tool::Clock,
+    Tool::KvSet,
+    Tool::KvGet,
+    Tool::KvDel,
+    Tool::KvList,
+    Tool::HistAdd,
+    Tool::HistGet,
+    Tool::Ask,
+    Tool::Notify,
+    Tool::Env,
+    Tool::Call,
+    Tool::Api,
+    Tool::Http,
+    Tool::Tcp,
+    Tool::Udp,
+    Tool::FileGet,
+    Tool::FilePut,
+    Tool::FileDel,
+    Tool::Files,
+    Tool::Stdin,
+    Tool::Key,
+    Tool::TtySet,
+    Tool::TtyGet,
+];
+
 impl Tool {
     pub fn name(self) -> &'static str {
         match self {
@@ -100,6 +129,10 @@ impl Tool {
             Tool::Clock => "clock",
             Tool::KvSet => "kv!",
             Tool::KvGet => "kv@",
+            Tool::KvDel => "kv-",
+            Tool::KvList => "kvs",
+            Tool::HistAdd => "hist+",
+            Tool::HistGet => "hist@",
             Tool::Ask => "ask",
             Tool::Notify => "notify",
             Tool::Env => "env@",
@@ -122,7 +155,8 @@ impl Tool {
     pub fn cap(self) -> Option<&'static str> {
         match self {
             Tool::Node | Tool::Clock | Tool::Env => None,
-            Tool::KvSet | Tool::KvGet => Some("kv"),
+            Tool::KvSet | Tool::KvGet | Tool::KvDel | Tool::KvList => Some("kv"),
+            Tool::HistAdd | Tool::HistGet => Some("kv"),
             Tool::Ask => Some("ask"),
             Tool::Notify => Some("notify"),
             Tool::Call => Some("call"),
@@ -134,41 +168,37 @@ impl Tool {
             Tool::Key | Tool::TtySet | Tool::TtyGet => None,
         }
     }
-    fn arity(self) -> usize {
+    pub fn arity(self) -> usize {
         match self {
             Tool::Node | Tool::Clock | Tool::Stdin | Tool::Key | Tool::TtyGet => 0,
             Tool::TtySet => 1,
-            Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
-            Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp => 2,
-            Tool::Api | Tool::Http => 3,
+            Tool::KvGet | Tool::KvDel | Tool::KvList | Tool::Ask | Tool::Notify | Tool::Env => 1,
+            Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp | Tool::HistGet => 2,
+            Tool::Api | Tool::Http | Tool::HistAdd => 3,
             Tool::FileGet | Tool::FileDel | Tool::Files => 1,
             Tool::FilePut => 2,
         }
     }
+    /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
+    /// `api` / `http` 的 GET 由宿主按方法再细分。
+    pub fn side_effect(self) -> bool {
+        matches!(
+            self,
+            Tool::KvSet
+                | Tool::KvDel
+                | Tool::HistAdd
+                | Tool::Notify
+                | Tool::Call
+                | Tool::Api
+                | Tool::Http
+                | Tool::Tcp
+                | Tool::Udp
+                | Tool::FilePut
+                | Tool::FileDel
+        )
+    }
     pub fn from_word(w: &str) -> Option<Tool> {
-        Some(match w {
-            "node" => Tool::Node,
-            "clock" => Tool::Clock,
-            "kv!" => Tool::KvSet,
-            "kv@" => Tool::KvGet,
-            "ask" => Tool::Ask,
-            "notify" => Tool::Notify,
-            "env@" => Tool::Env,
-            "call" => Tool::Call,
-            "api" => Tool::Api,
-            "http" => Tool::Http,
-            "tcp" => Tool::Tcp,
-            "udp" => Tool::Udp,
-            "file@" => Tool::FileGet,
-            "file!" => Tool::FilePut,
-            "file-" => Tool::FileDel,
-            "files" => Tool::Files,
-            "stdin@" => Tool::Stdin,
-            "key@" => Tool::Key,
-            "tty!" => Tool::TtySet,
-            "tty@" => Tool::TtyGet,
-            _ => return None,
-        })
+        TOOLS.iter().copied().find(|t| t.name() == w)
     }
 }
 
@@ -178,11 +208,23 @@ pub trait Host {
     /// 长任务执行期间每 [`TICK_EVERY`] 条指令调用一次，宿主可以借机发心跳。
     fn tick(&mut self) {}
     /// 宿主要求中止这次运行（比如控制面取消了任务）：返回原因，虚拟机在下一个 tick 停下。
+    /// 工具调用失败时也会问一次：这时返回 Some 表示失败是因为取消，`try` 接不住。
     fn cancelled(&self) -> Option<String> {
         None
     }
     /// 程序到目前为止的全部输出（每次 tick 和每次调工具之前）：宿主可以把新的部分实时送出去。
     fn flush(&mut self, _out: &str) {}
+    /// `event` 词返回的事件内容（Hook 用它拿到完整的事件：全部参数、命名空间、Pod 名……）。
+    fn context(&self) -> Option<Value> {
+        None
+    }
+    /// 宿主要不要检查点。为真时每次工具调用成功之后都会调用 [`Host::checkpoint`]。
+    fn wants_checkpoint(&self) -> bool {
+        false
+    }
+    /// 一个检查点：完整的虚拟机状态（栈、命名值、循环、异常处理、程序计数器、输出、燃料），
+    /// 交给 [`resume`] 就能从这里接着跑。
+    fn checkpoint(&mut self, _state: String) {}
 }
 
 pub const TICK_EVERY: u64 = 4096;
@@ -195,48 +237,47 @@ impl Host for NoHost {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Op {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Op {
     Lit(Value),
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Mod,
-    Eq,
-    Lt,
-    Gt,
-    Not,
-    And,
-    Or,
-    Dup,
-    Drop,
-    Swap,
-    Over,
-    Rot,
-    Emit,
-    EmitSp,
-    Cr,
-    Cat,
-    Len,
-    ToNum,
+    B(words::B),
     Jz(usize),
     Jmp(usize),
     Call(usize),
     Ret,
-    Do,
+    /// 定义体开头：给命名值留 n 个位置
+    Enter(usize),
+    /// ( limit start -- )，空循环直接跳到出口
+    Do(usize),
     Loop(usize),
     I,
+    /// ( coll -- 元素 )，空容器直接跳到出口
+    For(usize),
+    Next(usize),
+    /// 进入 try 块，参数是 catch 的地址
+    Try(usize),
+    EndTry,
+    LGet(usize),
+    LSet(usize),
+    GGet(usize),
+    GSet(usize),
+    /// `[` / `{`：记下栈的位置（true 表示映射）
+    Mark(bool),
+    MkList,
+    MkMap,
     Tool(Tool),
     Halt,
 }
 
 #[derive(Debug, Clone)]
 pub struct Program {
-    code: Vec<Op>,
-    entry: usize,
+    pub(crate) code: Vec<Op>,
+    pub(crate) entry: usize,
+    pub(crate) nglobals: usize,
     /// 程序实际用到的工具权限（排序去重），便于审计。
     pub uses: Vec<&'static str>,
+    /// 源码（连同标准库）的指纹：检查点只能恢复到同一个程序上
+    pub hash: u64,
 }
 
 impl Program {
@@ -254,10 +295,19 @@ pub struct Limits {
     pub max_stack: usize,
     pub max_rstack: usize,
     pub max_out: usize,
+    /// 单个字符串的最大字节数（Pod 可以调，见 `spec.agent.maxString`）
     pub max_str: usize,
-    /// 内存上限（字节，0 表示不限）：栈上的值加上已输出的内容。对应 Pod 的 `limits.memory`。
+    /// 内存上限（字节，0 表示不限）：栈上的值、命名值、循环里的容器，加上已输出的内容。
+    /// 对应 Pod 的 `limits.memory`。
     pub max_mem: usize,
+    /// 单个列表或映射的最大元素个数
+    pub max_items: usize,
 }
+
+/// 默认的字符串上限（以前是 4 KiB）
+pub const DEFAULT_MAX_STR: usize = 64 * 1024;
+/// Pod 能设的字符串上限的上限
+pub const MAX_STR_CEILING: usize = 1 << 20;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -266,17 +316,10 @@ impl Default for Limits {
             max_stack: 1024,
             max_rstack: 256,
             max_out: 64 * 1024,
-            max_str: 4096,
+            max_str: DEFAULT_MAX_STR,
             max_mem: 0,
+            max_items: 65_536,
         }
-    }
-}
-
-/// 一个值占用的字节数（内存上限按它计）。
-fn value_size(v: &Value) -> usize {
-    match v {
-        Value::Int(_) => 16,
-        Value::Str(s) => 24 + s.len(),
     }
 }
 
@@ -292,12 +335,39 @@ pub struct Exec {
     pub stack: Vec<Value>,
 }
 
+/// Hook 的判定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Deny,
+    /// 要人工批准：栈顶是以 `approval` 开头的字符串，后面的部分是理由
+    Approval(String),
+}
+
 impl Exec {
     /// Hook 判定：成功且栈顶为真（或栈空）即放行。
     pub fn allows(&self) -> bool {
-        self.result.is_ok() && self.stack.last().map(Value::truthy).unwrap_or(true)
+        self.verdict() != Verdict::Deny
+    }
+    pub fn verdict(&self) -> Verdict {
+        if self.result.is_err() {
+            return Verdict::Deny;
+        }
+        match self.stack.last() {
+            None => Verdict::Allow,
+            Some(Value::Str(s)) if s.starts_with("approval") => Verdict::Approval(
+                s["approval".len()..]
+                    .trim_start_matches([':', ' '])
+                    .to_string(),
+            ),
+            Some(v) if v.truthy() => Verdict::Allow,
+            Some(_) => Verdict::Deny,
+        }
     }
 }
+
+/// 每个程序前面都载入的标准库（AgentScript 写的，词表见 DESIGN.md）。
+pub const PRELUDE: &str = include_str!("prelude.ak");
 
 // ---------------------------------------------------------------- 词法
 
@@ -368,450 +438,352 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
+/// 浮点字面量：以数字（或正负号/小数点加数字）开头、能解析成 f64 的词（`inf`、`nan` 这样的词不算）。
+fn float_literal(w: &str) -> Option<f64> {
+    let b = w.as_bytes();
+    let digit_at = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    let ok = digit_at(0)
+        || (matches!(b.first(), Some(b'-' | b'+' | b'.'))
+            && (digit_at(1) || (b.get(1) == Some(&b'.') && digit_at(2))));
+    if !ok {
+        return None;
+    }
+    w.parse::<f64>().ok()
+}
+
 // ---------------------------------------------------------------- 编译
 
 enum Ctl {
     If(usize),
     Else(usize),
     Begin(usize),
+    While(usize, usize),
     Do(usize),
+    For(usize),
+    Try(usize),
+    Catch(usize),
+}
+
+/// 正在定义的词
+struct Def {
+    name: String,
+    start: usize,
+    jmp: usize,
+    depth: usize,
+    locals: BTreeMap<String, usize>,
+}
+
+const KEYWORDS: &[&str] = &[
+    ":", ";", "recurse", "exit", "if", "else", "then", "begin", "until", "while", "repeat", "do",
+    "loop", "i", "for", "next", "try", "catch", "end", "[", "]", "{", "}", "->",
+];
+
+struct Compiler {
+    code: Vec<Op>,
+    words: BTreeMap<String, usize>,
+    globals: BTreeMap<String, usize>,
+    ctl: Vec<Ctl>,
+    defining: Option<Def>,
+    uses: Vec<&'static str>,
+    /// 标准库里的词：命名值可以和它们同名（遮住它们）
+    prelude: Vec<String>,
+}
+
+impl Compiler {
+    fn reserved(&self, w: &str) -> bool {
+        KEYWORDS.contains(&w)
+            || words::builtin(w).is_some()
+            || Tool::from_word(w).is_some()
+            || w.parse::<i64>().is_ok()
+            || float_literal(w).is_some()
+    }
+
+    fn feed(&mut self, src: &str, granted: &[&str]) -> Result<(), String> {
+        let toks = tokenize(src)?;
+        let mut i = 0;
+        while i < toks.len() {
+            let t = &toks[i];
+            i += 1;
+            let w = match t {
+                Tok::Str(s) => {
+                    self.code.push(Op::Lit(Value::Str(s.clone())));
+                    continue;
+                }
+                Tok::Word(w) => w.as_str(),
+            };
+            if let Ok(n) = w.parse::<i64>() {
+                self.code.push(Op::Lit(Value::Int(n)));
+                continue;
+            }
+            if let Some(f) = float_literal(w) {
+                self.code.push(Op::Lit(Value::Float(f)));
+                continue;
+            }
+            let here = self.code.len();
+            let op = match w {
+                "i" => Op::I,
+                ":" => {
+                    if self.defining.is_some() {
+                        return Err("nested definition".into());
+                    }
+                    let name = match toks.get(i) {
+                        Some(Tok::Word(n)) => n.clone(),
+                        _ => return Err("expected name after ':'".into()),
+                    };
+                    i += 1;
+                    if KEYWORDS.contains(&name.as_str()) || self.globals.contains_key(&name) {
+                        return Err(format!("cannot define '{name}': the name is taken"));
+                    }
+                    let jmp = self.code.len();
+                    self.code.push(Op::Jmp(0));
+                    let start = self.code.len();
+                    self.code.push(Op::Enter(0));
+                    self.defining = Some(Def {
+                        name,
+                        start,
+                        jmp,
+                        depth: self.ctl.len(),
+                        locals: BTreeMap::new(),
+                    });
+                    continue;
+                }
+                ";" => {
+                    let d = self.defining.take().ok_or("';' without ':'")?;
+                    if self.ctl.len() != d.depth {
+                        return Err(format!("unbalanced control flow in '{}'", d.name));
+                    }
+                    self.code.push(Op::Ret);
+                    self.code[d.jmp] = Op::Jmp(self.code.len());
+                    self.code[d.start] = Op::Enter(d.locals.len());
+                    self.words.insert(d.name, d.start);
+                    continue;
+                }
+                "recurse" => {
+                    let d = self
+                        .defining
+                        .as_ref()
+                        .ok_or("'recurse' outside definition")?;
+                    Op::Call(d.start)
+                }
+                "exit" => {
+                    if self.defining.is_some() {
+                        Op::Ret
+                    } else {
+                        Op::Halt
+                    }
+                }
+                "if" => {
+                    self.ctl.push(Ctl::If(here));
+                    Op::Jz(0)
+                }
+                "else" => {
+                    match self.ctl.pop() {
+                        Some(Ctl::If(at)) => {
+                            self.ctl.push(Ctl::Else(here));
+                            self.code.push(Op::Jmp(0));
+                            self.code[at] = Op::Jz(self.code.len());
+                        }
+                        _ => return Err("'else' without 'if'".into()),
+                    }
+                    continue;
+                }
+                "then" => {
+                    match self.ctl.pop() {
+                        Some(Ctl::If(at)) => self.code[at] = Op::Jz(here),
+                        Some(Ctl::Else(at)) => self.code[at] = Op::Jmp(here),
+                        _ => return Err("'then' without 'if'".into()),
+                    }
+                    continue;
+                }
+                "begin" => {
+                    self.ctl.push(Ctl::Begin(here));
+                    continue;
+                }
+                "until" => match self.ctl.pop() {
+                    Some(Ctl::Begin(at)) => Op::Jz(at),
+                    _ => return Err("'until' without 'begin'".into()),
+                },
+                "while" => match self.ctl.pop() {
+                    Some(Ctl::Begin(at)) => {
+                        self.ctl.push(Ctl::While(at, here));
+                        Op::Jz(0)
+                    }
+                    _ => return Err("'while' without 'begin'".into()),
+                },
+                "repeat" => match self.ctl.pop() {
+                    Some(Ctl::While(start, jz)) => {
+                        self.code.push(Op::Jmp(start));
+                        self.code[jz] = Op::Jz(self.code.len());
+                        continue;
+                    }
+                    _ => return Err("'repeat' without 'begin ... while'".into()),
+                },
+                "do" => {
+                    self.ctl.push(Ctl::Do(here));
+                    Op::Do(0)
+                }
+                "loop" => match self.ctl.pop() {
+                    Some(Ctl::Do(at)) => {
+                        self.code.push(Op::Loop(at + 1));
+                        self.code[at] = Op::Do(self.code.len());
+                        continue;
+                    }
+                    _ => return Err("'loop' without 'do'".into()),
+                },
+                "for" => {
+                    self.ctl.push(Ctl::For(here));
+                    Op::For(0)
+                }
+                "next" => match self.ctl.pop() {
+                    Some(Ctl::For(at)) => {
+                        self.code.push(Op::Next(at + 1));
+                        self.code[at] = Op::For(self.code.len());
+                        continue;
+                    }
+                    _ => return Err("'next' without 'for'".into()),
+                },
+                "try" => {
+                    self.ctl.push(Ctl::Try(here));
+                    Op::Try(0)
+                }
+                "catch" => match self.ctl.pop() {
+                    Some(Ctl::Try(at)) => {
+                        self.code.push(Op::EndTry);
+                        self.ctl.push(Ctl::Catch(self.code.len()));
+                        self.code.push(Op::Jmp(0));
+                        self.code[at] = Op::Try(self.code.len());
+                        continue;
+                    }
+                    _ => return Err("'catch' without 'try'".into()),
+                },
+                "end" => match self.ctl.pop() {
+                    Some(Ctl::Catch(at)) => {
+                        self.code[at] = Op::Jmp(here);
+                        continue;
+                    }
+                    _ => return Err("'end' without 'try ... catch'".into()),
+                },
+                "[" => Op::Mark(false),
+                "]" => Op::MkList,
+                "{" => Op::Mark(true),
+                "}" => Op::MkMap,
+                "->" => {
+                    let name = match toks.get(i) {
+                        Some(Tok::Word(n)) => n.clone(),
+                        _ => return Err("expected a name after '->'".into()),
+                    };
+                    i += 1;
+                    let user_word = self.words.contains_key(&name) && !self.prelude.contains(&name);
+                    if self.reserved(&name) || user_word {
+                        return Err(format!("cannot bind '{name}': the name is taken"));
+                    }
+                    // 定义里：顶层已经有这个名字时改顶层的，否则是这个词自己的局部命名值
+                    let global = self.globals.get(&name).copied();
+                    match self.defining.as_mut() {
+                        Some(d) if global.is_none() || d.locals.contains_key(&name) => {
+                            let n = d.locals.len();
+                            let slot = *d.locals.entry(name).or_insert(n);
+                            Op::LSet(slot)
+                        }
+                        _ => {
+                            let n = self.globals.len();
+                            let slot = *self.globals.entry(name).or_insert(n);
+                            Op::GSet(slot)
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(slot) = self.defining.as_ref().and_then(|d| d.locals.get(w)) {
+                        Op::LGet(*slot)
+                    } else if let Some(&slot) = self.globals.get(w) {
+                        Op::GGet(slot)
+                    } else if let Some(&addr) = self.words.get(w) {
+                        Op::Call(addr)
+                    } else if let Some(b) = words::builtin(w) {
+                        Op::B(b)
+                    } else if let Some(tool) = Tool::from_word(w) {
+                        if let Some(cap) = tool.cap() {
+                            if !granted.contains(&cap) {
+                                return Err(format!("capability denied: '{w}' needs cap '{cap}'"));
+                            }
+                            if !self.uses.contains(&cap) {
+                                self.uses.push(cap);
+                            }
+                        }
+                        Op::Tool(tool)
+                    } else {
+                        return Err(format!("unknown word '{w}'"));
+                    }
+                }
+            };
+            self.code.push(op);
+        }
+        if self.defining.is_some() {
+            return Err("unterminated definition".into());
+        }
+        if !self.ctl.is_empty() {
+            return Err("unbalanced control flow".into());
+        }
+        Ok(())
+    }
+}
+
+/// FNV-1a
+fn fnv(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for b in p.bytes().chain(core::iter::once(0)) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
 }
 
 /// 编译源码。`granted` 是任务被授予的权限，程序用到未授权的工具会在编译期被拒绝。
 pub fn compile(src: &str, granted: &[&str]) -> Result<Program, String> {
-    let toks = tokenize(src)?;
-    let mut code: Vec<Op> = Vec::new();
-    let mut words: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ctl: Vec<Ctl> = Vec::new();
-    // 正在定义的词：(名字, 起始地址, 跳过定义体的 Jmp 位置, 定义开始时的控制栈深度)
-    let mut defining: Option<(String, usize, usize, usize)> = None;
-    let mut uses: Vec<&'static str> = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        let t = &toks[i];
-        i += 1;
-        let w = match t {
-            Tok::Str(s) => {
-                code.push(Op::Lit(Value::Str(s.clone())));
-                continue;
-            }
-            Tok::Word(w) => w.as_str(),
-        };
-        if let Ok(n) = w.parse::<i64>() {
-            code.push(Op::Lit(Value::Int(n)));
-            continue;
-        }
-        let op = match w {
-            "+" => Op::Add,
-            "-" => Op::Sub,
-            "*" => Op::Mul,
-            "/" => Op::Div,
-            "mod" => Op::Mod,
-            "=" => Op::Eq,
-            "<" => Op::Lt,
-            ">" => Op::Gt,
-            "not" => Op::Not,
-            "and" => Op::And,
-            "or" => Op::Or,
-            "dup" => Op::Dup,
-            "drop" => Op::Drop,
-            "swap" => Op::Swap,
-            "over" => Op::Over,
-            "rot" => Op::Rot,
-            "emit" => Op::Emit,
-            "." => Op::EmitSp,
-            "cr" => Op::Cr,
-            "cat" => Op::Cat,
-            "len" => Op::Len,
-            "num" => Op::ToNum,
-            "i" => Op::I,
-            ":" => {
-                if defining.is_some() {
-                    return Err("nested definition".into());
-                }
-                let name = match toks.get(i) {
-                    Some(Tok::Word(n)) => n.clone(),
-                    _ => return Err("expected name after ':'".into()),
-                };
-                i += 1;
-                let jmp = code.len();
-                code.push(Op::Jmp(0));
-                defining = Some((name, code.len(), jmp, ctl.len()));
-                continue;
-            }
-            ";" => {
-                let (name, start, jmp, depth) = defining.take().ok_or("';' without ':'")?;
-                if ctl.len() != depth {
-                    return Err(format!("unbalanced control flow in '{name}'"));
-                }
-                code.push(Op::Ret);
-                code[jmp] = Op::Jmp(code.len());
-                words.insert(name, start);
-                continue;
-            }
-            "recurse" => {
-                let (_, start, _, _) = defining.as_ref().ok_or("'recurse' outside definition")?;
-                Op::Call(*start)
-            }
-            "exit" => {
-                if defining.is_some() {
-                    Op::Ret
-                } else {
-                    Op::Halt
-                }
-            }
-            "if" => {
-                ctl.push(Ctl::If(code.len()));
-                code.push(Op::Jz(0));
-                continue;
-            }
-            "else" => {
-                match ctl.pop() {
-                    Some(Ctl::If(at)) => {
-                        ctl.push(Ctl::Else(code.len()));
-                        code.push(Op::Jmp(0));
-                        code[at] = Op::Jz(code.len());
-                    }
-                    _ => return Err("'else' without 'if'".into()),
-                }
-                continue;
-            }
-            "then" => {
-                match ctl.pop() {
-                    Some(Ctl::If(at)) => code[at] = Op::Jz(code.len()),
-                    Some(Ctl::Else(at)) => code[at] = Op::Jmp(code.len()),
-                    _ => return Err("'then' without 'if'".into()),
-                }
-                continue;
-            }
-            "begin" => {
-                ctl.push(Ctl::Begin(code.len()));
-                continue;
-            }
-            "until" => {
-                match ctl.pop() {
-                    Some(Ctl::Begin(at)) => code.push(Op::Jz(at)),
-                    _ => return Err("'until' without 'begin'".into()),
-                }
-                continue;
-            }
-            "do" => {
-                code.push(Op::Do);
-                ctl.push(Ctl::Do(code.len()));
-                continue;
-            }
-            "loop" => {
-                match ctl.pop() {
-                    Some(Ctl::Do(at)) => code.push(Op::Loop(at)),
-                    _ => return Err("'loop' without 'do'".into()),
-                }
-                continue;
-            }
-            _ => {
-                if let Some(&addr) = words.get(w) {
-                    Op::Call(addr)
-                } else if let Some(tool) = Tool::from_word(w) {
-                    if let Some(cap) = tool.cap() {
-                        if !granted.contains(&cap) {
-                            return Err(format!("capability denied: '{w}' needs cap '{cap}'"));
-                        }
-                        if !uses.contains(&cap) {
-                            uses.push(cap);
-                        }
-                    }
-                    Op::Tool(tool)
-                } else {
-                    return Err(format!("unknown word '{w}'"));
-                }
-            }
-        };
-        code.push(op);
-    }
-    if defining.is_some() {
-        return Err("unterminated definition".into());
-    }
-    if !ctl.is_empty() {
-        return Err("unbalanced control flow".into());
-    }
-    code.push(Op::Halt);
-    uses.sort_unstable();
+    let mut c = Compiler {
+        code: Vec::new(),
+        words: BTreeMap::new(),
+        globals: BTreeMap::new(),
+        ctl: Vec::new(),
+        defining: None,
+        uses: Vec::new(),
+        prelude: Vec::new(),
+    };
+    c.feed(PRELUDE, &[]).map_err(|e| format!("prelude: {e}"))?;
+    c.prelude = c.words.keys().cloned().collect();
+    c.feed(src, granted)?;
+    c.code.push(Op::Halt);
+    c.uses.sort_unstable();
     // 入口：第一条不属于定义体的指令，即 0（定义体都被 Jmp 跳过）
     Ok(Program {
-        code,
+        code: c.code,
         entry: 0,
-        uses,
+        nglobals: c.globals.len(),
+        uses: c.uses,
+        hash: fnv(&[PRELUDE, src]),
     })
 }
 
 // ---------------------------------------------------------------- 执行
 
-struct M<'a> {
-    stack: Vec<Value>,
-    rstack: Vec<usize>,
-    loops: Vec<(i64, i64)>,
-    out: String,
-    lim: &'a Limits,
-    mem: usize,
-}
-
-impl M<'_> {
-    fn pop(&mut self) -> Result<Value, String> {
-        let v = self
-            .stack
-            .pop()
-            .ok_or_else(|| "stack underflow".to_string())?;
-        self.mem -= value_size(&v);
-        Ok(v)
-    }
-    fn charge(&mut self, n: usize) -> Result<(), String> {
-        self.mem += n;
-        if self.lim.max_mem > 0 && self.mem + self.out.len() > self.lim.max_mem {
-            return Err(OOM.into());
-        }
-        Ok(())
-    }
-    fn pop_int(&mut self) -> Result<i64, String> {
-        match self.pop()? {
-            Value::Int(n) => Ok(n),
-            Value::Str(_) => Err("expected integer, got string".into()),
-        }
-    }
-    fn push(&mut self, v: Value) -> Result<(), String> {
-        if self.stack.len() >= self.lim.max_stack {
-            return Err("stack overflow".into());
-        }
-        if let Value::Str(s) = &v {
-            if s.len() > self.lim.max_str {
-                return Err("string too long".into());
-            }
-        }
-        self.charge(value_size(&v))?;
-        self.stack.push(v);
-        Ok(())
-    }
-    fn write(&mut self, s: &str) -> Result<(), String> {
-        if self.out.len() + s.len() > self.lim.max_out {
-            return Err("output limit exceeded".into());
-        }
-        self.out.push_str(s);
-        self.charge(0)
-    }
-    fn bin(&mut self, f: impl Fn(i64, i64) -> Result<i64, String>) -> Result<(), String> {
-        let b = self.pop_int()?;
-        let a = self.pop_int()?;
-        self.push(Value::Int(f(a, b)?))
-    }
-}
-
-const TOOL_FUEL: u64 = 10;
-
 /// 运行程序。`init` 是初始栈（Hook 用它传入事件内容）。
 pub fn run(p: &Program, init: Vec<Value>, lim: &Limits, host: &mut dyn Host) -> Exec {
-    let mut m = M {
-        stack: Vec::new(),
-        rstack: Vec::new(),
-        loops: Vec::new(),
-        out: String::new(),
-        lim,
-        mem: 0,
-    };
-    let mut fuel_used = 0u64;
-    let mut result = Ok(());
-    for v in init {
-        if let Err(e) = m.push(v) {
-            result = Err(e);
-        }
-    }
+    let mut m = machine::M::new(p, lim);
+    let mut result = m.init(init);
     if result.is_ok() {
-        result = exec(p, &mut m, &mut fuel_used, host);
+        result = m.exec(p, host);
     }
-    Exec {
-        result,
-        out: m.out,
-        fuel_used,
-        stack: m.stack,
-    }
+    m.finish(result)
 }
 
-fn exec(p: &Program, m: &mut M, fuel_used: &mut u64, host: &mut dyn Host) -> Result<(), String> {
-    let mut pc = p.entry;
-    loop {
-        let op = p.code.get(pc).ok_or("pc out of range")?;
-        *fuel_used += if matches!(op, Op::Tool(_)) {
-            TOOL_FUEL
-        } else {
-            1
-        };
-        if *fuel_used > m.lim.fuel {
-            return Err("out of fuel".into());
-        }
-        if *fuel_used % TICK_EVERY == 0 {
-            host.flush(&m.out);
-            host.tick();
-            if let Some(why) = host.cancelled() {
-                return Err(why);
-            }
-        }
-        pc += 1;
-        match op {
-            Op::Lit(v) => m.push(v.clone())?,
-            Op::Add => {
-                let b = m.pop()?;
-                let a = m.pop()?;
-                match (a, b) {
-                    (Value::Int(a), Value::Int(b)) => m.push(Value::Int(a.wrapping_add(b)))?,
-                    _ => return Err("'+' needs integers (use 'cat' for strings)".into()),
-                }
-            }
-            Op::Sub => m.bin(|a, b| Ok(a.wrapping_sub(b)))?,
-            Op::Mul => m.bin(|a, b| Ok(a.wrapping_mul(b)))?,
-            Op::Div => m.bin(|a, b| a.checked_div(b).ok_or_else(|| "division by zero".into()))?,
-            Op::Mod => m.bin(|a, b| a.checked_rem(b).ok_or_else(|| "division by zero".into()))?,
-            Op::Lt => m.bin(|a, b| Ok((a < b) as i64))?,
-            Op::Gt => m.bin(|a, b| Ok((a > b) as i64))?,
-            Op::And => m.bin(|a, b| Ok((a != 0 && b != 0) as i64))?,
-            Op::Or => m.bin(|a, b| Ok((a != 0 || b != 0) as i64))?,
-            Op::Eq => {
-                let b = m.pop()?;
-                let a = m.pop()?;
-                m.push(Value::Int((a == b) as i64))?
-            }
-            Op::Not => {
-                let a = m.pop()?;
-                m.push(Value::Int(!a.truthy() as i64))?
-            }
-            Op::Dup => {
-                let a = m.stack.last().cloned().ok_or("stack underflow")?;
-                m.push(a)?
-            }
-            Op::Drop => {
-                m.pop()?;
-            }
-            Op::Swap => {
-                let b = m.pop()?;
-                let a = m.pop()?;
-                m.push(b)?;
-                m.push(a)?
-            }
-            Op::Over => {
-                let n = m.stack.len();
-                if n < 2 {
-                    return Err("stack underflow".into());
-                }
-                let a = m.stack[n - 2].clone();
-                m.push(a)?
-            }
-            Op::Rot => {
-                let n = m.stack.len();
-                if n < 3 {
-                    return Err("stack underflow".into());
-                }
-                let a = m.stack.remove(n - 3);
-                m.stack.push(a)
-            }
-            Op::Emit => {
-                let v = m.pop()?;
-                m.write(&v.to_string())?
-            }
-            Op::EmitSp => {
-                let v = m.pop()?;
-                m.write(&v.to_string())?;
-                m.write(" ")?
-            }
-            Op::Cr => m.write("\n")?,
-            Op::Cat => {
-                let b = m.pop()?;
-                let a = m.pop()?;
-                m.push(Value::Str(format!("{a}{b}")))?
-            }
-            Op::Len => {
-                let a = m.pop()?;
-                let n = match &a {
-                    Value::Str(s) => s.chars().count() as i64,
-                    Value::Int(n) => n.to_string().len() as i64,
-                };
-                m.push(Value::Int(n))?
-            }
-            Op::ToNum => {
-                let n = match m.pop()? {
-                    Value::Int(n) => n,
-                    Value::Str(s) => s
-                        .trim()
-                        .parse()
-                        .map_err(|_| format!("not a number: {s:?}"))?,
-                };
-                m.push(Value::Int(n))?
-            }
-            Op::Jz(t) => {
-                if !m.pop()?.truthy() {
-                    pc = *t;
-                }
-            }
-            Op::Jmp(t) => pc = *t,
-            Op::Call(t) => {
-                if m.rstack.len() >= m.lim.max_rstack {
-                    return Err("call depth exceeded".into());
-                }
-                m.rstack.push(pc);
-                pc = *t;
-            }
-            Op::Ret => pc = m.rstack.pop().ok_or("return stack underflow")?,
-            Op::Do => {
-                let start = m.pop_int()?;
-                let limit = m.pop_int()?;
-                if m.loops.len() >= m.lim.max_rstack {
-                    return Err("loop depth exceeded".into());
-                }
-                m.loops.push((start, limit));
-                if start >= limit {
-                    // 空循环：跳到对应 Loop 之后
-                    let mut depth = 0usize;
-                    let mut q = pc;
-                    loop {
-                        match p.code.get(q).ok_or("bad loop")? {
-                            Op::Do => depth += 1,
-                            Op::Loop(_) if depth == 0 => break,
-                            Op::Loop(_) => depth -= 1,
-                            _ => {}
-                        }
-                        q += 1;
-                    }
-                    m.loops.pop();
-                    pc = q + 1;
-                }
-            }
-            Op::Loop(t) => {
-                let top = m.loops.last_mut().ok_or("'loop' without 'do'")?;
-                top.0 += 1;
-                if top.0 < top.1 {
-                    pc = *t;
-                } else {
-                    m.loops.pop();
-                }
-            }
-            Op::I => {
-                let i = m.loops.last().ok_or("'i' outside loop")?.0;
-                m.push(Value::Int(i))?
-            }
-            Op::Tool(t) => {
-                let n = t.arity();
-                if m.stack.len() < n {
-                    return Err("stack underflow".into());
-                }
-                let args = m.stack.split_off(m.stack.len() - n);
-                m.mem -= args.iter().map(value_size).sum::<usize>();
-                // 工具可能要等（stdin、网络、模型）：先把已有的输出交给宿主
-                host.flush(&m.out);
-                if let Some(v) = host
-                    .call(*t, args)
-                    .map_err(|e| format!("{}: {e}", t.name()))?
-                {
-                    m.push(v)?;
-                }
-            }
-            Op::Halt => return Ok(()),
-        }
-    }
+/// 从检查点接着运行：`state` 是 [`Host::checkpoint`] 收到的内容，必须来自同一个程序。
+/// 检查点不对（程序变了、内容坏了、超出了这次的上限）时返回错误，这时调用方应该从头运行。
+pub fn resume(p: &Program, state: &str, lim: &Limits, host: &mut dyn Host) -> Result<Exec, String> {
+    let mut m = snapshot::restore(p, state, lim)?;
+    let result = m.exec(p, host);
+    Ok(m.finish(result))
 }
 
 /// 一步到位：编译并运行。
@@ -833,142 +805,20 @@ pub fn eval(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    fn out(src: &str) -> String {
-        let e = eval(src, &[], vec![], &Limits::default(), &mut NoHost);
-        assert!(e.result.is_ok(), "{:?}", e.result);
-        e.out
-    }
-
-    #[test]
-    fn arithmetic_and_words() {
-        assert_eq!(out("1 2 + ."), "3 ");
-        assert_eq!(out(": sq dup * ; 7 sq ."), "49 ");
-        assert_eq!(out("10 3 mod . 10 3 / ."), "1 3 ");
-    }
-
-    #[test]
-    fn control_flow() {
-        assert_eq!(out("5 0 do i . loop"), "0 1 2 3 4 ");
-        assert_eq!(out("0 0 do i . loop \"x\" emit"), "x");
-        assert_eq!(out("1 if \"y\" else \"n\" then emit"), "y");
-        assert_eq!(out("0 if \"y\" else \"n\" then emit"), "n");
-        assert_eq!(out("3 begin dup . 1 - dup 0 = until drop"), "3 2 1 ");
-        assert_eq!(out("3 0 do 2 0 do i . loop loop"), "0 1 0 1 0 1 ");
-    }
-
-    #[test]
-    fn recursion() {
-        assert_eq!(
-            out(": fact dup 1 > if dup 1 - recurse * then ; 10 fact ."),
-            "3628800 "
-        );
-    }
-
-    #[test]
-    fn strings_and_comments() {
-        assert_eq!(
-            out("\"a\" \"b\" cat 1 cat emit ( comment ) \\ line\n cr"),
-            "ab1\n"
-        );
-        assert_eq!(out("\"héllo\" len ."), "5 ");
-        assert_eq!(out("\" 41\" num 1 + ."), "42 ");
-    }
-
-    #[test]
-    fn memory_limit() {
-        let p = compile("0 1000 0 do \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" loop", &[]).unwrap();
-        let lim = Limits {
-            max_mem: 4096,
-            ..Limits::default()
-        };
-        let e = run(&p, vec![], &lim, &mut NoHost);
-        assert_eq!(e.result, Err(OOM.into()));
-        // 同一个程序不设上限时只受栈深限制
-        let p = compile("0 100 0 do \"xx\" drop loop", &[]).unwrap();
-        assert!(run(&p, vec![], &lim, &mut NoHost).result.is_ok());
-    }
-
-    #[test]
-    fn sandbox_limits() {
-        let lim = Limits {
-            fuel: 1000,
-            ..Limits::default()
-        };
-        let e = eval("begin 0 until", &[], vec![], &lim, &mut NoHost);
-        assert_eq!(e.result, Err("out of fuel".into()));
-        let e = eval(
-            ": f recurse ; f",
-            &[],
-            vec![],
-            &Limits::default(),
-            &mut NoHost,
-        );
-        assert_eq!(e.result, Err("call depth exceeded".into()));
-        let e = eval("1 0 /", &[], vec![], &Limits::default(), &mut NoHost);
-        assert_eq!(e.result, Err("division by zero".into()));
-        let e = eval("drop", &[], vec![], &Limits::default(), &mut NoHost);
-        assert_eq!(e.result, Err("stack underflow".into()));
-    }
-
-    #[test]
-    fn capabilities_checked_at_compile_time() {
-        let e = eval("\"hi\" ask .", &[], vec![], &Limits::default(), &mut NoHost);
-        assert!(e.result.unwrap_err().contains("capability denied"));
-        let p = compile("\"k\" \"v\" kv! \"q\" ask drop", &["kv", "ask"]).unwrap();
-        assert_eq!(p.uses, vec!["ask", "kv"]);
-    }
-
-    struct Echo;
-    impl Host for Echo {
-        fn call(&mut self, t: Tool, a: Vec<Value>) -> Result<Option<Value>, String> {
-            match t {
-                Tool::Ask => Ok(Some(Value::Str(format!("re:{}", a[0])))),
-                Tool::Node => Ok(Some(Value::Str("n1".into()))),
-                _ => Ok(None),
+/// 标准库和内置的词（文档、编辑器补全用）。
+pub fn vocabulary() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = KEYWORDS.to_vec();
+    v.extend(words::NAMES.iter().map(|(n, _)| *n));
+    for line in PRELUDE.lines() {
+        if let Some(rest) = line.strip_prefix(": ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                v.push(name);
             }
         }
     }
-
-    #[test]
-    fn tools_and_hook_verdict() {
-        let e = eval(
-            "node \": \" cat \"x\" ask cat emit",
-            &["ask"],
-            vec![],
-            &Limits::default(),
-            &mut Echo,
-        );
-        assert_eq!(e.out, "n1: re:x");
-        // Hook：事件内容作为初始栈，栈顶为真放行
-        let deny = eval(
-            "\"rm\" = not",
-            &[],
-            vec![Value::Str("rm".into())],
-            &Limits::default(),
-            &mut NoHost,
-        );
-        assert!(!deny.allows());
-        let allow = eval(
-            "\"rm\" = not",
-            &[],
-            vec![Value::Str("ls".into())],
-            &Limits::default(),
-            &mut NoHost,
-        );
-        assert!(allow.allows());
-    }
-
-    #[test]
-    fn compile_errors() {
-        assert!(compile("if", &[]).is_err());
-        assert!(compile(": x", &[]).is_err());
-        assert!(compile("then", &[]).is_err());
-        assert!(compile("frobnicate", &[]).is_err());
-        assert!(compile("\"open", &[]).is_err());
-    }
+    v.extend(TOOLS.iter().map(|t| t.name()));
+    v
 }
+
+#[cfg(test)]
+mod tests;
