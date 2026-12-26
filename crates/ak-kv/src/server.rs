@@ -3,15 +3,16 @@
 //! `/v3/watch`、`/v3/lease/*`、`/v3/cluster/member/*`、`/v3/maintenance/status`、
 //! `/v3/maintenance/transfer-leadership`）：键和值是 base64，64 位整数写成字符串，零值省略，
 //! 错误是 `{"error","code","message"}`。所以给 etcd 网关写的客户端（curl、各种语言的 HTTP 客户端）
-//! 不用改就能用。gRPC 本身没有做。
+//! 不用改就能用。同一个端口上也有 gRPC（HTTP/2，见 `grpc.rs`）：连接开头是 HTTP/2 的连接序言时交给它，
+//! etcdctl 和 Go 的 clientv3 就能直接连。两边的请求处理都在 `api.rs`。
+use crate::api::{self, RangeOpts};
 use crate::codec::{b64, unb64};
 use crate::json::{esc, Json};
 use crate::mvcc::{
-    ApplyResp, Cmp, Compare, DeleteReq, EventType, KeyValue, Op, OpResp, PutReq, RangeReq,
-    RangeResp, ReqOp, Target, TxnReq,
+    Cmp, Compare, DeleteReq, EventType, KeyValue, OpResp, PutReq, RangeReq, RangeResp, ReqOp,
+    Target, TxnReq,
 };
-use crate::node::{member_id, Member, Shared, Watcher};
-use crate::raft::Change;
+use crate::node::{Member, Shared, Watcher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc};
@@ -77,6 +78,10 @@ fn read_req(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Req>> {
 }
 
 fn conn(s: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
+    // HTTP/2 的连接序言（明文、事先知道对方说 HTTP/2，gRPC 的 h2c 就是这样）：交给 gRPC
+    if crate::h2::is_preface(&s)? {
+        return crate::grpc::serve_conn(s, sh);
+    }
     let mut w = s.try_clone()?;
     let mut r = BufReader::with_capacity(64 * 1024, s);
     while let Some(req) = read_req(&mut r)? {
@@ -213,12 +218,12 @@ impl Out {
 }
 
 fn header(sh: &Shared, rev: i64) -> String {
-    let term = sh.status.lock().unwrap().term;
+    let h = api::header(sh, rev);
     Out::new()
-        .uint("cluster_id", sh.cluster_id)
-        .uint("member_id", sh.id)
-        .int("revision", rev)
-        .uint("raft_term", term)
+        .uint("cluster_id", h.cluster_id)
+        .uint("member_id", h.member_id)
+        .int("revision", h.revision)
+        .uint("raft_term", h.raft_term)
         .done()
 }
 
@@ -248,30 +253,27 @@ fn err(code: u16, grpc: u32, msg: &str) -> (u16, String) {
     )
 }
 
-/// 状态机或共识的错误 → HTTP 状态和 gRPC 码（和 etcd 网关一样）。
+/// 状态机或共识的错误 → HTTP 状态和 gRPC 码（和 etcd 网关一样，见 `api::grpc_code`）。
 fn kv_err(msg: &str) -> (u16, String) {
-    if msg.contains("compacted") || msg.contains("future revision") {
-        err(400, 11, msg)
-    } else if msg.contains("lease not found") || msg.contains("member not found") {
-        err(404, 5, msg)
-    } else if msg.contains("already exist") {
-        err(400, 9, msg)
-    } else if msg.contains("timed out") {
-        err(504, 4, msg)
-    } else if msg.contains("no leader")
-        || msg.contains("leader changed")
-        || msg.contains("stopped")
-        || msg.contains("not leader")
-        || msg.contains("unhealthy")
-        || msg.contains("transfer")
-    {
-        err(503, 14, msg)
-    } else {
-        err(400, 3, msg)
-    }
+    let c = api::grpc_code(msg);
+    err(api::http_status(c), c, msg)
 }
 
 // ------------------------------------------------------------------ 请求 → 操作
+
+fn range_opts(j: &Json) -> RangeOpts {
+    RangeOpts {
+        sort_target: enum_of(
+            j,
+            "sort_target",
+            &["KEY", "VERSION", "CREATE", "MOD", "VALUE"],
+        ) as u8,
+        min_mod: int(j, "min_mod_revision"),
+        max_mod: int(j, "max_mod_revision"),
+        min_create: int(j, "min_create_revision"),
+        max_create: int(j, "max_create_revision"),
+    }
+}
 
 fn range_req(j: &Json) -> Result<RangeReq, String> {
     Ok(RangeReq {
@@ -482,65 +484,29 @@ fn route(sh: &Shared, method: &str, path: &str, body: &[u8]) -> (u16, String) {
 fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
     let res: Result<String, String> = (|| match path {
         "/v3/kv/range" => {
-            let r = range_req(j)?;
-            if !r.serializable {
-                sh.read_barrier()?;
-            }
-            let m = sh.mvcc.read().unwrap();
-            let out = m.range(&r).map_err(|e| e.to_string())?;
-            Ok(range_json(sh, &out, m.rev, true))
+            let (out, rev) = api::range(sh, &range_req(j)?, &range_opts(j))?;
+            Ok(range_json(sh, &out, rev, true))
         }
         "/v3/kv/put" => {
-            let p = put_req(j)?;
-            if p.key.is_empty() {
-                return Err("etcdserver: key is not provided".into());
-            }
-            let (r, rev) = sh.write(Op::Put(p))?;
+            let (prev, rev) = api::put(sh, put_req(j)?)?;
             let mut o = Out::new().raw("header", &header(sh, rev));
-            if let ApplyResp::Op(OpResp::Put { prev: Some(p) }) = &r {
+            if let Some(p) = &prev {
                 o = o.raw("prev_kv", &kv_json(p));
             }
             Ok(o.done())
         }
         "/v3/kv/deleterange" => {
-            let d = del_req(j)?;
-            if d.key.is_empty() {
-                return Err("etcdserver: key is not provided".into());
-            }
-            let (r, rev) = sh.write(Op::Delete(d))?;
-            let mut o = Out::new().raw("header", &header(sh, rev));
-            if let ApplyResp::Op(OpResp::Delete { deleted, prev }) = &r {
-                o = o.int("deleted", *deleted);
-                if !prev.is_empty() {
-                    o = o.raw("prev_kvs", &arr(prev.iter().map(kv_json)));
-                }
+            let (deleted, prev, rev) = api::delete(sh, del_req(j)?)?;
+            let mut o = Out::new()
+                .raw("header", &header(sh, rev))
+                .int("deleted", deleted);
+            if !prev.is_empty() {
+                o = o.raw("prev_kvs", &arr(prev.iter().map(kv_json)));
             }
             Ok(o.done())
         }
         "/v3/kv/txn" => {
-            let t = txn_req(j, 0)?;
-            let op = Op::Txn(t);
-            let (resp, rev) = if op.read_only() {
-                sh.read_barrier()?;
-                let m = sh.mvcc.read().unwrap();
-                let Op::Txn(t) = &op else { unreachable!() };
-                (
-                    crate::mvcc::read_txn(&m, t).map_err(|e| e.to_string())?,
-                    m.rev,
-                )
-            } else {
-                match sh.write(op)? {
-                    (ApplyResp::Op(r), rev) => (r, rev),
-                    _ => unreachable!(),
-                }
-            };
-            let OpResp::Txn {
-                succeeded,
-                responses,
-            } = resp
-            else {
-                unreachable!()
-            };
+            let (succeeded, responses, rev) = api::txn(sh, txn_req(j, 0)?)?;
             let mut o = Out::new()
                 .raw("header", &header(sh, rev))
                 .tru("succeeded", succeeded);
@@ -553,21 +519,11 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
             Ok(o.done())
         }
         "/v3/kv/compaction" => {
-            let rev = int(j, "revision");
-            let (_, cur) = sh.write(Op::Compact(rev))?;
+            let cur = api::compact(sh, int(j, "revision"))?;
             Ok(Out::new().raw("header", &header(sh, cur)).done())
         }
         "/v3/lease/grant" | "/v3/kv/lease/grant" => {
-            let ttl = int(j, "TTL").max(1);
-            let mut id = int(j, "ID");
-            if id == 0 {
-                id = (crate::node::member_id(&format!(
-                    "{}-{:?}",
-                    sh.id,
-                    std::time::SystemTime::now()
-                )) & 0x3fff_ffff_ffff_ffff) as i64;
-            }
-            let (_, rev) = sh.write(Op::LeaseGrant { id, ttl })?;
+            let (id, ttl, rev) = api::lease_grant(sh, int(j, "TTL"), int(j, "ID"))?;
             Ok(Out::new()
                 .raw("header", &header(sh, rev))
                 .int("ID", id)
@@ -575,28 +531,12 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
                 .done())
         }
         "/v3/lease/revoke" | "/v3/kv/lease/revoke" => {
-            let id = int(j, "ID");
-            let (_, rev) = sh.write(Op::LeaseRevoke(id))?;
+            let rev = api::lease_revoke(sh, int(j, "ID"))?;
             Ok(Out::new().raw("header", &header(sh, rev)).done())
         }
         "/v3/lease/keepalive" => {
-            // 续期：提交一个空的写（确认还是这个集群的主副本）以后把到期时间往后推
             let id = int(j, "ID");
-            sh.read_barrier()?;
-            let (ttl, rev) = {
-                let m = sh.mvcc.read().unwrap();
-                let l = m
-                    .leases
-                    .get(&id)
-                    .ok_or("etcdserver: requested lease not found")?;
-                (l.ttl, m.rev)
-            };
-            sh.lease_expiry.lock().unwrap().insert(
-                id,
-                std::time::Instant::now() + Duration::from_secs(ttl.max(1) as u64),
-            );
-            // 主副本才真正撤销过期的租约；续期请求转给主副本的那一份由 keepalive_remote 做
-            keepalive_on_leader(sh, id, ttl);
+            let (ttl, rev) = api::lease_keepalive(sh, id)?;
             let inner = Out::new()
                 .raw("header", &header(sh, rev))
                 .int("ID", id)
@@ -606,30 +546,19 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
         }
         "/v3/lease/timetolive" | "/v3/kv/lease/timetolive" => {
             let id = int(j, "ID");
-            let m = sh.mvcc.read().unwrap();
-            match m.leases.get(&id) {
-                None => Ok(Out::new()
-                    .raw("header", &header(sh, m.rev))
+            match api::lease_ttl(sh, id, boolean(j, "keys")) {
+                (None, rev) => Ok(Out::new()
+                    .raw("header", &header(sh, rev))
                     .int("ID", id)
                     .int("TTL", -1)
                     .done()),
-                Some(l) => {
-                    let left = sh
-                        .lease_expiry
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .map(|t| {
-                            t.saturating_duration_since(std::time::Instant::now())
-                                .as_secs() as i64
-                        })
-                        .unwrap_or(l.ttl);
+                (Some(l), rev) => {
                     let mut o = Out::new()
-                        .raw("header", &header(sh, m.rev))
+                        .raw("header", &header(sh, rev))
                         .int("ID", id)
-                        .int("TTL", left)
-                        .int("grantedTTL", l.ttl);
-                    if boolean(j, "keys") && !l.keys.is_empty() {
+                        .int("TTL", l.ttl)
+                        .int("grantedTTL", l.granted);
+                    if !l.keys.is_empty() {
                         o = o.raw(
                             "keys",
                             &arr(l.keys.iter().map(|k| format!("\"{}\"", b64(k)))),
@@ -640,23 +569,19 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
             }
         }
         "/v3/lease/leases" | "/v3/kv/lease/leases" => {
-            let m = sh.mvcc.read().unwrap();
-            let ls = arr(m.leases.keys().map(|id| Out::new().int("ID", *id).done()));
+            let (ids, rev) = api::lease_list(sh);
+            let ls = arr(ids.iter().map(|id| Out::new().int("ID", *id).done()));
             Ok(Out::new()
-                .raw("header", &header(sh, m.rev))
+                .raw("header", &header(sh, rev))
                 .raw("leases", &ls)
                 .done())
         }
         "/v3/cluster/member/list" => {
-            if !boolean(j, "linearizable") {
-                // 默认读本地
-            } else {
-                sh.read_barrier()?;
-            }
+            let ms = api::member_list(sh, boolean(j, "linearizable"))?;
             // 和 etcd 一样，成员列表的 header 不带修订号
             Ok(Out::new()
                 .raw("header", &header(sh, 0))
-                .raw("members", &members_json(sh))
+                .raw("members", &arr(ms.iter().map(member_one)))
                 .done())
         }
         "/v3/cluster/member/add" => {
@@ -665,88 +590,46 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
                 .and_then(|p| p.arr())
                 .unwrap_or(&[])
                 .iter()
-                .filter_map(|p| p.str().map(strip_scheme))
+                .filter_map(|p| p.str().map(|s| s.to_string()))
                 .collect();
-            let peer = peers
-                .first()
-                .ok_or("etcdserver: peerURLs is empty")?
-                .clone();
-            let id = member_id(&peer);
-            if sh.status().members.contains_key(&id) {
-                return Err("etcdserver: member ID already exist".into());
-            }
             let learner = j.get("isLearner").and_then(|b| b.bool()).unwrap_or(false);
-            let mem = Member {
-                id,
-                name: String::new(),
-                peer: peer.clone(),
-                client: String::new(),
-                learner,
-            };
-            let change = if learner {
-                Change::AddLearner
-            } else {
-                Change::AddVoter
-            };
-            sh.member_change(change, id, Some(&mem))?;
-            let rev = sh.mvcc.read().unwrap().rev;
-            let me = member_one(&mem);
+            let (mem, ms, _) = api::member_add(sh, &peers, learner)?;
+            // 和 etcd 一样，Cluster 的回答的 header 不带修订号
             Ok(Out::new()
-                .raw("header", &header(sh, rev))
-                .raw("member", &me)
-                .raw("members", &members_json(sh))
+                .raw("header", &header(sh, 0))
+                .raw("member", &member_one(&mem))
+                .raw("members", &arr(ms.iter().map(member_one)))
                 .done())
         }
         "/v3/cluster/member/remove" => {
-            let id = int(j, "ID") as u64;
-            if !sh.status().members.contains_key(&id) {
-                return Err("etcdserver: member not found".into());
-            }
-            sh.member_change(Change::Remove, id, None)?;
-            let rev = sh.mvcc.read().unwrap().rev;
+            let (ms, _) = api::member_remove(sh, int(j, "ID") as u64)?;
             Ok(Out::new()
-                .raw("header", &header(sh, rev))
-                .raw("members", &members_json(sh))
+                .raw("header", &header(sh, 0))
+                .raw("members", &arr(ms.iter().map(member_one)))
                 .done())
         }
         "/v3/cluster/member/promote" => {
-            let id = int(j, "ID") as u64;
-            let st = sh.status();
-            let m = st.members.get(&id).ok_or("etcdserver: member not found")?;
-            if !m.learner {
-                return Err("etcdserver: can only promote a learner member".into());
-            }
-            sh.member_change(Change::AddVoter, id, None)?;
-            let rev = sh.mvcc.read().unwrap().rev;
+            let (ms, _) = api::member_promote(sh, int(j, "ID") as u64)?;
             Ok(Out::new()
-                .raw("header", &header(sh, rev))
-                .raw("members", &members_json(sh))
+                .raw("header", &header(sh, 0))
+                .raw("members", &arr(ms.iter().map(member_one)))
                 .done())
         }
         "/v3/maintenance/status" => {
-            let st = sh.status();
-            let (rev, db) = {
-                let m = sh.mvcc.read().unwrap();
-                (m.rev, m.key_count())
-            };
+            let st = api::status(sh);
             Ok(Out::new()
-                .raw("header", &header(sh, rev))
-                .s("version", "3.6.0-akv")
-                .int("dbSize", db as i64)
+                .raw("header", &header(sh, st.rev))
+                .s("version", api::VERSION)
+                .int("dbSize", st.db_size)
                 .uint("leader", st.leader)
-                .uint("raftIndex", st.commit)
-                .uint("raftTerm", st.term)
+                .uint("raftIndex", st.raft_index)
+                .uint("raftTerm", st.raft_term)
                 .uint("raftAppliedIndex", st.applied)
-                .tru(
-                    "isLearner",
-                    st.members.get(&sh.id).is_some_and(|m| m.learner),
-                )
+                .tru("isLearner", st.learner)
                 .done())
         }
         "/v3/maintenance/transfer-leadership" => {
-            let to = int(j, "targetID") as u64;
-            sh.transfer(to)?;
-            let rev = sh.mvcc.read().unwrap().rev;
+            let rev = api::move_leader(sh, int(j, "targetID") as u64)?;
             Ok(Out::new().raw("header", &header(sh, rev)).done())
         }
         _ => Err("NotFound".into()),
@@ -759,7 +642,7 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
 }
 
 /// 续期只在主副本上算数（它撤销过期的租约）：不是主副本时把请求转给主副本的客户端地址。
-fn keepalive_on_leader(sh: &Shared, id: i64, _ttl: i64) {
+pub fn keepalive_on_leader(sh: &Shared, id: i64) {
     let st = sh.status();
     if st.leader == sh.id || st.leader == 0 {
         return;
@@ -787,13 +670,6 @@ fn keepalive_on_leader(sh: &Shared, id: i64, _ttl: i64) {
     });
 }
 
-fn strip_scheme(u: &str) -> String {
-    u.trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/')
-        .to_string()
-}
-
 fn member_one(m: &Member) -> String {
     let mut o = Out::new().uint("ID", m.id);
     if !m.name.is_empty() {
@@ -810,10 +686,6 @@ fn member_one(m: &Member) -> String {
         );
     }
     o.tru("isLearner", m.learner).done()
-}
-
-fn members_json(sh: &Shared) -> String {
-    arr(sh.status().members.values().map(member_one))
 }
 
 // ------------------------------------------------------------------ watch

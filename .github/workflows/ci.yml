@@ -71,8 +71,8 @@ jobs:
           tar -xzf /tmp/etcd.tgz -C /tmp
       - name: raft fuzz (100 random seeds)
         run: RAFT_SEEDS=1-100 cargo test --release --locked -p ak-kv --lib randomized
-      - name: akv integration test, with byte-for-byte answers compared against etcd
-        run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ./scripts/akv-test.sh
+      - name: akv integration test with the official etcdctl over gRPC, answers compared against etcd
+        run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ETCDCTL=/tmp/etcd-v3.6.4-linux-amd64/etcdctl ./scripts/akv-test.sh
       - name: akv vs etcd on the same runner (informational)
         run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ./scripts/akv-bench.sh
       - name: upload logs
