@@ -317,7 +317,7 @@ grep -qiE "certificate|UnknownIssuer" target/smoke-https-bad.out && pass "an unt
 echo "== pod network, Endpoints, NetworkPolicy"
 $A apply -f examples/manifests/pod-net.yaml
 $A scale deployment counter --replicas 2
-# 两个 Pod 都要 8080 端口，所以一个节点一个；两个内核节点在 10.244.0.0/16 的二层网络上
+# 反亲和让两个 Pod 一个节点一个；每个 Pod 有自己的 IP（节点 /24 里分），两个内核节点在 10.244.0.0/16 的二层网络上
 wait_for "serving pods on both kernel nodes show up as Endpoints on the pod network" 60 \
   bash -c "$A get endpoints | grep -E '^default +counter ' | grep -qE '10\.244\.[0-9.]+:8080,10\.244\.[0-9.]+:8080'"
 $A get endpoints
@@ -328,9 +328,21 @@ wait_for "an allowed client reaches the Service twice (counter keeps state betwe
   has "hit [0-9]+ on kernel-[12] from default/allowed-client \| hit [0-9]+ on kernel-[12] from default/allowed-client" $A logs allowed-client
 wait_for "a client without role=client is denied by the NetworkPolicy" 30 has "denied by NetworkPolicy" $A logs blocked-client
 has "direct over the pod network" $A events && pass "requests between kernel nodes go node to node over the pod network" || fail "no direct route: $($A events | grep service.route)"
-IP2=$($A get node kernel-2 -o json | sed -nE 's/.*"podCIDR":"([0-9.]+)\/32".*/\1/p' | sed -n 1p)
+podip_on() { for p in $($A get pods | awk '{for(i=1;i<=2;i++) if($i ~ /^counter-/) print $i}'); do $A get pod "$p" -o json | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["status"].get("podIP","")) if j["spec"].get("nodeName")==sys.argv[1] else None' "$1"; done | grep . | head -1 || true; }
+IP2=$(podip_on kernel-2)
+has '"podCIDR":"10\.244\.[0-9]+\.0/24"' $A get node kernel-2 -o json && [[ "$IP2" == 10.244.* ]] \
+  && pass "the serving pod on kernel-2 has its own IP from the node's /24" || fail "pod ip: '$IP2' $($A get node kernel-2 -o json)"
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true
 grep -q "denied by NetworkPolicy" target/smoke-podip.out && pass "the receiving node enforces ingress rules on direct pod IP traffic" || fail "pod ip with policy: $(cat target/smoke-podip.out)"
+# 同一个内核节点上两个服务型 Pod 用同一个端口：各有各的 IP，另一个节点按 Pod IP 分别连到它们
+for n in 1 2; do printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: twin-%s}\nspec:\n  nodeName: kernel-1\n  containers: [{name: agent, ports: [{containerPort: 8090}]}]\n  program: |\n    "twin-%s" emit\n' $n $n | $A apply -f - >/dev/null; done
+wait_for "two serving pods with the same port run on one kernel node" 60 bash -c "[[ \$($A get pods | grep -cE 'twin-[12] .*Running') -eq 2 ]]"
+T1=$($A get pod twin-1 -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"].get("podIP",""))')
+T2=$($A get pod twin-2 -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"].get("podIP",""))')
+printf '"GET" "http://%s:8090/" "" http emit " " emit "GET" "http://%s:8090/" "" http emit' "$T1" "$T2" | $A run - --caps http --node kernel-2 --wait > target/smoke-twins.out 2>&1 || true
+[[ "$T1" != "$T2" ]] && grep -q "twin-1 twin-2" target/smoke-twins.out \
+  && pass "the other kernel reaches each same-port pod by its own IP over the L2 network" || fail "twins: $T1 $T2 $(cat target/smoke-twins.out)"
+$A delete pod twin-1 >/dev/null 2>&1; $A delete pod twin-2 >/dev/null 2>&1 || true
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
 $A delete networkpolicy counter-clients
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true

@@ -117,7 +117,8 @@ fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, u6
 #[derive(Default)]
 struct PodNet {
     ip: Option<std::net::Ipv4Addr>,
-    listeners: Vec<(u16, std::net::TcpListener)>,
+    /// (Pod IP, 端口, 监听)：每个服务型 Pod 在自己的 127.10.x.y 上监听
+    listeners: Vec<(std::net::Ipv4Addr, u16, std::net::TcpListener)>,
     conns: std::collections::BTreeMap<u32, TcpStream>,
     next: u32,
     /// 不阻塞的 http：每个请求一个线程，结果从通道取
@@ -321,20 +322,34 @@ impl Platform for Host {
     fn set_pod_ip(&mut self, ip: &str) {
         self.4.ip = ip.parse().ok();
     }
-    fn listen(&mut self, port: u16) -> Result<(), String> {
-        let ip = self.4.ip.ok_or("no pod IP assigned yet")?;
+    fn listen(&mut self, ip: &str, port: u16) -> Result<(), String> {
+        let ip: std::net::Ipv4Addr = if ip.is_empty() {
+            self.4.ip.ok_or("no pod IP assigned yet")?
+        } else {
+            ip.parse().map_err(|_| format!("bad pod IP {ip}"))?
+        };
+        self.4
+            .listeners
+            .retain(|(a, p, _)| !(*a == ip && *p == port));
         let l = std::net::TcpListener::bind((ip, port))
             .map_err(|e| format!("listen {ip}:{port}: {e}"))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
-        self.4.listeners.push((port, l));
+        self.4.listeners.push((ip, port, l));
         Ok(())
     }
-    fn unlisten(&mut self, port: u16) {
-        self.4.listeners.retain(|(p, _)| *p != port);
+    fn unlisten(&mut self, ip: &str, port: u16) {
+        let want: Option<std::net::Ipv4Addr> = if ip.is_empty() {
+            self.4.ip
+        } else {
+            ip.parse().ok()
+        };
+        self.4
+            .listeners
+            .retain(|(a, p, _)| !(*p == port && Some(*a) == want));
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         let pn = &mut self.4;
-        for (port, l) in &pn.listeners {
+        for (ip, port, l) in &pn.listeners {
             if let Ok((mut s, _)) = l.accept() {
                 let Some((method, path, headers, body)) = read_request(&mut s) else {
                     continue;
@@ -349,6 +364,7 @@ impl Platform for Host {
                     .unwrap_or_default();
                 return Some(ak_agent::Incoming {
                     conn,
+                    ip: ip.to_string(),
                     port: *port,
                     method,
                     path,

@@ -130,16 +130,7 @@ pub fn tick(s: &mut State) -> usize {
                 continue;
             }
         };
-        // 服务型 Pod：同一个节点上端口不能冲突（大家共用节点的 Pod IP，相当于 hostPort）
-        let port_busy = |n: &Node| {
-            !t.spec.ports.is_empty()
-                && s.tasks.values().any(|o| {
-                    o.id != t.id
-                        && o.phase == Phase::Running
-                        && o.node.as_deref() == Some(n.name.as_str())
-                        && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
-                })
-        };
+        // 每个 Pod 有自己的 IP，同一节点上的 Pod 端口不冲突；节点的 Pod 网段用完了才放不下
         // 落在节点磁盘上的卷（hostPath、local）：只能去有磁盘的节点
         let disk = crate::storage::needs_disk(s, t);
         let best = s
@@ -147,7 +138,7 @@ pub fn tick(s: &mut State) -> usize {
             .values()
             .filter(|n| {
                 feasible(n, t)
-                    && !port_busy(n)
+                    && crate::netsvc::has_free_pod_ip(s, &n.name)
                     && pin.as_ref().is_none_or(|p| *p == n.name)
                     && (!disk || n.disk_mb > 0)
                     && crate::topology::check(s, t, n).is_ok()
@@ -176,15 +167,6 @@ pub fn tick(s: &mut State) -> usize {
                 continue;
             }
             let t = &s.tasks[&id];
-            let port_busy = |n: &Node| {
-                !t.spec.ports.is_empty()
-                    && s.tasks.values().any(|o| {
-                        o.id != t.id
-                            && o.phase == Phase::Running
-                            && o.node.as_deref() == Some(n.name.as_str())
-                            && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
-                    })
-            };
             let ready: Vec<&Node> = s.nodes.values().filter(|n| n.ready()).collect();
             if disk && !ready.is_empty() && ready.iter().all(|n| n.disk_mb == 0) {
                 let total = s.nodes.len();
@@ -206,20 +188,20 @@ pub fn tick(s: &mut State) -> usize {
                 );
                 continue;
             }
-            // 端口：只看在别的方面都放得下的节点（都放不下时下面按原因说明）
+            // Pod 网段：只看在别的方面都放得下的节点（都放不下时下面按原因说明）
             let cand: Vec<&&Node> = ready
                 .iter()
-                .filter(|n| {
-                    n.pod_ip.is_some()
-                        && fits(n, &t.spec)
-                        && crate::topology::check(s, t, n).is_ok()
-                })
+                .filter(|n| fits(n, &t.spec) && crate::topology::check(s, t, n).is_ok())
                 .collect();
-            if !t.spec.ports.is_empty() && !cand.is_empty() && cand.iter().all(|n| port_busy(n)) {
+            if !cand.is_empty()
+                && cand
+                    .iter()
+                    .all(|n| !crate::netsvc::has_free_pod_ip(s, &n.name))
+            {
                 let total = s.nodes.len();
                 let t = s.tasks.get_mut(&id).unwrap();
                 t.reason = format!(
-                    "Unschedulable: 0/{total} nodes are available: node(s) didn't have free ports for the requested pod ports"
+                    "Unschedulable: 0/{total} nodes are available: node(s) have no free pod IP in their podCIDR"
                 );
                 continue;
             }
@@ -363,9 +345,14 @@ pub fn tick(s: &mut State) -> usize {
             line = line.text("egress", &list.join(","));
         }
         let serving = t.spec.ports.first().copied();
+        // 这个 Pod 自己的 IP（节点在 Pod 网络里时）
+        let own_ip = crate::netsvc::alloc_pod_ip(s, &name);
         let mut allow_sent = None;
         if let Some(port) = serving {
             line = line.num("serve", u64::from(port));
+            if let Some(ip) = &own_ip {
+                line = line.kv("podip", ip);
+            }
             let allow = crate::netpol::allow_list(s, t);
             if let Some(a) = &allow {
                 line = line.text("allow", &a.join(","));
@@ -394,7 +381,7 @@ pub fn tick(s: &mut State) -> usize {
         }
         node.assigned += 1;
         let s_ip = node.ip.clone();
-        let p_ip = node.pod_ip.clone();
+        let p_ip = own_ip.or_else(|| node.pod_ip.clone());
         let t = s.tasks.get_mut(&id).unwrap();
         t.phase = Phase::Running;
         t.nominated = None;
@@ -451,27 +438,55 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
             && crate::resources::fits(n, &t.spec.resources).is_ok()
             && pin.is_none_or(|p| p == n.name)
             && (!disk || n.disk_mb > 0)
-            && crate::topology::check(s, t, n).is_ok()
-            && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none();
+            && crate::topology::check(s, t, n).is_ok();
         if !base {
             continue;
         }
-        let victims: Vec<u64> = if serving {
-            s.tasks
+        // 受害者：占着任务槽的（普通 Pod 要槽），和占着不够用的扩展资源的低优先级 Pod
+        let mut victims: Vec<u64> = if serving {
+            Vec::new()
+        } else {
+            n.running.into_iter().collect()
+        };
+        let mut enough = true;
+        for (k, want) in &t.spec.resources.extended {
+            let mut free = crate::resources::extended_free(s, &n.name, k);
+            if free >= *want {
+                continue;
+            }
+            let mut holders: Vec<&Task> = s
+                .tasks
                 .values()
                 .filter(|o| {
                     o.id != id
                         && o.phase == Phase::Running
                         && o.node.as_deref() == Some(n.name.as_str())
-                        && o.spec.ports.iter().any(|p| t.spec.ports.contains(p))
+                        && o.spec.priority < prio
+                        && o.spec.resources.extended.iter().any(|(x, _)| x == k)
                 })
-                .map(|o| o.id)
-                .collect()
-        } else {
-            n.running.into_iter().collect()
-        };
-        // 任务槽里的 Pod 已经被删、还没收尾：不算可抢占
-        if victims.is_empty() || victims.iter().any(|v| !s.tasks.contains_key(v)) {
+                .collect();
+            holders.sort_by_key(|o| (o.spec.priority, std::cmp::Reverse(o.id)));
+            for o in holders {
+                if free >= *want {
+                    break;
+                }
+                if !victims.contains(&o.id) {
+                    victims.push(o.id);
+                    free += o
+                        .spec
+                        .resources
+                        .extended
+                        .iter()
+                        .filter(|(x, _)| x == k)
+                        .map(|(_, v)| *v)
+                        .sum::<u64>();
+                }
+            }
+            if free < *want {
+                enough = false;
+            }
+        }
+        if !enough || victims.is_empty() || victims.iter().any(|v| !s.tasks.contains_key(v)) {
             continue;
         }
         let top = victims

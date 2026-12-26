@@ -837,6 +837,7 @@ impl State {
             let was_adopting = self.tasks.get(id).is_some_and(|t| t.adopt_by.is_some());
             if let Some(t) = self.tasks.get_mut(id) {
                 t.adopt_by = None;
+                // 控制面重启后不知道 Pod 自己的 IP：先用节点地址（按端口还能找到它）
                 if t.pod_ip.is_none() {
                     t.pod_ip = pod_ip.clone();
                 }

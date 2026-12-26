@@ -39,11 +39,8 @@ pub struct DaemonSet {
     pub observed: u64,
 }
 
-fn check_surge(r: &Rollout, t: &PodTemplate) -> Result<(), String> {
-    if crate::k8s::int_or_pct(&r.max_surge, 100, true).unwrap_or(0) > 0 && !t.spec.ports.is_empty()
-    {
-        return Err("spec.updateStrategy.rollingUpdate.maxSurge: Invalid value: may not be set when the pod template has ports (pod ports act like hostPorts: the old and new pod cannot run on one node at the same time)".into());
-    }
+fn check_surge(_r: &Rollout, _t: &PodTemplate) -> Result<(), String> {
+    // 每个 Pod 有自己的 IP，同一节点上新旧 Pod 可以同时用同一个端口，所以 maxSurge 和端口不冲突
     Ok(())
 }
 
@@ -158,8 +155,8 @@ pub struct Rollout {
     pub history: u64,
     /// `rollingUpdate.maxUnavailable`（整数或百分比，默认 1）：服务型 Pod 一次最多换掉几个
     pub max_unavailable: String,
-    /// `rollingUpdate.maxSurge`（只有 DaemonSet，默认 0）。Pod 的端口相当于 hostPort，
-    /// 同一节点上新旧 Pod 不能同时跑，所以写了端口的模板不能用（和 k8s 里用 hostPort 的 DaemonSet 一样）
+    /// `rollingUpdate.maxSurge`（只有 DaemonSet，默认 0）：服务型 Pod 换模板时，最多几个节点上
+    /// 先起新 Pod、等它跑起来再删旧的（每个 Pod 有自己的 IP，新旧 Pod 在一个节点上不冲突）
     pub max_surge: String,
 }
 
@@ -396,8 +393,72 @@ fn reconcile_daemonsets(s: &mut State) {
                 updated += 1;
             }
         }
+        let extra = vec![
+            ("pod-template-hash".to_string(), hash.clone()),
+            (
+                "controller-revision-hash".to_string(),
+                crate::revision::name(&meta.name, &hash),
+            ),
+        ];
+        let surge =
+            crate::k8s::int_or_pct(&rollout.max_surge, eligible.len() as u64, true).unwrap_or(0);
+        // 服务型 Pod 带 maxSurge：先在节点上起新 Pod，新的跑起来再删旧的；同时在起新 Pod 的节点不超过 maxSurge 个
+        if !rollout.on_delete && !tmpl.spec.ports.is_empty() && surge > 0 {
+            let live: Vec<(u64, String, Phase, bool)> = active
+                .iter()
+                .filter(|(id, ..)| s.tasks.contains_key(id))
+                .cloned()
+                .collect();
+            let mut surging = 0u64;
+            let mut to_start = Vec::new();
+            for node in &eligible {
+                let here: Vec<&(u64, String, Phase, bool)> =
+                    live.iter().filter(|(_, n, ..)| n == node).collect();
+                let stale: Vec<u64> = here
+                    .iter()
+                    .filter(|(_, _, _, fresh)| !fresh)
+                    .map(|(id, ..)| *id)
+                    .collect();
+                if stale.is_empty() {
+                    continue;
+                }
+                match here.iter().find(|(_, _, _, fresh)| *fresh) {
+                    // 新 Pod 跑起来了：删掉这个节点上的旧 Pod
+                    Some((_, _, Phase::Running, _)) => {
+                        for id in stale {
+                            s.delete_pod(id);
+                            current = current.saturating_sub(1);
+                            ready = ready.saturating_sub(1);
+                        }
+                    }
+                    Some(_) => surging += 1,
+                    None => to_start.push(node.clone()),
+                }
+            }
+            for node in to_start {
+                if surging >= surge {
+                    break;
+                }
+                surging += 1;
+                let d = s.daemonsets.get_mut(&key).unwrap();
+                d.seq += 1;
+                let name = format!("{}-{}-{}", meta.name, node, d.seq);
+                spawn(
+                    s,
+                    "DaemonSet",
+                    &meta,
+                    name,
+                    &run_tmpl,
+                    Some(node),
+                    &extra,
+                    &[],
+                );
+                current += 1;
+                updated += 1;
+            }
+        }
         // 服务型 Pod：按 maxUnavailable 替换旧模板的（不可用的 = 还没跑起来的和缺的节点）
-        if !rollout.on_delete && !tmpl.spec.ports.is_empty() {
+        if !rollout.on_delete && !tmpl.spec.ports.is_empty() && surge == 0 {
             let live: Vec<&(u64, String, Phase, bool)> = active
                 .iter()
                 .filter(|(id, ..)| s.tasks.contains_key(id))
@@ -422,13 +483,6 @@ fn reconcile_daemonsets(s: &mut State) {
                 ready = ready.saturating_sub(1);
             }
         }
-        let extra = vec![
-            ("pod-template-hash".to_string(), hash.clone()),
-            (
-                "controller-revision-hash".to_string(),
-                crate::revision::name(&meta.name, &hash),
-            ),
-        ];
         for node in &eligible {
             let has = owned(s, &key.0, "DaemonSet", &key.1)
                 .any(|t| !t.phase.finished() && t.spec.node.as_deref() == Some(node.as_str()));

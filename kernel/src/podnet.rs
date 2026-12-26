@@ -1,13 +1,20 @@
 //! Pod 网络：第二块 virtio-net 网卡（MAC 前缀 52:54:00:a4），经 QEMU 的 `-netdev dgram`
-//! 接到 `akd --pod-net` 提供的二层交换机。所有内核节点在 10.244.0.0/16 里，地址由控制面分配
-//! （WELCOME 的 `podip=`）。
+//! 接到 `akd --pod-net` 提供的二层交换机。所有内核节点在 10.244.0.0/16 里，节点地址由控制面分配
+//! （WELCOME 的 `podip=`，10.244.<节点编号>.1），节点上每个服务型 Pod 再有自己的地址
+//! （RUN 的 `podip=`，同一个 /24 里）。
+//!
+//! 一个网卡上有很多 Pod 地址：smoltcp 的 AnyIP 打开，加一条“本节点的 /24 经节点地址”的路由，
+//! 发给这个 /24 里任何地址的包都收；监听按 (Pod IP, 端口) 绑定。ARP 请求只回本节点真有的地址
+//! （AnyIP 会回所有地址，这里先过滤），每个地址定时发免费 ARP。
 //!
 //! - 出站：`http` 发往 10.244.x.y 的请求走这张网卡，直接连对端节点；
 //! - 入站：服务型 Pod 在这里监听端口，收完一个 HTTP 请求交给 agent 跑程序，再把输出写回去。
 //!
 //! 和上联网卡一样单核轮询。
 use crate::clock;
-use crate::net::{now, Dev, TcpStack};
+use crate::net::{now, Rx, TcpStack, Tx};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium};
+use smoltcp::time::Instant;
 use crate::println;
 use crate::virtio_net::{is_pod_mac, VirtioNet};
 use ak_agent::Incoming;
@@ -26,8 +33,41 @@ const REQ_TIMEOUT_MS: u64 = 5_000;
 /// 隔一会儿发一次免费 ARP，让交换机（和重启过的交换机）记住这个节点
 const ANNOUNCE_MS: u64 = 10_000;
 
+/// Pod 网卡：在交给 smoltcp 之前过滤 ARP 请求，只回本节点有的地址。
+pub(crate) struct PodDev {
+    nic: VirtioNet,
+    mine: Vec<[u8; 4]>,
+}
+
+impl Device for PodDev {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+    fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx<'_>)> {
+        loop {
+            let frame = self.nic.recv(|f| f.to_vec())?;
+            // ARP 请求（以太类型 0x0806，操作 1）：目标地址不是本节点的就丢掉
+            let arp_req = frame.len() >= 42 && frame[12..14] == [0x08, 0x06] && frame[20..22] == [0, 1];
+            if arp_req && !self.mine.iter().any(|a| frame[38..42] == a[..]) {
+                continue;
+            }
+            return Some((Rx(frame), Tx(&mut self.nic)));
+        }
+    }
+    fn transmit(&mut self, _t: Instant) -> Option<Tx<'_>> {
+        self.nic.can_send().then(|| Tx(&mut self.nic))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c
+    }
+}
+
 struct Conn {
     id: u32,
+    /// 连接打到的本地地址（哪个 Pod）
+    ip: Ipv4Address,
     port: u16,
     h: SocketHandle,
     buf: Vec<u8>,
@@ -39,12 +79,12 @@ struct Conn {
 }
 
 pub struct PodNet {
-    dev: Dev,
+    dev: PodDev,
     iface: Interface,
     sockets: SocketSet<'static>,
     pub ip: Option<Ipv4Address>,
     next_port: u16,
-    listeners: Vec<(u16, SocketHandle)>,
+    listeners: Vec<(Ipv4Address, u16, SocketHandle)>,
     conns: Vec<Conn>,
     next_conn: u32,
     announced: u64,
@@ -64,10 +104,14 @@ pub fn init() -> bool {
         return false;
     };
     let mac = nic.mac;
-    let mut dev = Dev(nic);
+    let mut dev = PodDev {
+        nic,
+        mine: Vec::new(),
+    };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = clock::rdtsc() ^ 0x9e37;
-    let iface = Interface::new(cfg, &mut dev, now());
+    let mut iface = Interface::new(cfg, &mut dev, now());
+    iface.set_any_ip(true);
     println!(
         "[pod]  pod network card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
@@ -115,20 +159,40 @@ impl PodNet {
             v.clear();
             let _ = v.push(IpCidr::new(a.into(), 16));
         });
+        // 本节点的 /24（Pod 地址都在里面）经节点地址：AnyIP 靠这条路由收发给 Pod 地址的包
+        let o = a.octets();
+        self.iface.routes_mut().remove_default_ipv4_route();
+        let _ = self.iface.routes_mut().update(|r| {
+            r.clear();
+            let _ = r.push(smoltcp::iface::Route {
+                cidr: IpCidr::new(Ipv4Address::new(o[0], o[1], o[2], 0).into(), 24),
+                via_router: a.into(),
+                preferred_until: None,
+                expires_at: None,
+            });
+        });
         self.ip = Some(a);
+        self.dev.mine.retain(|x| *x != o);
+        self.dev.mine.insert(0, o);
         self.announced = 0;
-        println!("[pod]  pod ip {a}/16");
+        println!("[pod]  pod ip {a}/16, pods in {}.{}.{}.0/24", o[0], o[1], o[2]);
         self.poll();
     }
 
-    /// 免费 ARP（广播，发送方和目标都是自己）：交换机靠它学到这个节点的端口。
+    /// 免费 ARP（广播，发送方和目标都是自己）：交换机和别的节点靠它学到每个地址在哪。
     fn announce(&mut self) {
-        let (Some(ip), true) = (self.ip, self.dev.0.can_send()) else {
+        let all = self.dev.mine.clone();
+        for ip in all {
+            self.announce_one(ip);
+        }
+    }
+
+    fn announce_one(&mut self, ip: [u8; 4]) {
+        if !self.dev.nic.can_send() {
             return;
-        };
-        let mac = self.dev.0.mac;
-        let ip = ip.octets();
-        self.dev.0.send(42, |f| {
+        }
+        let mac = self.dev.nic.mac;
+        self.dev.nic.send(42, |f| {
             f[0..6].copy_from_slice(&[0xff; 6]);
             f[6..12].copy_from_slice(&mac);
             f[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -159,33 +223,62 @@ impl PodNet {
         self.next_port
     }
 
-    fn new_listener(&mut self, port: u16) -> Result<SocketHandle, String> {
+    fn new_listener(&mut self, ip: Ipv4Address, port: u16) -> Result<SocketHandle, String> {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; BUF]),
             tcp::SocketBuffer::new(vec![0; BUF]),
         );
-        s.listen(port)
-            .map_err(|e| format!("listen {port}: {e:?}"))?;
+        s.listen(smoltcp::wire::IpListenEndpoint {
+            addr: Some(ip.into()),
+            port,
+        })
+        .map_err(|e| format!("listen {ip}:{port}: {e:?}"))?;
         Ok(self.sockets.add(s))
     }
 
-    pub fn listen(&mut self, port: u16) -> Result<(), String> {
-        if self.ip.is_none() {
-            return Err("pod network has no address yet".into());
+    /// 本节点 /24 里的地址（空表示节点地址）。
+    fn pod_addr(&self, ip: &str) -> Result<Ipv4Address, String> {
+        let node = self.ip.ok_or("pod network has no address yet")?;
+        if ip.is_empty() {
+            return Ok(node);
         }
-        if self.listeners.iter().any(|(p, _)| *p == port) {
+        let a = parse_ip(ip).ok_or_else(|| format!("bad pod ip {ip}"))?;
+        if a.octets()[..3] != node.octets()[..3] {
+            return Err(format!("pod ip {a} is not in this node's range"));
+        }
+        Ok(a)
+    }
+
+    pub fn listen(&mut self, ip: &str, port: u16) -> Result<(), String> {
+        let a = self.pod_addr(ip)?;
+        if self.listeners.iter().any(|(x, p, _)| *x == a && *p == port) {
             return Ok(());
         }
-        let h = self.new_listener(port)?;
-        self.listeners.push((port, h));
+        let h = self.new_listener(a, port)?;
+        self.listeners.push((a, port, h));
+        let o = a.octets();
+        if !self.dev.mine.contains(&o) {
+            self.dev.mine.push(o);
+            self.announce_one(o);
+        }
         Ok(())
     }
 
-    pub fn unlisten(&mut self, port: u16) {
-        if let Some(i) = self.listeners.iter().position(|(p, _)| *p == port) {
-            let (_, h) = self.listeners.remove(i);
+    pub fn unlisten(&mut self, ip: &str, port: u16) {
+        let Ok(a) = self.pod_addr(ip) else { return };
+        if let Some(i) = self
+            .listeners
+            .iter()
+            .position(|(x, p, _)| *x == a && *p == port)
+        {
+            let (_, _, h) = self.listeners.remove(i);
             self.sockets.get_mut::<tcp::Socket>(h).abort();
             self.sockets.remove(h);
+        }
+        // 这个地址上没有别的监听了：不再认它
+        if Some(a) != self.ip && !self.listeners.iter().any(|(x, _, _)| *x == a) {
+            let o = a.octets();
+            self.dev.mine.retain(|x| *x != o);
         }
     }
 
@@ -193,13 +286,14 @@ impl PodNet {
     fn pump(&mut self) {
         let mut i = 0;
         while i < self.listeners.len() {
-            let (port, h) = self.listeners[i];
+            let (ip, port, h) = self.listeners[i];
             let s = self.sockets.get_mut::<tcp::Socket>(h);
             if s.is_active() {
                 let id = self.next_conn;
                 self.next_conn += 1;
                 self.conns.push(Conn {
                     id,
+                    ip,
                     port,
                     h,
                     buf: Vec::new(),
@@ -207,8 +301,8 @@ impl PodNet {
                     handed: false,
                     closing: false,
                 });
-                match self.new_listener(port) {
-                    Ok(nh) => self.listeners[i].1 = nh,
+                match self.new_listener(ip, port) {
+                    Ok(nh) => self.listeners[i].2 = nh,
                     Err(e) => {
                         println!("[pod]  {e}");
                         self.listeners.remove(i);
@@ -280,8 +374,10 @@ impl PodNet {
             };
             c.handed = true;
             let (method, path, source, body) = r;
+            let o = c.ip.octets();
             return Some(Incoming {
                 conn: c.id,
+                ip: format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
                 port: c.port,
                 method,
                 path,

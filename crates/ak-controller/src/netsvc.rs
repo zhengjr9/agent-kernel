@@ -637,10 +637,38 @@ pub fn start_service_http(
 
 // ------------------------------------------------------------------ Pod 网络、服务型 Pod
 
-/// 节点的 Pod 网络地址：`l2` 是内核接的二层网段（10.244.0.0/16，akd 当交换机），`host` 是模拟节点（127.10.0.0/16）。
+/// 节点的 Pod 网络地址：`l2` 是内核接的二层网段（10.244.0.0/16，akd 当交换机），`host` 是模拟节点
+/// （127.10.0.0/16）。每个节点一个 /24：节点自己是 `.1`，节点上的 Pod 从 `.2` 到 `.254`（[`alloc_pod_ip`]）。
 pub fn pod_ip(kind: &str, k: u32) -> String {
     let (a, b) = if kind == "l2" { (10, 244) } else { (127, 10) };
-    format!("{a}.{b}.{}.{}", (k >> 8) & 255, (k & 255).max(1))
+    format!("{a}.{b}.{}.1", k.clamp(1, 254))
+}
+
+/// 节点的 Pod 网段（`10.244.3.0/24`）。
+pub fn pod_cidr(node_ip: &str) -> Option<String> {
+    let (net, _) = node_ip.rsplit_once('.')?;
+    Some(format!("{net}.0/24"))
+}
+
+/// 给绑到 `node` 上的 Pod 分一个它自己的 IP：节点 /24 里没被没结束的 Pod 占着的最小地址。
+/// 节点不在 Pod 网络里（或者地址用完了）时返回 None。
+pub fn alloc_pod_ip(s: &State, node: &str) -> Option<String> {
+    let base = s.nodes.get(node)?.pod_ip.clone()?;
+    let (net, _) = base.rsplit_once('.')?;
+    let used: std::collections::HashSet<&str> = s
+        .tasks
+        .values()
+        .filter(|t| !t.phase.finished())
+        .filter_map(|t| t.pod_ip.as_deref())
+        .collect();
+    (2..=254)
+        .map(|h| format!("{net}.{h}"))
+        .find(|ip| !used.contains(ip.as_str()))
+}
+
+/// 节点的 Pod 网段里还有没有空地址。
+pub fn has_free_pod_ip(s: &State, node: &str) -> bool {
+    s.nodes.get(node).is_some_and(|n| n.pod_ip.is_none()) || alloc_pod_ip(s, node).is_some()
 }
 
 /// Service 的端点：后端 Deployment 里正在服务的 Pod，(Pod 任务 id, 节点, Pod IP, 端口)。
@@ -811,15 +839,24 @@ pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String
 }
 
 /// 经节点链路把请求转给服务型 Pod（`INVOKE`），结果交给 `to`。
-/// 按 Pod IP 和端口找服务型 Pod（Pod IP 是节点级的，端口区分节点上的 Pod）。
+/// 按 Pod IP 和端口找服务型 Pod（每个 Pod 有自己的 IP；按节点地址访问时按端口找节点上的 Pod）。
 pub fn pod_by_ip(s: &State, ip: &str, port: u16) -> Option<(u64, String)> {
-    s.tasks.values().find_map(|t| {
-        let node = t.node.as_deref()?;
-        (t.phase == crate::state::Phase::Running
-            && t.spec.ports.contains(&port)
-            && s.nodes.get(node)?.pod_ip.as_deref() == Some(ip))
-        .then(|| (t.id, node.to_string()))
-    })
+    let running = |t: &&crate::state::Task| {
+        t.phase == crate::state::Phase::Running && t.spec.ports.contains(&port)
+    };
+    s.tasks
+        .values()
+        .filter(running)
+        .find(|t| t.pod_ip.as_deref() == Some(ip))
+        .or_else(|| {
+            s.tasks.values().filter(running).find(|t| {
+                t.node
+                    .as_deref()
+                    .and_then(|n| s.nodes.get(n))
+                    .is_some_and(|n| n.pod_ip.as_deref() == Some(ip))
+            })
+        })
+        .and_then(|t| Some((t.id, t.node.clone()?)))
 }
 
 pub fn invoke(

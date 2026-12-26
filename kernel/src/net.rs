@@ -23,8 +23,8 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpo
 
 pub(crate) struct Dev(pub(crate) VirtioNet);
 
-pub(crate) struct Rx(Vec<u8>);
-pub(crate) struct Tx<'a>(&'a mut VirtioNet);
+pub(crate) struct Rx(pub(crate) Vec<u8>);
+pub(crate) struct Tx<'a>(pub(crate) &'a mut VirtioNet);
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {

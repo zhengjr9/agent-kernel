@@ -1202,13 +1202,13 @@ pub fn node_json(n: &Node) -> String {
                 .raw("labels", &labels_json(&node_labels(n)))
                 .finish(),
         )
-        // Pod 网络：节点上所有服务型 Pod 共用一个 Pod IP（端口区分），所以是 /32
+        // Pod 网络：每个节点一个 /24，节点上的每个 Pod 从里面分一个自己的 IP
         .raw("spec", &{
             let mut o = Obj::new();
-            if let Some(ip) = &n.pod_ip {
+            if let Some(cidr) = n.pod_ip.as_deref().and_then(crate::netsvc::pod_cidr) {
                 o = o
-                    .s("podCIDR", &format!("{ip}/32"))
-                    .raw("podCIDRs", &json::str_arr([&format!("{ip}/32")]));
+                    .s("podCIDR", &cidr)
+                    .raw("podCIDRs", &json::str_arr([&cidr]));
             }
             let taints = n.user.effective_taints();
             if !taints.is_empty() {
@@ -1948,18 +1948,7 @@ fn reconcile_sets(s: &mut State, kind: &str) {
                     .filter(|(id, p)| *p == Phase::Running && ready_for(s, *id, strategy.min_ready))
                     .count()
             };
-            let mut min_avail = replicas.saturating_sub(max_unavail as usize);
-            // 服务型 Pod 共用节点的 Pod IP（端口相当于 hostPort）：新 Pod 只因为端口被旧 Pod 占着排不上时，
-            // 即使 maxUnavailable 是 0 也先换掉一个旧的，不然永远卡住
-            let port_blocked = current.iter().any(|(id, p)| {
-                *p == Phase::Pending
-                    && s.tasks
-                        .get(id)
-                        .is_some_and(|t| t.reason.contains("free ports"))
-            });
-            if port_blocked {
-                min_avail = min_avail.min(replicas.saturating_sub(1));
-            }
+            let min_avail = replicas.saturating_sub(max_unavail as usize);
             let total_avail = avail(s, &current) + avail(s, &old);
             let mut can_remove = total_avail.saturating_sub(min_avail);
             for (id, p) in old.clone() {

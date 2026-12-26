@@ -105,11 +105,11 @@ pub trait Platform {
     fn set_dns(&mut self, _port: u16) {}
     /// 控制面分配的 Pod 网络地址（WELCOME 的 `podip=`）。
     fn set_pod_ip(&mut self, _ip: &str) {}
-    /// 服务型 Pod：在 Pod 网络上监听一个端口。
-    fn listen(&mut self, _port: u16) -> Result<(), String> {
+    /// 服务型 Pod：在 Pod 网络上的这个 Pod 自己的地址（`ip`，空表示节点的 Pod IP）上监听一个端口。
+    fn listen(&mut self, _ip: &str, _port: u16) -> Result<(), String> {
         Err("this node has no pod network".into())
     }
-    fn unlisten(&mut self, _port: u16) {}
+    fn unlisten(&mut self, _ip: &str, _port: u16) {}
     /// 取一个已经收完的入站请求。
     fn accept(&mut self) -> Option<Incoming> {
         None
@@ -204,6 +204,8 @@ fn clean_path(p: &str) -> Result<String, String> {
 pub struct Incoming {
     /// 平台内部的连接号，回响应时用
     pub conn: u32,
+    /// 连接打到的本地地址（这个 Pod 的 IP）；空表示不知道，只按端口找
+    pub ip: String,
     pub port: u16,
     pub method: String,
     pub path: String,
@@ -215,6 +217,8 @@ pub struct Incoming {
 /// 节点上一个服务型 Pod（Pod 规格里写了 `ports`）：一直处于 Running，每来一个请求跑一次程序。
 struct Server {
     id: u64,
+    /// 这个 Pod 自己的 IP（RUN 的 `podip=`；老的控制面不给时是节点的 Pod IP）
+    ip: String,
     port: u16,
     fuel: u64,
     mem: usize,
@@ -491,7 +495,7 @@ impl Agent {
     }
 
     fn serve(&mut self, req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
-        let Some(i) = self.servers.iter().position(|s| s.port == req.port) else {
+        let Some(i) = find_server(&self.servers, &req.ip, req.port) else {
             plat.respond(req.conn, 404, "no pod is serving this port\n");
             return;
         };
@@ -612,23 +616,33 @@ impl Agent {
                             .text("msg", msg)
                             .finish()
                     };
-                    // 控制面按节点检查端口冲突，它说用这个端口就以它为准：同一端口上旧的服务型 Pod
-                    // 是控制面已经放弃的（比如节点短暂失联后被重新调度），换成新的
-                    if let Some(i) = self.servers.iter().position(|s| s.port == port) {
+                    // 每个 Pod 有自己的 IP；同一个 IP 和端口上旧的服务型 Pod 是控制面已经放弃的
+                    // （比如节点短暂失联后被重新调度），换成新的
+                    let ip = m
+                        .get("podip")
+                        .map(String::from)
+                        .or_else(|| self.pod_ip.clone())
+                        .unwrap_or_default();
+                    if let Some(i) = self
+                        .servers
+                        .iter()
+                        .position(|s| s.port == port && (s.ip == ip || s.id == id))
+                    {
                         let old = self.servers.remove(i);
-                        plat.unlisten(old.port);
+                        plat.unlisten(&old.ip, old.port);
                         plat.console(&format!(
                             "[agent] pod task {}: replaced by task {id} on port {port}\n",
                             old.id
                         ));
                     }
-                    match plat.listen(port) {
+                    match plat.listen(&ip, port) {
                         Ok(()) => {
                             plat.console(&format!(
-                                "[agent] pod task {id}: serving on port {port}\n"
+                                "[agent] pod task {id}: serving on {ip}:{port}\n"
                             ));
                             self.servers.push(Server {
                                 id,
+                                ip,
                                 port,
                                 fuel,
                                 mem: core::mem::take(&mut self.task_mem),
@@ -662,6 +676,7 @@ impl Agent {
                     Some(i) => {
                         let req = Incoming {
                             conn: 0,
+                            ip: self.servers[i].ip.clone(),
                             port: self.servers[i].port,
                             method: m.get("method").unwrap_or("GET").into(),
                             path: m.get_text("path").unwrap_or_else(|| "/".into()),
@@ -702,7 +717,7 @@ impl Agent {
                 let Some(id) = m.get_u64("task") else { return };
                 if let Some(i) = self.servers.iter().position(|s| s.id == id) {
                     let s = self.servers.remove(i);
-                    plat.unlisten(s.port);
+                    plat.unlisten(&s.ip, s.port);
                     plat.console(&format!(
                         "[agent] pod task {id}: stopped serving port {}\n",
                         s.port
@@ -973,6 +988,13 @@ impl Agent {
 }
 
 /// 环境变量的线上格式：`名字=值` 一行一个（整体十六进制编码放在 RUN 的 env 字段里）。
+/// 按 (IP, 端口) 找服务型 Pod；`ip` 空时只看端口（不知道连接打到哪个地址）。
+fn find_server(servers: &[Server], ip: &str, port: u16) -> Option<usize> {
+    servers
+        .iter()
+        .position(|s| s.port == port && (ip.is_empty() || s.ip.is_empty() || s.ip == ip))
+}
+
 pub fn parse_env(s: &str) -> BTreeMap<String, String> {
     s.lines()
         .filter_map(|l| l.split_once('='))
@@ -1359,11 +1381,13 @@ impl TaskHost<'_> {
         body: &str,
         source: &str,
     ) -> Option<Result<(u16, String), String>> {
-        let own = self.pod_ip.and_then(ak_proto::dns::parse_ipv4)?;
-        if own != ip {
+        // 本节点的地址：节点的 Pod IP，或者本节点某个服务型 Pod 的 IP
+        let mine = |a: &str| ak_proto::dns::parse_ipv4(a) == Some(ip);
+        if !self.pod_ip.is_some_and(mine) && !self.local.iter().any(|s| mine(&s.ip)) {
             return None;
         }
-        let Some(idx) = self.local.iter().position(|s| s.port == port) else {
+        let text = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let Some(idx) = find_server(self.local, &text, port) else {
             return Some(Err(format!(
                 "connection to {}.{}.{}.{}:{port} refused",
                 ip[0], ip[1], ip[2], ip[3]
@@ -1414,7 +1438,7 @@ impl TaskHost<'_> {
         }
         if self.depth < 4 {
             if let Some(req) = self.plat.accept() {
-                let (code, out) = match self.local.iter().position(|s| s.port == req.port) {
+                let (code, out) = match find_server(self.local, &req.ip, req.port) {
                     Some(idx) => {
                         self.serve_local(idx, &req.method, &req.path, &req.body, &req.source)
                     }
@@ -2003,11 +2027,11 @@ mod tests {
             fn set_pod_ip(&mut self, ip: &str) {
                 self.ip = ip.into();
             }
-            fn listen(&mut self, port: u16) -> Result<(), String> {
+            fn listen(&mut self, _ip: &str, port: u16) -> Result<(), String> {
                 self.listening.push(port);
                 Ok(())
             }
-            fn unlisten(&mut self, port: u16) {
+            fn unlisten(&mut self, _ip: &str, port: u16) {
                 self.listening.retain(|p| *p != port);
             }
             fn accept(&mut self) -> Option<Incoming> {
@@ -2050,6 +2074,7 @@ mod tests {
         assert_eq!(w.listening, [8080]);
         let req = |conn: u32, src: &str| Incoming {
             conn,
+            ip: String::new(),
             port: 8080,
             method: "GET".into(),
             path: "/".into(),

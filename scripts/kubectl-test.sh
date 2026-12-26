@@ -414,11 +414,24 @@ kubectl rollout undo ds/kubectl-ds --to-revision=1 >/dev/null 2>&1
 has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
   && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == one ]] \
   && pass "kubectl rollout undo ds --to-revision=1" || fail "ds undo"
-has "maxSurge: Invalid value: may not be set when the pod template has ports" kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}' \
-  && has "may not be 0 when maxSurge is 0" kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxUnavailable":0}}}}' \
+has "may not be 0 when maxSurge is 0" kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxUnavailable":0}}}}' \
   && kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxUnavailable":"100%"}}}}' >/dev/null \
   && has '"maxUnavailable":"100%"' kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}' \
-  && pass "DaemonSet maxUnavailable is kept; maxSurge with pod ports and both 0 are refused" || fail "ds strategy: $(kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}')"
+  && pass "DaemonSet maxUnavailable is kept; both 0 is refused" || fail "ds strategy: $(kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}')"
+# maxSurge: 1、maxUnavailable: 0：每个节点先起新 Pod（和旧 Pod 同一个端口，各有各的 IP），新的跑起来再删旧的
+kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}' >/dev/null
+dsy three | kubectl apply -f - >/dev/null
+lo=99; hi=0
+for _ in $(seq 1 150); do
+  c=$(kubectl get pods -l app=kubectl-ds --no-headers 2>/dev/null | grep -c " Running ") || c=0
+  (( c < lo )) && lo=$c; (( c > hi )) && hi=$c
+  [[ $(kubectl get ds kubectl-ds -o jsonpath='{.status.updatedNumberScheduled} {.status.numberAvailable}') == "2 2" && $c -eq 2 ]] && break
+  sleep 0.2
+done
+has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
+  && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == three ]] \
+  && (( lo >= 2 && hi == 3 )) \
+  && pass "DaemonSet maxSurge starts the new serving pod beside the old one and never drops below 2" || fail "ds surge: lo=$lo hi=$hi"
 kubectl delete ds kubectl-ds >/dev/null
 # StatefulSet maxUnavailable: 2 换掉两个 Pod 时不按序号一个个等
 sed 's/podManagementPolicy: Parallel/updateStrategy: {rollingUpdate: {maxUnavailable: 2}}/' <<<"$(stsy a)" | kubectl apply -f - >/dev/null
@@ -802,9 +815,11 @@ preemptionPolicy: Never
 PC
 has "kubectl-high +1000 +false" kubectl get pc && has "system-node-critical +2000001000" kubectl get priorityclasses \
   && pass "kubectl get priorityclasses (with the built-in system classes)" || fail "pc: $(kubectl get pc 2>&1)"
-ppod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  priorityClassName: %s\n  containers: [{name: agent, ports: [{containerPort: 8650}]}]\n  program: x\n' "$1" "$2" | kubectl apply ${3:+-n $3} -f - 2>&1; }
+# 稀缺的东西是扩展资源 example.com/slot：每个节点一个
+for n in sim-a sim-b; do kubectl patch node $n --subresource=status --type=json -p '[{"op":"add","path":"/status/capacity/example.com~1slot","value":"1"}]' >/dev/null; done
+ppod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  priorityClassName: %s\n  containers: [{name: agent, ports: [{containerPort: 8650}], resources: {limits: {example.com/slot: 1}}}]\n  program: x\n' "$1" "$2" | kubectl apply ${3:+-n $3} -f - 2>&1; }
 ppod prio-lo1 kubectl-low >/dev/null; ppod prio-lo2 kubectl-low >/dev/null
-wait_for "two low-priority serving pods hold port 8650 on both nodes" 20 bash -c '[[ $(kubectl get pods prio-lo1 prio-lo2 -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
+wait_for "two low-priority serving pods hold the one example.com/slot of each node" 20 bash -c '[[ $(kubectl get pods prio-lo1 prio-lo2 -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
 has "^kubectl-low 10$" kubectl get pod prio-lo1 -o jsonpath='{.spec.priorityClassName} {.spec.priority}' \
   && pass "admission fills spec.priority from the PriorityClass" || fail "priority: $(kubectl get pod prio-lo1 -o jsonpath='{.spec}')"
 ppod prio-queue kubectl-queue >/dev/null; sleep 2
@@ -822,13 +837,25 @@ has "the system priority class cannot be deleted" kubectl delete pc system-node-
   && pass "system classes cannot be deleted and value is immutable" || fail "pc guards"
 kubectl delete pod prio-hi prio-lo1 prio-lo2 --ignore-not-found >/dev/null
 # 抢占尽量不违反 PDB：两个节点上各一个低优先级 Pod，sim-a 上那个有预算保护，抢占应选 sim-b
-lpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {kpdb: "%s"}}\nspec:\n  priorityClassName: kubectl-low\n  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [%s]}]}]}}}\n  containers: [{name: agent, ports: [{containerPort: 8651}]}]\n  program: x\n' "$1" "$2" "$3" | kubectl apply -f - >/dev/null; }
+lpod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, labels: {kpdb: "%s"}}\nspec:\n  priorityClassName: kubectl-low\n  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [%s]}]}]}}}\n  containers: [{name: agent, ports: [{containerPort: 8651}], resources: {limits: {example.com/slot: 1}}}]\n  program: x\n' "$1" "$2" "$3" | kubectl apply -f - >/dev/null; }
 lpod guarded yes sim-a; lpod plain no sim-b
 kubectl create pdb guard-pdb --selector=kpdb=yes --min-available=1 >/dev/null
 wait_for "two low-priority pods run, the one on sim-a under a PDB" 20 bash -c '[[ $(kubectl get pods guarded plain -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
-printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: prio-pdb}\nspec:\n  priorityClassName: kubectl-high\n  containers: [{name: agent, ports: [{containerPort: 8651}]}]\n  program: x\n' | kubectl apply -f - >/dev/null
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: prio-pdb}\nspec:\n  priorityClassName: kubectl-high\n  containers: [{name: agent, ports: [{containerPort: 8651}], resources: {limits: {example.com/slot: 1}}}]\n  program: x\n' | kubectl apply -f - >/dev/null
 wait_for "preemption picks the node whose victim no PDB protects" 20 bash -c '[[ $(kubectl get pod prio-pdb -o jsonpath="{.status.phase} {.spec.nodeName}") == "Running sim-b" ]] && kubectl get pod guarded >/dev/null 2>&1'
 kubectl delete pod prio-pdb guarded plain --ignore-not-found >/dev/null; kubectl delete pdb guard-pdb >/dev/null
+for n in sim-a sim-b; do kubectl patch node $n --subresource=status --type=json -p '[{"op":"remove","path":"/status/capacity/example.com~1slot"}]' >/dev/null; done
+# 每个 Pod 自己的 IP：同一个节点上两个服务型 Pod 用同一个端口，都能跑，按各自的 Pod IP 访问到各自
+ipod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  nodeName: sim-a\n  containers: [{name: agent, ports: [{containerPort: 8653}]}]\n  program: |\n    "%s" emit\n' "$1" "$1" | kubectl apply -f - >/dev/null; }
+ipod same-port-1; ipod same-port-2
+wait_for "two serving pods with the same port run on one node" 20 bash -c '[[ $(kubectl get pods same-port-1 same-port-2 -o jsonpath="{.items[*].status.phase}") == "Running Running" ]]'
+IP1=$(kubectl get pod same-port-1 -o jsonpath='{.status.podIP}'); IP2=$(kubectl get pod same-port-2 -o jsonpath='{.status.podIP}')
+NIP=$(kubectl get node sim-a -o jsonpath='{.spec.podCIDR}')
+[[ -n "$IP1" && "$IP1" != "$IP2" && "${IP1%.*}.0/24" == "$NIP" && "${IP2%.*}.0/24" == "$NIP" ]] \
+  && pass "each pod gets its own IP from the node's /24 podCIDR" || fail "pod ips: $IP1 $IP2 cidr $NIP"
+[[ $(curl -s --noproxy "*" --max-time 5 "http://$IP1:8653/") == same-port-1 && $(curl -s --noproxy "*" --max-time 5 "http://$IP2:8653/") == same-port-2 ]] \
+  && pass "each pod IP reaches its own pod on the shared port" || fail "pod ip reach: $(curl -s --noproxy "*" --max-time 5 http://$IP1:8653/) / $(curl -s --noproxy "*" --max-time 5 http://$IP2:8653/)"
+kubectl delete pod same-port-1 same-port-2 >/dev/null
 kubectl create namespace prio-ns >/dev/null
 kubectl apply -n prio-ns -f - >/dev/null <<'Q'
 apiVersion: v1

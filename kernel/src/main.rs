@@ -123,14 +123,14 @@ impl Platform for KernelPlatform {
             p.set_ip(ip);
         }
     }
-    fn listen(&mut self, port: u16) -> Result<(), String> {
+    fn listen(&mut self, ip: &str, port: u16) -> Result<(), String> {
         podnet::get()
             .ok_or_else(|| String::from("this node has no pod network"))?
-            .listen(port)
+            .listen(ip, port)
     }
-    fn unlisten(&mut self, port: u16) {
+    fn unlisten(&mut self, ip: &str, port: u16) {
         if let Some(p) = podnet::get() {
-            p.unlisten(port);
+            p.unlisten(ip, port);
         }
     }
     fn disk_read(&mut self, path: &str) -> Result<Option<alloc::vec::Vec<u8>>, String> {

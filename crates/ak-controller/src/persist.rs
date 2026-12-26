@@ -97,6 +97,7 @@ pub fn snapshot(s: &State) -> String {
             .raw("finished", &opt_num(t.finished))
             .raw("started", &opt_num(t.started))
             .opt_s("host_ip", t.host_ip.as_deref())
+            .opt_s("pod_ip", t.pod_ip.as_deref())
             .n("served", t.served)
             .n("serve_errors", t.serve_errors)
             .n("denied", t.denied)
@@ -517,7 +518,7 @@ pub fn restore(s: &mut State, text: &str) -> Result<(), String> {
                 finished: opt_u(p, "finished"),
                 started: opt_u(p, "started"),
                 host_ip: p.get("host_ip").and_then(Json::str).map(String::from),
-                pod_ip: None,
+                pod_ip: p.get("pod_ip").and_then(Json::str).map(String::from),
                 served: u(p, "served"),
                 serve_errors: u(p, "serve_errors"),
                 denied: u(p, "denied"),
