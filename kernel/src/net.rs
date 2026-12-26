@@ -419,6 +419,12 @@ const HTTP_TIMEOUT_MS: u64 = 15_000;
 /// 一个进行中的 HTTP/1.1 请求（不阻塞：[`HttpConn::step`] 推进一次）。
 pub struct HttpConn {
     pod: bool,
+    /// `tcp://`：原始字节，发完关掉写方向，读到对方关闭，不解析 HTTP
+    raw: bool,
+    /// 写方向已经关了
+    shut: bool,
+    /// 连接建立过（握手完成）
+    up: bool,
     h: SocketHandle,
     ep: IpEndpoint,
     req: Vec<u8>,
@@ -460,8 +466,10 @@ pub fn http_begin(
     ip: Option<[u8; 4]>,
     source: &str,
 ) -> Result<HttpConn, String> {
+    let raw = url.starts_with("tcp://");
     let rest = url
         .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("tcp://"))
         .ok_or("only http:// URLs are supported")?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -487,7 +495,10 @@ pub fn http_begin(
             return Err("network is not configured (no DHCP lease)".into());
         }
     }
-    let req = format!(
+    let req = if raw {
+        String::from(body)
+    } else {
+        format!(
         "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: ak-kernel\r\nX-AK-Source: {source}\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n{body}",
         body.len(),
         if body.is_empty() {
@@ -495,11 +506,15 @@ pub fn http_begin(
         } else {
             "Content-Type: application/json\r\n"
         }
-    );
+    )
+    };
     let n = stack(pod).ok_or("this node has no network")?;
     let h = n.connect(ep, 16 * 1024, 16 * 1024)?;
     Ok(HttpConn {
         pod,
+        raw,
+        shut: false,
+        up: false,
         h,
         ep,
         req: req.into_bytes(),
@@ -526,11 +541,19 @@ impl HttpConn {
         let s = n.tcp(self.h);
         let mut err = None;
         let mut done = false;
+        if s.may_send() || s.may_recv() {
+            self.up = true;
+        }
         if self.sent < self.req.len() && s.can_send() {
             match s.send_slice(&self.req[self.sent..]) {
                 Ok(k) => self.sent += k,
                 Err(e) => err = Some(format!("send: {e:?}")),
             }
+        }
+        // 原始 TCP：发完了就关掉写方向（对方读到结尾），接着读到对方关闭
+        if self.raw && self.up && !self.shut && self.sent == self.req.len() {
+            s.close();
+            self.shut = true;
         }
         while err.is_none() && s.can_recv() {
             let mut buf = [0u8; 2048];
@@ -544,7 +567,15 @@ impl HttpConn {
         }
         if err.is_none() {
             // 对端发完并关闭了
-            if !s.may_recv() && self.sent == self.req.len() {
+            if self.raw {
+                if self.up && !s.may_recv() {
+                    done = true;
+                } else if !self.up && !s.is_open() {
+                    err = Some(format!("connection to {} failed", self.ep));
+                } else if clock::millis() > self.deadline {
+                    err = Some(format!("timed out talking to {}", self.ep));
+                }
+            } else if !s.may_recv() && self.sent == self.req.len() {
                 done = true;
             } else if !s.is_open() {
                 if self.resp.is_empty() {
@@ -562,6 +593,9 @@ impl HttpConn {
         n.close(self.h);
         if let Some(e) = err {
             return Some(Err(e));
+        }
+        if self.raw {
+            return Some(Ok((200, String::from_utf8_lossy(&self.resp).into_owned())));
         }
         Some(parse_response(&self.resp))
     }

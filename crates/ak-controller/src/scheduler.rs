@@ -146,7 +146,8 @@ pub fn tick(s: &mut State) -> usize {
             })
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
-                let uplink = t.spec.caps.iter().any(|c| c == "http") && n.ip.is_some();
+                let uplink =
+                    t.spec.caps.iter().any(|c| c == "http" || c == "tcp") && n.ip.is_some();
                 // 偏好的节点亲和性加分，没容忍的 PreferNoSchedule 污点减分
                 let labels = crate::k8s::node_labels(n);
                 let pref = crate::placement::preferred_score(&t.spec.affinity, &n.name, &labels)
@@ -350,6 +351,9 @@ pub fn tick(s: &mut State) -> usize {
         let mut allow_sent = None;
         if let Some(port) = serving {
             line = line.num("serve", u64::from(port));
+            if t.spec.raw_ports.iter().any(|(p, _)| *p == port) {
+                line = line.kv("raw", "1");
+            }
             if let Some(ip) = &own_ip {
                 line = line.kv("podip", ip);
             }

@@ -67,6 +67,9 @@ pub enum Tool {
     Api,
     /// `http` ( method url body -- response ) 经节点的网卡发 HTTP 请求，需要 caps=http
     Http,
+    /// `tcp` ( addr data -- response ) 开一条 TCP 连接到 `主机:端口`，发出 data、关掉写方向，
+    /// 读到对方关闭为止，返回读到的字节，需要 caps=tcp
+    Tcp,
     /// `file@` ( path -- content ) 读 Pod 挂载的卷里的文件，无需授权（只能访问挂载了卷的路径）
     FileGet,
     /// `file!` ( path content -- ) 写文件
@@ -90,6 +93,7 @@ impl Tool {
             Tool::Call => "call",
             Tool::Api => "api",
             Tool::Http => "http",
+            Tool::Tcp => "tcp",
             Tool::FileGet => "file@",
             Tool::FilePut => "file!",
             Tool::FileDel => "file-",
@@ -106,6 +110,7 @@ impl Tool {
             Tool::Call => Some("call"),
             Tool::Api => Some("api"),
             Tool::Http => Some("http"),
+            Tool::Tcp => Some("tcp"),
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => None,
         }
     }
@@ -113,7 +118,7 @@ impl Tool {
         match self {
             Tool::Node | Tool::Clock => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
-            Tool::KvSet | Tool::Call => 2,
+            Tool::KvSet | Tool::Call | Tool::Tcp => 2,
             Tool::Api | Tool::Http => 3,
             Tool::FileGet | Tool::FileDel | Tool::Files => 1,
             Tool::FilePut => 2,
@@ -131,6 +136,7 @@ impl Tool {
             "call" => Tool::Call,
             "api" => Tool::Api,
             "http" => Tool::Http,
+            "tcp" => Tool::Tcp,
             "file@" => Tool::FileGet,
             "file!" => Tool::FilePut,
             "file-" => Tool::FileDel,

@@ -117,9 +117,10 @@ fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, u6
 #[derive(Default)]
 struct PodNet {
     ip: Option<std::net::Ipv4Addr>,
-    /// (Pod IP, 端口, 监听)：每个服务型 Pod 在自己的 127.10.x.y 上监听
-    listeners: Vec<(std::net::Ipv4Addr, u16, std::net::TcpListener)>,
-    conns: std::collections::BTreeMap<u32, TcpStream>,
+    /// (Pod IP, 端口, 原始 TCP, 监听)：每个服务型 Pod 在自己的 127.10.x.y 上监听
+    listeners: Vec<(std::net::Ipv4Addr, u16, bool, std::net::TcpListener)>,
+    /// 连接号 → (连接, 原始 TCP)
+    conns: std::collections::BTreeMap<u32, (TcpStream, bool)>,
     next: u32,
     /// 不阻塞的 http：每个请求一个线程，结果从通道取
     pending:
@@ -175,6 +176,56 @@ fn read_request(s: &mut TcpStream) -> Option<Request> {
     ))
 }
 
+/// 原始 TCP 的请求：读到对方关掉写方向，或者收到一些字节后停顿 300 毫秒（最多等 5 秒、64 KiB）。
+fn read_raw(s: &mut TcpStream) -> Option<String> {
+    s.set_nonblocking(false).ok()?;
+    let start = Instant::now();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let wait = if buf.is_empty() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(300)
+        };
+        s.set_read_timeout(Some(wait)).ok()?;
+        match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
+            Err(_) => return None,
+        }
+        if buf.len() > 64 * 1024 || start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// `tcp://地址:端口`：连上、发出 data、关掉写方向，读到对方关闭（`tcp` 工具）。
+fn tcp(url: &str, data: &str) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    let hp = url.strip_prefix("tcp://").ok_or("bad tcp address")?;
+    let sa: std::net::SocketAddr = hp.parse().map_err(|_| format!("bad address {hp}"))?;
+    let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
+        .map_err(|e| format!("connection to {sa} failed: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    s.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut resp = Vec::new();
+    s.take(200 * 1024)
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("reading from {sa}: {e}"))?;
+    Ok((200, String::from_utf8_lossy(&resp).into_owned()))
+}
+
 impl Platform for Host {
     fn uptime_secs(&mut self) -> u64 {
         self.0.elapsed().as_secs()
@@ -199,6 +250,9 @@ impl Platform for Host {
         ip: Option<[u8; 4]>,
         source: &str,
     ) -> Result<(u16, String), String> {
+        if url.starts_with("tcp://") {
+            return tcp(url, body);
+        }
         http(method, url, body, ip, source)
     }
     fn http_async(&self) -> bool {
@@ -220,7 +274,12 @@ impl Platform for Host {
             source.to_string(),
         );
         std::thread::spawn(move || {
-            let _ = tx.send(http(&m, &u, &b, ip, &s));
+            let r = if u.starts_with("tcp://") {
+                tcp(&u, &b)
+            } else {
+                http(&m, &u, &b, ip, &s)
+            };
+            let _ = tx.send(r);
         });
         self.4.next += 1;
         let id = self.4.next;
@@ -322,7 +381,7 @@ impl Platform for Host {
     fn set_pod_ip(&mut self, ip: &str) {
         self.4.ip = ip.parse().ok();
     }
-    fn listen(&mut self, ip: &str, port: u16) -> Result<(), String> {
+    fn listen(&mut self, ip: &str, port: u16, raw: bool) -> Result<(), String> {
         let ip: std::net::Ipv4Addr = if ip.is_empty() {
             self.4.ip.ok_or("no pod IP assigned yet")?
         } else {
@@ -330,11 +389,11 @@ impl Platform for Host {
         };
         self.4
             .listeners
-            .retain(|(a, p, _)| !(*a == ip && *p == port));
+            .retain(|(a, p, _, _)| !(*a == ip && *p == port));
         let l = std::net::TcpListener::bind((ip, port))
             .map_err(|e| format!("listen {ip}:{port}: {e}"))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
-        self.4.listeners.push((ip, port, l));
+        self.4.listeners.push((ip, port, raw, l));
         Ok(())
     }
     fn unlisten(&mut self, ip: &str, port: u16) {
@@ -345,18 +404,35 @@ impl Platform for Host {
         };
         self.4
             .listeners
-            .retain(|(a, p, _)| !(*p == port && Some(*a) == want));
+            .retain(|(a, p, _, _)| !(*p == port && Some(*a) == want));
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         let pn = &mut self.4;
-        for (ip, port, l) in &pn.listeners {
+        for (ip, port, raw, l) in &pn.listeners {
             if let Ok((mut s, _)) = l.accept() {
+                if *raw {
+                    let Some(body) = read_raw(&mut s) else {
+                        continue;
+                    };
+                    pn.next += 1;
+                    let conn = pn.next;
+                    pn.conns.insert(conn, (s, true));
+                    return Some(ak_agent::Incoming {
+                        conn,
+                        ip: ip.to_string(),
+                        port: *port,
+                        method: "TCP".into(),
+                        path: String::new(),
+                        body,
+                        source: String::new(),
+                    });
+                }
                 let Some((method, path, headers, body)) = read_request(&mut s) else {
                     continue;
                 };
                 pn.next += 1;
                 let conn = pn.next;
-                pn.conns.insert(conn, s);
+                pn.conns.insert(conn, (s, false));
                 let source = headers
                     .iter()
                     .find(|(k, _)| k == "x-ak-source")
@@ -376,7 +452,12 @@ impl Platform for Host {
         None
     }
     fn respond(&mut self, conn: u32, code: u16, body: &str) {
-        if let Some(mut s) = self.4.conns.remove(&conn) {
+        if let Some((mut s, raw)) = self.4.conns.remove(&conn) {
+            if raw {
+                let _ = s.write_all(body.as_bytes());
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                return;
+            }
             let _ = write!(
                 s,
                 "HTTP/1.1 {code} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

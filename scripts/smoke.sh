@@ -343,6 +343,30 @@ printf '"GET" "http://%s:8090/" "" http emit " " emit "GET" "http://%s:8090/" ""
 [[ "$T1" != "$T2" ]] && grep -q "twin-1 twin-2" target/smoke-twins.out \
   && pass "the other kernel reaches each same-port pod by its own IP over the L2 network" || fail "twins: $T1 $T2 $(cat target/smoke-twins.out)"
 $A delete pod twin-1 >/dev/null 2>&1; $A delete pod twin-2 >/dev/null 2>&1 || true
+# 任意 TCP：kernel-1 上名字是 tcp-… 的端口收原始字节，kernel-2 上的 Agent 用 tcp 工具经 Service 名字和 Pod IP 连过去
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: raw-echo, labels: {app: raw-echo}}
+spec:
+  nodeName: kernel-1
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: |
+    "raw:" "REQUEST" env@ cat " from " cat "REQUEST_SOURCE" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: raw-echo}
+spec:
+  selector: {app: raw-echo}
+  ports: [{name: tcp, port: 7, targetPort: 7000}]
+POD
+wait_for "a raw TCP pod serves on kernel-1" 60 bash -c "$A get pods | grep -qE 'raw-echo .*Running'"
+RIP=$($A get pod raw-echo -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"].get("podIP",""))')
+printf '"raw-echo:7" "svc" tcp emit " | " emit "%s:7000" "ip" tcp emit' "$RIP" | $A run - --caps tcp --node kernel-2 --wait > target/smoke-tcp.out 2>&1 || true
+grep -q "raw:svc from default/.* | raw:ip from default/" target/smoke-tcp.out \
+  && pass "an agent on kernel-2 reaches a raw TCP pod on kernel-1 by Service name and by pod IP" || fail "tcp: $(cat target/smoke-tcp.out)"
+$A delete pod raw-echo >/dev/null 2>&1; $A delete service raw-echo >/dev/null 2>&1 || true
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
 $A delete networkpolicy counter-clients
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true

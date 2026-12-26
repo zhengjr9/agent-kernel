@@ -106,7 +106,9 @@ pub trait Platform {
     /// 控制面分配的 Pod 网络地址（WELCOME 的 `podip=`）。
     fn set_pod_ip(&mut self, _ip: &str) {}
     /// 服务型 Pod：在 Pod 网络上的这个 Pod 自己的地址（`ip`，空表示节点的 Pod IP）上监听一个端口。
-    fn listen(&mut self, _ip: &str, _port: u16) -> Result<(), String> {
+    /// `raw`：这个端口收原始 TCP（读到对方关闭写方向或停顿，整段字节作为请求体、方法是 `TCP`，
+    /// 响应原样写回后关闭），不按 HTTP 解析。
+    fn listen(&mut self, _ip: &str, _port: u16, _raw: bool) -> Result<(), String> {
         Err("this node has no pod network".into())
     }
     fn unlisten(&mut self, _ip: &str, _port: u16) {}
@@ -270,7 +272,7 @@ impl HookPoint {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http"];
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http", "tcp"];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -410,7 +412,9 @@ impl Agent {
                 &TASK_CAPS
                     .iter()
                     .filter(|c| {
-                        **c != "http" || self.info.ip.is_some() || self.info.podnet.is_some()
+                        !matches!(**c, "http" | "tcp")
+                            || self.info.ip.is_some()
+                            || self.info.podnet.is_some()
                     })
                     .copied()
                     .collect::<Vec<_>>()
@@ -494,7 +498,8 @@ impl Agent {
         }
     }
 
-    fn serve(&mut self, req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
+    fn serve(&mut self, mut req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
+        raw_source(&mut req);
         let Some(i) = find_server(&self.servers, &req.ip, req.port) else {
             plat.respond(req.conn, 404, "no pod is serving this port\n");
             return;
@@ -635,10 +640,12 @@ impl Agent {
                             old.id
                         ));
                     }
-                    match plat.listen(&ip, port) {
+                    let raw = m.get("raw") == Some("1");
+                    match plat.listen(&ip, port, raw) {
                         Ok(()) => {
                             plat.console(&format!(
-                                "[agent] pod task {id}: serving on {ip}:{port}\n"
+                                "[agent] pod task {id}: serving {} on {ip}:{port}\n",
+                                if raw { "tcp" } else { "http" }
                             ));
                             self.servers.push(Server {
                                 id,
@@ -989,6 +996,23 @@ impl Agent {
 
 /// 环境变量的线上格式：`名字=值` 一行一个（整体十六进制编码放在 RUN 的 env 字段里）。
 /// 按 (IP, 端口) 找服务型 Pod；`ip` 空时只看端口（不知道连接打到哪个地址）。
+/// 原始 TCP 的请求：别的节点上的 agent（`tcp` 工具）连 Pod IP 时先发一行 `AK-SOURCE 命名空间/Pod 名`，
+/// 和 HTTP 的 `X-AK-Source` 一样给 NetworkPolicy 用；拿掉这一行，剩下的才是请求体。
+fn raw_source(req: &mut Incoming) {
+    if req.method != "TCP" {
+        return;
+    }
+    if let Some(rest) = req.body.strip_prefix(RAW_SOURCE) {
+        if let Some((src, body)) = rest.split_once('\n') {
+            req.source = src.trim().to_string();
+            req.body = body.to_string();
+        }
+    }
+}
+
+/// `tcp` 工具连别的 Pod 时的第一行（见 [`raw_source`]）。
+pub const RAW_SOURCE: &str = "AK-SOURCE ";
+
 fn find_server(servers: &[Server], ip: &str, port: u16) -> Option<usize> {
     servers
         .iter()
@@ -1219,6 +1243,10 @@ impl Host for TaskHost<'_> {
                     Err(alloc::format!("HTTP {code}: {}", snippet.trim_end()))
                 }
             }
+            Tool::Tcp => {
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                self.tcp(&get(0), &get(1)).map(|r| Some(Value::Str(r)))
+            }
             Tool::Api => {
                 // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
@@ -1288,48 +1316,8 @@ impl TaskHost<'_> {
             None => hostport,
         };
         let literal = ak_proto::dns::parse_ipv4(host);
-        let ip = match literal {
-            Some(ip) => ip,
-            None => {
-                let ns = self
-                    .env
-                    .get("POD_NAMESPACE")
-                    .cloned()
-                    .unwrap_or_else(|| "default".into());
-                let mut last = format!("cannot resolve {host}");
-                let mut found = None;
-                if !self.node_ip && self.pod_ip.is_some() {
-                    // 节点没有上联网卡（只有 Pod 网卡）：经控制面解析
-                    let a = self.wait_answer(
-                        Line::new("RESOLVE")
-                            .num("task", self.task)
-                            .text("name", host)
-                            .text("ns", &ns)
-                            .finish(),
-                    )?;
-                    found = ak_proto::dns::parse_ipv4(a.trim());
-                } else {
-                    for name in ak_proto::dns::candidates(host, &ns) {
-                        match self.plat.resolve(&name) {
-                            Ok(ip) => {
-                                found = Some(ip);
-                                break;
-                            }
-                            Err(e) => last = e,
-                        }
-                    }
-                }
-                found.ok_or(last)?
-            }
-        };
-        let source = format!(
-            "{}/{}",
-            self.env
-                .get("POD_NAMESPACE")
-                .map(String::as_str)
-                .unwrap_or("default"),
-            self.env.get("POD_NAME").map(String::as_str).unwrap_or("")
-        );
+        let ip = self.resolve_host(host)?;
+        let source = self.source();
         if ak_proto::dns::is_service_ip(ip) {
             // 发往 ClusterIP 的请求由控制面按 NetworkPolicy 检查
             let (code, body2) = self.http_via_cp("service", method, url, body, Some(ip))?;
@@ -1369,6 +1357,113 @@ impl TaskHost<'_> {
             return self.http_via_cp("pod", method, url, body, Some(ip));
         }
         self.net_http(method, url, body, literal.is_none().then_some(ip), &source)
+    }
+
+    /// 主机名 → 地址：IP 字面量直接用；域名按 k8s 的 search 规则查 DNS（只有 Pod 网卡的节点经控制面解析）。
+    fn resolve_host(&mut self, host: &str) -> Result<[u8; 4], String> {
+        if let Some(ip) = ak_proto::dns::parse_ipv4(host) {
+            return Ok(ip);
+        }
+        let ns = self
+            .env
+            .get("POD_NAMESPACE")
+            .cloned()
+            .unwrap_or_else(|| "default".into());
+        let mut last = format!("cannot resolve {host}");
+        let mut found = None;
+        if !self.node_ip && self.pod_ip.is_some() {
+            // 节点没有上联网卡（只有 Pod 网卡）：经控制面解析
+            let a = self.wait_answer(
+                Line::new("RESOLVE")
+                    .num("task", self.task)
+                    .text("name", host)
+                    .text("ns", &ns)
+                    .finish(),
+            )?;
+            found = ak_proto::dns::parse_ipv4(a.trim());
+        } else {
+            for name in ak_proto::dns::candidates(host, &ns) {
+                match self.plat.resolve(&name) {
+                    Ok(ip) => {
+                        found = Some(ip);
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+        }
+        found.ok_or(last)
+    }
+
+    /// 这个 Pod 是谁（`命名空间/Pod 名`），NetworkPolicy 按它判断来源。
+    fn source(&self) -> String {
+        format!(
+            "{}/{}",
+            self.env
+                .get("POD_NAMESPACE")
+                .map(String::as_str)
+                .unwrap_or("default"),
+            self.env.get("POD_NAME").map(String::as_str).unwrap_or("")
+        )
+    }
+
+    /// `tcp` 工具：`主机:端口` 和要发的字节。路由和 `http` 一样：ClusterIP 交给控制面选端点
+    /// （同一个 Pod 网络上就直连端点），本节点的 Pod 就地跑，别的 Pod 网络经控制面转发，其余节点自己连。
+    /// 连 Pod IP 时先发一行 `AK-SOURCE 命名空间/Pod 名`（接收方按它执行 NetworkPolicy）。
+    fn tcp(&mut self, addr: &str, data: &str) -> Result<String, String> {
+        let addr = addr.strip_prefix("tcp://").unwrap_or(addr);
+        let (host, port) = addr
+            .rsplit_once(':')
+            .ok_or_else(|| format!("tcp needs host:port, got {addr:?}"))?;
+        let port: u16 = port
+            .parse()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("bad port in {addr:?}"))?;
+        let ip = self.resolve_host(host)?;
+        let source = self.source();
+        let text = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+        let via_cp = |code: u16, body: String| match code {
+            200 => Ok(body),
+            403 => Err(format!("connection to {addr} denied by NetworkPolicy")),
+            _ => Err(format!("{}", body.trim_end())),
+        };
+        let (ip, port) = if ak_proto::dns::is_service_ip(ip) {
+            let url = format!("tcp://{}:{port}", text(ip));
+            let (code, body) = self.http_via_cp("service", "TCP", &url, data, Some(ip))?;
+            if code != 0 {
+                return via_cp(code, body);
+            }
+            // 控制面选好的端点（同一个 Pod 网络上）：节点直连
+            let ep = body.trim();
+            let (a, p) = ep.rsplit_once(':').ok_or("malformed endpoint")?;
+            (
+                ak_proto::dns::parse_ipv4(a).ok_or("malformed endpoint")?,
+                p.parse().map_err(|_| "malformed endpoint")?,
+            )
+        } else {
+            (ip, port)
+        };
+        self.check_egress(ip, port)?;
+        if let Some(r) = self.local_call(ip, port, "TCP", "", data, &source) {
+            let (code, body) = r?;
+            return via_cp(code, body);
+        }
+        let own = self.pod_ip.and_then(ak_proto::dns::parse_ipv4);
+        let pod = ak_proto::dns::is_pod_ip(ip);
+        if pod && own.map(|o| o[..2] != ip[..2]).unwrap_or(true) {
+            let url = format!("tcp://{}:{port}", text(ip));
+            let (code, body) = self.http_via_cp("pod", "TCP", &url, data, Some(ip))?;
+            return via_cp(code, body);
+        }
+        let payload = if pod {
+            format!("{RAW_SOURCE}{source}\n{data}")
+        } else {
+            data.to_string()
+        };
+        let url = format!("tcp://{}:{port}", text(ip));
+        self.net_http("TCP", &url, &payload, Some(ip), &source)
+            .map(|(_, body)| body)
     }
 
     /// 目标是本节点 Pod IP 上的服务型 Pod：直接在这里跑它的程序（和从网络进来的请求一样检查来源、记 SERVED）。
@@ -1437,7 +1532,8 @@ impl TaskHost<'_> {
             }
         }
         if self.depth < 4 {
-            if let Some(req) = self.plat.accept() {
+            if let Some(mut req) = self.plat.accept() {
+                raw_source(&mut req);
                 let (code, out) = match find_server(self.local, &req.ip, req.port) {
                     Some(idx) => {
                         self.serve_local(idx, &req.method, &req.path, &req.body, &req.source)
@@ -2027,7 +2123,7 @@ mod tests {
             fn set_pod_ip(&mut self, ip: &str) {
                 self.ip = ip.into();
             }
-            fn listen(&mut self, _ip: &str, port: u16) -> Result<(), String> {
+            fn listen(&mut self, _ip: &str, port: u16, _raw: bool) -> Result<(), String> {
                 self.listening.push(port);
                 Ok(())
             }
@@ -2286,6 +2382,131 @@ mod tests {
         assert!(tx.contains("ASK task=1"));
         assert_eq!(result_of(&tx, 1).1, "yes ");
         assert_eq!(result_of(&tx, 2).1, "2 ");
+    }
+
+    #[test]
+    fn raw_tcp_serving_and_tool() {
+        #[derive(Default)]
+        struct RawPlat {
+            raw: Vec<(u16, bool)>,
+            incoming: Q<Incoming>,
+            responses: Vec<(u32, u16, String)>,
+            sent: Vec<(String, String)>,
+        }
+        impl Platform for RawPlat {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn listen(&mut self, _ip: &str, port: u16, raw: bool) -> Result<(), String> {
+                self.raw.push((port, raw));
+                Ok(())
+            }
+            fn accept(&mut self) -> Option<Incoming> {
+                self.incoming.pop_front()
+            }
+            fn respond(&mut self, conn: u32, code: u16, body: &str) {
+                self.responses.push((conn, code, body.into()));
+            }
+            fn http(
+                &mut self,
+                _m: &str,
+                u: &str,
+                b: &str,
+                _ip: Option<[u8; 4]>,
+                _s: &str,
+            ) -> Result<(u16, String), String> {
+                self.sent.push((u.into(), b.into()));
+                Ok((200, "pong".into()))
+            }
+        }
+        let mut a = agent();
+        a.info.podnet = Some("l2");
+        let (mut p, mut w) = (Pipe::default(), RawPlat::default());
+        a.poll(&mut p, &mut w);
+        p.feed("WELCOME node=n1 podip=10.244.0.1\n");
+        a.poll(&mut p, &mut w);
+        p.take();
+        // 原始 TCP 的服务型 Pod：只允许 default/good
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .num("serve", 7000)
+                .kv("raw", "1")
+                .kv("podip", "10.244.0.2")
+                .text("allow", "default/good")
+                .text(
+                    "prog",
+                    "\"REQUEST_METHOD\" env@ \" \" cat \"REQUEST\" env@ cat emit",
+                )
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("SERVING task=1 port=7000 status=ok"));
+        assert_eq!(w.raw, [(7000, true)]);
+        let req = |conn: u32, body: &str| Incoming {
+            conn,
+            ip: "10.244.0.2".into(),
+            port: 7000,
+            method: "TCP".into(),
+            path: String::new(),
+            body: body.into(),
+            source: String::new(),
+        };
+        // 别的节点上的 agent 先发一行 AK-SOURCE；没有这一行的（集群外的客户端）按策略拒绝
+        w.incoming
+            .push_back(req(1, &alloc::format!("{RAW_SOURCE}default/good\nhello")));
+        w.incoming.push_back(req(2, "hello"));
+        a.poll(&mut p, &mut w);
+        a.poll(&mut p, &mut w);
+        assert_eq!(w.responses[0], (1, 200, "TCP hello".into()));
+        assert_eq!(w.responses[1].1, 403);
+        let out = p.take();
+        assert!(out.contains("SERVED task=1 status=ok"), "{out}");
+        // tcp 工具：连本节点的 Pod 就地跑（来源是这个任务，没有 POD_NAME 时是 "default/"，被拒绝）
+        let run = |id: u64, prog: &str| {
+            Line::new("RUN")
+                .num("task", id)
+                .kv("caps", "tcp")
+                .text("prog", prog)
+                .finish()
+        };
+        p.feed(&run(2, "\"10.244.0.2:7000\" \"x\" tcp emit"));
+        a.poll(&mut p, &mut w);
+        let (st, out) = result_of(&p.take(), 2);
+        assert_eq!(st, "err");
+        assert!(out.contains("denied by NetworkPolicy"), "{out}");
+        // 别的节点上的 Pod IP：经平台连过去，第一行是 AK-SOURCE
+        p.feed(&run(3, "\"10.244.1.2:7000\" \"ping\" tcp emit"));
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 3), ("ok".into(), "pong".into()));
+        assert_eq!(
+            w.sent.last().unwrap(),
+            &(
+                "tcp://10.244.1.2:7000".to_string(),
+                alloc::format!("{RAW_SOURCE}default/\nping")
+            )
+        );
+        // 集群外的地址：原样发，不加 AK-SOURCE
+        p.feed(&run(4, "\"10.0.2.2:6379\" \"PING\" tcp emit"));
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 4), ("ok".into(), "pong".into()));
+        assert_eq!(w.sent.last().unwrap().1, "PING");
+        // 没有 caps=tcp 不能用；地址要带端口
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 5)
+                .text("prog", "\"10.0.2.2:1\" \"x\" tcp emit")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 5).0, "err");
+        p.feed(&run(6, "\"10.0.2.2\" \"x\" tcp emit"));
+        a.poll(&mut p, &mut w);
+        assert!(result_of(&p.take(), 6).1.contains("host:port"));
     }
 
     #[test]

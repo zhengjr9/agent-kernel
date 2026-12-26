@@ -8,7 +8,8 @@
 //! （AnyIP 会回所有地址，这里先过滤），每个地址定时发免费 ARP。
 //!
 //! - 出站：`http` 发往 10.244.x.y 的请求走这张网卡，直接连对端节点；
-//! - 入站：服务型 Pod 在这里监听端口，收完一个 HTTP 请求交给 agent 跑程序，再把输出写回去。
+//! - 入站：服务型 Pod 在这里监听端口，收完一个 HTTP 请求交给 agent 跑程序，再把输出写回去；
+//!   `appProtocol: tcp` 的端口收原始字节，读到对方关掉写方向（或停顿 300 毫秒）就交给 agent，输出原样写回后关闭。
 //!
 //! 和上联网卡一样单核轮询。
 use crate::clock;
@@ -32,6 +33,8 @@ const MAX_REQ: usize = 64 * 1024;
 const REQ_TIMEOUT_MS: u64 = 5_000;
 /// 隔一会儿发一次免费 ARP，让交换机（和重启过的交换机）记住这个节点
 const ANNOUNCE_MS: u64 = 10_000;
+/// 原始 TCP：收到一些字节后停顿这么久，就当请求收完了（对方没关写方向时）
+const RAW_IDLE_MS: u64 = 300;
 
 /// Pod 网卡：在交给 smoltcp 之前过滤 ARP 请求，只回本节点有的地址。
 pub(crate) struct PodDev {
@@ -69,9 +72,13 @@ struct Conn {
     /// 连接打到的本地地址（哪个 Pod）
     ip: Ipv4Address,
     port: u16,
+    /// 原始 TCP（不按 HTTP 解析）
+    raw: bool,
     h: SocketHandle,
     buf: Vec<u8>,
     since: u64,
+    /// 最后一次收到字节的时间
+    last: u64,
     /// 已经交给 agent，等 respond
     handed: bool,
     /// 响应已写入，等发完再关
@@ -84,7 +91,8 @@ pub struct PodNet {
     sockets: SocketSet<'static>,
     pub ip: Option<Ipv4Address>,
     next_port: u16,
-    listeners: Vec<(Ipv4Address, u16, SocketHandle)>,
+    /// (Pod IP, 端口, 原始 TCP, 监听 socket)
+    listeners: Vec<(Ipv4Address, u16, bool, SocketHandle)>,
     conns: Vec<Conn>,
     next_conn: u32,
     announced: u64,
@@ -249,13 +257,18 @@ impl PodNet {
         Ok(a)
     }
 
-    pub fn listen(&mut self, ip: &str, port: u16) -> Result<(), String> {
+    pub fn listen(&mut self, ip: &str, port: u16, raw: bool) -> Result<(), String> {
         let a = self.pod_addr(ip)?;
-        if self.listeners.iter().any(|(x, p, _)| *x == a && *p == port) {
+        if let Some(l) = self
+            .listeners
+            .iter_mut()
+            .find(|(x, p, _, _)| *x == a && *p == port)
+        {
+            l.2 = raw;
             return Ok(());
         }
         let h = self.new_listener(a, port)?;
-        self.listeners.push((a, port, h));
+        self.listeners.push((a, port, raw, h));
         let o = a.octets();
         if !self.dev.mine.contains(&o) {
             self.dev.mine.push(o);
@@ -269,14 +282,14 @@ impl PodNet {
         if let Some(i) = self
             .listeners
             .iter()
-            .position(|(x, p, _)| *x == a && *p == port)
+            .position(|(x, p, _, _)| *x == a && *p == port)
         {
-            let (_, _, h) = self.listeners.remove(i);
+            let (_, _, _, h) = self.listeners.remove(i);
             self.sockets.get_mut::<tcp::Socket>(h).abort();
             self.sockets.remove(h);
         }
         // 这个地址上没有别的监听了：不再认它
-        if Some(a) != self.ip && !self.listeners.iter().any(|(x, _, _)| *x == a) {
+        if Some(a) != self.ip && !self.listeners.iter().any(|(x, _, _, _)| *x == a) {
             let o = a.octets();
             self.dev.mine.retain(|x| *x != o);
         }
@@ -286,7 +299,7 @@ impl PodNet {
     fn pump(&mut self) {
         let mut i = 0;
         while i < self.listeners.len() {
-            let (ip, port, h) = self.listeners[i];
+            let (ip, port, raw, h) = self.listeners[i];
             let s = self.sockets.get_mut::<tcp::Socket>(h);
             if s.is_active() {
                 let id = self.next_conn;
@@ -295,14 +308,16 @@ impl PodNet {
                     id,
                     ip,
                     port,
+                    raw,
                     h,
                     buf: Vec::new(),
                     since: clock::millis(),
+                    last: clock::millis(),
                     handed: false,
                     closing: false,
                 });
                 match self.new_listener(ip, port) {
-                    Ok(nh) => self.listeners[i].2 = nh,
+                    Ok(nh) => self.listeners[i].3 = nh,
                     Err(e) => {
                         println!("[pod]  {e}");
                         self.listeners.remove(i);
@@ -321,7 +336,10 @@ impl PodNet {
                 let mut b = [0u8; 2048];
                 match s.recv_slice(&mut b) {
                     Ok(0) | Err(_) => break,
-                    Ok(k) => c.buf.extend_from_slice(&b[..k]),
+                    Ok(k) => {
+                        c.buf.extend_from_slice(&b[..k]);
+                        c.last = now;
+                    }
                 }
             }
             let done = if c.closing {
@@ -368,7 +386,33 @@ impl PodNet {
     /// 取一个收完了的请求
     pub fn accept(&mut self) -> Option<Incoming> {
         self.poll();
+        let now = clock::millis();
         for c in self.conns.iter_mut().filter(|c| !c.handed && !c.closing) {
+            if c.raw {
+                // 原始 TCP：对方关掉了写方向、停顿了一会儿、收满了，或者快超时了
+                let s = self.sockets.get_mut::<tcp::Socket>(c.h);
+                // 握手还没完成时 may_recv 也是 false：先等连接建立
+                let up = !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived);
+                let ready = (up && !s.may_recv())
+                    || (!c.buf.is_empty() && now > c.last + RAW_IDLE_MS)
+                    || c.buf.len() >= MAX_REQ
+                    || now + 500 > c.since + REQ_TIMEOUT_MS;
+                if !ready {
+                    continue;
+                }
+                c.handed = true;
+                let o = c.ip.octets();
+                c.buf.truncate(MAX_REQ);
+                return Some(Incoming {
+                    conn: c.id,
+                    ip: format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
+                    port: c.port,
+                    method: "TCP".into(),
+                    path: String::new(),
+                    body: String::from_utf8_lossy(&c.buf).into_owned(),
+                    source: String::new(),
+                });
+            }
             let Some(r) = parse_request(&c.buf) else {
                 continue;
             };
@@ -398,10 +442,14 @@ impl PodNet {
             404 => "Not Found",
             _ => "Error",
         };
-        let resp = format!(
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let resp = if c.raw {
+            String::from(body)
+        } else {
+            format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let mut sent = 0;
         let deadline = clock::millis() + REQ_TIMEOUT_MS;
         c.closing = true;

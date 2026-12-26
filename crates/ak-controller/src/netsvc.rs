@@ -81,18 +81,14 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
             Some(sv) => match &sv.cluster_ip {
                 Some(c) => Ok(ip(c).into_iter().collect()),
                 None => {
-                    // 无头服务：后端 Deployment 正在运行的 Pod
-                    let backends = crate::k8s::service_backends(s, sv);
+                    // 无头服务：选择器选中的、正在运行的 Pod
                     let ips: Vec<[u8; 4]> = s
                         .tasks
                         .values()
                         .filter(|t| {
                             t.meta.namespace == *ns
                                 && t.phase == crate::state::Phase::Running
-                                && t.meta
-                                    .owner
-                                    .as_ref()
-                                    .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+                                && selected(sv, t)
                         })
                         .filter_map(|t| t.pod_ip.as_deref().or(t.host_ip.as_deref()).and_then(ip))
                         .collect();
@@ -253,14 +249,8 @@ pub fn srv_lookup(s: &State, name: &str) -> Option<(Vec<Record>, Vec<(String, [u
         }
         None => {
             // 无头服务：每个后端 Pod 一条，目标是 `<pod>.<svc>.<ns>.svc.cluster.local`
-            let backends = crate::k8s::service_backends(s, sv);
             for t in s.tasks.values().filter(|t| {
-                t.meta.namespace == ns
-                    && t.phase == crate::state::Phase::Running
-                    && t.meta
-                        .owner
-                        .as_ref()
-                        .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+                t.meta.namespace == ns && t.phase == crate::state::Phase::Running && selected(sv, t)
             }) {
                 let Some(a) = t.pod_ip.as_deref().or(t.host_ip.as_deref()).and_then(ip) else {
                     continue;
@@ -672,12 +662,18 @@ pub fn has_free_pod_ip(s: &State, node: &str) -> bool {
 }
 
 /// Service 的端点：后端 Deployment 里正在服务的 Pod，(Pod 任务 id, 节点, Pod IP, 端口)。
+/// Service 的选择器选中这个 Pod（和 k8s 一样按 Pod 的标签，不管 Pod 是谁建的）。
+pub fn selected(svc: &crate::k8s::Service, t: &crate::state::Task) -> bool {
+    svc.external_name.is_none()
+        && !svc.selector.is_empty()
+        && crate::k8s::selects(&svc.selector, &t.meta.labels)
+}
+
 pub fn endpoints(
     s: &State,
     ns: &str,
     svc: &crate::k8s::Service,
 ) -> Vec<(u64, String, String, u16)> {
-    let backends = crate::k8s::service_backends(s, svc);
     let target = svc.ports.first().map(|p| p.target as u16);
     s.tasks
         .values()
@@ -686,10 +682,7 @@ pub fn endpoints(
                 && t.phase == crate::state::Phase::Running
                 && t.reason.is_empty()
                 && !t.spec.ports.is_empty()
-                && t.meta
-                    .owner
-                    .as_ref()
-                    .is_some_and(|(k, o)| k == "Deployment" && backends.contains(o))
+                && selected(svc, t)
         })
         .filter_map(|t| {
             let port = target

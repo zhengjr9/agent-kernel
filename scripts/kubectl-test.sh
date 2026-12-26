@@ -867,6 +867,54 @@ NIP=$(kubectl get node sim-a -o jsonpath='{.spec.podCIDR}')
 [[ $(curl -s --noproxy "*" --max-time 5 "http://$IP1:8653/") == same-port-1 && $(curl -s --noproxy "*" --max-time 5 "http://$IP2:8653/") == same-port-2 ]] \
   && pass "each pod IP reaches its own pod on the shared port" || fail "pod ip reach: $(curl -s --noproxy "*" --max-time 5 http://$IP1:8653/) / $(curl -s --noproxy "*" --max-time 5 http://$IP2:8653/)"
 kubectl delete pod same-port-1 same-port-2 >/dev/null
+# 任意 TCP：名字是 tcp / tcp-… 的端口收原始字节（读到对方关掉写方向或停顿），输出原样写回
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: tcp-echo, labels: {app: tcp-echo}}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: |
+    "echo:" "REQUEST" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tcp-echo}
+spec:
+  selector: {app: tcp-echo}
+  ports: [{name: raw, port: 7, targetPort: 7000}]
+Q
+wait_for "a raw TCP serving pod runs" 20 has "^Running$" kubectl get pod tcp-echo -o jsonpath='{.status.phase}'
+TIP=$(kubectl get pod tcp-echo -o jsonpath='{.status.podIP}')
+tcpq() { python3 - "$@" <<'PY'
+import socket, sys, time
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
+s.sendall(sys.argv[3].encode())
+if sys.argv[4] == "shut": s.shutdown(socket.SHUT_WR)
+out = b""
+while True:
+    b = s.recv(4096)
+    if not b: break
+    out += b
+print(out.decode(), end="")
+PY
+}
+[[ $(tcpq "$TIP" 7000 "hi there" shut) == "echo:hi there" ]] && [[ $(tcpq "$TIP" 7000 "no-fin" keep) == "echo:no-fin" ]] \
+  && has '"name":"tcp-echo"' kubectl get pod tcp-echo -o jsonpath='{.spec.containers[0].ports[0]}' \
+  && pass "a raw TCP client reaches the pod IP (with and without closing its write side)" || fail "raw tcp: $(tcpq "$TIP" 7000 hi shut 2>&1)"
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: tcp-client}
+spec:
+  caps: [tcp]
+  program: |
+    "tcp-echo:7" "via-service" tcp emit " | " emit "tcp-echo.default.svc.cluster.local:7" "fqdn" tcp emit
+Q
+wait_for "an agent's tcp tool reaches the raw pod through its Service by name" 30 has "^echo:via-service \| echo:fqdn$" kubectl logs tcp-client
+has "echo:GET / HTTP/1.1" bash -c "curl -s --http0.9 --noproxy '*' --max-time 5 http://$TIP:7000/ 2>&1" \
+  && pass "HTTP sent to a raw TCP port arrives as raw bytes" || fail "http on raw: $(curl -s --http0.9 --noproxy '*' --max-time 5 http://$TIP:7000/ 2>&1)"
+kubectl delete pod tcp-echo tcp-client >/dev/null; kubectl delete svc tcp-echo >/dev/null
 kubectl create namespace prio-ns >/dev/null
 kubectl apply -n prio-ns -f - >/dev/null <<'Q'
 apiVersion: v1

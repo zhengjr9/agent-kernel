@@ -529,8 +529,9 @@ fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
     Ok(out)
 }
 
-/// `ports[].containerPort`（写在 spec 下或 containers[0] 下）。
-fn parse_container_ports(spec: &Json) -> Result<Vec<u16>, String> {
+/// `ports[].containerPort`（写在 spec 下或 containers[0] 下），和名字是 `tcp` / `tcp-…` 的那些（原始 TCP）。
+type ContainerPorts = (Vec<u16>, Vec<(u16, String)>);
+fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
     let list = spec.get("ports").or_else(|| {
         spec.get("containers")
             .and_then(Json::arr)
@@ -538,6 +539,7 @@ fn parse_container_ports(spec: &Json) -> Result<Vec<u16>, String> {
             .and_then(|c| c.get("ports"))
     });
     let mut out = Vec::new();
+    let mut raw = Vec::new();
     for (i, p) in list.and_then(Json::arr).unwrap_or(&[]).iter().enumerate() {
         let port = p
             .get("containerPort")
@@ -551,9 +553,14 @@ fn parse_container_ports(spec: &Json) -> Result<Vec<u16>, String> {
                 ));
             }
         }
+        if let Some(name) = p.get("name").and_then(Json::str) {
+            if name == "tcp" || name.starts_with("tcp-") {
+                raw.push((port as u16, name.to_string()));
+            }
+        }
         out.push(port as u16);
     }
-    Ok(out)
+    Ok((out, raw))
 }
 
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
@@ -619,7 +626,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         .map(String::from);
     let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
     let resources = crate::resources::parse(spec)?;
-    let ports = parse_container_ports(spec)?;
+    let (ports, raw_ports) = parse_container_ports(spec)?;
     if !ports.is_empty() && runtime.is_some() {
         return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
     }
@@ -652,6 +659,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         priority,
         preempt_never,
         ports,
+        raw_ports,
         resources,
         volumes,
         mounts,
@@ -782,7 +790,13 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 env_from,
                 crate::storage::mounts_json(&s.mounts),
                 crate::resources::json(&s.resources),
-                json::arr(s.ports.iter().map(|p| format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#)))
+                json::arr(s.ports.iter().map(|p| match s.raw_ports.iter().find(|(x, _)| x == p) {
+                    Some((_, name)) => format!(
+                        r#"{{"name":{},"containerPort":{p},"protocol":"TCP"}}"#,
+                        json::esc(name)
+                    ),
+                    None => format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#),
+                }))
             ),
         )
         .raw("tolerations", &crate::placement::tolerations_json(&s.tolerations))
@@ -1438,7 +1452,7 @@ pub fn secret_json(c: &Secret) -> String {
         .finish()
 }
 
-fn selects(selector: &[(String, String)], labels: &[(String, String)]) -> bool {
+pub fn selects(selector: &[(String, String)], labels: &[(String, String)]) -> bool {
     !selector.is_empty() && selector.iter().all(|kv| labels.contains(kv))
 }
 

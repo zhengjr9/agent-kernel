@@ -153,6 +153,9 @@ pub struct TaskSpec {
     pub resources: crate::resources::Resources,
     /// `ports[].containerPort`：写了就是服务型 Pod（一直 Running，在 Pod 网络上接请求）
     pub ports: Vec<u16>,
+    /// 名字是 `tcp` 或 `tcp-…` 的端口（Istio 那样按端口名约定协议）和它们的名字：收原始 TCP
+    /// （读到对方关闭写方向或停顿，整段字节是请求，输出原样写回），不按 HTTP 解析
+    pub raw_ports: Vec<(u16, String)>,
     /// `priorityClassName` 和准入时填上的 `priority`（见 `priority.rs`）
     pub priority_class: Option<String>,
     pub priority: i64,
