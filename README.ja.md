@@ -27,7 +27,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 
 | | |
 |---|---|
-| 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。 |
+| 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを隔離された ring 3 プロセスとして動かし、ノードのディスクはジャーナルと権限のあるファイルシステムで管理します。 |
 | 🪝 **AI エージェント向けフック** | `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` にロジックを掛けられます。フックはカーネル内で同期実行され、観察も拒否もできます。 |
 | 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
 | ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、組み込みの akv で複製される高可用性（オブジェクトごとに 1 キー、etcd 流の Raft）も備えます。 |
@@ -36,7 +36,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 150 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -291,13 +291,41 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホ�
 
 鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。`scripts/podnet-crypto-test.sh` と `scripts/smoke.sh` がこの構成を 1 台のマシンで検証します。
 
+## カーネル：メモリ、ユーザープログラム、ディスク、デバイス
+
+カーネルは VM のメモリをすべて自分で管理します。PVH のメモリマップに基づくフレームアロケータ、独自の 4 段ページテーブル（カーネルの各セクションは W^X、すべてのスタックの下にガードページ、0 番ページは未マップ）、フレームから伸びるヒープです。静的 ELF プログラムを独立したアドレス空間の ring 3 プロセスとして動かし、ノードのディスクはジャーナル付きでディレクトリと権限を持つファイルシステムで管理し、起動時に virtio-rng、virtio-vsock、ACPI を見つけます。
+
+Pod は AgentScript の代わりに ELF プログラムを動かせます：
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: hello-elf}
+spec:
+  binary: /bin/hello                # Pod のボリューム内のパス
+  args: ["exit=7"]
+  securityContext: {runAsUser: 1000}
+  volumes: [{name: bin, hostPath: {path: /opt/bin}}]
+  volumeMounts: [{name: bin, mountPath: /bin, readOnly: true}]
+```
+
+- プログラムは `kernel/user` の `no_std` ランタイムでビルドします（`cd kernel/user && cargo build --release`、静的 PIE になります）。ノードの起動前に `./target/release/akfs put node.img /opt/bin/hello kernel/user/target/x86_64-unknown-none/release/hello --mode 755` でノードのディスクイメージに置くか、base64 にして ConfigMap に入れます。
+- プログラムの出力が Pod のログに、終了コードがコンテナの `exitCode` になります。カーネルのメモリに触れる、ヌルポインタを参照する、特権命令を実行するプロセスは強制終了され（終了コード 139）、ノードはそのまま動き続けます。CPU 時間（fuel：1 = 10 マイクロ秒）と `limits.memory` は強制され、10 ミリ秒の LAPIC タイムスライスで無限ループも止まります。
+- システムコール：write（ログ）、read（`attach -i` からの標準入力）、sleep、yield、メモリの拡張、時刻、乱数、hostPath と local ボリューム上のファイル操作（`runAsUser` で権限を確認）、そして `tool`。`tool` はエージェントのツールを呼び出し、権限の確認は AgentScript と同じです。
+- ノードのディスクは akfs v2 です。ディレクトリ、所有者・グループ・権限ビット、メタデータのジャーナルとデータのコピーオンライトがあるので、書き込みの途中で QEMU を止めてもディスクは整合しています。古い akfs v1 のディスクは最初のマウントで自動的に移行されます。ホストでは `akfs mkfs|put|get|ls|fsck|crash` でイメージを操作できます。
+- 起動時に見つかったデバイスはノードのラベル（`ak.agent/dev.virtio-rng`、`ak.agent/dev.acpi` など）になり、`ak.agent/feat.usermode` も付きます。`akctl node poweroff ノード`（または `reboot`）は ACPI で VM を落とします。`run-node.sh` で `AK_LINK=vsock` にするとコントロールプレーンへのリンクが virtio-vsock になり（ホストで `scripts/vsock-bridge.py` を動かします）、`AK_MEM` で VM のメモリを指定できます。
+- カーネルの panic や例外ではレジスタとバックトレースを表示し、クラッシュ記録をノードのディスクに書き、次の起動時にノードのイベントとして報告します（`akctl node crash ノード` で確認できます）。
+
+制限：1 タスクに 1 プロセス、fork/exec/スレッド/シグナルはなく、システムコール番号はカーネル独自のものです（Linux 互換ではありません）。プロセスはシステムコールとタイムスライスで協調的にスケジュールされます。`/dev/vhost-vsock` のないマシンでは vsock リンクは動かしていません。詳しくは docs/DESIGN.md の「内存管理」「用户态进程和系统调用」「设备」「文件系统」「崩溃处理」を参照してください。
+
 ## リポジトリ構成
 
 ```
-kernel/                    ベアメタルカーネル（no_std）：ブート、ドライバ、smoltcp、L1 ハイパーバイザ、akfs
+kernel/                    ベアメタルカーネル（no_std）：ブート、メモリとページング、プロセスとシステムコール、VFS、ドライバ、smoltcp、L1 ハイパーバイザ
+kernel/user/               ユーザーモード ELF Pod 用の no_std ランタイムとテストプログラム
 crates/ak-agent            内蔵ノードエージェント（＝kubelet）と AI フックバス（no_std）
 crates/ak-vm               AgentScript のコンパイラとサンドボックスインタプリタ（no_std）
-crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック（no_std）
+crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック、akfs v2 ファイルシステム（no_std）とホスト用ツール akfs
 crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress
 crates/ak-node-sim         シミュレーションノード：同じエージェントのコードをホストのプロセスで
 crates/ak-kv               akv：etcd 流の複製ストア（Raft、MVCC、WAL）と akv-bench
@@ -312,7 +340,8 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
-| `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
+| `scripts/kernel-test.sh` | 39 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、ユーザーモード ELF Pod の出力と終了コード、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
+| `scripts/smoke.sh` | 150 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
 | `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
@@ -326,7 +355,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく、AgentScript か、ノードのカーネルが動かす静的 ELF プログラムです。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
 **最新**：5 つの機能が同時に入りました。akv が etcd v3 の gRPC API を話すようになり、公式の etcdctl がそのまま使えます（52 個の出力が etcd 3.6.4 と同一）。同じクライアントで比べると etcd の 1.3〜2.5 倍です。コントロールプレーンの高可用は変更されたオブジェクトだけを記録し（ConfigMap 1000 個で 1 回のコミットが約 5 ms から 0.1 ms 未満に）、レプリカをオンラインで追加・削除できます。ホストをまたぐ Pod 通信は共有鍵で暗号化・認証されます。`exec -it` のシェルにパイプ、変数、ジョブ制御が入りました。クイックスタートのコマンドはすべて CI で実行されます。その前に、コントロールプレーンの高可用の akv への移行、`kubectl exec -it` の本物の端末、ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 

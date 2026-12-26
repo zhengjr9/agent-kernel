@@ -49,7 +49,7 @@ has() { local pat=$1 out; shift; out=$("$@" 2>/dev/null) || true; grep -qE -- "$
 echo "== build"
 cargo build --release -q
 (cd kernel && cargo build --release -q)
-(cd kernel/user && cargo build --release -q)
+(cd kernel/user && cargo build --release --locked -q)
 mkdir -p "$OUT"
 
 # q <内存> <日志> <命令行> [额外 qemu 参数...]：跑一次 QEMU 到它自己退出，返回退出码

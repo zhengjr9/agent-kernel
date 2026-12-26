@@ -66,6 +66,38 @@ jobs:
             target/nodes/
             target/quickstart.*/
 
+  kernel:
+    # 内核本身：内存管理、ring 3 进程和系统调用、设备（virtio-rng / ACPI / vsock）、akfs v2 断电测试、崩溃记录
+    name: kernel (memory, user mode, devices, filesystem crash tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            kernel -> target
+            kernel/user -> target
+      - name: install qemu
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - name: vhost-vsock for the vsock link test (skipped by the script when unavailable)
+        run: |
+          sudo modprobe vhost_vsock && sudo chmod 666 /dev/vhost-vsock && ls -l /dev/vhost-vsock || echo "vhost_vsock not available"
+      - name: build the user-mode test programs
+        run: cd kernel/user && cargo build --release --locked
+      - name: kernel tests (QEMU TCG)
+        run: ./scripts/kernel-test.sh
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-logs
+          path: target/kernel-test/
+
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)
     runs-on: ubuntu-24.04

@@ -27,7 +27,7 @@
 
 | | |
 |---|---|
-| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。 |
+| 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。用自己的页表管理虚拟机的全部内存，把静态 ELF 程序作为隔离的 ring 3 进程运行，节点磁盘是带日志和权限的文件系统。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到 `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` 上，在内核里同步执行，能观察也能拦截。 |
 | 📜 **AgentScript 沙箱** | 一个小型 Forth 方言。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`。 |
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply，高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
@@ -36,7 +36,7 @@
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 150 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -291,13 +291,41 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同一个文件拷到每台�
 
 密钥文件每 2 秒重新读一次，可以一行一个写两把：用第一把发，两把都收，所以换密钥分三步做、不用重启（见 docs/DESIGN.md 的“覆盖网络的加密和认证”）。密钥是全集群共用的：没有每台宿主机自己的身份，也没有前向保密。`scripts/podnet-crypto-test.sh` 和 `scripts/smoke.sh` 在一台机器上跑这种部署。
 
+## 内核：内存、用户程序、磁盘、设备
+
+内核管理虚拟机的全部内存：PVH 内存表上的帧分配器、自己的四级页表（内核各段 W^X、每个栈下面有保护页、第 0 页不映射）、从帧分配器扩展的堆。它把静态 ELF 程序作为 ring 3 进程运行（每个进程有自己的地址空间），节点磁盘用带日志、目录和权限的文件系统，开机时找出 virtio-rng、virtio-vsock 和 ACPI。
+
+Pod 可以不写 AgentScript，而是跑一个 ELF 程序：
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: hello-elf}
+spec:
+  binary: /bin/hello                # Pod 某个卷里的路径
+  args: ["exit=7"]
+  securityContext: {runAsUser: 1000}
+  volumes: [{name: bin, hostPath: {path: /opt/bin}}]
+  volumeMounts: [{name: bin, mountPath: /bin, readOnly: true}]
+```
+
+- 程序用 `kernel/user` 里的 `no_std` 运行库编（`cd kernel/user && cargo build --release`，产出静态 PIE）。节点开机前用 `./target/release/akfs put node.img /opt/bin/hello kernel/user/target/x86_64-unknown-none/release/hello --mode 755` 放进节点磁盘镜像，或者 base64 编码后放进 ConfigMap。
+- 程序的输出就是 Pod 的日志，退出码就是容器的 `exitCode`。碰内核内存、解引用空指针、执行特权指令的进程被杀（退出码 139），节点照常运行。CPU 时间（fuel：1 = 10 微秒）和 `limits.memory` 都会强制执行；10 毫秒的 LAPIC 时间片让死循环也停得下来。
+- 系统调用：write（日志）、read（`attach -i` 送来的标准输入）、sleep、yield、扩大内存、时间、随机数、hostPath 和 local 卷上的文件操作（按 `runAsUser` 检查权限），以及 `tool`：调 agent 的工具，权限检查和 AgentScript 一样。
+- 节点磁盘用 akfs v2：目录、属主/组/权限位、元数据日志和数据写时复制，所以写到一半杀掉 QEMU，磁盘也是一致的。老的 akfs v1 磁盘第一次挂载时自动迁移。宿主机上用 `akfs mkfs|put|get|ls|fsck|crash` 操作镜像。
+- 开机找到的设备是节点标签（`ak.agent/dev.virtio-rng`、`ak.agent/dev.acpi` ……），还有 `ak.agent/feat.usermode`。`akctl node poweroff 节点`（或 `reboot`）经 ACPI 关掉虚拟机。`run-node.sh` 设 `AK_LINK=vsock` 时控制面链路走 virtio-vsock（宿主机上跑 `scripts/vsock-bridge.py`），`AK_MEM` 设虚拟机内存。
+- 内核 panic 或出异常时打印寄存器和调用栈，把崩溃记录写进节点磁盘，下次开机作为节点事件报告（`akctl node crash 节点` 查看）。
+
+局限：一个任务一个进程，没有 fork/exec/线程/信号，系统调用编号是内核自己的（不兼容 Linux）；进程在系统调用和时间片处协作地调度；没有 `/dev/vhost-vsock` 的机器上 vsock 链路没跑过。详见 docs/DESIGN.md 的“内存管理”“用户态进程和系统调用”“设备”“文件系统”“崩溃处理”。
+
 ## 目录
 
 ```
-kernel/                    裸机内核（no_std）：启动、驱动、smoltcp、L1 hypervisor、akfs
+kernel/                    裸机内核（no_std）：启动、内存和页表、进程和系统调用、VFS、驱动、smoltcp、L1 hypervisor
+kernel/user/               用户态 ELF Pod 的 no_std 运行库和测试程序
 crates/ak-agent            内置节点 agent，也就是 kubelet，外加 AI Hook 总线（no_std）
 crates/ak-vm               AgentScript 编译器和沙箱解释器（no_std）
-crates/ak-proto            节点和控制面之间的行协议、DNS 编解码（no_std）
+crates/ak-proto            节点和控制面之间的行协议、DNS 编解码、akfs v2 文件系统（no_std），以及宿主机工具 akfs
 crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress
 crates/ak-node-sim         模拟节点：宿主进程里的同一份 agent 代码
 crates/ak-kv               akv：etcd 风格的复制存储（Raft、MVCC、WAL）和 akv-bench
@@ -312,7 +340,8 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | 虚拟机、agent、协议、控制面的单元测试 |
-| `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
+| `scripts/kernel-test.sh` | 39 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
+| `scripts/smoke.sh` | 150 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
@@ -326,7 +355,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript 或者由节点内核运行的静态 ELF 程序，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
 **最新进展**：五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 

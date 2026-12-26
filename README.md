@@ -27,7 +27,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 
 | | |
 |---|---|
-| 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. |
+| 🧠 **Kernel = node** | A `no_std` x86_64 kernel with PVH boot. The kubelet role is built in: it registers, sends heartbeats, runs pods, serves ports, mounts volumes and reports status. It manages all of the VM's memory with its own page tables, runs static ELF programs as isolated ring-3 processes, and keeps node disks in a journaled filesystem with permissions. |
 | 🪝 **Hooks for AI agents** | Agents attach logic to `boot`, `task.start`, `tool.call`, `task.exit` and `heartbeat`. Hooks run synchronously in the kernel and can observe or deny. |
 | 📜 **AgentScript sandbox** | A small Forth dialect. Capabilities are checked at compile time, and fuel and memory limits are enforced. Tools include `ask`, `kv`, `call`, `api`, `http`, `tcp`, `udp` and `file`. |
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
@@ -36,7 +36,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
-| 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 149 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 150 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
 
@@ -291,13 +291,41 @@ head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every 
 
 The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy. `scripts/podnet-crypto-test.sh` and `scripts/smoke.sh` run this setup on one machine.
 
+## The kernel: memory, user programs, disks, devices
+
+The kernel manages all of the VM's memory: a frame allocator over the PVH memory map, its own 4-level page tables (W^X kernel sections, guard pages under every stack, no null page), and a heap that grows from frames. It runs static ELF programs as ring-3 processes with their own address spaces, keeps node disks in a journaled filesystem with directories and permissions, and finds virtio-rng, virtio-vsock and ACPI at boot.
+
+A pod can run an ELF program instead of AgentScript:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: hello-elf}
+spec:
+  binary: /bin/hello                # a path inside one of the pod's volumes
+  args: ["exit=7"]
+  securityContext: {runAsUser: 1000}
+  volumes: [{name: bin, hostPath: {path: /opt/bin}}]
+  volumeMounts: [{name: bin, mountPath: /bin, readOnly: true}]
+```
+
+- Build programs with the `no_std` runtime in `kernel/user` (`cd kernel/user && cargo build --release`; they are static PIEs). Put one on a node disk image with `./target/release/akfs put node.img /opt/bin/hello kernel/user/target/x86_64-unknown-none/release/hello --mode 755` before the node boots, or store it base64-encoded in a ConfigMap.
+- The program's output is the pod log and its exit code is the container's `exitCode`. A process that touches kernel memory, dereferences null or runs a privileged instruction is killed (exit 139) and the node keeps running. CPU time (fuel: 1 = 10 µs) and `limits.memory` are enforced; a 10 ms LAPIC time slice stops busy loops.
+- System calls: write (the log), read (stdin from `attach -i`), sleep, yield, grow memory, time, random, file operations on hostPath and local volumes (checked against `runAsUser`), and `tool`, which calls the agent's tools with the same capability checks as AgentScript.
+- Node disks use akfs v2: directories, owner/group/mode, a metadata journal and copy-on-write data, so killing QEMU in the middle of a write leaves a consistent disk. Old akfs v1 disks are migrated on first mount. `akfs mkfs|put|get|ls|fsck|crash` works on images from the host.
+- Devices found at boot are node labels (`ak.agent/dev.virtio-rng`, `ak.agent/dev.acpi`, …) and `ak.agent/feat.usermode`. `akctl node poweroff NODE` (or `reboot`) shuts the VM down through ACPI. `AK_LINK=vsock` makes `run-node.sh` use virtio-vsock for the control-plane link (with `scripts/vsock-bridge.py` on the host); `AK_MEM` sets the VM's memory.
+- A kernel panic or fault prints the registers and a backtrace, writes a crash record to the node disk, and is reported on the next boot as a node event (`akctl node crash NODE` shows it).
+
+Limits: one process per task, no fork/exec/threads/signals, and the system call numbers are the kernel's own (not Linux-compatible). Processes are scheduled cooperatively at system calls and time slices. The vsock link has not been exercised where no `/dev/vhost-vsock` exists. See "内存管理", "用户态进程和系统调用", "设备", "文件系统" and "崩溃处理" in docs/DESIGN.md.
+
 ## Repository layout
 
 ```
-kernel/                    bare-metal kernel (no_std): boot, drivers, smoltcp, L1 hypervisor, akfs
+kernel/                    bare-metal kernel (no_std): boot, memory and paging, processes and syscalls, VFS, drivers, smoltcp, L1 hypervisor
+kernel/user/               no_std runtime and test programs for user-mode ELF pods
 crates/ak-agent            built-in node agent = kubelet, plus the AI hook bus (no_std)
 crates/ak-vm               AgentScript compiler and sandboxed interpreter (no_std)
-crates/ak-proto            node <-> control-plane line protocol and DNS codec (no_std)
+crates/ak-proto            node <-> control-plane line protocol, DNS codec and the akfs v2 filesystem (no_std), plus the akfs host tool
 crates/ak-controller       akd and akctl: API server, scheduler, controllers, gateway, DNS, ingress
 crates/ak-node-sim         simulated node: the same agent code in a host process
 crates/ak-kv               akv: etcd-style replicated store (Raft, MVCC, WAL) and akv-bench
@@ -312,7 +340,8 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | Script | What it checks |
 |---|---|
 | `cargo test --workspace` | Unit tests for the VM, agent, protocol and controller |
-| `scripts/smoke.sh` | 149 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
+| `scripts/kernel-test.sh` | 39 checks on the kernel itself: memory sizes, frame allocator and paging, user-mode ELF pods with output and exit codes, a process writing kernel memory killed while the node keeps running, syscalls, virtio-rng, ACPI power-off and reboot, crash dumps and crash records, killing QEMU mid-write then remounting, v1 disk migration, directories and permissions through hostPath, and the vsock link where `/dev/vhost-vsock` exists |
+| `scripts/smoke.sh` | 150 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
 | `scripts/kubectl-test.sh` | 332 checks with the official `kubectl` against `akd` over HTTPS |
 | `scripts/quickstart-test.sh` | 36 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
@@ -326,7 +355,7 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript or static ELF programs run by the node kernel, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
 **Latest:** five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
 
