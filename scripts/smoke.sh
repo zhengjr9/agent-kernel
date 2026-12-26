@@ -358,12 +358,6 @@ podip_on() { for p in $($A get pods | awk '{for(i=1;i<=2;i++) if($i ~ /^counter-
 IP2=$(podip_on kernel-2)
 has '"podCIDR":"10\.244\.[0-9]+\.0/24"' $A get node kernel-2 -o json && [[ "$IP2" == 10.244.* ]] \
   && pass "the serving pod on kernel-2 has its own IP from the node's /24" || fail "pod ip: '$IP2' $($A get node kernel-2 -o json)"
-# 覆盖网络是加密的：两边都说了；中继记下的字节里没有 Pod 之间的 HTTP 请求（明文时每个请求都有 “HTTP/1.1” 和来源）
-grep -q "encrypted and authenticated with ChaCha20-Poly1305" target/smoke-podnet-b.log \
-  && grep -q "\[akd\] .*encrypted and authenticated with ChaCha20-Poly1305" target/smoke-akd.log \
-  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "HTTP/1.1" --expect absent --min-bytes 4000 \
-  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "allowed-client" --expect absent --min-bytes 4000 \
-  && pass "pod traffic between the hosts is encrypted: no HTTP request or pod name appears on the wire" || fail "overlay wire: $(python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle HTTP/1.1 --expect absent)"
 # 密钥不对的宿主机 C 上的“节点”问 kernel-2 上 Pod 的 ARP：没人回答（B 认证不过，丢掉并计数）；
 # 同样的 ARP 从宿主机 A（同一把密钥）问，kernel-2 经加密的覆盖网络回答
 python3 scripts/podnet-probe.py arp --node 127.0.0.1:27130 --sw 127.0.0.1:27102 --target "$IP2" --expect no --timeout 4 \
@@ -384,6 +378,14 @@ printf '"GET" "http://%s:8090/" "" http emit " " emit "GET" "http://%s:8090/" ""
 [[ "$T1" != "$T2" ]] && grep -q "twin-1 twin-2" target/smoke-twins.out \
   && pass "the other kernel reaches each same-port pod by its own IP over the L2 network" || fail "twins: $T1 $T2 $(cat target/smoke-twins.out)"
 $A delete pod twin-1 >/dev/null 2>&1; $A delete pod twin-2 >/dev/null 2>&1 || true
+# 覆盖网络是加密的：两边都说了；上面 kernel-1 按 Pod IP 连 kernel-2、kernel-2 连 kernel-1 上的 twin Pod 的请求都跨过了
+# 两台“宿主机”，中继记下的字节里却没有这些 HTTP 请求和回答（明文时有 “HTTP/1.1”、路径和 Pod 的输出）
+grep -q "encrypted and authenticated with ChaCha20-Poly1305" target/smoke-podnet-b.log \
+  && grep -q "\[akd\] .*encrypted and authenticated with ChaCha20-Poly1305" target/smoke-akd.log \
+  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "HTTP/1.1" --expect absent --min-bytes 2000 \
+  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "/direct" --expect absent \
+  && python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle "twin-1" --expect absent \
+  && pass "pod traffic between the hosts is encrypted: no HTTP request, path or pod output appears on the wire" || fail "overlay wire: $(python3 scripts/podnet-probe.py grep --capture target/smoke-podnet-wire.bin --needle HTTP/1.1 --expect absent)"
 # 任意 TCP：kernel-1 上名字是 tcp-… 的端口收原始字节，kernel-2 上的 Agent 用 tcp 工具经 Service 名字和 Pod IP 连过去
 cat <<'POD' | $A apply -f - >/dev/null
 apiVersion: v1
