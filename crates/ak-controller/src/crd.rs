@@ -2418,7 +2418,14 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> usize {
 // ------------------------------------------------------------------ 持久化
 
 pub fn persist_json(s: &State) -> (String, String) {
-    let crds = json::arr(s.crds.values().map(|c| {
+    let crds = json::arr(s.crds.values().map(crd_json));
+    let custom = json::arr(s.custom.iter().map(|(crd, m)| custom_json(crd, m)));
+    (crds, custom)
+}
+
+/// 一个 CRD 在状态快照里的样子
+pub fn crd_json(c: &Crd) -> String {
+    {
         Obj::new()
             .s("name", &c.name)
             .n("uid", c.uid)
@@ -2432,8 +2439,12 @@ pub fn persist_json(s: &State) -> (String, String) {
             })
             .raw("spec", &c.spec)
             .finish()
-    }));
-    let custom = json::arr(s.custom.iter().map(|(crd, m)| {
+    }
+}
+
+/// 一个 CRD 的所有自定义对象在状态快照里的样子（一个 CRD 一项）
+pub fn custom_json(crd: &str, m: &BTreeMap<(String, String), CustomObj>) -> String {
+    {
         Obj::new()
             .s("name", crd)
             .raw(
@@ -2449,12 +2460,23 @@ pub fn persist_json(s: &State) -> (String, String) {
                 })),
             )
             .finish()
-    }));
-    (crds, custom)
+    }
 }
 
 pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
     for x in j.get("crds").and_then(Json::arr).unwrap_or_default() {
+        restore_crd(s, x)?;
+    }
+    for x in j.get("custom").and_then(Json::arr).unwrap_or_default() {
+        restore_custom(s, x)?;
+    }
+    s.next_custom_uid = j.get("next_custom_uid").and_then(Json::u64).unwrap_or(0);
+    Ok(())
+}
+
+/// 从快照里的一项恢复一个 CRD
+pub fn restore_crd(s: &mut State, x: &Json) -> Result<(), String> {
+    {
         let name = x.get("name").and_then(Json::str).unwrap_or("");
         let wrapped = Json::Obj(vec![
             (
@@ -2476,9 +2498,14 @@ pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
         )?;
         s.crds.insert(c.name.clone(), c);
     }
-    for x in j.get("custom").and_then(Json::arr).unwrap_or_default() {
+    Ok(())
+}
+
+/// 从快照里的一项恢复一个 CRD 的所有自定义对象（整个替换）
+pub fn restore_custom(s: &mut State, x: &Json) -> Result<(), String> {
+    {
         let crd = x.get("name").and_then(Json::str).unwrap_or("").to_string();
-        let m = s.custom.entry(crd).or_default();
+        let mut m = BTreeMap::new();
         for o in x.get("items").and_then(Json::arr).unwrap_or_default() {
             let obj = o.get("obj").cloned().unwrap_or(Json::Null);
             let ns = obj
@@ -2502,8 +2529,8 @@ pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
                 },
             );
         }
+        s.custom.insert(crd, m);
     }
-    s.next_custom_uid = j.get("next_custom_uid").and_then(Json::u64).unwrap_or(0);
     Ok(())
 }
 

@@ -5,15 +5,24 @@
 //!   `/ak/e/<字段>/<对象>` 是列表字段（Pod、ConfigMap、事件……按 `id`、`meta` 的命名空间/名字或 `name`
 //!   认身份）里的一个对象，`/ak/f/<字段>` 是其他顶层字段的值（列表字段在这里只记对象的顺序），
 //!   `/ak/fields` 是顶层字段的顺序。状态和 `state.json` 是同一格式。
-//! - 主副本：API 的写请求处理完以后，拿当前状态和上次提交出去的状态比较，变了的对象写成 Put、
-//!   没了的对象写成 Delete，一次请求的改动放进一个事务（一条 Raft 日志），等它提交（多数副本写盘
-//!   确认）才回复；2 秒内提交不了就回 503（这次写入可能生效也可能不生效，和 etcd 超时一样）。
-//!   调度器绑好的 Pod 等包含这次绑定的事务提交以后才把 RUN 发给节点（`State::held_runs`）。控制器
-//!   和调度器的其他改动每 200 ms 提交一次。每个事务都带着一个比较：`/akha/leader` 的值还是这个主副本
-//!   上任时写的“编号:任期”，所以退位的旧主副本迟到的事务不会覆盖新主副本的状态。
-//! - 每个副本（包括主副本）watch 整个键空间，按修订号顺序把提交的改动应用到“已提交的状态”上；
-//!   修订号接不上（装了主副本发来的快照）时从 MVCC 整个重建。跟随者的内存状态总是已提交的状态。
+//! - 主副本：状态里要复制的集合都是 `track::Tracked` 表，改对象的地方（API 写请求、控制器、调度器、
+//!   节点报告）都通过它的方法改，表就记下改过哪些对象（拿不到 `&mut BTreeMap`，漏记过不了编译）。
+//!   提交时（`replicate`）只把记下的对象序列化（`persist::FIELDS` 里每个字段的 `take`），和上次提交
+//!   出去的内容（`Tip`：akv 里 `/ak/` 下各个键的文本）比较，变了的写成 Put、没了的写成 Delete，
+//!   加了或删了对象时再写一次顺序；计数器之类的小字段每次整段比较。不用每次把整个状态序列化一遍再
+//!   比较。刚接手和有事务没提交（重新同步）时整个比较一次。一次请求的改动放进一个事务（一条 Raft
+//!   日志），等它提交（多数副本写盘确认）才回复；2 秒内提交不了就回 503（这次写入可能生效也可能不
+//!   生效，和 etcd 超时一样）。调度器绑好的 Pod 等包含这次绑定的事务提交以后才把 RUN 发给节点
+//!   （`State::held_runs`）。控制器和调度器的其他改动每 200 ms 提交一次。每个事务都带着一个比较：
+//!   `/akha/leader` 的值还是这个主副本上任时写的“编号:任期”，所以退位的旧主副本迟到的事务不会覆盖
+//!   新主副本的状态。
+//! - 每个副本（包括主副本）watch 整个键空间，按修订号顺序把提交的改动应用到“已提交的状态”上。
+//!   跟随者的内存状态只改动提交过来的对象（`persist::FIELDS` 里的 `put`/`del`）；修订号接不上
+//!   （装了主副本发来的快照）或者键的布局不认识时整个重建。跟随者的内存状态总是已提交的状态。
 //!   主副本的内存状态可以跑在已提交的状态前面；退位时丢掉没提交的部分，回到已提交的状态。
+//! - 交叉检查（测试里和 `AKD_HA_CHECK=1` 时）：主副本每次提交后把 `Tip` 拼成的状态和整个状态的快照
+//!   比较，跟随者每次应用后把内存状态和按已提交的状态整个恢复的结果比较；对不上时记进
+//!   `/ha/status` 的 `check`，按整个状态重新同步。
 //! - 当选：akv 选出主副本后，akd 先写一次 `/akha/leader`（提交以后，之前任期的日志也都提交并应用了），
 //!   再从已提交的状态接手，开始调度和接受节点连接。
 //! - 读：主副本用 ReadIndex（向多数副本确认自己还是主副本）后回答，确认不了回 503。
@@ -28,7 +37,7 @@ use ak_kv::mvcc::{
     TxnReq,
 };
 use ak_kv::node::{Node, NodeConfig, Shared as Kv, WatchMsg, Watcher, WriteResult};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -325,6 +334,210 @@ fn op_bytes(o: &ReqOp) -> u64 {
     }
 }
 
+// ------------------------------------------------------------------ 改动 → 操作（增量）
+
+/// 主副本最后提交出去的内容：和 akv 里 `/ak/` 下的键一一对应（对象是序列化好的文本）。
+/// 用来判断记下“可能改过”的对象是不是真的变了，变了才写。
+#[derive(Default)]
+struct Tip {
+    fields: Vec<String>,
+    defs: HashMap<String, TDef>,
+}
+
+enum TDef {
+    Plain(String),
+    Keyed {
+        order: Vec<String>,
+        elems: HashMap<String, String>,
+    },
+}
+
+impl Tip {
+    fn from_mirror(m: &Mirror) -> Tip {
+        let mut t = Tip {
+            fields: m.fields.clone(),
+            defs: HashMap::new(),
+        };
+        for (f, d) in &m.defs {
+            let d = match d {
+                Def::Plain(j) => TDef::Plain(j.to_string()),
+                Def::Keyed(order) => TDef::Keyed {
+                    order: order.clone(),
+                    elems: m
+                        .elems
+                        .get(f)
+                        .map(|e| e.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())
+                        .unwrap_or_default(),
+                },
+            };
+            t.defs.insert(f.clone(), d);
+        }
+        t
+    }
+
+    /// 拼成整个状态（检查用）
+    fn to_json(&self) -> Result<Json, String> {
+        let mut m = Mirror::default();
+        let enc = |v: &str| Some(v.as_bytes().to_vec());
+        m.apply_kv(
+            FIELDS_KEY.as_bytes(),
+            enc(&crate::json::str_arr(&self.fields)).as_deref(),
+        );
+        for (f, d) in &self.defs {
+            match d {
+                TDef::Plain(v) => m.apply_kv(format!("/ak/f/{f}").as_bytes(), Some(v.as_bytes())),
+                TDef::Keyed { order, elems } => {
+                    m.apply_kv(
+                        format!("/ak/f/{f}").as_bytes(),
+                        Some(keyed_marker(order).as_bytes()),
+                    );
+                    for (k, v) in elems {
+                        m.apply_kv(format!("/ak/e/{f}/{k}").as_bytes(), Some(v.as_bytes()));
+                    }
+                }
+            }
+        }
+        m.to_json()
+    }
+}
+
+/// 主副本：把状态里记下的改动（见 `track.rs`）和 `tip` 比较，变了的对象写成 Put、没了的写成
+/// Delete，并更新 `tip`。`full` 时每个字段都整个比较（接手、重新同步时）。
+fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
+    use crate::persist::{Kind, FIELDS};
+    let mut out = Vec::new();
+    let names: Vec<String> = FIELDS.iter().map(|f| f.name.to_string()).collect();
+    if tip.fields != names {
+        out.push(put(FIELDS_KEY.into(), crate::json::str_arr(&names)));
+        for f in tip.fields.iter().filter(|f| !names.contains(f)) {
+            out.push(del(format!("/ak/f/{f}")));
+            out.push(del_elems(f));
+            tip.defs.remove(f);
+        }
+        tip.fields = names;
+    }
+    for f in FIELDS {
+        let name = f.name;
+        match &f.kind {
+            Kind::Plain { ser, .. } => {
+                let v = ser(s);
+                match tip.defs.get(name) {
+                    Some(TDef::Plain(old)) if *old == v => {}
+                    prev => {
+                        if matches!(prev, Some(TDef::Keyed { .. })) {
+                            out.push(del_elems(name));
+                        }
+                        out.push(put(format!("/ak/f/{name}"), v.clone()));
+                        tip.defs.insert(name.to_string(), TDef::Plain(v));
+                    }
+                }
+            }
+            Kind::Keyed { take, .. } => {
+                let was_keyed = matches!(tip.defs.get(name), Some(TDef::Keyed { .. }));
+                let e = take(s, full || !was_keyed);
+                if !was_keyed {
+                    tip.defs.insert(
+                        name.to_string(),
+                        TDef::Keyed {
+                            order: Vec::new(),
+                            elems: HashMap::new(),
+                        },
+                    );
+                }
+                let Some(TDef::Keyed { order, elems }) = tip.defs.get_mut(name) else {
+                    continue;
+                };
+                let mut seen = HashSet::new();
+                for (k, v) in e.changed {
+                    match v {
+                        Some(text) => {
+                            if elems.get(&k) != Some(&text) {
+                                out.push(put(format!("/ak/e/{name}/{k}"), text.clone()));
+                                elems.insert(k.clone(), text);
+                            }
+                            if e.all {
+                                seen.insert(k);
+                            }
+                        }
+                        None => {
+                            if elems.remove(&k).is_some() {
+                                out.push(del(format!("/ak/e/{name}/{k}")));
+                            }
+                        }
+                    }
+                }
+                if e.all {
+                    let gone: Vec<String> = elems
+                        .keys()
+                        .filter(|k| !seen.contains(*k))
+                        .cloned()
+                        .collect();
+                    for k in gone {
+                        elems.remove(&k);
+                        out.push(del(format!("/ak/e/{name}/{k}")));
+                    }
+                }
+                if let Some(o) = e.order {
+                    if *order != o || !was_keyed {
+                        out.push(put(format!("/ak/f/{name}"), keyed_marker(&o)));
+                        *order = o;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 跟随者：把一个提交的键的改动应用到内存状态上（只动这一个对象）。
+/// 返回改了哪个字段；`Err` 表示这个改动没法单独应用（布局不认识），要整个重建。
+fn apply_state_kv(s: &mut State, key: &[u8], value: Option<&[u8]>) -> Result<&'static str, ()> {
+    use crate::persist::{field, Kind, FIELDS};
+    let k = std::str::from_utf8(key).map_err(|_| ())?;
+    let parse = |v: &[u8]| Json::parse(&String::from_utf8_lossy(v)).map_err(|_| ());
+    if k == FIELDS_KEY {
+        let j = parse(value.ok_or(())?)?;
+        let names: Vec<&str> = j.arr().ok_or(())?.iter().filter_map(Json::str).collect();
+        let ours: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
+        return if names == ours { Ok("") } else { Err(()) };
+    }
+    if let Some(f) = k.strip_prefix("/ak/f/") {
+        let fd = field(f).ok_or(())?;
+        let j = parse(value.ok_or(())?)?;
+        return match &fd.kind {
+            Kind::Plain { put, .. } => {
+                put(s, &j).map_err(|_| ())?;
+                Ok(fd.name)
+            }
+            // 列表字段的顺序：状态里的表本来就是有序的，不用管；是普通值说明布局不一样
+            Kind::Keyed { .. } => {
+                if j.get("$keyed").is_some() {
+                    Ok(fd.name)
+                } else {
+                    Err(())
+                }
+            }
+        };
+    }
+    if let Some((f, e)) = k.strip_prefix("/ak/e/").and_then(|r| r.split_once('/')) {
+        let fd = field(f).ok_or(())?;
+        let Kind::Keyed { put, del, .. } = &fd.kind else {
+            return Err(());
+        };
+        match value {
+            Some(v) => put(s, &parse(v)?).map_err(|_| ())?,
+            None => {
+                if !del(s, e) {
+                    return Err(());
+                }
+            }
+        }
+        return Ok(fd.name);
+    }
+    // `/akha/` 之类：不是状态
+    Ok("")
+}
+
 // ------------------------------------------------------------------ 提交出去的事务
 
 #[derive(Default)]
@@ -401,15 +614,28 @@ pub struct HaState {
     applied: Mirror,
     applied_text: String,
     applied_stale: bool,
-    /// 主副本最后提交出去的状态
-    tip_json: Json,
-    tip_text: String,
+    /// 主副本最后提交出去的内容
+    tip: Tip,
+    /// 下次提交时每个字段都整个比较（刚接手时）
+    full_next: bool,
+    /// 交叉检查：每次提交（跟随者每次应用）后把增量的结果和整个状态比较。测试里和
+    /// `AKD_HA_CHECK=1` 时打开；对不上时记下来、按整个状态重新同步
+    pub check: bool,
+    check_runs: u64,
+    check_leader_bad: u64,
+    check_follower_bad: u64,
     props: Arc<Props>,
     watch: Option<Receiver<WatchMsg>>,
     installed_seen: u64,
     proposals: u64,
     operations: u64,
     op_bytes: u64,
+    /// 主副本在状态锁里生成事务花的时间（纳秒）和次数
+    pub rep_nanos: u64,
+    pub rep_count: u64,
+    /// 跟随者把提交的改动应用到内存状态花的时间（纳秒）和次数
+    pub apply_nanos: u64,
+    pub apply_count: u64,
 }
 
 impl HaState {
@@ -501,14 +727,22 @@ impl HaState {
             applied,
             applied_text: String::new(),
             applied_stale: true,
-            tip_json: Json::Null,
-            tip_text: String::new(),
+            tip: Tip::default(),
+            full_next: false,
+            check: cfg!(test) || std::env::var("AKD_HA_CHECK").is_ok_and(|v| v == "1"),
+            check_runs: 0,
+            check_leader_bad: 0,
+            check_follower_bad: 0,
             props: Arc::new(Props::default()),
             watch: Some(rx),
             installed_seen: 0,
             proposals: 0,
             operations: 0,
             op_bytes: 0,
+            rep_nanos: 0,
+            rep_count: 0,
+            apply_nanos: 0,
+            apply_count: 0,
         };
         h.refresh_text();
         Ok(h)
@@ -580,6 +814,26 @@ impl HaState {
                     .n("snapshotsInstalled", s.snapshots_installed)
                     .finish(),
             );
+        let avg = |n: u64, c: u64| if c == 0 { 0 } else { n / c / 1000 };
+        o = o.raw(
+            "timing",
+            &Obj::new()
+                .n("replicates", self.rep_count)
+                .n("replicateMicros", avg(self.rep_nanos, self.rep_count))
+                .n("applies", self.apply_count)
+                .n("applyMicros", avg(self.apply_nanos, self.apply_count))
+                .finish(),
+        );
+        if self.check {
+            o = o.raw(
+                "check",
+                &Obj::new()
+                    .n("runs", self.check_runs)
+                    .n("leaderMismatches", self.check_leader_bad)
+                    .n("followerMismatches", self.check_follower_bad)
+                    .finish(),
+            );
+        }
         if s.leader != 0 {
             o = o.n("leader", s.leader);
         }
@@ -615,8 +869,8 @@ pub fn boot(st: &Shared) {
     }
 }
 
-/// 把 watch 来的已提交改动应用到已提交的状态上；跟随者的内存状态跟着换。
-/// 返回已提交状态的修订号。
+/// 把 watch 来的已提交改动应用到已提交的状态上；跟随者的内存状态只改动提交过来的对象
+/// （装了快照、修订号接不上或者布局不认识时整个重建）。返回已提交状态的修订号。
 fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
     let mut msgs = Vec::new();
     if let Ok(m) = rx.recv_timeout(wait) {
@@ -626,6 +880,7 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
         }
     }
     let mut s = st.lock().unwrap();
+    let t0 = Instant::now();
     let Some(h) = s.ha.as_mut() else { return 0 };
     let (installed, snap_at) = {
         let k = h.kv.status.lock().unwrap();
@@ -639,6 +894,7 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
             h.cfg.id
         );
     }
+    let from = h.applied.rev;
     let mut changed = false;
     if !rebuild {
         for m in &msgs {
@@ -669,14 +925,77 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
     if h.role == Role::Leader {
         return rev;
     }
+    let check = h.check;
+    // 跟随者：只改动提交过来的对象
+    let mut full = rebuild;
+    let mut touched = BTreeSet::new();
+    if !full {
+        'apply: for m in msgs.iter().filter(|m| m.rev > from && m.rev <= rev) {
+            for e in &m.events {
+                let v = (e.kind == EventType::Put).then_some(&e.kv.value[..]);
+                match apply_state_kv(&mut s, &e.kv.key, v) {
+                    Ok(f) => {
+                        touched.insert(f);
+                    }
+                    Err(()) => {
+                        full = true;
+                        break 'apply;
+                    }
+                }
+            }
+        }
+    }
+    if full {
+        let Some(h) = s.ha.as_mut() else { return rev };
+        h.refresh_text();
+        let text = h.applied_text.clone();
+        if !text.is_empty() {
+            if let Err(e) = apply_snapshot(&mut s, &text) {
+                eprintln!("[ha] could not apply the committed state: {e}");
+            }
+        }
+    } else {
+        crate::persist::after_update(&s, &touched);
+    }
+    // 跟随者不提交，记下的改动没用
+    for f in crate::persist::FIELDS {
+        if let crate::persist::Kind::Keyed { clean, .. } = &f.kind {
+            clean(&mut s);
+        }
+    }
+    if let Some(h) = s.ha.as_mut() {
+        h.apply_nanos += t0.elapsed().as_nanos() as u64;
+        h.apply_count += 1;
+    }
+    if check && !full {
+        follower_check(&mut s);
+    }
+    rev
+}
+
+/// 交叉检查（跟随者）：增量应用的结果要和按已提交的状态整个恢复的结果一样。
+fn follower_check(s: &mut State) {
+    let Some(h) = s.ha.as_mut() else { return };
     h.refresh_text();
     let text = h.applied_text.clone();
-    if !text.is_empty() {
-        if let Err(e) = apply_snapshot(&mut s, &text) {
+    h.check_runs += 1;
+    let mut fresh = State::default();
+    let want = match crate::persist::restore(&mut fresh, &text) {
+        Ok(()) => crate::persist::snapshot(&fresh),
+        Err(_) => return,
+    };
+    if crate::persist::snapshot(s) != want {
+        let Some(h) = s.ha.as_mut() else { return };
+        h.check_follower_bad += 1;
+        eprintln!(
+            "[ha] CHECK FAILED: replica {} applied the committed changes incrementally and got a \
+             different state than restoring the whole committed state; rebuilding it",
+            h.cfg.id
+        );
+        if let Err(e) = apply_snapshot(s, &text) {
             eprintln!("[ha] could not apply the committed state: {e}");
         }
     }
-    rev
 }
 
 /// akv 选出了本副本当主副本：写一次 `/akha/leader`（提交后之前的日志也都应用了），接手已提交的状态。
@@ -712,8 +1031,10 @@ fn take_over(st: &Shared, rx: &Receiver<WatchMsg>, term: u64) {
     h.role = Role::Leader;
     h.leader_term = term;
     h.leader_since = Instant::now();
-    h.tip_json = Json::parse(&text).unwrap_or(Json::Null);
-    h.tip_text = text.clone();
+    // 已提交的内容就是 akv 里的；状态是按它重建的，第一次提交时整个比较一遍
+    // （恢复时会把有些字段规整一下，比如没在跑的 Pod 不记节点）
+    h.tip = Tip::from_mirror(&h.applied);
+    h.full_next = true;
     h.props.track.lock().unwrap().resync = false;
     eprintln!(
         "[ha] replica {id} is the leader (term {term}, log at {}, revision {rev})",
@@ -733,8 +1054,7 @@ fn step_down(s: &mut State) {
         return;
     }
     h.role = Role::Follower;
-    h.tip_json = Json::Null;
-    h.tip_text.clear();
+    h.tip = Tip::default();
     h.refresh_text();
     let text = h.applied_text.clone();
     eprintln!(
@@ -748,7 +1068,7 @@ fn step_down(s: &mut State) {
     }
 }
 
-/// 主副本：把当前状态和上次提交出去的状态之间的改动写成一个事务提交出去。
+/// 主副本：把状态里记下的改动（和上次提交出去的内容比较，变了的对象）写成一个事务提交出去。
 /// `wait` 时等到这个事务（以及之前的）提交（最多 2 秒），返回是否提交。
 pub fn replicate(st: &Shared, wait: bool) -> bool {
     let (props, from, target) = {
@@ -756,57 +1076,82 @@ pub fn replicate(st: &Shared, wait: bool) -> bool {
         if s.ha.as_ref().is_none_or(|h| h.role != Role::Leader) {
             return false;
         }
-        let snap = crate::persist::snapshot(&s);
+        let t0 = Instant::now();
         let Some(h) = s.ha.as_mut() else { return false };
         let props = h.props.clone();
         let mut t = props.track.lock().unwrap();
         let from = t.done;
-        if std::mem::take(&mut t.resync) {
-            // 有事务没提交：和已提交的状态比较，可能丢掉的改动重新写
-            h.refresh_text();
-            h.tip_json = Json::parse(&h.applied_text).unwrap_or(Json::Null);
-            h.tip_text = h.applied_text.clone();
-        }
-        if snap != h.tip_text {
-            let Ok(new) = Json::parse(&snap) else {
+        let mut full = std::mem::take(&mut h.full_next);
+        if t.resync {
+            if t.done < t.next {
+                // 还有事务没有结果：等它们都有了结果，再和 akv 里的内容比较
                 return false;
-            };
-            let ops = ops(&h.tip_json, &new);
-            if !ops.is_empty() {
-                let n = ops.len() as u64;
-                let bytes: u64 = ops.iter().map(op_bytes).sum();
-                let txn = Op::Txn(TxnReq {
-                    compare: vec![Compare {
-                        target: Target::Value,
-                        result: Cmp::Equal,
-                        key: LEADER_KEY.to_vec(),
-                        range_end: Vec::new(),
-                        num: 0,
-                        value: h.fence.clone(),
-                    }],
-                    success: ops,
-                    failure: Vec::new(),
-                });
-                // 在状态锁里交给 akv：事务按这里的顺序进日志
-                match h.kv.propose_async(txn) {
-                    Ok(rx) => {
-                        t.next += 1;
-                        let seq = t.next;
-                        props.queue.lock().unwrap().push_back((seq, rx));
-                        props.qcv.notify_one();
-                        h.proposals += 1;
-                        h.operations += n;
-                        h.op_bytes += bytes;
-                    }
-                    Err(e) => {
-                        eprintln!("[ha] could not propose: {e}");
-                        return false;
-                    }
+            }
+            // 有事务没提交：和 akv 里现在的内容（之前的事务都有结果了）整个比较，可能丢掉的改动重新写
+            t.resync = false;
+            h.tip = Tip::from_mirror(&Mirror::load(&h.kv.mvcc.read().unwrap()));
+            full = true;
+        }
+        let check = h.check;
+        let fence = h.fence.clone();
+        let kv = h.kv.clone();
+        let mut tip = std::mem::take(&mut h.tip);
+        let ops = gen_ops(&mut s, &mut tip, full);
+        let bad = check && {
+            let want = Json::parse(&crate::persist::snapshot(&s)).ok();
+            want.is_none() || want != tip.to_json().ok()
+        };
+        let Some(h) = s.ha.as_mut() else { return false };
+        h.tip = tip;
+        if check {
+            h.check_runs += 1;
+        }
+        if bad {
+            // 增量的结果和整个状态对不上：这次不提交，下次整个比较
+            h.check_leader_bad += 1;
+            eprintln!(
+                "[ha] CHECK FAILED: replica {} built a transaction from the recorded changes that \
+                 does not add up to the whole state; resyncing",
+                h.cfg.id
+            );
+            t.resync = true;
+            return false;
+        }
+        if !ops.is_empty() {
+            let n = ops.len() as u64;
+            let bytes: u64 = ops.iter().map(op_bytes).sum();
+            let txn = Op::Txn(TxnReq {
+                compare: vec![Compare {
+                    target: Target::Value,
+                    result: Cmp::Equal,
+                    key: LEADER_KEY.to_vec(),
+                    range_end: Vec::new(),
+                    num: 0,
+                    value: fence,
+                }],
+                success: ops,
+                failure: Vec::new(),
+            });
+            // 在状态锁里交给 akv：事务按这里的顺序进日志
+            match kv.propose_async(txn) {
+                Ok(rx) => {
+                    t.next += 1;
+                    let seq = t.next;
+                    props.queue.lock().unwrap().push_back((seq, rx));
+                    props.qcv.notify_one();
+                    h.proposals += 1;
+                    h.operations += n;
+                    h.op_bytes += bytes;
+                }
+                Err(e) => {
+                    eprintln!("[ha] could not propose: {e}");
+                    t.resync = true;
+                    return false;
                 }
             }
-            h.tip_json = new;
-            h.tip_text = snap;
         }
+        h.rep_nanos += t0.elapsed().as_nanos() as u64;
+        h.rep_count += 1;
         let target = t.next;
         drop(t);
         (props, from, target)
@@ -1159,6 +1504,18 @@ mod tests {
         }
         let status = sts[l].lock().unwrap().ha.as_ref().unwrap().status_json();
         assert!(status.contains(r#""role":"leader""#), "{status}");
+        // 交叉检查（测试里总是开着）：增量的结果和整个状态一样
+        for st in &sts {
+            let h = st.lock().unwrap();
+            let h = h.ha.as_ref().unwrap();
+            assert!(h.check_runs > 0, "{}", h.status_json());
+            assert_eq!(
+                h.check_leader_bad + h.check_follower_bad,
+                0,
+                "{}",
+                h.status_json()
+            );
+        }
         assert!(status.contains(r#""store":"akv""#), "{status}");
         // 令牌不对的副本连不进来：拿不到日志，也当不上主副本
         let mut odd = peers.clone();
@@ -1167,5 +1524,421 @@ mod tests {
         thread::sleep(Duration::from_secs(3));
         assert!(!intruder.lock().unwrap().is_leader());
         assert_eq!(intruder.lock().unwrap().tasks.len(), 0);
+    }
+    /// 一批操作在模拟的键值表上执行，返回 watch 会收到的事件（键，新值；删掉的是 None）。
+    fn run_ops_events(
+        kv: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        ops: &[ReqOp],
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut ev = Vec::new();
+        for o in ops {
+            match o {
+                ReqOp::Put(p) => {
+                    kv.insert(p.key.clone(), p.value.clone());
+                    ev.push((p.key.clone(), Some(p.value.clone())));
+                }
+                ReqOp::Delete(d) if d.range_end.is_empty() => {
+                    if kv.remove(&d.key).is_some() {
+                        ev.push((d.key.clone(), None));
+                    }
+                }
+                ReqOp::Delete(d) => {
+                    let gone: Vec<Vec<u8>> = kv
+                        .keys()
+                        .filter(|k| **k >= d.key && **k < d.range_end)
+                        .cloned()
+                        .collect();
+                    for k in gone {
+                        kv.remove(&k);
+                        ev.push((k, None));
+                    }
+                }
+                _ => panic!("unexpected op"),
+            }
+        }
+        ev
+    }
+
+    fn call(st: &Shared, method: &str, path: &str, body: &str) -> u16 {
+        let ctype = if method == "PATCH" {
+            "application/merge-patch+json"
+        } else {
+            "application/json"
+        };
+        crate::k8s_api::route(
+            &crate::api::Req {
+                method: method.into(),
+                path: path.into(),
+                body: body.into(),
+                ctype: ctype.into(),
+                ..Default::default()
+            },
+            st,
+        )
+        .code
+    }
+
+    /// 随机改一下状态：API 的增删改（ConfigMap、Secret、Deployment、命名空间、Service、带注解的对象、
+    /// 自定义资源）、控制器、节点报告的结果、直接改 Pod、Hook。
+    fn mutate(st: &Shared, what: u64, r: u64) {
+        let n = r % 7;
+        let ns = "/api/v1/namespaces/default";
+        match what {
+            0 => {
+                call(
+                    st,
+                    "POST",
+                    &format!("{ns}/configmaps"),
+                    &format!(r#"{{"metadata":{{"name":"cm-{n}"}},"data":{{"v":"{r}"}}}}"#),
+                );
+            }
+            1 => {
+                call(
+                    st,
+                    "PATCH",
+                    &format!("{ns}/configmaps/cm-{n}"),
+                    &format!(r#"{{"data":{{"w":"{r}"}}}}"#),
+                );
+            }
+            2 => {
+                call(st, "DELETE", &format!("{ns}/configmaps/cm-{n}"), "");
+            }
+            3 => {
+                st.lock().unwrap().submit(crate::state::TaskSpec {
+                    src: format!("{r} ."),
+                    fuel: 1000,
+                    ..Default::default()
+                });
+            }
+            4 => {
+                let mut s = st.lock().unwrap();
+                let ids: Vec<u64> = s.tasks.keys().copied().collect();
+                if let Some(&id) = ids.get(r as usize % ids.len().max(1)) {
+                    if r % 2 == 0 {
+                        let t = s.tasks.get_mut(&id).unwrap();
+                        t.phase = crate::state::Phase::Running;
+                        t.node = Some("n1".into());
+                        t.started = Some(r);
+                    } else {
+                        s.finish_task("n1", id, r % 3 != 0, format!("out {r}"), r % 100);
+                    }
+                }
+            }
+            5 => {
+                let mut s = st.lock().unwrap();
+                let ids: Vec<u64> = s.tasks.keys().copied().collect();
+                if let Some(&id) = ids.get(r as usize % ids.len().max(1)) {
+                    s.delete_pod(id);
+                }
+            }
+            6 => {
+                call(
+                    st,
+                    "POST",
+                    "/apis/apps/v1/namespaces/default/deployments",
+                    &format!(
+                        r#"{{"metadata":{{"name":"d-{}"}},"spec":{{"replicas":{},"template":{{"metadata":{{"labels":{{"app":"d{}"}}}},"spec":{{"program":"{r} ."}}}}}}}}"#,
+                        n % 3,
+                        r % 3,
+                        n % 3
+                    ),
+                );
+            }
+            7 => {
+                call(
+                    st,
+                    "PATCH",
+                    &format!("/apis/apps/v1/namespaces/default/deployments/d-{}", n % 3),
+                    &format!(r#"{{"spec":{{"replicas":{}}}}}"#, r % 4),
+                );
+            }
+            8 => {
+                call(
+                    st,
+                    "DELETE",
+                    &format!("/apis/apps/v1/namespaces/default/deployments/d-{}", n % 3),
+                    "",
+                );
+            }
+            9 => {
+                call(
+                    st,
+                    "POST",
+                    "/api/v1/namespaces",
+                    &format!(
+                        r#"{{"metadata":{{"name":"ns-{}","labels":{{"x":"{r}"}}}}}}"#,
+                        n % 3
+                    ),
+                );
+            }
+            10 => {
+                call(
+                    st,
+                    "DELETE",
+                    &format!("/api/v1/namespaces/ns-{}", n % 3),
+                    "",
+                );
+            }
+            11 => {
+                call(
+                    st,
+                    "POST",
+                    &format!("{ns}/secrets"),
+                    &format!(r#"{{"metadata":{{"name":"s-{n}"}},"stringData":{{"k":"{r}"}}}}"#),
+                );
+            }
+            12 => {
+                call(st, "DELETE", &format!("{ns}/secrets/s-{n}"), "");
+            }
+            13 => {
+                call(
+                    st,
+                    "POST",
+                    &format!("{ns}/services"),
+                    &format!(
+                        r#"{{"metadata":{{"name":"svc-{n}","annotations":{{"a":"{r}"}}}},"spec":{{"selector":{{"app":"x"}},"ports":[{{"port":80}}]}}}}"#
+                    ),
+                );
+            }
+            14 => {
+                call(st, "DELETE", &format!("{ns}/services/svc-{n}"), "");
+            }
+            15 => {
+                call(
+                    st,
+                    "POST",
+                    "/apis/example.com/v1/namespaces/default/widgets",
+                    &format!(
+                        r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w-{n}"}},"spec":{{"size":{r}}}}}"#
+                    ),
+                );
+            }
+            16 => {
+                call(
+                    st,
+                    "DELETE",
+                    &format!("/apis/example.com/v1/namespaces/default/widgets/w-{n}"),
+                    "",
+                );
+            }
+            17 => {
+                let mut s = st.lock().unwrap();
+                if r % 2 == 0 {
+                    s.add_hook("task.exit", "t", vec![], format!("{r} drop"));
+                } else if let Some(&id) = s.hooks.keys().next() {
+                    s.remove_hook(id);
+                }
+            }
+            _ => crate::k8s::reconcile(&mut st.lock().unwrap()),
+        }
+    }
+
+    /// 增量地生成操作（只看记下改过的对象）和整个比较两版状态（`ops`）的结果要一样：随机改动状态，
+    /// 每一步两种操作各自在一个模拟的键值表上执行，拼出来的状态都等于整个状态的快照；跟随者按
+    /// 增量操作的事件只改动对象，结果和按快照整个恢复一样。
+    #[test]
+    fn incremental_operations_match_the_full_diff() {
+        let st = crate::new_state();
+        {
+            let mut s = st.lock().unwrap();
+            crate::storage::bootstrap(&mut s);
+            crate::auth::bootstrap(&mut s);
+        }
+        let crd = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+          "metadata":{"name":"widgets.example.com"},
+          "spec":{"group":"example.com","scope":"Namespaced",
+            "names":{"plural":"widgets","singular":"widget","kind":"Widget"},
+            "versions":[{"name":"v1","served":true,"storage":true,
+              "schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}}"#;
+        assert_eq!(
+            call(
+                &st,
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                crd
+            ),
+            201
+        );
+        let follower = crate::new_state();
+        let mut tip = Tip::default();
+        let mut kv_inc = BTreeMap::new();
+        let mut kv_full = BTreeMap::new();
+        let mut prev = Json::Null;
+        let mut rng: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut puts_inc, mut puts_full) = (0usize, 0usize);
+        for step in 0..600 {
+            // 一次提交之间改几处
+            for _ in 0..(rand() % 4) {
+                let what = rand() % 20;
+                mutate(&st, what, rand() % 1000);
+            }
+            let mut s = st.lock().unwrap();
+            let inc = gen_ops(&mut s, &mut tip, step % 151 == 0);
+            let snap = crate::persist::snapshot(&s);
+            drop(s);
+            let new = Json::parse(&snap).unwrap();
+            let full = ops(&prev, &new);
+            puts_inc += inc.len();
+            puts_full += full.len();
+            let events = run_ops_events(&mut kv_inc, &inc);
+            run_ops(&mut kv_full, &full);
+            prev = new.clone();
+            assert_eq!(mirror_of(&kv_inc), new, "incremental, step {step}");
+            assert_eq!(mirror_of(&kv_full), new, "full diff, step {step}");
+            assert_eq!(tip.to_json().unwrap(), new, "tip, step {step}");
+            // 跟随者
+            let mut f = follower.lock().unwrap();
+            let mut touched = BTreeSet::new();
+            for (k, v) in &events {
+                let r = apply_state_kv(&mut f, k, v.as_deref());
+                assert!(r.is_ok(), "step {step}: {}", String::from_utf8_lossy(k));
+                touched.insert(r.unwrap());
+            }
+            crate::persist::after_update(&f, &touched);
+            let mut fresh = State::default();
+            crate::persist::restore(&mut fresh, &snap).unwrap();
+            assert_eq!(
+                crate::persist::snapshot(&f),
+                crate::persist::snapshot(&fresh),
+                "follower, step {step}"
+            );
+        }
+        let s = st.lock().unwrap();
+        eprintln!(
+            "incremental: {puts_inc} operations, full diff: {puts_full}; {} pods, {} configmaps, {} deployments, {} custom",
+            s.tasks.len(),
+            s.configmaps.len(),
+            s.deployments.len(),
+            s.custom.values().map(|m| m.len()).sum::<usize>()
+        );
+        assert!(
+            puts_inc > 600 && !s.tasks.is_empty(),
+            "the run did something"
+        );
+    }
+
+    /// 测量：1000 个 ConfigMap、200 个 Pod 时，主副本每次提交生成事务的时间和跟随者应用一次改动的时间。
+    /// `cargo test -p ak-controller --release -- --ignored bench_replicate --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_replicate() {
+        let dir = std::env::temp_dir().join(format!("ak-ha-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let peers: Vec<Peer> = (1..=3).map(peer).collect();
+        let sts: Vec<Shared> = (1..=3).map(|i| start(i, &peers, &dir, "t")).collect();
+        let leader = || sts.iter().position(|s| s.lock().unwrap().is_leader());
+        wait("a leader", 15, || leader().is_some());
+        let l = leader().unwrap();
+        // 量的是正常运行时的开销：不做交叉检查
+        for s in &sts {
+            s.lock().unwrap().ha.as_mut().unwrap().check = false;
+        }
+        {
+            let mut s = sts[l].lock().unwrap();
+            crate::storage::bootstrap(&mut s);
+            for i in 0..1000 {
+                let meta = crate::state::Meta {
+                    name: format!("cm-{i}"),
+                    namespace: "default".into(),
+                    ..Default::default()
+                };
+                s.configmaps.insert(
+                    ("default".into(), format!("cm-{i}")),
+                    crate::k8s::ConfigMap {
+                        meta,
+                        data: vec![("key".into(), format!("value number {i} with some text"))],
+                        created: 1,
+                    },
+                );
+            }
+            for i in 0..200 {
+                s.submit(crate::state::TaskSpec {
+                    src: format!("{i} ."),
+                    fuel: 1000,
+                    ..Default::default()
+                });
+            }
+        }
+        assert!(replicate(&sts[l], true));
+        let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+        for s in &sts {
+            wait("followers catch up", 20, || {
+                crate::persist::snapshot(&s.lock().unwrap()) == want
+            });
+        }
+        let reset = |s: &Shared| {
+            let mut g = s.lock().unwrap();
+            let h = g.ha.as_mut().unwrap();
+            h.rep_nanos = 0;
+            h.rep_count = 0;
+            h.apply_nanos = 0;
+            h.apply_count = 0;
+        };
+        for s in &sts {
+            reset(s);
+        }
+        let ids: Vec<u64> = sts[l].lock().unwrap().tasks.keys().copied().collect();
+        let n = 50;
+        for i in 0..n {
+            {
+                let mut s = sts[l].lock().unwrap();
+                let id = ids[i % ids.len()];
+                s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+            }
+            assert!(replicate(&sts[l], true));
+        }
+        let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+        for s in &sts {
+            wait("followers apply", 20, || {
+                crate::persist::snapshot(&s.lock().unwrap()) == want
+            });
+        }
+        let (busy_n, busy_ns) = {
+            let g = sts[l].lock().unwrap();
+            let h = g.ha.as_ref().unwrap();
+            (h.rep_count, h.rep_nanos)
+        };
+        for _ in 0..n {
+            replicate(&sts[l], false);
+        }
+        {
+            let g = sts[l].lock().unwrap();
+            let h = g.ha.as_ref().unwrap();
+            let (c, ns) = (h.rep_count - busy_n, h.rep_nanos - busy_ns);
+            eprintln!(
+                "BENCH leader, nothing changed: {c} replicates, {:.1} us each",
+                ns as f64 / c.max(1) as f64 / 1000.0
+            );
+        }
+        let g = sts[l].lock().unwrap();
+        let h = g.ha.as_ref().unwrap();
+        let (rep_count, rep_nanos) = (busy_n, busy_ns);
+        eprintln!(
+            "BENCH state {} bytes; leader, one pod changed: {} replicates, {:.1} us each (includes the 200 ms heartbeat ones)",
+            want.len(),
+            rep_count,
+            rep_nanos as f64 / rep_count.max(1) as f64 / 1000.0
+        );
+        let _ = h;
+        drop(g);
+        for (i, s) in sts.iter().enumerate() {
+            if i == l {
+                continue;
+            }
+            let g = s.lock().unwrap();
+            let h = g.ha.as_ref().unwrap();
+            eprintln!(
+                "BENCH follower {}: {} applies, {:.1} us each",
+                i + 1,
+                h.apply_count,
+                h.apply_nanos as f64 / h.apply_count.max(1) as f64 / 1000.0
+            );
+        }
     }
 }

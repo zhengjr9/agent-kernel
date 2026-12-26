@@ -119,7 +119,12 @@ pub fn to_json(key: &Key, r: &Revision) -> String {
 // ------------------------------------------------------------------ 持久化
 
 pub fn persist_json(s: &State) -> String {
-    crate::json::arr(s.revisions.iter().map(|((ns, kind, owner), revs)| {
+    crate::json::arr(s.revisions.iter().map(|(k, revs)| elem_json(k, revs)))
+}
+
+/// 一个对象的模板历史在状态快照里的样子
+pub fn elem_json((ns, kind, owner): &Key, revs: &[Revision]) -> String {
+    {
         Obj::new()
             .s("name", &format!("{ns}/{kind}/{owner}"))
             .raw(
@@ -134,7 +139,7 @@ pub fn persist_json(s: &State) -> String {
                 })),
             )
             .finish()
-    }))
+    }
 }
 
 /// StatefulSet 的模板里 volumeMounts 可以指向 volumeClaimTemplates（模板里没有这个卷）：
@@ -196,10 +201,18 @@ fn lenient_template(mut t: Json) -> Result<PodTemplate, String> {
 
 pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
     for x in j.get("revisions").and_then(Json::arr).unwrap_or_default() {
+        restore_elem(s, x)?;
+    }
+    Ok(())
+}
+
+/// 从快照里的一项恢复一个对象的模板历史
+pub fn restore_elem(s: &mut State, x: &Json) -> Result<(), String> {
+    {
         let n = x.get("name").and_then(Json::str).unwrap_or("");
         let mut parts = n.splitn(3, '/');
         let (Some(ns), Some(kind), Some(owner)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
+            return Ok(());
         };
         let mut revs = Vec::new();
         for r in x.get("items").and_then(Json::arr).unwrap_or_default() {

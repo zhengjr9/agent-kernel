@@ -2022,7 +2022,7 @@ pub fn sets<'a>(
 pub fn sets_mut<'a>(
     s: &'a mut State,
     kind: &str,
-) -> &'a mut std::collections::BTreeMap<(String, String), Deployment> {
+) -> &'a mut crate::track::Tracked<(String, String), Deployment> {
     if kind == "ReplicaSet" {
         &mut s.replicasets
     } else {
