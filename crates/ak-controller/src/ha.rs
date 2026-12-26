@@ -46,6 +46,10 @@ use std::time::{Duration, Instant};
 
 /// 控制器和调度器的改动多久提交一次
 const HEARTBEAT: Duration = Duration::from_millis(200);
+/// learner 确认复制到的位置离提交的位置不超过这么多条就升为投票成员
+const PROMOTE_SLACK: u64 = 20;
+/// 多久看一次有没有该升的 learner
+const PROMOTE_EVERY: Duration = Duration::from_millis(300);
 const SYNC_WAIT: Duration = Duration::from_secs(2);
 const READ_WAIT: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(100);
@@ -88,11 +92,13 @@ pub struct Peer {
 pub struct HaConfig {
     /// 本副本的编号
     pub id: u64,
-    /// 所有副本（包括自己）
+    /// 启动时的副本（包括自己）。之后成员以 akv 的成员表为准（`akctl ha add/remove` 改的）
     pub peers: Vec<Peer>,
     /// 副本之间互相认证用的共享令牌
     pub token: String,
     pub dir: Option<PathBuf>,
+    /// 加入已经在跑的集群（`--join`）：`peers` 是现在的成员加上自己，自己先是 learner
+    pub join: bool,
 }
 
 // ------------------------------------------------------------------ 已提交的状态
@@ -211,7 +217,7 @@ impl Mirror {
     }
 }
 
-// ------------------------------------------------------------------ 状态 → 操作
+// ------------------------------------------------------------------ 状态 → 操作（整个比较）
 
 /// 列表里对象的身份：`id`，或者 `meta` 的命名空间/名字，或者 `name`。
 fn elem_key(e: &Json) -> Option<String> {
@@ -263,7 +269,8 @@ fn keyed_marker(order: &[String]) -> String {
         .finish()
 }
 
-/// 两版状态之间的操作：变了的对象 Put，没了的对象 Delete。
+/// 两版状态之间的操作：变了的对象 Put，没了的对象 Delete（整个比较）。提交时不用它（见 `gen_ops`），
+/// 测试里拿它和增量生成的操作对照。
 pub fn ops(old: &Json, new: &Json) -> Vec<ReqOp> {
     let o: &[(String, Json)] = old.obj().unwrap_or(&[]);
     let Some(n) = new.obj() else {
@@ -627,6 +634,10 @@ pub struct HaState {
     props: Arc<Props>,
     watch: Option<Receiver<WatchMsg>>,
     installed_seen: u64,
+    /// 跟随者还没有按已提交的状态整个重建过（启动时内存里可能有本地的东西）：第一次应用时整个重建
+    follower_fresh: bool,
+    /// 正在升为投票成员的 learner
+    promoting: Arc<Mutex<BTreeSet<u64>>>,
     proposals: u64,
     operations: u64,
     op_bytes: u64,
@@ -674,7 +685,7 @@ impl HaState {
                 .iter()
                 .map(|p| (p.id, (p.raft.clone(), p.api.clone())))
                 .collect::<BTreeMap<_, _>>(),
-            join: false,
+            join: cfg.join,
             tick: TICK,
             election_ticks: ELECTION_TICKS,
             snapshot_count: SNAPSHOT_COUNT,
@@ -736,6 +747,8 @@ impl HaState {
             props: Arc::new(Props::default()),
             watch: Some(rx),
             installed_seen: 0,
+            follower_fresh: true,
+            promoting: Arc::new(Mutex::new(BTreeSet::new())),
             proposals: 0,
             operations: 0,
             op_bytes: 0,
@@ -777,16 +790,54 @@ impl HaState {
     }
 
     /// 跟随者：主副本的 API 地址（转发写请求用）。自己是 akv 的主副本但还没接手状态时是 None。
+    /// 地址来自 akv 的成员表（成员的客户端地址就是副本的 API 地址），所以后来加入的副本也找得到。
     pub fn leader_api(&self) -> Option<String> {
-        self.leader()
-            .filter(|l| *l != self.cfg.id)
-            .and_then(|l| self.cfg.peers.iter().find(|p| p.id == l))
-            .map(|p| p.api.clone())
+        let st = self.kv.status.lock().unwrap();
+        let l = st.leader;
+        if l == 0 || l == self.cfg.id {
+            return None;
+        }
+        st.members
+            .get(&l)
+            .map(|m| m.client.clone())
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                self.cfg
+                    .peers
+                    .iter()
+                    .find(|p| p.id == l)
+                    .map(|p| p.api.clone())
+            })
+    }
+
+    /// 这个副本已经被删出集群了
+    pub fn removed(&self) -> bool {
+        let st = self.kv.status.lock().unwrap();
+        !st.members.is_empty() && !st.members.contains_key(&self.cfg.id)
+    }
+
+    /// 现在的成员（akv 的成员表）
+    pub fn members_json(&self) -> String {
+        let st = self.kv.status.lock().unwrap();
+        crate::json::arr(st.members.values().map(|m| {
+            let mut o = Obj::new()
+                .n("id", m.id)
+                .s("api", &m.client)
+                .s("raft", &m.peer)
+                .b("learner", m.learner);
+            if let Some(x) = st.matched.get(&m.id) {
+                o = o.n("matched", *x);
+            }
+            o.finish()
+        }))
     }
 
     pub fn status_json(&self) -> String {
         let s = self.kv.status();
+        let me = s.members.get(&self.cfg.id);
+        let removed = !s.members.is_empty() && me.is_none();
         let role = match (self.role, s.role) {
+            _ if removed => "removed",
             (Role::Leader, _) => "leader",
             (_, "leader") | (_, "candidate") => "candidate",
             // PreVote 阶段还没开始真正的选举（任期没变），对外还是跟随者
@@ -803,7 +854,15 @@ impl HaState {
             .n("snapshotIndex", s.snap_index)
             .n("revision", self.applied.rev)
             .n("keys", s.db_keys as u64)
-            .n("replicas", self.cfg.peers.len() as u64)
+            .n(
+                "replicas",
+                s.members.values().filter(|m| !m.learner).count() as u64,
+            )
+            .n(
+                "learners",
+                s.members.values().filter(|m| m.learner).count() as u64,
+            )
+            .b("learner", me.is_some_and(|m| m.learner))
             .raw(
                 "replication",
                 &Obj::new()
@@ -927,7 +986,7 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
     }
     let check = h.check;
     // 跟随者：只改动提交过来的对象
-    let mut full = rebuild;
+    let mut full = rebuild || std::mem::take(&mut h.follower_fresh);
     let mut touched = BTreeSet::new();
     if !full {
         'apply: for m in msgs.iter().filter(|m| m.rev > from && m.rev <= rev) {
@@ -1207,6 +1266,176 @@ pub fn handle(
     (404, r#"{"message":"not found"}"#.into())
 }
 
+fn msg(code: u16, m: &str) -> (u16, String) {
+    (code, Obj::new().s("message", m).finish())
+}
+
+/// `/ha/members`（管理员，跟随者转给主副本）：
+/// - `GET /ha/members`：现在的成员
+/// - `POST /ha/members`，`{"id":4,"api":"10.0.0.4:8080","raft":"10.0.0.4:18080"}`（`raft` 可以不写，默认
+///   API 端口加 10000）：把新副本加成 learner。回答里的 `peers` 是新副本启动时用的 `--peers`
+///   （再加 `--join`）。新副本追上日志以后，主副本自动把它升为投票成员。
+/// - `DELETE /ha/members/<编号>`：删掉一个副本（可以是主副本自己：提交以后它退位，剩下的副本选出
+///   新的主副本）。不能删掉最后一个投票成员。
+pub fn members_api(st: &Shared, method: &str, path: &str, body: &str) -> (u16, String) {
+    let (kv, me) = {
+        let s = st.lock().unwrap();
+        let Some(h) = s.ha.as_ref() else {
+            return msg(404, "high availability is not enabled");
+        };
+        if h.role != Role::Leader {
+            return msg(503, "this replica is not the leader; retry in a moment");
+        }
+        (h.kv.clone(), h.cfg.id)
+    };
+    let list = |kv: &Kv| {
+        let st = kv.status();
+        let peers: Vec<String> = st
+            .members
+            .values()
+            .map(|m| format!("{}={}@{}", m.id, m.client, m.peer))
+            .collect();
+        (st, peers.join(","))
+    };
+    let members = || st.lock().unwrap().ha.as_ref().map(|h| h.members_json());
+    let tail = path.trim_end_matches('/').strip_prefix("/ha/members");
+    match (method, tail) {
+        ("GET", Some("")) => {
+            let (ks, peers) = list(&kv);
+            let o = Obj::new()
+                .n("leader", ks.leader)
+                .raw("members", &members().unwrap_or("[]".into()))
+                .s("peers", &peers);
+            (200, o.finish())
+        }
+        ("POST", Some("")) => {
+            let Ok(j) = Json::parse(body) else {
+                return msg(
+                    400,
+                    "the body must be JSON like {\"id\":4,\"api\":\"10.0.0.4:8080\"}",
+                );
+            };
+            let Some(id) = j.get("id").and_then(Json::u64) else {
+                return msg(400, "id (a number above 0) is required");
+            };
+            let Some(api) = j.get("api").and_then(Json::str) else {
+                return msg(
+                    400,
+                    "api (the new replica's --api address, IP:port) is required",
+                );
+            };
+            let spec = match j.get("raft").and_then(Json::str) {
+                Some(r) => format!("{id}={api}@{r}"),
+                None => format!("{id}={api}"),
+            };
+            let p = match parse_peers(&spec) {
+                Ok(mut v) => v.remove(0),
+                Err(e) => return msg(400, &e),
+            };
+            let (ks, _) = list(&kv);
+            if ks.members.contains_key(&id) {
+                return msg(409, &format!("replica {id} is already a member"));
+            }
+            if let Some(m) = ks
+                .members
+                .values()
+                .find(|m| m.peer == p.raft || m.client == p.api)
+            {
+                return msg(
+                    409,
+                    &format!("replica {} already uses {} / {}", m.id, m.client, m.peer),
+                );
+            }
+            let mem = ak_kv::node::Member {
+                id,
+                name: format!("akd-{id}"),
+                peer: p.raft.clone(),
+                client: p.api.clone(),
+                learner: true,
+            };
+            if let Err(e) = kv.member_change(ak_kv::raft::Change::AddLearner, id, Some(&mem)) {
+                return msg(503, &format!("could not add replica {id}: {e}"));
+            }
+            settle(&kv, |st| st.members.contains_key(&id));
+            eprintln!(
+                "[ha] replica {me} added replica {id} ({} / raft {}) as a learner",
+                p.api, p.raft
+            );
+            let (_, peers) = list(&kv);
+            let o = Obj::new()
+                .raw(
+                    "member",
+                    &Obj::new()
+                        .n("id", id)
+                        .s("api", &p.api)
+                        .s("raft", &p.raft)
+                        .b("learner", true)
+                        .finish(),
+                )
+                .raw("members", &members().unwrap_or("[]".into()))
+                .s("peers", &peers);
+            (201, o.finish())
+        }
+        ("DELETE", Some(rest)) if rest.starts_with('/') => {
+            let Ok(id) = rest[1..].parse::<u64>() else {
+                return msg(400, "usage: DELETE /ha/members/<id>");
+            };
+            let (ks, _) = list(&kv);
+            let Some(m) = ks.members.get(&id) else {
+                return msg(404, &format!("replica {id} is not a member"));
+            };
+            let voters = ks.members.values().filter(|m| !m.learner).count();
+            if !m.learner && voters <= 1 {
+                return msg(409, "cannot remove the only voting replica");
+            }
+            if let Err(e) = kv.member_change(ak_kv::raft::Change::Remove, id, None) {
+                return msg(503, &format!("could not remove replica {id}: {e}"));
+            }
+            settle(&kv, |st| !st.members.contains_key(&id));
+            eprintln!("[ha] replica {me} removed replica {id} from the cluster");
+            let o = Obj::new()
+                .n("removed", id)
+                .b("wasLeader", id == me)
+                .raw("members", &members().unwrap_or("[]".into()));
+            (200, o.finish())
+        }
+        _ => msg(404, "not found"),
+    }
+}
+
+/// 配置变更应用以后，akv 的状态（成员表）稍后才更新：等一下（最多 2 秒）
+fn settle(kv: &Kv, done: impl Fn(&ak_kv::node::Status) -> bool) {
+    let end = Instant::now() + SYNC_WAIT;
+    while !done(&kv.status.lock().unwrap()) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 主副本：追上日志的 learner 升为投票成员（和 etcd 的 promote 一样，要它确认复制到的位置离提交的
+/// 位置不远）。在后台线程里做，不挡着提交。
+fn promote_learners(h: &HaState) {
+    let st = h.kv.status();
+    for m in st.members.values().filter(|m| m.learner) {
+        let matched = st.matched.get(&m.id).copied().unwrap_or(0);
+        if matched == 0 || matched + PROMOTE_SLACK < st.commit {
+            continue;
+        }
+        if !h.promoting.lock().unwrap().insert(m.id) {
+            continue;
+        }
+        let (kv, busy, id, me) = (h.kv.clone(), h.promoting.clone(), m.id, h.cfg.id);
+        thread::spawn(move || {
+            match kv.member_change(ak_kv::raft::Change::AddVoter, id, None) {
+                Ok(()) => eprintln!(
+                    "[ha] replica {me} promoted replica {id} to a voting member (it caught up to {matched})"
+                ),
+                Err(e) => eprintln!("[ha] could not promote replica {id}: {e}"),
+            }
+            busy.lock().unwrap().remove(&id);
+        });
+    }
+}
+
 /// 后台线程：应用已提交的改动，跟着 akv 的选举接手或退位；主副本定期提交控制器的改动。
 pub fn run(st: Shared) {
     let (rx, props) = {
@@ -1220,6 +1449,7 @@ pub fn run(st: Shared) {
         .spawn(move || collect(props))
         .ok();
     let mut last_beat = Instant::now();
+    let mut last_promote = Instant::now();
     loop {
         sync(&st, &rx, Duration::from_millis(20));
         let (ks, role, term) = {
@@ -1236,6 +1466,12 @@ pub fn run(st: Shared) {
                 take_over(&st, &rx, ks.term);
             }
             continue;
+        }
+        if last_promote.elapsed() >= PROMOTE_EVERY {
+            last_promote = Instant::now();
+            if let Some(h) = st.lock().unwrap().ha.as_ref() {
+                promote_learners(h);
+            }
         }
         // 写前复制：调度器绑好的 Pod 等包含绑定的事务提交以后，才把 RUN 发给节点
         let runs = std::mem::take(&mut st.lock().unwrap().held_runs);
@@ -1443,12 +1679,17 @@ mod tests {
     }
 
     fn start(id: u64, peers: &[Peer], dir: &std::path::Path, token: &str) -> Shared {
+        start_as(id, peers, dir, token, false)
+    }
+
+    fn start_as(id: u64, peers: &[Peer], dir: &std::path::Path, token: &str, join: bool) -> Shared {
         let st = crate::new_state();
         let h = HaState::new(HaConfig {
             id,
             peers: peers.to_vec(),
             token: token.into(),
             dir: Some(dir.join(format!("r{id}"))),
+            join,
         })
         .unwrap();
         st.lock().unwrap().ha = Some(h);
@@ -1525,6 +1766,126 @@ mod tests {
         assert!(!intruder.lock().unwrap().is_leader());
         assert_eq!(intruder.lock().unwrap().tasks.len(), 0);
     }
+    fn voters(st: &Shared) -> Vec<u64> {
+        let s = st.lock().unwrap();
+        let ks = s.ha.as_ref().unwrap().kv.status();
+        ks.members
+            .values()
+            .filter(|m| !m.learner)
+            .map(|m| m.id)
+            .collect()
+    }
+
+    /// 在线改成员：加第 4 个副本（learner，追上以后自动升为投票成员，状态和主副本一样），
+    /// 删掉主副本自己（它退位，剩下的选出新主副本，数据都在），再删一个跟随者。
+    #[test]
+    fn members_join_and_leave_online() {
+        let dir = std::env::temp_dir().join(format!("ak-ha-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut peers: Vec<Peer> = (1..=3).map(peer).collect();
+        let mut sts: Vec<Shared> = (1..=3).map(|i| start(i, &peers, &dir, "t")).collect();
+        let leader = |sts: &[Shared]| {
+            sts.iter().position(|s| {
+                s.lock().unwrap().is_leader() && !s.lock().unwrap().ha.as_ref().unwrap().removed()
+            })
+        };
+        wait("a leader", 15, || leader(&sts).is_some());
+        let l = leader(&sts).unwrap();
+        {
+            let mut s = sts[l].lock().unwrap();
+            crate::storage::bootstrap(&mut s);
+            for i in 0..150 {
+                s.submit(crate::state::TaskSpec {
+                    src: format!("{i} ."),
+                    fuel: 1000,
+                    ..Default::default()
+                });
+            }
+        }
+        assert!(replicate(&sts[l], true));
+        // 加第 4 个副本
+        let p4 = peer(4);
+        let body = format!(r#"{{"id":4,"api":"{}","raft":"{}"}}"#, p4.api, p4.raft);
+        let (code, out) = members_api(&sts[l], "POST", "/ha/members", &body);
+        assert_eq!(code, 201, "{out}");
+        assert!(out.contains(r#""learner":true"#), "{out}");
+        let (code, out) = members_api(&sts[l], "POST", "/ha/members", &body);
+        assert_eq!(code, 409, "{out}");
+        peers.push(p4);
+        sts.push(start_as(4, &peers, &dir, "t", true));
+        // 一边写一边追
+        for i in 0..20 {
+            {
+                let mut s = sts[l].lock().unwrap();
+                s.submit(crate::state::TaskSpec {
+                    src: format!("late {i} ."),
+                    fuel: 1000,
+                    ..Default::default()
+                });
+            }
+            assert!(replicate(&sts[l], true));
+        }
+        wait("replica 4 is promoted to a voter", 20, || {
+            voters(&sts[l]).contains(&4)
+        });
+        let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+        wait("replica 4 has the whole state", 20, || {
+            crate::persist::snapshot(&sts[3].lock().unwrap()) == want
+        });
+        assert_eq!(
+            sts[3]
+                .lock()
+                .unwrap()
+                .ha
+                .as_ref()
+                .unwrap()
+                .leader_api()
+                .as_deref(),
+            Some(peers[l].api.as_str()),
+            "the new replica knows where to forward requests"
+        );
+        // 删掉主副本自己
+        let old = l;
+        let (code, out) = members_api(&sts[old], "DELETE", &format!("/ha/members/{}", old + 1), "");
+        assert_eq!(code, 200, "{out}");
+        wait("the removed leader steps down", 10, || {
+            !sts[old].lock().unwrap().is_leader()
+        });
+        wait("the others elect a new leader", 20, || {
+            leader(&sts).is_some_and(|i| i != old)
+        });
+        let nl = leader(&sts).unwrap();
+        assert!(sts[old].lock().unwrap().ha.as_ref().unwrap().removed());
+        assert!(!voters(&sts[nl]).contains(&(old as u64 + 1)));
+        assert_eq!(sts[nl].lock().unwrap().tasks.len(), 170, "data is intact");
+        // 再删一个跟随者，剩下两个照样提交
+        let f = (0..4).find(|&i| i != old && i != nl).unwrap();
+        let (code, out) = members_api(&sts[nl], "DELETE", &format!("/ha/members/{}", f + 1), "");
+        assert_eq!(code, 200, "{out}");
+        {
+            let mut s = sts[nl].lock().unwrap();
+            s.submit(crate::state::TaskSpec {
+                src: "after .".into(),
+                fuel: 1000,
+                ..Default::default()
+            });
+        }
+        assert!(replicate(&sts[nl], true));
+        assert_eq!(voters(&sts[nl]).len(), 2);
+        let (code, _) = members_api(&sts[nl], "DELETE", "/ha/members/99", "");
+        assert_eq!(code, 404);
+        for st in &sts {
+            let h = st.lock().unwrap();
+            let h = h.ha.as_ref().unwrap();
+            assert_eq!(
+                h.check_leader_bad + h.check_follower_bad,
+                0,
+                "{}",
+                h.status_json()
+            );
+        }
+    }
+
     /// 一批操作在模拟的键值表上执行，返回 watch 会收到的事件（键，新值；删掉的是 None）。
     fn run_ops_events(
         kv: &mut BTreeMap<Vec<u8>, Vec<u8>>,

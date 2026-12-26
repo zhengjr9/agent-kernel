@@ -130,6 +130,8 @@ pub struct Status {
     /// 发给落后副本的完整快照、从主副本收到并装上的快照
     pub snapshots_sent: u64,
     pub snapshots_installed: u64,
+    /// 主副本：每个成员（包括 learner）确认复制到的位置；不是主副本时为空
+    pub matched: BTreeMap<Id, u64>,
 }
 
 pub struct WatchMsg {
@@ -975,6 +977,11 @@ impl Node {
         st.last_index = self.raft.last_index();
         st.snapshots_sent = self.snaps_sent;
         st.snapshots_installed = self.snaps_installed;
+        st.matched.clear();
+        if self.raft.role == Role::Leader {
+            st.matched
+                .extend(self.raft.prs.iter().map(|(id, p)| (*id, p.matched)));
+        }
         if st.members.len() != self.members.len()
             || st
                 .members

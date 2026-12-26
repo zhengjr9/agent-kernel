@@ -370,8 +370,8 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     let Some(mut req) = read_req(stream)? else {
         return Ok(());
     };
-    // 高可用：副本之间的投票和复制
-    if req.path.starts_with("/ha/") {
+    // 高可用：副本自己的状态（成员管理 /ha/members 要认证，走下面的流程）
+    if req.path.starts_with("/ha/") && !is_members(&req.path) {
         let (code, body) = crate::ha::handle(
             &st,
             &req.method,
@@ -464,6 +464,11 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         }
         req.user = Some(user);
     }
+    // 高可用的成员管理：只有管理员（RBAC 里 * 组的 * 资源）可以用，跟随者已经转给了主副本
+    if is_members(&req.path) {
+        let (code, body) = crate::ha::members_api(&st, &req.method, &req.path, &req.body);
+        return write_resp(stream, &Resp::json(code, body));
+    }
     let is_k8s = req.path.starts_with("/api/") || req.path.starts_with("/apis/");
     let watch = req
         .query
@@ -518,6 +523,10 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         resp = not_committed();
     }
     write_resp(stream, &resp)
+}
+
+fn is_members(path: &str) -> bool {
+    path == "/ha/members" || path.starts_with("/ha/members/")
 }
 
 /// `/api/v1/namespaces/{ns}/pods/{name}/log` → (ns, name)

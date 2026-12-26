@@ -297,7 +297,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组、副本集合固定，控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
 **最新进展**：控制面的高可用搬到了 akv 上（一个对象一个键，每次 API 写入是日志里的一个事务）。在这之前：akv 合入了，它是 etcd 风格的存储，回答和 etcd 3.6.4 一样，同一台机器上快 1.7 到 6.5 倍；`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
