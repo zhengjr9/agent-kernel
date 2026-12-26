@@ -662,6 +662,19 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
     let resources = crate::resources::parse(spec)?;
     let (ports, raw_ports, udp_ports) = parse_container_ports(spec)?;
+    // `stdin` / `tty`：写在 containers[0] 下（Kubernetes 的位置）或 spec 下
+    let flag = |k: &str| {
+        spec.get(k)
+            .or_else(|| {
+                spec.get("containers")
+                    .and_then(Json::arr)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get(k))
+            })
+            .and_then(Json::bool)
+            .unwrap_or(false)
+    };
+    let (stdin, tty) = (flag("stdin"), flag("tty"));
     if !ports.is_empty() && runtime.is_some() {
         return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
     }
@@ -696,6 +709,8 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         ports,
         raw_ports,
         udp_ports,
+        stdin,
+        tty,
         resources,
         volumes,
         mounts,
@@ -821,7 +836,9 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "containers",
             &format!(
-                r#"[{{"name":"agent","image":"agentscript","env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                r#"[{{"name":"agent","image":"agentscript","stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                s.stdin,
+                s.tty,
                 env,
                 env_from,
                 crate::storage::mounts_json(&s.mounts),

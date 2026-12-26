@@ -1214,6 +1214,41 @@ rc=0; kubectl exec kubectl-web -- 'nosuchword' >/dev/null 2>&1 || rc=$?; [[ $rc 
 TOKF=$(kubectl exec kubectl-web -- '"/var/run/secrets/kubernetes.io/serviceaccount/token" file@ emit' 2>&1)
 has "kubectl-web" kubectl --token="$TOKF" get pods && pass "the pod reads its own ServiceAccount token from the automounted path" || fail "automount: ${TOKF:0:80}"
 has "Forbidden|forbidden" kubectl exec kubectl-web --as dana -- '1 .' && pass "kubectl exec needs pods/exec permission" || fail "exec rbac"
+# 交互式 exec：命令用 stdin@ 一行一行地读，每一行马上有回答（输出边跑边送，不等命令结束）
+REPL='"ready" emit cr begin stdin@ dup len 0 = if drop 1 else "> " swap cat emit 0 then until "bye" emit'
+out=$(python3 scripts/drive.py "kubectl exec -i kubectl-web -- '$REPL'" '?ready' '>alpha' '?> alpha' '>beta' '?> beta' '.' '?bye'); rc=$?
+[[ $rc == 0 && $out == *"> alpha"*"> beta"*bye* ]] \
+  && pass "kubectl exec -i answers each line while the command is still running (REPL)" || fail "exec repl: rc=$rc $out"
+out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- '$REPL'" '?ready' '>hi\r' '?> hi' '>xy\x7fz\r' '?> xz' '.' '?bye'); rc=$?
+[[ $rc == 0 && $out == *"> hi"*"> xz"*bye* ]] \
+  && pass "kubectl exec -it echoes, edits a line (backspace) and ends input on Ctrl-D" || fail "exec tty: rc=$rc $(printf '%q' "$out")"
+python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- '$REPL'" '?ready' '>\x03' >/dev/null 2>&1 || true
+wait_for "Ctrl-C in kubectl exec -it stops the command and removes its exec pod" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
+( timeout 60 kubectl exec -i kubectl-web -- "$REPL" < <(sleep 30) >/dev/null 2>&1 & echo $! > target/exec-hang.pid )
+wait_for "an exec waiting for input has its exec pod running" 10 bash -c 'kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec.*Running"'
+kill "$(cat target/exec-hang.pid)" 2>/dev/null || true
+wait_for "a disconnected exec client removes its exec pod" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
+# attach -i 和 logs -f：stdin: true 的 Pod 等 attach 送来的输入，logs -f 实时看到它的输出
+kubectl apply -f - >/dev/null <<'POD'
+apiVersion: v1
+kind: Pod
+metadata: {name: kubectl-repl}
+spec:
+  containers: [{name: agent, stdin: true}]
+  program: |
+    "waiting" emit cr begin stdin@ dup len 0 = if drop 1 else "got " swap cat emit 0 then until "bye" emit
+POD
+wait_for "the stdin pod is running" 20 has "^Running$" kubectl get pod kubectl-repl -o jsonpath='{.status.phase}'
+( timeout 60 kubectl logs -f kubectl-repl > target/kubectl-logs-f.out 2>&1 & echo $! > target/logs-f.pid )
+wait_for "kubectl logs -f shows the output of a running pod" 10 grep -q waiting target/kubectl-logs-f.out
+out=$(python3 scripts/drive.py "kubectl attach -i kubectl-repl" '>one' '?got one' '>two' '?got two' '!'); rc=$?
+grep -q "got two" target/kubectl-logs-f.out && has "^Running$" kubectl get pod kubectl-repl -o jsonpath='{.status.phase}' \
+  && pass "kubectl attach -i feeds the pod's stdin@ and logs -f streams its answers while it runs" || fail "attach -i: rc=$rc $out | $(cat target/kubectl-logs-f.out)"
+out=$(python3 scripts/drive.py "kubectl attach -i kubectl-repl" '>three' '?got three' '.' '?bye'); rc=$?
+wait_for "closing stdin ends the pod; logs -f ends with it" 15 bash -c '! kill -0 $(cat target/logs-f.pid) 2>/dev/null && grep -q bye target/kubectl-logs-f.out'
+has "^Succeeded$" kubectl get pod kubectl-repl -o jsonpath='{.status.phase}' && has "got three" kubectl logs kubectl-repl \
+  && pass "the stdin pod finished after its input ended" || fail "attach eof: rc=$rc $out $(kubectl get pod kubectl-repl 2>&1)"
+kubectl delete pod kubectl-repl >/dev/null
 kubectl create configmap web-cfg --from-literal=mode=fast >/dev/null
 kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1

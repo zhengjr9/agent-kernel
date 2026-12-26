@@ -294,6 +294,8 @@ pub fn tick(s: &mut State) -> usize {
             t.reason = format!("Unschedulable: {why}");
             continue;
         }
+        // 这一次运行的实时输出从头开始
+        crate::stdio::reset(s, id);
         let t = &s.tasks[&id];
         // 绑定前解析 env（ConfigMap / Secret 取当时的最新值）
         let env = match crate::k8s::resolve_env(s, &t.meta.namespace, &t.spec.env) {
@@ -344,6 +346,10 @@ pub fn tick(s: &mut State) -> usize {
         // NetworkPolicy：直连 IP 时的出站白名单；服务型 Pod 允许的来源
         if let Some(list) = crate::netpol::egress_list(s, t) {
             line = line.text("egress", &list.join(","));
+        }
+        // exec、attach、logs -f 要实时看输出，或者 Pod 要读 stdin：节点把输出实时送上来
+        if crate::stdio::run_streams(s, id) {
+            line = line.kv("stream", "1");
         }
         let serving = t.spec.ports.first().copied();
         // 这个 Pod 自己的 IP（节点在 Pod 网络里时）

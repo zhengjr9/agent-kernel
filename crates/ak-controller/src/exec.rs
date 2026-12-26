@@ -2,12 +2,15 @@
 //!
 //! Pod 是一段 AgentScript，不是容器里的进程，所以 exec 的命令也是一段 AgentScript：
 //! 控制面在目标 Pod 所在的节点上起一个短命的伴随 Pod（同一个 ServiceAccount、环境变量、
-//! 能力和卷），跑完把输出放到 stdout 通道（1），失败原因放到 stderr 通道（2），
+//! 能力和卷），它的输出边跑边送到 stdout 通道（1，见 `stdio.rs`），失败原因放到 stderr 通道（2），
 //! 最后在状态通道（3）报告成功或 `NonZeroExitCode`，然后删掉伴随 Pod。
-//! `-i` 时先读完客户端的 stdin（通道 0，v5 的关闭流消息为止），作为环境变量 `STDIN` 给命令。
+//! `-i` 时：命令里用了 `stdin@` 就把客户端的 stdin（通道 0）一行一行地交给它（交互式）；
+//! 没用时先读完 stdin（v5 的关闭流消息为止），作为环境变量 `STDIN` 给命令。`-t` 时按终端处理：
+//! 控制面回显、按行编辑（退格）、回车交出一行、Ctrl-D 结束输入、Ctrl-C 停下命令，输出写成 `\r\n`。
+//! 客户端断开时伴随 Pod 被删掉（节点上的程序收到 CANCEL 停下）。
 //!
 //! 和 Kubernetes 不一样的地方：命令不在原 Pod 的进程里跑（看不到它内存里的变量），
-//! emptyDir 卷不共享（每个 Pod 一份），没有 TTY（`-t` 会被忽略）。
+//! 终端是控制面模拟的行编辑（没有真正的 pty，程序拿不到单个按键，终端大小被忽略）。
 use crate::api::Req;
 use crate::json::Obj;
 use crate::state::Phase;
@@ -237,7 +240,14 @@ fn prepare(
 }
 
 /// 在目标 Pod 的节点上起伴随 Pod。
-fn start(st: &Shared, ns: &str, name: &str, src: &str, stdin: Option<&str>) -> Result<u64, String> {
+fn start(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    src: &str,
+    stdin: Option<&str>,
+    interactive: bool,
+) -> Result<u64, String> {
     let mut s = st.lock().unwrap();
     let id = s.find_pod(ns, name).ok_or("pod is gone")?;
     let t = s.tasks.get(&id).ok_or("pod is gone")?;
@@ -245,7 +255,10 @@ fn start(st: &Shared, ns: &str, name: &str, src: &str, stdin: Option<&str>) -> R
     let mut spec = t.spec.clone();
     spec.src = src.to_string();
     spec.ports.clear();
+    spec.raw_ports.clear();
+    spec.udp_ports.clear();
     spec.node = Some(node);
+    spec.stdin = interactive;
     if let Some(input) = stdin {
         spec.env.push(crate::state::EnvVar::Value {
             name: "STDIN".into(),
@@ -269,6 +282,8 @@ fn start(st: &Shared, ns: &str, name: &str, src: &str, stdin: Option<&str>) -> R
     let eid = s
         .create_pod(meta, spec)
         .map_err(|e| e.trim_start_matches("FORBIDDEN:").to_string())?;
+    // 输出实时送上来
+    crate::stdio::want_stream(&mut s, eid);
     let who = s.tasks[&id].node.clone().unwrap_or_default();
     s.event(
         &who,
@@ -279,30 +294,294 @@ fn start(st: &Shared, ns: &str, name: &str, src: &str, stdin: Option<&str>) -> R
     Ok(eid)
 }
 
-/// 等伴随 Pod 结束：(成功, 输出, 原因)。
-fn wait(st: &Shared, id: u64) -> (bool, String, String) {
-    let deadline = Instant::now() + EXEC_TIMEOUT;
-    loop {
-        {
-            let s = st.lock().unwrap();
-            match s.tasks.get(&id) {
-                None => return (false, String::new(), "exec pod was deleted".into()),
-                Some(t) if t.phase == Phase::Succeeded => {
-                    return (true, t.output.clone(), String::new())
-                }
-                Some(t) if t.phase == Phase::Failed => {
-                    return (false, t.output.clone(), t.reason.clone())
-                }
-                _ => {}
-            }
+// ------------------------------------------------------------------ 会话：实时输出和输入
+
+/// 读客户端帧时最多等多久（之后看一眼有没有新的输出）。经 `api::SOCK` 设在连接的套接字上。
+const POLL: Duration = Duration::from_millis(40);
+
+/// 从缓冲区里拆出一个完整的客户端帧：(opcode, payload, 用掉的字节数)。
+fn parse_frame(b: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    if b.len() < 2 {
+        return None;
+    }
+    let op = b[0] & 0x0f;
+    let masked = b[1] & 0x80 != 0;
+    let mut n = (b[1] & 0x7f) as usize;
+    let mut at = 2;
+    if n == 126 {
+        n = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) as usize;
+        at = 4;
+    } else if n == 127 {
+        let mut x = [0u8; 8];
+        x.copy_from_slice(b.get(2..10)?);
+        n = u64::from_be_bytes(x) as usize;
+        at = 10;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        mask.copy_from_slice(b.get(at..at + 4)?);
+        at += 4;
+    }
+    let mut p = b.get(at..at + n)?.to_vec();
+    if masked {
+        for (i, x) in p.iter_mut().enumerate() {
+            *x ^= mask[i % 4];
         }
-        if Instant::now() > deadline {
-            return (false, String::new(), "exec timed out".into());
+    }
+    Some((op, p, at + n))
+}
+
+/// 不阻塞地读客户端帧：套接字设了短的读超时，超时就返回空。Err 表示客户端断开了。
+struct Frames {
+    buf: Vec<u8>,
+}
+
+impl Frames {
+    fn poll<S: Read>(&mut self, s: &mut S) -> std::io::Result<Vec<(u8, Vec<u8>)>> {
+        let mut tmp = [0u8; 16 * 1024];
+        match s.read(&mut tmp) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if self.buf.len() > MAX_STDIN * 2 {
+            return Err(std::io::Error::other("websocket frame too large"));
+        }
+        let mut out = Vec::new();
+        while let Some((op, p, used)) = parse_frame(&self.buf) {
+            self.buf.drain(..used);
+            out.push((op, p));
+        }
+        Ok(out)
     }
 }
 
+/// 套接字的读超时改短（会话里要一边等客户端一边送输出），会话结束时改回去。
+struct ShortReads;
+
+impl ShortReads {
+    fn on() -> ShortReads {
+        crate::api::SOCK.with(|c| {
+            if let Some(t) = c.borrow().as_ref() {
+                let _ = t.set_read_timeout(Some(POLL));
+            }
+        });
+        ShortReads
+    }
+}
+
+impl Drop for ShortReads {
+    fn drop(&mut self) {
+        crate::api::SOCK.with(|c| {
+            if let Some(t) = c.borrow().as_ref() {
+                let _ = t.set_read_timeout(Some(Duration::from_secs(30)));
+            }
+        });
+    }
+}
+
+/// 一次 exec / attach 会话怎么处理。
+struct Session {
+    /// 把客户端的 stdin（通道 0）送给 Pod
+    stdin: bool,
+    /// 终端：回显、按行编辑、Ctrl-C / Ctrl-D，输出的 `\n` 写成 `\r\n`
+    tty: bool,
+    /// 客户端断开或按 Ctrl-C 时删掉 Pod（exec 的伴随 Pod）
+    owned: bool,
+    /// 最长跑多久（None 不限，attach 服务型 Pod 时）
+    timeout: Option<Duration>,
+}
+
+/// 会话怎么结束的。
+enum End {
+    /// Pod 跑完了：(成功, 原因)
+    Done(bool, String),
+    /// 客户端断开了
+    Gone,
+}
+
+fn tty_out(s: &str) -> Vec<u8> {
+    let mut o = Vec::with_capacity(s.len() + 8);
+    let mut prev = 0u8;
+    for b in s.bytes() {
+        if b == b'\n' && prev != b'\r' {
+            o.push(b'\r');
+        }
+        o.push(b);
+        prev = b;
+    }
+    o
+}
+
+/// 边送 Pod 的输出（通道 1）边把客户端的输入交给 Pod，直到 Pod 跑完或者客户端断开。
+fn session<S: Read + Write>(
+    stream: &mut S,
+    st: &Shared,
+    id: u64,
+    opt: &Session,
+) -> std::io::Result<End> {
+    let _short = ShortReads::on();
+    let started = Instant::now();
+    let mut frames = Frames { buf: Vec::new() };
+    let mut sent = 0usize;
+    let mut line: Vec<u8> = Vec::new();
+    let mut last_ping = Instant::now();
+    let kill = |why: &str| {
+        let mut s = st.lock().unwrap();
+        s.event("control-plane", &format!("task:{id}"), "pod.exec", why);
+        s.delete_pod(id);
+    };
+    loop {
+        // 客户端发来的
+        let got = match frames.poll(stream) {
+            Ok(f) => f,
+            Err(_) => {
+                if opt.owned {
+                    kill("client disconnected; exec pod removed");
+                }
+                return Ok(End::Gone);
+            }
+        };
+        let mut echo = Vec::new();
+        for (op, p) in got {
+            match op {
+                8 => {
+                    if opt.owned {
+                        kill("client closed the session; exec pod removed");
+                    }
+                    let _ = stream.write_all(&frame(8, &1000u16.to_be_bytes()));
+                    return Ok(End::Gone);
+                }
+                9 => stream.write_all(&frame(10, &p))?,
+                1 | 2 => match p.split_first() {
+                    Some((0, data)) if opt.stdin => {
+                        if !opt.tty {
+                            crate::stdio::push(&mut st.lock().unwrap(), id, data);
+                            continue;
+                        }
+                        // 终端：本地按行编辑，回车时把这一行交给 Pod
+                        for &b in data {
+                            match b {
+                                b'\r' | b'\n' => {
+                                    echo.extend_from_slice(b"\r\n");
+                                    line.push(b'\n');
+                                    let l = std::mem::take(&mut line);
+                                    crate::stdio::push(&mut st.lock().unwrap(), id, &l);
+                                }
+                                0x7f | 0x08 => {
+                                    if line.pop().is_some() {
+                                        echo.extend_from_slice(b"\x08 \x08");
+                                    }
+                                }
+                                0x03 if opt.owned => {
+                                    stream.write_all(&chan(1, b"^C\r\n"))?;
+                                    kill("interrupted (Ctrl-C); exec pod removed");
+                                    return Ok(End::Done(false, "interrupted".into()));
+                                }
+                                0x04 => {
+                                    let l = std::mem::take(&mut line);
+                                    let mut s = st.lock().unwrap();
+                                    if l.is_empty() {
+                                        crate::stdio::close(&mut s, id);
+                                    } else {
+                                        crate::stdio::push(&mut s, id, &l);
+                                    }
+                                }
+                                b if b >= 0x20 || b == b'\t' => {
+                                    line.push(b);
+                                    echo.push(b);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    // v5：客户端关了 stdin
+                    Some((255, rest)) if rest.first() == Some(&0) && opt.stdin => {
+                        crate::stdio::close(&mut st.lock().unwrap(), id)
+                    }
+                    // 通道 4 是终端大小（resize），Agent 的输出不按列排版，不用管
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if !echo.is_empty() {
+            stream.write_all(&chan(1, &echo))?;
+        }
+        // Pod 的新输出
+        let r = crate::stdio::read_out(&st.lock().unwrap(), id, sent);
+        let Some((text, done, ok, why)) = r else {
+            return Ok(End::Done(false, "pod was deleted".into()));
+        };
+        if !text.is_empty() {
+            sent += text.len();
+            let bytes = if opt.tty {
+                tty_out(&text)
+            } else {
+                text.into_bytes()
+            };
+            for c in bytes.chunks(32 * 1024) {
+                stream.write_all(&chan(1, c))?;
+            }
+        }
+        stream.flush()?;
+        if done {
+            // 输出没以换行结尾时补一个，免得和 shell 提示符挤在一行
+            let last = crate::stdio::read_out(&st.lock().unwrap(), id, 0)
+                .map(|(all, ..)| all.ends_with('\n') || all.is_empty())
+                .unwrap_or(true);
+            if !last {
+                stream.write_all(&chan(1, if opt.tty { b"\r\n" } else { b"\n" }))?;
+            }
+            return Ok(End::Done(ok, why));
+        }
+        if opt.timeout.is_some_and(|t| started.elapsed() > t) {
+            if opt.owned {
+                kill("exec timed out; exec pod removed");
+            }
+            return Ok(End::Done(false, "exec timed out".into()));
+        }
+        if last_ping.elapsed() > Duration::from_secs(15) {
+            stream.write_all(&frame(9, b""))?;
+            last_ping = Instant::now();
+        }
+    }
+}
+
+/// 会话结束：失败原因（通道 2，终端时放通道 1）、状态（通道 3）、关闭帧。
+fn finish<S: Read + Write>(stream: &mut S, ok: bool, why: &str, tty: bool) -> std::io::Result<()> {
+    if !ok {
+        if tty {
+            stream.write_all(&chan(1, format!("{why}\r\n").as_bytes()))?;
+        } else {
+            stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
+        }
+    }
+    let status = if ok { status_ok() } else { status_fail(why) };
+    stream.write_all(&chan(3, status.as_bytes()))?;
+    stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
+    stream.flush()?;
+    // 等客户端回关闭帧（最多读几个帧），然后断开
+    for _ in 0..4 {
+        match read_frame(stream) {
+            Ok((8, _)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn query_flag(req: &Req, k: &str) -> bool {
+    req.query.get(k).is_some_and(|v| v == "true" || v == "1")
+}
+
+/// `kubectl exec`：起伴随 Pod，输出实时送到 stdout 通道。命令里用了 `stdin@` 时 stdin 一行一行地送给它
+/// （交互式，`-it` 时按终端处理）；没用时照旧先读完 stdin，作为环境变量 `STDIN` 给命令。
 pub fn serve<S: Read + Write>(
     stream: &mut S,
     req: &Req,
@@ -321,64 +600,67 @@ pub fn serve<S: Read + Write>(
         accept_key(&key)
     )?;
     stream.flush()?;
-    let want_stdin = req
-        .query
-        .get("stdin")
-        .is_some_and(|v| v == "true" || v == "1");
-    let stdin = if want_stdin {
-        Some(read_stdin_bytes(stream)?)
+    let want_stdin = query_flag(req, "stdin");
+    let tty = query_flag(req, "tty");
+    if command.first().map(String::as_str) == Some("tar") {
+        // kubectl cp：在 Pod 的卷上打包 / 解包
+        let stdin = if want_stdin {
+            Some(read_stdin_bytes(stream)?)
+        } else {
+            None
+        };
+        let (ok, out, why) = match tar_cmd(st, ns, name, &command, stdin.as_deref()) {
+            Ok(out) => (true, out, String::new()),
+            Err(e) => (false, Vec::new(), e),
+        };
+        for chunk in out.chunks(32 * 1024) {
+            stream.write_all(&chan(1, chunk))?;
+        }
+        return finish(stream, ok, &why, false);
+    }
+    let src = command.join(" ");
+    // 交互式：命令自己用 stdin@ 一行一行地读
+    let interactive = want_stdin && src.contains("stdin@");
+    let input = if want_stdin && !interactive {
+        Some(String::from_utf8_lossy(&read_stdin_bytes(stream)?).into_owned())
     } else {
         None
     };
-    let (ok, out, why) = if command.first().map(String::as_str) == Some("tar") {
-        // kubectl cp：在 Pod 的卷上打包 / 解包
-        match tar_cmd(st, ns, name, &command, stdin.as_deref()) {
-            Ok(out) => (true, out, String::new()),
-            Err(e) => (false, Vec::new(), e),
-        }
-    } else {
-        let src = command.join(" ");
-        let input = stdin.map(|b| String::from_utf8_lossy(&b).into_owned());
-        let (ok, out, why) = match start(st, ns, name, &src, input.as_deref()) {
-            Ok(id) => {
-                let r = wait(st, id);
-                st.lock().unwrap().delete_pod(id);
-                r
-            }
-            Err(e) => (false, String::new(), e),
-        };
-        let mut o = out.into_bytes();
-        if !o.is_empty() && !o.ends_with(b"\n") {
-            o.push(b'\n');
-        }
-        (ok, o, why)
+    let id = match start(st, ns, name, &src, input.as_deref(), interactive) {
+        Ok(id) => id,
+        Err(e) => return finish(stream, false, &e, tty),
     };
-    for chunk in out.chunks(32 * 1024) {
-        stream.write_all(&chan(1, chunk))?;
-    }
-    if !ok {
-        stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
-    }
-    let status = if ok { status_ok() } else { status_fail(&why) };
-    stream.write_all(&chan(3, status.as_bytes()))?;
-    stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
-    stream.flush()?;
-    // 等客户端回关闭帧（最多读几个帧），然后断开
-    for _ in 0..4 {
-        match read_frame(stream) {
-            Ok((8, _)) | Err(_) => break,
-            _ => {}
+    let end = session(
+        stream,
+        st,
+        id,
+        &Session {
+            stdin: interactive,
+            tty,
+            owned: true,
+            timeout: Some(EXEC_TIMEOUT),
+        },
+    );
+    let end = match end {
+        Ok(e) => e,
+        Err(e) => {
+            st.lock().unwrap().delete_pod(id);
+            return Err(e);
         }
+    };
+    st.lock().unwrap().delete_pod(id);
+    match end {
+        End::Gone => Ok(()),
+        End::Done(ok, why) => finish(stream, ok, &why, tty),
     }
-    Ok(())
 }
 
 // ------------------------------------------------------------------ kubectl attach
 
-/// `kubectl attach`：同样的 WebSocket 子协议。Agent Pod 的输出是跑完时由节点一次交回的，
-/// 所以 attach 等到 Pod 结束，把它的输出发到 stdout 通道，再在状态通道报告退出情况；
-/// 服务型 Pod 不会结束，连接一直保持到客户端断开（每 15 秒发一次 ping 来发现断开）。
-/// Pod 没有 stdin（`-i` 时客户端发来的数据被丢掉），没有 TTY。
+/// `kubectl attach`：同样的 WebSocket 子协议。控制面让节点把 Pod 的输出实时送上来（`STREAM`），
+/// 从 Pod 开始跑以来的输出先送一遍，之后来一段送一段，Pod 跑完时在状态通道报告退出情况；
+/// 服务型 Pod 不会结束，连接一直保持到客户端断开。`-i` 时客户端的输入交给 Pod 的 `stdin@`
+/// （Pod 规格要写 `stdin: true`，否则输入被丢掉），`-t` 时按终端处理。客户端断开不影响 Pod。
 pub fn serve_attach<S: Read + Write>(
     stream: &mut S,
     req: &Req,
@@ -409,9 +691,10 @@ pub fn serve_attach<S: Read + Write>(
             ),
         );
     };
-    {
-        let s = st.lock().unwrap();
-        let t = s.find_pod(ns, name).and_then(|id| s.tasks.get(&id));
+    let (id, pod_stdin) = {
+        let mut s = st.lock().unwrap();
+        let found = s.find_pod(ns, name);
+        let t = found.and_then(|id| s.tasks.get(&id));
         let err = match t {
             None => Some(status_err(
                 404,
@@ -432,7 +715,11 @@ pub fn serve_attach<S: Read + Write>(
             drop(s);
             return crate::api::write_resp(stream, &e);
         }
-    }
+        let id = found.unwrap();
+        let pod_stdin = s.tasks[&id].spec.stdin;
+        crate::stdio::want_stream(&mut s, id);
+        (id, pod_stdin)
+    };
     let key = req.header("sec-websocket-key").unwrap_or("").to_string();
     write!(
         stream,
@@ -440,53 +727,61 @@ pub fn serve_attach<S: Read + Write>(
         accept_key(&key)
     )?;
     stream.flush()?;
-    let mut last_ping = Instant::now();
-    let (ok, out, why) = loop {
-        {
-            let s = st.lock().unwrap();
-            let Some(t) = s.find_pod(ns, name).and_then(|id| s.tasks.get(&id)) else {
-                break (false, String::new(), "pod was deleted".to_string());
-            };
-            if t.phase.finished() {
-                break (
-                    t.phase == Phase::Succeeded,
-                    t.output.clone(),
-                    if t.reason.is_empty() {
-                        "task error".to_string()
-                    } else {
-                        t.reason.clone()
-                    },
-                );
-            }
-        }
-        if last_ping.elapsed() > Duration::from_secs(15) {
-            stream.write_all(&frame(9, b""))?;
-            stream.flush()?;
-            last_ping = Instant::now();
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    let tty = query_flag(req, "tty");
+    let opt = Session {
+        stdin: query_flag(req, "stdin") && pod_stdin,
+        tty,
+        owned: false,
+        timeout: None,
     };
-    let mut o = out.into_bytes();
-    if !o.is_empty() && !o.ends_with(b"\n") {
-        o.push(b'\n');
+    match session(stream, st, id, &opt)? {
+        End::Gone => Ok(()),
+        End::Done(ok, why) => finish(stream, ok, &why, tty),
     }
-    for chunk in o.chunks(32 * 1024) {
-        stream.write_all(&chan(1, chunk))?;
-    }
-    if !ok {
-        stream.write_all(&chan(2, format!("{why}\n").as_bytes()))?;
-    }
-    let status = if ok { status_ok() } else { status_fail(&why) };
-    stream.write_all(&chan(3, status.as_bytes()))?;
-    stream.write_all(&frame(8, &1000u16.to_be_bytes()))?;
+}
+
+// ------------------------------------------------------------------ kubectl logs -f
+
+/// `GET …/pods/{name}/log?follow=true`：分块传输，Pod 的输出来一段送一段，跑完时结束。
+pub fn serve_logs_follow<S: Read + Write>(
+    stream: &mut S,
+    st: &Shared,
+    ns: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    let id = {
+        let mut s = st.lock().unwrap();
+        let Some(id) = s.find_pod(ns, name) else {
+            drop(s);
+            return crate::api::write_resp(
+                stream,
+                &crate::k8s_api::status_err(404, "NotFound", &format!("pods \"{name}\" not found")),
+            );
+        };
+        crate::stdio::want_stream(&mut s, id);
+        id
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n\r\n"
+    )?;
     stream.flush()?;
-    for _ in 0..4 {
-        match read_frame(stream) {
-            Ok((8, _)) | Err(_) => break,
-            _ => {}
+    let mut sent = 0usize;
+    loop {
+        let r = crate::stdio::read_out(&st.lock().unwrap(), id, sent);
+        let Some((text, done, ..)) = r else { break };
+        if !text.is_empty() {
+            sent += text.len();
+            write!(stream, "{:x}\r\n{text}\r\n", text.len())?;
+            stream.flush()?;
         }
+        if done {
+            break;
+        }
+        std::thread::sleep(POLL);
     }
-    Ok(())
+    write!(stream, "0\r\n\r\n")?;
+    stream.flush()
 }
 
 // ------------------------------------------------------------------ kubectl cp（tar）

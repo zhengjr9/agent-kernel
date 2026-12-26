@@ -94,12 +94,19 @@ impl Resp {
     }
 }
 
+thread_local! {
+    /// 这个连接线程的套接字（exec / attach 会话要临时把读超时改短）
+    pub static SOCK: std::cell::RefCell<Option<std::net::TcpStream>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn serve(listener: TcpListener, st: Shared) {
     for conn in listener.incoming() {
         let Ok(s) = conn else { continue };
         let st = st.clone();
         thread::spawn(move || {
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            SOCK.with(|c| *c.borrow_mut() = s.try_clone().ok());
             let mut s = s;
             let _ = handle(&mut s, st);
         });
@@ -167,6 +174,7 @@ pub fn serve_tls(listener: TcpListener, cfg: std::sync::Arc<rustls::ServerConfig
         let cfg = cfg.clone();
         thread::spawn(move || {
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            SOCK.with(|c| *c.borrow_mut() = tcp.try_clone().ok());
             let Ok(conn) = rustls::ServerConnection::new(cfg) else {
                 return;
             };
@@ -472,6 +480,17 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             return crate::exec::serve_attach(stream, &req, &st, &ns, &name);
         }
     }
+    // kubectl logs -f：Pod 的输出来一段送一段
+    if req.method == "GET"
+        && req
+            .query
+            .get("follow")
+            .is_some_and(|v| v == "true" || v == "1")
+    {
+        if let Some((ns, name)) = log_path(&req.path) {
+            return crate::exec::serve_logs_follow(stream, &st, &ns, &name);
+        }
+    }
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             return crate::portforward::serve(stream, &req, &st, &ns, &name);
@@ -486,6 +505,17 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     }
     sync_write(&st, &req.method, resp.code);
     write_resp(stream, &resp)
+}
+
+/// `/api/v1/namespaces/{ns}/pods/{name}/log` → (ns, name)
+fn log_path(path: &str) -> Option<(String, String)> {
+    let rest = path
+        .trim_end_matches('/')
+        .strip_prefix("/api/v1/namespaces/")?;
+    match rest.split('/').collect::<Vec<_>>().as_slice() {
+        [ns, "pods", name, "log"] => Some((ns.to_string(), name.to_string())),
+        _ => None,
+    }
 }
 
 /// 高可用：写请求成功后，等多数副本收到新状态再回复客户端。

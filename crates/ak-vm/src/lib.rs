@@ -80,6 +80,9 @@ pub enum Tool {
     FileDel,
     /// `files` ( dir -- names ) 列目录，每行一个名字，子目录带 `/`
     Files,
+    /// `stdin@` ( -- line ) 读一行标准输入（`kubectl exec -i` / `attach -i` 送进来的），带着行尾的换行；
+    /// 输入结束时是空串。没有接 stdin 的 Pod 直接读到结束。无需授权
+    Stdin,
 }
 
 impl Tool {
@@ -101,6 +104,7 @@ impl Tool {
             Tool::FilePut => "file!",
             Tool::FileDel => "file-",
             Tool::Files => "files",
+            Tool::Stdin => "stdin@",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -115,12 +119,12 @@ impl Tool {
             Tool::Http => Some("http"),
             Tool::Tcp => Some("tcp"),
             Tool::Udp => Some("udp"),
-            Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => None,
+            Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files | Tool::Stdin => None,
         }
     }
     fn arity(self) -> usize {
         match self {
-            Tool::Node | Tool::Clock => 0,
+            Tool::Node | Tool::Clock | Tool::Stdin => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp => 2,
             Tool::Api | Tool::Http => 3,
@@ -146,6 +150,7 @@ impl Tool {
             "file!" => Tool::FilePut,
             "file-" => Tool::FileDel,
             "files" => Tool::Files,
+            "stdin@" => Tool::Stdin,
             _ => return None,
         })
     }
@@ -160,6 +165,8 @@ pub trait Host {
     fn cancelled(&self) -> Option<String> {
         None
     }
+    /// 程序到目前为止的全部输出（每次 tick 和每次调工具之前）：宿主可以把新的部分实时送出去。
+    fn flush(&mut self, _out: &str) {}
 }
 
 pub const TICK_EVERY: u64 = 4096;
@@ -623,6 +630,7 @@ fn exec(p: &Program, m: &mut M, fuel_used: &mut u64, host: &mut dyn Host) -> Res
             return Err("out of fuel".into());
         }
         if *fuel_used % TICK_EVERY == 0 {
+            host.flush(&m.out);
             host.tick();
             if let Some(why) = host.cancelled() {
                 return Err(why);
@@ -776,6 +784,8 @@ fn exec(p: &Program, m: &mut M, fuel_used: &mut u64, host: &mut dyn Host) -> Res
                 }
                 let args = m.stack.split_off(m.stack.len() - n);
                 m.mem -= args.iter().map(value_size).sum::<usize>();
+                // 工具可能要等（stdin、网络、模型）：先把已有的输出交给宿主
+                host.flush(&m.out);
                 if let Some(v) = host
                     .call(*t, args)
                     .map_err(|e| format!("{}: {e}", t.name()))?
