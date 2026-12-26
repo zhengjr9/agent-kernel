@@ -4,8 +4,8 @@
 #
 #   ETCD_BIN=/path/to/etcd ETCD_BENCH=/path/to/benchmark scripts/akv-bench.sh
 #
-# akv 用 akv-bench 打 etcd v3 的 JSON 网关接口；etcd 用同一个 akv-bench 打它自己的 JSON 网关，再用
-# etcd 官方的 benchmark 工具走 gRPC（etcd 最快的那条路）。输出一张 Markdown 表。
+# 两边都测两条路：用 akv-bench 打 etcd v3 的 JSON 网关接口，用 etcd 官方的 benchmark 工具走 gRPC
+# （设了 ETCD_BENCH 时；akv 的 gRPC 和 JSON 网关在同一个端口上）。输出一张 Markdown 表。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build -q --release -p ak-kv
@@ -57,7 +57,10 @@ row() { # row 名字 akv-bench 参数… -- etcd benchmark 参数…
   done
   only_akv
   local a; a=$("$BENCH" --endpoints "$AK" "${ours[@]}" | fmt_ours)
-  local eg="- | - | -" eb="- | - | -"
+  local ag="- | - | -" eg="- | - | -" eb="- | - | -"
+  if [[ -n "${ETCD_BENCH:-}" ]]; then
+    ag=$("$ETCD_BENCH" --endpoints="$AK" "${grpc[@]}" 2>&1 | fmt_grpc)
+  fi
   if [[ -n "$PIDS_E" ]]; then
     only_etcd
     eg=$("$BENCH" --endpoints "$ET" "${ours[@]}" | fmt_ours)
@@ -65,14 +68,14 @@ row() { # row 名字 akv-bench 参数… -- etcd benchmark 参数…
       eb=$("$ETCD_BENCH" --endpoints="$ET" "${grpc[@]}" 2>&1 | fmt_grpc)
     fi
   fi
-  printf '| %s | %s | %s | %s |\n' "$name" "$a" "$eg" "$eb"
+  printf '| %s | %s | %s | %s | %s |\n' "$name" "$a" "$ag" "$eg" "$eb"
 }
 
 T=$((100000 * SCALE))
 curl -s -m 5 http://127.0.0.1:25000/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}' >/dev/null || true
 [[ -n "$PIDS_E" ]] && curl -s -m 5 http://127.0.0.1:25100/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}' >/dev/null || true
-echo "| 场景 | akv 每秒 | akv 平均 | akv p99 | etcd 网关 每秒 | 平均 | p99 | etcd gRPC 每秒 | 平均 | p99 |"
-echo "|---|---|---|---|---|---|---|---|---|---|"
+echo "| 场景 | akv 网关 每秒 | 平均 | p99 | akv gRPC 每秒 | 平均 | p99 | etcd 网关 每秒 | 平均 | p99 | etcd gRPC 每秒 | 平均 | p99 |"
+echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 row "写，1 个客户端" --clients 1 --total $((3000 * SCALE)) put --key-size 8 --val-size 256 \
   -- --conns=1 --clients=1 put --key-size=8 --val-size=256 --total=$((3000 * SCALE)) --key-space-size=100000
 row "写，100 个客户端" --clients 100 --total $T put --key-size 8 --val-size 256 \

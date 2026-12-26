@@ -2,7 +2,9 @@
 # akv 的集成测试：起 3 个副本（真实进程、真实 fsync、本机 TCP），测读写、线性一致读、杀主副本、
 # 重启追日志、全部重启后数据还在、快照追赶、租约过期和续期、watch、成员增减（learner 加入、提升、
 # 删除）、换主、WAL 尾巴写坏。设了 ETCD_BIN（etcd 3.6 的可执行文件）时，还会起一个 etcd 集群，
-# 用 scripts/akv-compat.py 对两边发同样的请求，比较回答。
+# 用 scripts/akv-compat.py 对两边发同样的 JSON 网关请求、用 scripts/akv-etcdctl.py 跑同样的 etcdctl
+# 命令（gRPC），比较回答；同一个目录里有 etcdctl（或者设了 ETCDCTL）时，还用官方的 etcdctl 走 gRPC
+# 测这个 3 副本集群（读写、事务、watch、租约、成员、换主、压缩、快照）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build -q --release -p ak-kv
@@ -73,6 +75,96 @@ put "$F" fresh new >/dev/null
 R=$("$BENCH" --endpoints "127.0.0.1:$(cport 1),127.0.0.1:$(cport 2),127.0.0.1:$(cport 3)" --clients 50 --total 5000 put 2>&1)
 [[ "$R" == *"errors=0"* ]] && pass "5000 concurrent writes from 50 clients without an error ($(sed 's/.*requests_per_sec=\([0-9]*\).*/\1/' <<<"$R")/s)" || fail "bench: $R"
 
+ETCDCTL=${ETCDCTL:-}
+if [[ -z "$ETCDCTL" && -n "${ETCD_BIN:-}" && -x "$(dirname "$ETCD_BIN")/etcdctl" ]]; then ETCDCTL=$(dirname "$ETCD_BIN")/etcdctl; fi
+if [[ -n "$ETCDCTL" ]]; then
+  echo "== the official etcdctl over gRPC"
+  EPS="127.0.0.1:$(cport 1),127.0.0.1:$(cport 2),127.0.0.1:$(cport 3)"
+  # ctl 副本号|地址列表 参数…：去掉 clientv3 的日志行；退出码是 etcdctl 的
+  ctl() {
+    local ep=$1; shift
+    [[ $ep =~ ^[0-9]$ ]] && ep="127.0.0.1:$(cport "$ep")"
+    "$ETCDCTL" --endpoints="$ep" --command-timeout=5s "$@" 2>&1 | sed '/^{"level"/d'
+  }
+  jget() { python3 -c 'import sys,json; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+  L=$(leader 1); F=$(( L % 3 + 1 )); G=$(( F % 3 + 1 ))
+  [[ "$(ctl "$F" put g/a 1)" == OK && "$(ctl "$G" get g/a --print-value-only)" == 1 ]] \
+    && pass "etcdctl put through a follower, get from another replica" || fail "etcdctl put/get"
+  CP=(); for i in $(seq 1 30); do ctl $(( i % 3 + 1 )) put "g/p/$i" "v$i" >/dev/null & CP+=($!); done; wait "${CP[@]}"
+  N=$(ctl "$EPS" get g/p/ --prefix --count-only -w fields | sed -n 's/^"Count" : //p')
+  [[ "$N" == 30 ]] && pass "30 concurrent etcdctl puts over all endpoints, get --prefix --count-only sees 30" || fail "count $N"
+  R=$(ctl "$L" get g/p/1 -w json | jget 'd["kvs"][0]["mod_revision"]')
+  ctl "$F" put g/p/1 changed >/dev/null
+  [[ "$(ctl "$G" get g/p/1 --rev "$R" --print-value-only)" == v1 && "$(ctl "$G" get g/p/1 --print-value-only)" == changed ]] \
+    && pass "get --rev reads the old value, get the new one" || fail "get --rev"
+  OUT=$(ctl "$G" get g/p/ --prefix --keys-only --limit 3 --sort-by=KEY --order=DESCEND)
+  [[ "$(grep -c . <<<"$OUT")" == 3 && "$(head -1 <<<"$OUT")" == g/p/9 ]] && pass "get --prefix --keys-only --limit --order=DESCEND" || fail "keys-only: $OUT"
+  [[ "$(ctl "$F" del g/p/ --prefix)" == 30 && -z "$(ctl "$G" get g/p/ --prefix)" ]] && pass "del --prefix deletes 30 keys" || fail "del --prefix"
+  # txn -i 的提示（compares: 之类）也打在标准输出上：去掉
+  OUT=$(printf 'value("g/a") = "1"\n\nput g/t yes\nget g/a\n\nput g/t no\n\n' | ctl "$F" txn -i | sed '/^compares:$/d; /requests (get, put, del):$/d')
+  OUT2=$(printf 'value("g/a") = "2"\n\nput g/t yes\n\nput g/u no\n\n' | ctl "$G" txn -i | sed '/^compares:$/d; /requests (get, put, del):$/d')
+  [[ "$OUT" == $'SUCCESS\n\nOK\n\ng/a\n1' && "$OUT2" == $'FAILURE\n\nOK' && "$(ctl "$L" get g/t --print-value-only)" == yes ]] \
+    && pass "txn -i takes the success and the failure branch" || fail "txn: $OUT / $OUT2"
+  ( "$ETCDCTL" --endpoints="127.0.0.1:$(cport "$L")" watch --prefix g/w/ --prev-kv >"$W/ctl-watch.out" 2>&1 ) &
+  WP=$!
+  sleep 1
+  ctl "$F" put g/w/1 a >/dev/null; ctl "$G" put g/w/1 b >/dev/null; ctl "$F" del g/w/1 >/dev/null
+  saw_ctl() { [[ "$(grep -c '^PUT$' "$W/ctl-watch.out")" == 2 && "$(grep -c '^DELETE$' "$W/ctl-watch.out")" == 1 ]]; }
+  wait_for "etcdctl watch on the leader streams puts and a delete made through the followers" 5 saw_ctl
+  kill $WP 2>/dev/null || true; wait $WP 2>/dev/null || true
+  grep -q '^a$' "$W/ctl-watch.out" && pass "watch --prev-kv carries the previous value" || fail "prev-kv: $(cat "$W/ctl-watch.out")"
+  HIST=$(timeout 2 "$ETCDCTL" --endpoints="127.0.0.1:$(cport "$G")" watch g/p/1 --rev "$R" 2>/dev/null || true)
+  [[ "$HIST" == $'PUT\ng/p/1\nv1\nPUT\ng/p/1\nchanged\nDELETE\ng/p/1' ]] && pass "watch --rev replays the history" || fail "watch --rev: $HIST"
+  L1=$(ctl "$F" lease grant 2 | awk '{print $2}'); L2=$(ctl "$F" lease grant 2 | awk '{print $2}')
+  ctl "$G" put g/short x --lease="$L1" >/dev/null; ctl "$G" put g/kept x --lease="$L2" >/dev/null
+  ( "$ETCDCTL" --endpoints="127.0.0.1:$(cport "$F")" lease keep-alive "$L2" >"$W/ctl-ka.out" 2>&1 ) &
+  KA=$!
+  gone_ctl() { [[ -z "$(ctl "$L" get g/short)" ]]; }
+  wait_for "a key on a 2 s lease (granted with etcdctl) is deleted when the lease expires" 8 gone_ctl
+  sleep 1
+  [[ "$(ctl "$L" get g/kept --print-value-only)" == x ]] && grep -q "keepalived with TTL(2)" "$W/ctl-ka.out" \
+    && pass "etcdctl lease keep-alive through a follower keeps the other lease" || fail "keep-alive: $(head -3 "$W/ctl-ka.out")"
+  TTL=$(ctl "$G" lease timetolive "$L2" --keys)
+  [[ "$TTL" == *"granted with TTL(2s)"* && "$TTL" == *"attached keys([g/kept])"* ]] && pass "lease timetolive --keys lists the attached key" || fail "timetolive: $TTL"
+  [[ "$(ctl "$G" lease list)" == *"$L2"* ]] && pass "lease list" || fail "lease list"
+  kill $KA 2>/dev/null || true; wait $KA 2>/dev/null || true
+  [[ "$(ctl "$G" lease revoke "$L2")" == "lease $L2 revoked" && -z "$(ctl "$L" get g/kept)" ]] && pass "lease revoke deletes the attached key" || fail "revoke"
+  REV=$(ctl "$L" get g/a -w json | jget 'd["header"]["revision"]')
+  [[ "$(ctl "$EPS" compaction "$REV")" == "compacted revision $REV" ]] && pass "compaction" || fail "compaction"
+  E1=$(ctl "$G" get g/a --rev "$R" || true)
+  E2=$(timeout 5 "$ETCDCTL" --endpoints="127.0.0.1:$(cport "$F")" watch g/a --rev "$R" 2>&1 || true)
+  [[ "$E1" == "Error: etcdserver: mvcc: required revision has been compacted" && "$E2" == *"watch was canceled (etcdserver: mvcc: required revision has been compacted)"* ]] \
+    && pass "get --rev and watch --rev before the compaction fail as in etcd" || fail "compacted: $E1 / $E2"
+  ST=$(ctl "$EPS" endpoint status -w json)
+  LEADERS=$(jget '",".join(sorted(set(str(x["Status"]["leader"]) for x in d)))' <<<"$ST")
+  ISL=$(jget 'sum(1 for x in d if x["Status"]["leader"] == x["Status"]["header"]["member_id"])' <<<"$ST")
+  [[ "$LEADERS" == "$L" && "$ISL" == 1 ]] && pass "endpoint status: all three report leader $L, exactly one is it" || fail "status: $LEADERS $ISL"
+  [[ "$(ctl "$EPS" endpoint health --cluster | grep -c 'is healthy')" == 3 ]] && pass "endpoint health --cluster: three healthy members" || fail "health"
+  same_hash() { [[ "$(ctl "$EPS" endpoint hashkv -w json | jget 'len(set(x["HashKV"]["hash"] for x in d))')" == 1 ]]; }
+  wait_for "endpoint hashkv is the same on all three replicas" 5 same_hash
+  ML=$(ctl "$G" member list)
+  [[ "$(grep -c started <<<"$ML")" == 3 ]] && pass "member list shows three started members" || fail "member list: $ML"
+  PH=$(ctl "$G" member add phantom --learner --peer-urls=http://127.0.0.1:24091)
+  PID_HEX=$(sed -n 's/^Member *\([0-9a-f]*\) added.*/\1/p' <<<"$PH")
+  [[ -n "$PID_HEX" && "$PH" == *"ETCD_INITIAL_CLUSTER_STATE=\"existing\""* ]] && pass "member add --learner" || fail "member add: $PH"
+  ctl "$F" member list -w json | jget '[m for m in d["members"] if m["peerURLs"] == ["http://127.0.0.1:24091"]][0]["isLearner"]' | grep -q True \
+    && pass "member list shows the new member as an unstarted learner" || fail "learner not listed"
+  # etcdctl 用 %16x 打成员编号（不够 16 位时前面是空格）
+  [[ "$(ctl "$F" member promote "$PID_HEX")" =~ ^Member\ +$PID_HEX\ promoted\ in\ cluster ]] && pass "member promote" || fail "promote"
+  [[ "$(ctl "$G" member remove "$PID_HEX")" =~ ^Member\ +$PID_HEX\ removed\ from\ cluster && "$(ctl "$L" member list | grep -c .)" == 3 ]] \
+    && pass "member remove, three members left" || fail "member remove"
+  T=$F; TID=$(printf '%x' "$T")
+  MV=$(ctl "$EPS" move-leader "$TID")
+  moved() { [[ "$(leader "$G")" == "$T" ]]; }
+  [[ "$MV" == "Leadership transferred from $(printf '%x' "$L") to $TID" ]] && pass "move-leader" || fail "move-leader: $MV"
+  wait_for "every replica sees the new leader $T" 5 moved
+  SN=$(ctl "$G" snapshot save "$W/ctl.snap")
+  SZ=$(stat -c %s "$W/ctl.snap" 2>/dev/null || echo 0)
+  [[ "$SN" == *"Snapshot saved at $W/ctl.snap"* && $((SZ % 512)) == 32 ]] && pass "snapshot save (akv's own format, sha256 at the end like etcd's)" || fail "snapshot: $SN"
+  [[ "$(ctl "$EPS" defrag | grep -c Finished)" == 3 && -z "$(ctl "$EPS" alarm list)" ]] && pass "defrag and alarm list" || fail "defrag/alarm"
+  L=$(leader 1)
+fi
+
 if [[ -n "${ETCD_BIN:-}" ]]; then
   echo "== the same requests against etcd and akv"
   EW="$W/etcd"
@@ -99,6 +191,13 @@ if [[ -n "${ETCD_BIN:-}" ]]; then
     pass "etcd $("$ETCD_BIN" --version | head -1 | awk '{print $3}') and akv answer $(tail -1 "$W/compat.out")"
   else
     cat "$W/compat.out"; fail "compat"
+  fi
+  if [[ -n "$ETCDCTL" ]]; then
+    if python3 scripts/akv-etcdctl.py "$ETCDCTL" 127.0.0.1:24500 127.0.0.1:24610 >"$W/etcdctl-compat.out" 2>&1; then
+      pass "etcd and akv print $(tail -1 "$W/etcdctl-compat.out")"
+    else
+      cat "$W/etcdctl-compat.out"; fail "etcdctl compat"
+    fi
   fi
   kill $EPIDS 2>/dev/null || true
   EPIDS=""
