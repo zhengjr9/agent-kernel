@@ -70,6 +70,8 @@ pub enum Tool {
     /// `tcp` ( addr data -- response ) 开一条 TCP 连接到 `主机:端口`，发出 data、关掉写方向，
     /// 读到对方关闭为止，返回读到的字节，需要 caps=tcp
     Tcp,
+    /// `udp` ( addr data -- reply ) 发一个 UDP 数据报到 `主机:端口`，返回 3 秒内回来的第一个数据报，需要 caps=udp
+    Udp,
     /// `file@` ( path -- content ) 读 Pod 挂载的卷里的文件，无需授权（只能访问挂载了卷的路径）
     FileGet,
     /// `file!` ( path content -- ) 写文件
@@ -94,6 +96,7 @@ impl Tool {
             Tool::Api => "api",
             Tool::Http => "http",
             Tool::Tcp => "tcp",
+            Tool::Udp => "udp",
             Tool::FileGet => "file@",
             Tool::FilePut => "file!",
             Tool::FileDel => "file-",
@@ -111,6 +114,7 @@ impl Tool {
             Tool::Api => Some("api"),
             Tool::Http => Some("http"),
             Tool::Tcp => Some("tcp"),
+            Tool::Udp => Some("udp"),
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => None,
         }
     }
@@ -118,7 +122,7 @@ impl Tool {
         match self {
             Tool::Node | Tool::Clock => 0,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
-            Tool::KvSet | Tool::Call | Tool::Tcp => 2,
+            Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp => 2,
             Tool::Api | Tool::Http => 3,
             Tool::FileGet | Tool::FileDel | Tool::Files => 1,
             Tool::FilePut => 2,
@@ -137,6 +141,7 @@ impl Tool {
             "api" => Tool::Api,
             "http" => Tool::Http,
             "tcp" => Tool::Tcp,
+            "udp" => Tool::Udp,
             "file@" => Tool::FileGet,
             "file!" => Tool::FilePut,
             "file-" => Tool::FileDel,

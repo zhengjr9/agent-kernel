@@ -7,6 +7,9 @@
 //!
 //! 节点是宿主机上的虚拟机和模拟进程，宿主机就是集群对外的“节点地址”，所以节点端口开在控制面所在的机器上，
 //! 不在每个节点自己的网卡上。只有主副本转发（节点只连主副本）。
+//!
+//! `protocol: UDP` 的 Service 端口开 UDP 的节点端口：每个数据报交给一个端点（`INVOKE method=UDP`），
+//! 输出作为一个数据报回给发送方。
 use crate::api::{read_req, write_resp};
 use crate::Shared;
 use std::collections::{HashMap, HashSet};
@@ -22,16 +25,17 @@ pub const RANGE: std::ops::RangeInclusive<u64> = 30000..=32767;
 
 /// 按 Service 的节点端口开关监听，一直跑。
 pub fn serve(addr: IpAddr, st: Shared) {
-    let mut open: HashMap<u16, Arc<AtomicBool>> = HashMap::new();
+    // (节点端口, 是不是 UDP) → 停下的开关
+    let mut open: HashMap<(u16, bool), Arc<AtomicBool>> = HashMap::new();
     loop {
-        let want: HashSet<u16> = {
+        let want: HashSet<(u16, bool)> = {
             let s = st.lock().unwrap();
             s.services
                 .values()
                 .filter(|v| v.node_port)
                 .flat_map(|v| v.ports.iter())
                 .filter(|p| p.node_port != 0)
-                .map(|p| p.node_port as u16)
+                .map(|p| (p.node_port as u16, p.protocol == "UDP"))
                 .collect()
         };
         open.retain(|p, stop| {
@@ -41,11 +45,24 @@ pub fn serve(addr: IpAddr, st: Shared) {
             }
             keep
         });
-        for p in want {
-            if open.contains_key(&p) {
+        for (p, udp) in want {
+            if open.contains_key(&(p, udp)) {
                 continue;
             }
             let stop = Arc::new(AtomicBool::new(false));
+            if udp {
+                match std::net::UdpSocket::bind((addr, p)) {
+                    Ok(u) => {
+                        let _ = u.set_read_timeout(Some(Duration::from_millis(200)));
+                        eprintln!("[akd] nodePort {p}/UDP open on {addr}");
+                        let (st, stop) = (st.clone(), stop.clone());
+                        thread::spawn(move || udp_loop(u, p, st, stop));
+                    }
+                    Err(e) => eprintln!("[akd] nodePort {p}/UDP on {addr}: {e}"),
+                }
+                open.insert((p, true), stop);
+                continue;
+            }
             match TcpListener::bind((addr, p)) {
                 Ok(l) => {
                     let _ = l.set_nonblocking(true);
@@ -56,7 +73,7 @@ pub fn serve(addr: IpAddr, st: Shared) {
                 // 端口被别的程序占着：记下来不再重试，Service 去掉这个端口再加回来时重试
                 Err(e) => eprintln!("[akd] nodePort {p} on {addr}: {e}"),
             }
-            open.insert(p, stop);
+            open.insert((p, false), stop);
         }
         thread::sleep(Duration::from_millis(300));
     }
@@ -76,13 +93,43 @@ fn accept_loop(l: TcpListener, port: u16, st: Shared, stop: Arc<AtomicBool>) {
     }
 }
 
+/// UDP 的节点端口：每个数据报交给一个端点，回答作为一个数据报发回去。
+fn udp_loop(u: std::net::UdpSocket, port: u16, st: Shared, stop: Arc<AtomicBool>) {
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::Relaxed) {
+        let Ok((n, from)) = u.recv_from(&mut buf) else {
+            continue;
+        };
+        let target = {
+            let s = st.lock().unwrap();
+            if !s.is_leader() {
+                continue;
+            }
+            lookup(&s, port, true)
+        };
+        let Some((ns, name, _)) = target else {
+            continue;
+        };
+        let (data, reply, st) = (buf[..n].to_vec(), u.try_clone(), st.clone());
+        let Ok(reply) = reply else { continue };
+        thread::spawn(move || {
+            let who = format!("nodePort {port}/UDP");
+            let out = pick(&st, &ns, &name).and_then(|(pod, node, ep_port, _)| {
+                invoke_pod(&st, pod, &node, ep_port, "UDP", &data, &who, 0)
+            });
+            if let Ok(out) = out {
+                let _ = reply.send_to(&out[..out.len().min(1400)], from);
+            }
+        });
+    }
+}
+
 /// 节点端口 → (命名空间, Service 名, Service 端口)。
-fn lookup(s: &crate::state::State, port: u16) -> Option<(String, String, u16)> {
+fn lookup(s: &crate::state::State, port: u16, udp: bool) -> Option<(String, String, u16)> {
     s.services.iter().find_map(|((ns, name), v)| {
-        let p = v
-            .ports
-            .iter()
-            .find(|p| v.node_port && p.node_port == u64::from(port))?;
+        let p = v.ports.iter().find(|p| {
+            v.node_port && p.node_port == u64::from(port) && (p.protocol == "UDP") == udp
+        })?;
         Some((ns.clone(), name.clone(), p.port as u16))
     })
 }
@@ -195,7 +242,7 @@ fn handle(mut c: TcpStream, port: u16, st: &Shared) -> std::io::Result<()> {
         if !s.is_leader() {
             return c.write_all(b"this replica is not the leader\n");
         }
-        let t = lookup(&s, port);
+        let t = lookup(&s, port, false);
         let raw = t
             .as_ref()
             .is_some_and(|(ns, name, _)| raw_endpoint(&s, ns, name));

@@ -1012,6 +1012,50 @@ wait_for "kubectl port-forward listens on the line port" 10 grep -q "Forwarding 
   && pass "kubectl port-forward answers each line as it arrives" || fail "pf line: $(lineq 127.0.0.1 38193 x y 2>&1) $(cat target/kubectl-pf-line.log)"
 kill "$(cat target/kubectl-pf-line.pid)" 2>/dev/null || true
 kubectl delete pod line-echo >/dev/null; kubectl delete svc line-echo >/dev/null
+# UDP：protocol: UDP 的端口每个数据报跑一次程序，输出作为一个数据报回给发送方
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-echo, labels: {app: udp-echo}}
+spec:
+  containers: [{name: agent, ports: [{containerPort: 5300, protocol: UDP}]}]
+  program: |
+    "pong:" "REQUEST" env@ cat " from " cat "REQUEST_SOURCE" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: udp-echo}
+spec:
+  type: NodePort
+  selector: {app: udp-echo}
+  ports: [{name: dns, port: 53, targetPort: 5300, protocol: UDP, nodePort: 30053}]
+Q
+wait_for "a UDP serving pod runs" 20 has "^Running$" kubectl get pod udp-echo -o jsonpath='{.status.phase}'
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-client}
+spec:
+  caps: [udp]
+  program: |
+    "udp-echo:53" "via-svc" udp emit
+Q
+UIP=$(kubectl get pod udp-echo -o jsonpath='{.status.podIP}')
+udpq() { python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+s.sendto(sys.argv[3].encode(), (sys.argv[1], int(sys.argv[2])))
+print(s.recvfrom(2048)[0].decode(), end="")' "$@"; }
+export -f udpq
+[[ $(udpq "$UIP" 5300 ping) == "pong:ping from " ]] && has '"protocol":"UDP"' kubectl get pod udp-echo -o jsonpath='{.spec.containers[0].ports[0]}' \
+  && pass "a UDP datagram to the pod IP gets one datagram back" || fail "udp pod: $(udpq "$UIP" 5300 ping 2>&1)"
+has "udp-echo +NodePort +10\.96\.[0-9.]+ +53:30053/UDP" kubectl get svc udp-echo \
+  && wait_for "a UDP NodePort 127.0.0.1:30053 reaches the pod" 10 bash -c '[[ $(udpq 127.0.0.1 30053 np 2>/dev/null) == "pong:np from " ]]' \
+  || fail "udp svc: $(kubectl get svc udp-echo 2>&1)"
+wait_for "an agent's udp tool reaches the UDP pod through its Service (with its identity)" 20 has "^pong:via-svc from default/udp-client$" kubectl logs udp-client
+has "protocol SCTP is not supported" bash -c "printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: sctp}\nspec:\n  containers: [{name: a, ports: [{containerPort: 1, protocol: SCTP}]}]\n  program: x\n' | kubectl apply -f - 2>&1" \
+  && pass "an SCTP port is refused" || fail "sctp"
+kubectl delete pod udp-echo udp-client >/dev/null; kubectl delete svc udp-echo >/dev/null
 kubectl create namespace prio-ns >/dev/null
 kubectl apply -n prio-ns -f - >/dev/null <<'Q'
 apiVersion: v1

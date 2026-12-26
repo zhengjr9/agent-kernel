@@ -413,6 +413,37 @@ for m in ("x", "y"):
 print("|".join(got), end="")' 2>&1 || true)
 [[ "$line_out" == "<x>|<y>" ]] && pass "a host client talks line by line to the kernel pod through NodePort 30071" || fail "line nodeport: $line_out"
 $A delete pod line-echo >/dev/null 2>&1; $A delete service line-echo >/dev/null 2>&1 || true
+# UDP：kernel-1 上 protocol: UDP 的端口，kernel-2 的 Agent 用 udp 工具经 Service 名字发数据报（直连 Pod 网卡），
+# 宿主机经 UDP 的 NodePort 发（控制面经节点链路转过去）
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-echo, labels: {app: udp-echo}}
+spec:
+  nodeName: kernel-1
+  containers: [{name: agent, ports: [{containerPort: 5300, protocol: UDP}]}]
+  program: |
+    "pong:" "REQUEST" env@ cat " from " cat "REQUEST_SOURCE" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: udp-echo}
+spec:
+  type: NodePort
+  selector: {app: udp-echo}
+  ports: [{port: 53, targetPort: 5300, protocol: UDP, nodePort: 30053}]
+POD
+wait_for "a UDP pod serves on kernel-1" 60 bash -c "$A get pods | grep -qE 'udp-echo .*Running'"
+printf '"udp-echo:53" "k2" udp emit' | $A run - --caps udp --node kernel-2 --wait > target/smoke-udp.out 2>&1 || true
+grep -q "pong:k2 from default/" target/smoke-udp.out \
+  && pass "an agent on kernel-2 sends a UDP datagram to a kernel-1 pod by Service name and gets one back" || fail "udp: $(cat target/smoke-udp.out)"
+udp_out=$(python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(20)
+s.sendto(b"host", ("127.0.0.1", 30053))
+print(s.recvfrom(2048)[0].decode(), end="")' 2>&1 || true)
+[[ "$udp_out" == "pong:host from " ]] && pass "a host datagram to UDP NodePort 30053 reaches the kernel pod" || fail "udp nodeport: $udp_out"
+$A delete pod udp-echo >/dev/null 2>&1; $A delete service udp-echo >/dev/null 2>&1 || true
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
 $A delete networkpolicy counter-clients
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true

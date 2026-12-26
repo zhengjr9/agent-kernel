@@ -365,11 +365,14 @@ pub fn parse_service_ports(j: &Json) -> Result<Vec<ServicePort>, String> {
             port,
             target,
             node_port,
-            protocol: p
-                .get("protocol")
-                .and_then(Json::str)
-                .unwrap_or("TCP")
-                .to_string(),
+            protocol: match p.get("protocol").and_then(Json::str).unwrap_or("TCP") {
+                x @ ("TCP" | "UDP") => x.to_string(),
+                x => {
+                    return Err(format!(
+                        "spec.ports[{i}].protocol: Unsupported value: {x:?}: supported values: \"TCP\", \"UDP\""
+                    ))
+                }
+            },
         });
     }
     Ok(out)
@@ -551,7 +554,7 @@ fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
 }
 
 /// `ports[].containerPort`（写在 spec 下或 containers[0] 下），和名字是 `tcp` / `tcp-…` 的那些（原始 TCP）。
-type ContainerPorts = (Vec<u16>, Vec<(u16, String)>);
+type ContainerPorts = (Vec<u16>, Vec<(u16, String)>, Vec<u16>);
 fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
     let list = spec.get("ports").or_else(|| {
         spec.get("containers")
@@ -561,18 +564,26 @@ fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
     });
     let mut out = Vec::new();
     let mut raw = Vec::new();
+    let mut udp = Vec::new();
     for (i, p) in list.and_then(Json::arr).unwrap_or(&[]).iter().enumerate() {
         let port = p
             .get("containerPort")
             .and_then(Json::u64)
             .filter(|x| (1..=65535).contains(x))
             .ok_or_else(|| format!("ports[{i}].containerPort must be between 1 and 65535"))?;
-        if let Some(proto) = p.get("protocol").and_then(Json::str) {
-            if proto != "TCP" {
+        match p.get("protocol").and_then(Json::str) {
+            None | Some("TCP") => {}
+            Some("UDP") => udp.push(port as u16),
+            Some(proto) => {
                 return Err(format!(
-                    "ports[{i}].protocol {proto} is not supported (only TCP)"
-                ));
+                    "ports[{i}].protocol {proto} is not supported (only TCP and UDP)"
+                ))
             }
+        }
+        if out.contains(&(port as u16)) {
+            return Err(format!(
+                "ports[{i}].containerPort {port} is listed twice (one port can only be TCP or UDP here)"
+            ));
         }
         if let Some(name) = p.get("name").and_then(Json::str) {
             if ["tcp", "line"]
@@ -584,7 +595,7 @@ fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
         }
         out.push(port as u16);
     }
-    Ok((out, raw))
+    Ok((out, raw, udp))
 }
 
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
@@ -650,7 +661,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         .map(String::from);
     let (volumes, mounts) = crate::storage::parse_pod_volumes(spec)?;
     let resources = crate::resources::parse(spec)?;
-    let (ports, raw_ports) = parse_container_ports(spec)?;
+    let (ports, raw_ports, udp_ports) = parse_container_ports(spec)?;
     if !ports.is_empty() && runtime.is_some() {
         return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
     }
@@ -684,6 +695,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         preempt_never,
         ports,
         raw_ports,
+        udp_ports,
         resources,
         volumes,
         mounts,
@@ -814,12 +826,15 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 env_from,
                 crate::storage::mounts_json(&s.mounts),
                 crate::resources::json(&s.resources),
-                json::arr(s.ports.iter().map(|p| match s.raw_ports.iter().find(|(x, _)| x == p) {
-                    Some((_, name)) => format!(
-                        r#"{{"name":{},"containerPort":{p},"protocol":"TCP"}}"#,
-                        json::esc(name)
-                    ),
-                    None => format!(r#"{{"containerPort":{p},"protocol":"TCP"}}"#),
+                json::arr(s.ports.iter().map(|p| {
+                    let proto = if s.udp_ports.contains(p) { "UDP" } else { "TCP" };
+                    match s.raw_ports.iter().find(|(x, _)| x == p) {
+                        Some((_, name)) => format!(
+                            r#"{{"name":{},"containerPort":{p},"protocol":"{proto}"}}"#,
+                            json::esc(name)
+                        ),
+                        None => format!(r#"{{"containerPort":{p},"protocol":"{proto}"}}"#),
+                    }
                 }))
             ),
         )
@@ -1539,11 +1554,18 @@ pub fn assign_node_ports(
         }
         return Ok(());
     }
-    let taken = |np: u64, me: &[ServicePort]| {
-        s.services
+    // 同一个节点端口可以 TCP 和 UDP 各用一次（比如 DNS 的 53）
+    let taken = |np: u64, proto: &str, me: &[ServicePort]| {
+        s.services.iter().any(|(k, v)| {
+            k != key
+                && v.ports
+                    .iter()
+                    .any(|p| p.node_port == np && p.protocol == proto)
+        }) || me
             .iter()
-            .any(|(k, v)| k != key && v.ports.iter().any(|p| p.node_port == np))
-            || me.iter().filter(|p| p.node_port == np).count() > 1
+            .filter(|p| p.node_port == np && p.protocol == proto)
+            .count()
+            > 1
     };
     for i in 0..ports.len() {
         if ports[i].node_port == 0 {
@@ -1551,7 +1573,7 @@ pub fn assign_node_ports(
                 ports[i].node_port = o.node_port;
             }
         }
-        if ports[i].node_port != 0 && taken(ports[i].node_port, ports) {
+        if ports[i].node_port != 0 && taken(ports[i].node_port, &ports[i].protocol, ports) {
             return Err(format!(
                 "spec.ports[{i}].nodePort: Invalid value: {}: provided port is already allocated",
                 ports[i].node_port
@@ -1560,9 +1582,15 @@ pub fn assign_node_ports(
     }
     for i in 0..ports.len() {
         if ports[i].node_port == 0 {
+            let proto = ports[i].protocol.clone();
             let free = crate::nodeport::RANGE
                 .clone()
-                .find(|np| !taken(*np, ports) && !ports.iter().any(|p| p.node_port == *np))
+                .find(|np| {
+                    !taken(*np, &proto, ports)
+                        && !ports
+                            .iter()
+                            .any(|p| p.node_port == *np && p.protocol == proto)
+                })
                 .ok_or("no free node port in 30000-32767")?;
             ports[i].node_port = free;
         }

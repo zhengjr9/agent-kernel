@@ -124,6 +124,10 @@ struct PodNet {
     conns: std::collections::BTreeMap<u32, (TcpStream, bool)>,
     /// 按行的连接（一直开着）
     lines: Vec<LineConn>,
+    /// UDP 的服务型 Pod：(Pod IP, 端口, socket)
+    udp: Vec<(std::net::Ipv4Addr, u16, std::net::UdpSocket)>,
+    /// 交给 agent、等回答的数据报：连接号 → (socket, 发送方)
+    udp_peers: std::collections::BTreeMap<u32, (std::net::UdpSocket, std::net::SocketAddr)>,
     next: u32,
     /// 不阻塞的 http：每个请求一个线程，结果从通道取
     pending:
@@ -228,6 +232,34 @@ fn read_raw(s: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// `udp://地址:端口`：发一个数据报，等 3 秒内回来的第一个（`udp` 工具）。
+fn udp(url: &str, data: &str) -> Result<(u16, String), String> {
+    let hp = url.strip_prefix("udp://").ok_or("bad udp address")?;
+    let sa: std::net::SocketAddr = hp.parse().map_err(|_| format!("bad address {hp}"))?;
+    if data.len() > 1400 {
+        return Err("a UDP datagram can carry at most 1400 bytes here".into());
+    }
+    let local = if sa.ip().is_loopback() {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let s = std::net::UdpSocket::bind(local).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    s.send_to(data.as_bytes(), sa)
+        .map_err(|e| format!("udp send to {sa}: {e}"))?;
+    let mut buf = [0u8; 2048];
+    loop {
+        match s.recv_from(&mut buf) {
+            Ok((n, from)) if from.ip() == sa.ip() => {
+                return Ok((200, String::from_utf8_lossy(&buf[..n]).into_owned()))
+            }
+            Ok(_) => continue,
+            Err(_) => return Err(format!("no UDP reply from {sa}")),
+        }
+    }
+}
+
 /// `tcp://地址:端口`：连上、发出 data、关掉写方向，读到对方关闭（`tcp` 工具）。
 fn tcp(url: &str, data: &str) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
@@ -272,6 +304,9 @@ impl Platform for Host {
         if url.starts_with("tcp://") {
             return tcp(url, body);
         }
+        if url.starts_with("udp://") {
+            return udp(url, body);
+        }
         http(method, url, body, ip, source)
     }
     fn http_async(&self) -> bool {
@@ -295,6 +330,8 @@ impl Platform for Host {
         std::thread::spawn(move || {
             let r = if u.starts_with("tcp://") {
                 tcp(&u, &b)
+            } else if u.starts_with("udp://") {
+                udp(&u, &b)
             } else {
                 http(&m, &u, &b, ip, &s)
             };
@@ -406,6 +443,14 @@ impl Platform for Host {
         } else {
             ip.parse().map_err(|_| format!("bad pod IP {ip}"))?
         };
+        if proto == Proto::Udp {
+            self.4.udp.retain(|(a, p, _)| !(*a == ip && *p == port));
+            let s = std::net::UdpSocket::bind((ip, port))
+                .map_err(|e| format!("listen udp {ip}:{port}: {e}"))?;
+            s.set_nonblocking(true).map_err(|e| e.to_string())?;
+            self.4.udp.push((ip, port, s));
+            return Ok(());
+        }
         self.4
             .listeners
             .retain(|(a, p, _, _)| !(*a == ip && *p == port));
@@ -424,9 +469,35 @@ impl Platform for Host {
         self.4
             .listeners
             .retain(|(a, p, _, _)| !(*p == port && Some(*a) == want));
+        self.4
+            .udp
+            .retain(|(a, p, _)| !(*p == port && Some(*a) == want));
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         let pn = &mut self.4;
+        // UDP：每个数据报一个请求
+        for (ip, port, s) in &pn.udp {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, from)) = s.recv_from(&mut buf) {
+                let Ok(reply) = s.try_clone() else { continue };
+                pn.next += 1;
+                let conn = pn.next;
+                pn.udp_peers.insert(conn, (reply, from));
+                while pn.udp_peers.len() > 64 {
+                    let k = *pn.udp_peers.keys().next().unwrap();
+                    pn.udp_peers.remove(&k);
+                }
+                return Some(ak_agent::Incoming {
+                    conn,
+                    ip: ip.to_string(),
+                    port: *port,
+                    method: "UDP".into(),
+                    path: String::new(),
+                    body: String::from_utf8_lossy(&buf[..n]).into_owned(),
+                    source: String::new(),
+                });
+            }
+        }
         // 按行的连接：收齐一行就交出去
         let mut i = 0;
         while i < pn.lines.len() {
@@ -551,6 +622,10 @@ impl Platform for Host {
         None
     }
     fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if let Some((s, to)) = self.4.udp_peers.remove(&conn) {
+            let _ = s.send_to(&body.as_bytes()[..body.len().min(1400)], to);
+            return;
+        }
         if let Some(c) = self.4.lines.iter_mut().find(|c| c.id == conn) {
             let _ = c.s.set_nonblocking(false);
             let _ = c.s.write_all(body.as_bytes());

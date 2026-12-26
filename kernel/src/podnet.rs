@@ -24,7 +24,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, Ipv4Address};
 
 const BUF: usize = 16 * 1024;
@@ -98,6 +98,10 @@ pub struct PodNet {
     next_port: u16,
     /// (Pod IP, 端口, 协议, 监听 socket)
     listeners: Vec<(Ipv4Address, u16, Proto, SocketHandle)>,
+    /// UDP 的服务型 Pod：(Pod IP, 端口, socket)
+    udp_listeners: Vec<(Ipv4Address, u16, SocketHandle)>,
+    /// 交给 agent、等回答的数据报：(连接号, socket, 发送方)
+    udp_peers: Vec<(u32, SocketHandle, IpEndpoint)>,
     conns: Vec<Conn>,
     next_conn: u32,
     announced: u64,
@@ -136,6 +140,8 @@ pub fn init() -> bool {
         ip: None,
         next_port: 40000 + (clock::rdtsc() % 4096) as u16,
         listeners: Vec::new(),
+        udp_listeners: Vec::new(),
+        udp_peers: Vec::new(),
         conns: Vec::new(),
         next_conn: 1,
         announced: 0,
@@ -264,6 +270,24 @@ impl PodNet {
 
     pub fn listen(&mut self, ip: &str, port: u16, proto: Proto) -> Result<(), String> {
         let a = self.pod_addr(ip)?;
+        if proto == Proto::Udp {
+            if !self.udp_listeners.iter().any(|(x, p, _)| *x == a && *p == port) {
+                let mut s = crate::net::udp_socket();
+                s.bind(smoltcp::wire::IpListenEndpoint {
+                    addr: Some(a.into()),
+                    port,
+                })
+                .map_err(|e| format!("listen udp {a}:{port}: {e:?}"))?;
+                let h = self.sockets.add(s);
+                self.udp_listeners.push((a, port, h));
+            }
+            let o = a.octets();
+            if !self.dev.mine.contains(&o) {
+                self.dev.mine.push(o);
+                self.announce_one(o);
+            }
+            return Ok(());
+        }
         if let Some(l) = self
             .listeners
             .iter_mut()
@@ -293,8 +317,20 @@ impl PodNet {
             self.sockets.get_mut::<tcp::Socket>(h).abort();
             self.sockets.remove(h);
         }
+        if let Some(i) = self
+            .udp_listeners
+            .iter()
+            .position(|(x, p, _)| *x == a && *p == port)
+        {
+            let (_, _, h) = self.udp_listeners.remove(i);
+            self.udp_peers.retain(|(_, x, _)| *x != h);
+            self.sockets.remove(h);
+        }
         // 这个地址上没有别的监听了：不再认它
-        if Some(a) != self.ip && !self.listeners.iter().any(|(x, _, _, _)| *x == a) {
+        if Some(a) != self.ip
+            && !self.listeners.iter().any(|(x, _, _, _)| *x == a)
+            && !self.udp_listeners.iter().any(|(x, _, _)| *x == a)
+        {
             let o = a.octets();
             self.dev.mine.retain(|x| *x != o);
         }
@@ -403,6 +439,30 @@ impl PodNet {
     /// 取一个收完了的请求
     pub fn accept(&mut self) -> Option<Incoming> {
         self.poll();
+        // UDP：每个数据报一个请求，回答发回给发送方
+        for i in 0..self.udp_listeners.len() {
+            let (ip, port, h) = self.udp_listeners[i];
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            let mut buf = [0u8; 2048];
+            if let Ok((k, meta)) = s.recv_slice(&mut buf) {
+                let id = self.next_conn;
+                self.next_conn += 1;
+                self.udp_peers.push((id, h, meta.endpoint));
+                if self.udp_peers.len() > 64 {
+                    self.udp_peers.remove(0);
+                }
+                let o = ip.octets();
+                return Some(Incoming {
+                    conn: id,
+                    ip: format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
+                    port,
+                    method: "UDP".into(),
+                    path: String::new(),
+                    body: String::from_utf8_lossy(&buf[..k]).into_owned(),
+                    source: String::new(),
+                });
+            }
+        }
         let now = clock::millis();
         for c in self.conns.iter_mut().filter(|c| !c.handed && !c.closing) {
             if c.proto == Proto::Line {
@@ -484,6 +544,13 @@ impl PodNet {
     }
 
     pub fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if let Some(i) = self.udp_peers.iter().position(|(id, _, _)| *id == conn) {
+            let (_, h, peer) = self.udp_peers.remove(i);
+            let data = &body.as_bytes()[..body.len().min(1400)];
+            let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(data, peer);
+            self.poll();
+            return;
+        }
         let Some(c) = self.conns.iter_mut().find(|c| c.id == conn) else {
             return;
         };
@@ -559,6 +626,18 @@ impl TcpStack for PodNet {
     fn close(&mut self, h: SocketHandle) {
         self.sockets.get_mut::<tcp::Socket>(h).abort();
         PodNet::poll(self);
+        self.sockets.remove(h);
+    }
+    fn udp_open(&mut self) -> Result<SocketHandle, String> {
+        let mut s = crate::net::udp_socket();
+        let port = self.port();
+        s.bind(port).map_err(|e| format!("udp bind: {e:?}"))?;
+        Ok(self.sockets.add(s))
+    }
+    fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut::<udp::Socket>(h)
+    }
+    fn udp_close(&mut self, h: SocketHandle) {
         self.sockets.remove(h);
     }
 }

@@ -196,6 +196,18 @@ pub(crate) trait TcpStack {
     fn poll(&mut self);
     fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static>;
     fn close(&mut self, h: SocketHandle);
+    /// 开一个绑在临时端口上的 UDP socket（`udp` 工具）。
+    fn udp_open(&mut self) -> Result<SocketHandle, String>;
+    fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static>;
+    fn udp_close(&mut self, h: SocketHandle);
+}
+
+/// `udp` 工具用的 socket：几个包的缓冲就够了。
+pub(crate) fn udp_socket() -> udp::Socket<'static> {
+    udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]),
+    )
 }
 
 impl TcpStack for Net {
@@ -210,6 +222,17 @@ impl TcpStack for Net {
     }
     fn close(&mut self, h: SocketHandle) {
         Net::close(self, h)
+    }
+    fn udp_open(&mut self) -> Result<SocketHandle, String> {
+        let mut s = udp_socket();
+        s.bind(self.port()).map_err(|e| format!("udp bind: {e:?}"))?;
+        Ok(self.sockets.add(s))
+    }
+    fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut::<udp::Socket>(h)
+    }
+    fn udp_close(&mut self, h: SocketHandle) {
+        self.sockets.remove(h);
     }
 }
 
@@ -419,6 +442,8 @@ const HTTP_TIMEOUT_MS: u64 = 15_000;
 /// 一个进行中的 HTTP/1.1 请求（不阻塞：[`HttpConn::step`] 推进一次）。
 pub struct HttpConn {
     pod: bool,
+    /// `udp://`：发一个数据报，等一个回答
+    udp: bool,
     /// `tcp://`：原始字节，发完关掉写方向，读到对方关闭，不解析 HTTP
     raw: bool,
     /// 写方向已经关了
@@ -467,9 +492,11 @@ pub fn http_begin(
     source: &str,
 ) -> Result<HttpConn, String> {
     let raw = url.starts_with("tcp://");
+    let udp = url.starts_with("udp://");
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("tcp://"))
+        .or_else(|| url.strip_prefix("udp://"))
         .ok_or("only http:// URLs are supported")?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -495,7 +522,7 @@ pub fn http_begin(
             return Err("network is not configured (no DHCP lease)".into());
         }
     }
-    let req = if raw {
+    let req = if raw || udp {
         String::from(body)
     } else {
         format!(
@@ -509,9 +536,17 @@ pub fn http_begin(
     )
     };
     let n = stack(pod).ok_or("this node has no network")?;
-    let h = n.connect(ep, 16 * 1024, 16 * 1024)?;
+    if udp && req.len() > 1400 {
+        return Err("a UDP datagram can carry at most 1400 bytes here".into());
+    }
+    let h = if udp {
+        n.udp_open()?
+    } else {
+        n.connect(ep, 16 * 1024, 16 * 1024)?
+    };
     Ok(HttpConn {
         pod,
+        udp,
         raw,
         shut: false,
         up: false,
@@ -520,16 +555,53 @@ pub fn http_begin(
         req: req.into_bytes(),
         sent: 0,
         resp: Vec::new(),
-        deadline: clock::millis() + HTTP_TIMEOUT_MS,
+        deadline: clock::millis() + if udp { UDP_TIMEOUT_MS } else { HTTP_TIMEOUT_MS },
     })
 }
+
+/// `udp` 工具等回答最多等多久
+const UDP_TIMEOUT_MS: u64 = 3_000;
 
 impl HttpConn {
     /// 不要结果了（任务被取消）：关掉连接。
     pub fn abort(&mut self) {
         if let Some(n) = stack(self.pod) {
-            n.close(self.h);
+            if self.udp {
+                n.udp_close(self.h);
+            } else {
+                n.close(self.h);
+            }
         }
+    }
+
+    /// UDP：发出数据报，等第一个从对方回来的数据报。
+    fn step_udp(&mut self, n: &mut dyn TcpStack) -> Option<Result<(u16, String), String>> {
+        n.poll();
+        let s = n.udp(self.h);
+        if self.sent == 0 && s.can_send() {
+            match s.send_slice(&self.req, self.ep) {
+                Ok(()) => self.sent = self.req.len().max(1),
+                Err(e) => {
+                    n.udp_close(self.h);
+                    return Some(Err(format!("udp send: {e:?}")));
+                }
+            }
+        }
+        let s = n.udp(self.h);
+        let mut buf = [0u8; 2048];
+        while let Ok((k, meta)) = s.recv_slice(&mut buf) {
+            if meta.endpoint.addr != self.ep.addr {
+                continue;
+            }
+            let r = String::from_utf8_lossy(&buf[..k]).into_owned();
+            n.udp_close(self.h);
+            return Some(Ok((200, r)));
+        }
+        if clock::millis() > self.deadline {
+            n.udp_close(self.h);
+            return Some(Err(format!("no UDP reply from {}", self.ep)));
+        }
+        None
     }
 
     /// 推进一次；完成（成功或失败）时返回结果并关掉连接。
@@ -537,6 +609,9 @@ impl HttpConn {
         let Some(n) = stack(self.pod) else {
             return Some(Err("network went away".into()));
         };
+        if self.udp {
+            return self.step_udp(n);
+        }
         n.poll();
         let s = n.tcp(self.h);
         let mut err = None;

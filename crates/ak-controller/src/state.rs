@@ -156,6 +156,8 @@ pub struct TaskSpec {
     /// 不按 HTTP 收请求的端口和它们的名字（Istio 那样按端口名约定协议）：`tcp` / `tcp-…` 是原始 TCP
     /// （读到对方关闭写方向或停顿，整段字节是请求，输出原样写回），`line` / `line-…` 是按行的交互式 TCP
     pub raw_ports: Vec<(u16, String)>,
+    /// `protocol: UDP` 的端口：每个数据报跑一次程序，输出作为一个数据报回给发送方
+    pub udp_ports: Vec<u16>,
     /// `priorityClassName` 和准入时填上的 `priority`（见 `priority.rs`）
     pub priority_class: Option<String>,
     pub priority: i64,
@@ -171,6 +173,9 @@ pub struct TaskSpec {
 impl TaskSpec {
     /// 端口按什么收请求：`http`、`tcp`（原始 TCP）或 `line`（按行）。
     pub fn port_proto(&self, port: u16) -> &'static str {
+        if self.udp_ports.contains(&port) {
+            return "udp";
+        }
         match self.raw_ports.iter().find(|(p, _)| *p == port) {
             Some((_, n)) if n == "line" || n.starts_with("line-") => "line",
             Some(_) => "tcp",

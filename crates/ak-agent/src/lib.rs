@@ -226,6 +226,8 @@ pub enum Proto {
     /// 按行的交互式 TCP（端口名 `line` / `line-…`）：连接一直开着，每收到一行跑一次程序
     /// （方法 `LINE`，请求体是这一行，不带换行），输出加上换行写回；对方关掉连接时结束
     Line,
+    /// UDP（`protocol: UDP` 的端口）：每个数据报跑一次程序（方法 `UDP`），输出作为一个数据报回给发送方
+    Udp,
 }
 
 impl Proto {
@@ -233,6 +235,7 @@ impl Proto {
         match s {
             "tcp" => Proto::Tcp,
             "line" => Proto::Line,
+            "udp" => Proto::Udp,
             _ => Proto::Http,
         }
     }
@@ -241,6 +244,7 @@ impl Proto {
             Proto::Http => "http",
             Proto::Tcp => "tcp",
             Proto::Line => "line",
+            Proto::Udp => "udp",
         }
     }
 }
@@ -317,7 +321,7 @@ impl HookPoint {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http", "tcp"];
+pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http", "tcp", "udp"];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -457,7 +461,7 @@ impl Agent {
                 &TASK_CAPS
                     .iter()
                     .filter(|c| {
-                        !matches!(**c, "http" | "tcp")
+                        !matches!(**c, "http" | "tcp" | "udp")
                             || self.info.ip.is_some()
                             || self.info.podnet.is_some()
                     })
@@ -1078,7 +1082,7 @@ impl Agent {
 /// 原始 TCP 的请求：别的节点上的 agent（`tcp` 工具）连 Pod IP 时先发一行 `AK-SOURCE 命名空间/Pod 名`，
 /// 和 HTTP 的 `X-AK-Source` 一样给 NetworkPolicy 用；拿掉这一行，剩下的才是请求体。
 fn raw_source(req: &mut Incoming) {
-    if req.method != "TCP" {
+    if req.method != "TCP" && req.method != "UDP" {
         return;
     }
     if let Some(rest) = req.body.strip_prefix(RAW_SOURCE) {
@@ -1322,9 +1326,10 @@ impl Host for TaskHost<'_> {
                     Err(alloc::format!("HTTP {code}: {}", snippet.trim_end()))
                 }
             }
-            Tool::Tcp => {
+            Tool::Tcp | Tool::Udp => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
-                self.tcp(&get(0), &get(1)).map(|r| Some(Value::Str(r)))
+                self.tcp(&get(0), &get(1), t == Tool::Udp)
+                    .map(|r| Some(Value::Str(r)))
             }
             Tool::Api => {
                 // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
@@ -1489,11 +1494,20 @@ impl TaskHost<'_> {
     /// `tcp` 工具：`主机:端口` 和要发的字节。路由和 `http` 一样：ClusterIP 交给控制面选端点
     /// （同一个 Pod 网络上就直连端点），本节点的 Pod 就地跑，别的 Pod 网络经控制面转发，其余节点自己连。
     /// 连 Pod IP 时先发一行 `AK-SOURCE 命名空间/Pod 名`（接收方按它执行 NetworkPolicy）。
-    fn tcp(&mut self, addr: &str, data: &str) -> Result<String, String> {
-        let addr = addr.strip_prefix("tcp://").unwrap_or(addr);
+    /// `udp` 为 true 时是 `udp` 工具：一个数据报去、一个数据报回，路由一样。
+    fn tcp(&mut self, addr: &str, data: &str, udp: bool) -> Result<String, String> {
+        let (scheme, method, tool) = if udp {
+            ("udp", "UDP", "udp")
+        } else {
+            ("tcp", "TCP", "tcp")
+        };
+        let addr = addr
+            .strip_prefix("tcp://")
+            .or_else(|| addr.strip_prefix("udp://"))
+            .unwrap_or(addr);
         let (host, port) = addr
             .rsplit_once(':')
-            .ok_or_else(|| format!("tcp needs host:port, got {addr:?}"))?;
+            .ok_or_else(|| format!("{tool} needs host:port, got {addr:?}"))?;
         let port: u16 = port
             .parse()
             .ok()
@@ -1508,8 +1522,8 @@ impl TaskHost<'_> {
             _ => Err(format!("{}", body.trim_end())),
         };
         let (ip, port) = if ak_proto::dns::is_service_ip(ip) {
-            let url = format!("tcp://{}:{port}", text(ip));
-            let (code, body) = self.http_via_cp("service", "TCP", &url, data, Some(ip))?;
+            let url = format!("{scheme}://{}:{port}", text(ip));
+            let (code, body) = self.http_via_cp("service", method, &url, data, Some(ip))?;
             if code != 0 {
                 return via_cp(code, body);
             }
@@ -1524,15 +1538,15 @@ impl TaskHost<'_> {
             (ip, port)
         };
         self.check_egress(ip, port)?;
-        if let Some(r) = self.local_call(ip, port, "TCP", "", data, &source) {
+        if let Some(r) = self.local_call(ip, port, method, "", data, &source) {
             let (code, body) = r?;
             return via_cp(code, body);
         }
         let own = self.pod_ip.and_then(ak_proto::dns::parse_ipv4);
         let pod = ak_proto::dns::is_pod_ip(ip);
         if pod && own.map(|o| o[..2] != ip[..2]).unwrap_or(true) {
-            let url = format!("tcp://{}:{port}", text(ip));
-            let (code, body) = self.http_via_cp("pod", "TCP", &url, data, Some(ip))?;
+            let url = format!("{scheme}://{}:{port}", text(ip));
+            let (code, body) = self.http_via_cp("pod", method, &url, data, Some(ip))?;
             return via_cp(code, body);
         }
         let payload = if pod {
@@ -1540,8 +1554,8 @@ impl TaskHost<'_> {
         } else {
             data.to_string()
         };
-        let url = format!("tcp://{}:{port}", text(ip));
-        self.net_http("TCP", &url, &payload, Some(ip), &source)
+        let url = format!("{scheme}://{}:{port}", text(ip));
+        self.net_http(method, &url, &payload, Some(ip), &source)
             .map(|(_, body)| body)
     }
 
@@ -2583,6 +2597,23 @@ mod tests {
             &(
                 "tcp://10.244.1.2:7000".to_string(),
                 alloc::format!("{RAW_SOURCE}default/\nping")
+            )
+        );
+        // udp 工具：同样带 AK-SOURCE，地址是 udp://
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 8)
+                .kv("caps", "udp")
+                .text("prog", "\"10.244.1.2:53\" \"q\" udp emit")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert_eq!(result_of(&p.take(), 8), ("ok".into(), "pong".into()));
+        assert_eq!(
+            w.sent.last().unwrap(),
+            &(
+                "udp://10.244.1.2:53".to_string(),
+                alloc::format!("{RAW_SOURCE}default/\nq")
             )
         );
         // 集群外的地址：原样发，不加 AK-SOURCE
