@@ -5076,6 +5076,8 @@ mod tests {
                 pod_ip: None,
                 user: Default::default(),
                 disk_mb: 0,
+                devices: Vec::new(),
+                features: Vec::new(),
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),

@@ -49,6 +49,10 @@ pub struct Node {
     /// Pod 网络：`l2`（内核接在 akd 的二层网段上）或 `host`（模拟节点）
     /// 节点本地磁盘（MiB，0 表示没有）：hostPath 和 local 卷只能用在有磁盘的节点上
     pub disk_mb: u64,
+    /// 节点开机时找到的设备（HELLO 的 `dev=`）：标签 `ak.agent/dev.<名字>=true`
+    pub devices: Vec<String>,
+    /// 节点内核的能力（HELLO 的 `feat=`，比如 `usermode`）：标签 `ak.agent/feat.<名字>=true`
+    pub features: Vec<String>,
     pub podnet: Option<String>,
     /// 控制面分配的 Pod 网络地址
     pub pod_ip: Option<String>,
@@ -132,6 +136,12 @@ pub struct NamespaceObj {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskSpec {
     pub src: String,
+    /// `binary`：Pod 里一个 ELF 程序的路径（在某个卷里）；有它时跑用户态程序，不跑 `program`
+    pub binary: Option<String>,
+    /// `args`：用户态程序的参数（argv[1..]）
+    pub args: Vec<String>,
+    /// `securityContext.runAsUser` / `runAsGroup`（Pod 级或 containers[0] 的）：节点磁盘上的文件按它检查权限
+    pub run_as: Option<(u32, u32)>,
     pub fuel: u64,
     pub caps: Vec<String>,
     pub require_vmx: bool,
@@ -230,6 +240,8 @@ pub struct Task {
     pub attempts: u32,
     pub output: String,
     pub fuel_used: u64,
+    /// 用户态程序（`binary`）的退出码（RESULT 的 `code=`）；AgentScript 任务按成功/失败给 0/1
+    pub exit_code: Option<i32>,
     pub reason: String,
     pub created: u64,
     pub finished: Option<u64>,
@@ -262,6 +274,10 @@ impl Task {
             .opt_s("node", self.node.as_deref())
             .n("fuel", self.spec.fuel)
             .n("fuel_used", self.fuel_used)
+            .raw(
+                "exit_code",
+                &self.exit_code.map(|c| c.to_string()).unwrap_or("null".into()),
+            )
             .raw("caps", &json::str_arr(&self.spec.caps))
             .b("require_vmx", self.spec.require_vmx)
             .n("attempts", self.attempts)
@@ -417,6 +433,8 @@ pub struct Call {
 
 #[derive(Default)]
 pub struct State {
+    /// 节点内核最近一次报告的崩溃（节点名 → 崩溃时的寄存器和调用栈），`akctl node crash` 查看
+    pub crash_reports: BTreeMap<String, String>,
     /// 显式创建过（或打过标签）的命名空间；其余命名空间由里面的对象隐式存在
     pub namespaces: Tracked<String, NamespaceObj>,
     pub nodes: BTreeMap<String, Node>,
@@ -611,6 +629,7 @@ impl State {
                 attempts: 0,
                 output: String::new(),
                 fuel_used: 0,
+                exit_code: None,
                 reason: String::new(),
                 created: unix_now(),
                 finished: None,

@@ -599,11 +599,32 @@ fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
 }
 
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
-    let program = spec
-        .get("program")
+    // 用户态程序：`binary` 是 Pod 里的路径（在 hostPath / local 卷里，或者 base64 放在 ConfigMap 里），
+    // `args` 是参数；有 binary 时 program 可以不写
+    let binary = spec
+        .get("binary")
         .and_then(Json::str)
-        .ok_or("spec.program is required")?;
-    if program.trim().is_empty() {
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+    if let Some(b) = &binary {
+        if !b.starts_with('/') {
+            return Err(format!("spec.binary {b:?} must be an absolute path"));
+        }
+    }
+    let args: Vec<String> = spec
+        .get("args")
+        .and_then(Json::arr)
+        .map(|a| a.iter().filter_map(|x| x.str().map(String::from)).collect())
+        .unwrap_or_default();
+    if args.iter().any(|a| a.contains('\n')) {
+        return Err("spec.args must not contain newlines".into());
+    }
+    let program = match spec.get("program").and_then(Json::str) {
+        Some(p) => p,
+        None if binary.is_some() => "",
+        None => return Err("spec.program is required".into()),
+    };
+    if program.trim().is_empty() && binary.is_none() {
         return Err("spec.program is empty".into());
     }
     let caps = spec
@@ -675,8 +696,31 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             .unwrap_or(false)
     };
     let (stdin, tty) = (flag("stdin"), flag("tty"));
+    // securityContext.runAsUser / runAsGroup：containers[0] 的优先，然后是 Pod 级的
+    let sc = |k: &str| {
+        spec.get("containers")
+            .and_then(Json::arr)
+            .and_then(|c| c.first())
+            .and_then(|c| c.at(&["securityContext", k]))
+            .or_else(|| spec.at(&["securityContext", k]))
+            .and_then(Json::u64)
+    };
+    let run_as = match (sc("runAsUser"), sc("runAsGroup")) {
+        (None, None) => None,
+        (u, g) => {
+            let u = u.unwrap_or(0);
+            if u > u32::MAX as u64 || g.unwrap_or(0) > u32::MAX as u64 {
+                return Err("securityContext.runAsUser / runAsGroup out of range".into());
+            }
+            Some((u as u32, g.unwrap_or(u) as u32))
+        }
+    };
+
     if !ports.is_empty() && runtime.is_some() {
         return Err("pods with ports (serving pods) cannot use runtimeClassName yet".into());
+    }
+    if !ports.is_empty() && binary.is_some() {
+        return Err("pods with ports (serving pods) cannot run a binary yet".into());
     }
     let priority_class = spec
         .get("priorityClassName")
@@ -715,6 +759,9 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         volumes,
         mounts,
         src: program.into(),
+        binary,
+        args,
+        run_as,
         fuel,
         caps,
         require_vmx,
@@ -794,6 +841,15 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
     let (env, env_from) = env_json(&s.env);
     Obj::new()
         .s("program", &s.src)
+        .opt_s("binary", s.binary.as_deref())
+        .raw("args", &json::str_arr(&s.args))
+        .raw("securityContext", &{
+            let mut o = Obj::new();
+            if let Some((u, g)) = s.run_as {
+                o = o.n("runAsUser", u as u64).n("runAsGroup", g as u64);
+            }
+            o.finish()
+        })
         .raw("caps", &json::str_arr(&s.caps))
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref().or(bound))
@@ -1158,12 +1214,11 @@ fn container_status(t: &Task) -> String {
                     &Obj::new()
                         .n(
                             "exitCode",
-                            if ok {
-                                0
-                            } else if oom {
-                                137
-                            } else {
-                                1
+                            match t.exit_code {
+                                Some(c) => c as i64,
+                                None if ok => 0,
+                                None if oom => 137,
+                                None => 1,
                             },
                         )
                         .s(
@@ -1242,6 +1297,13 @@ pub fn system_node_labels(n: &Node) -> Vec<(String, String)> {
     // Pod 网络的名字（`l2/default` 写成 `l2.default`，标签值里不能有 `/`）：同名的节点之间直连
     if let Some(p) = &n.podnet {
         v.push(("ak.agent/podnet".into(), p.replace('/', ".")));
+    }
+    // 开机时找到的设备和内核能力：`nodeSelector: {ak.agent/dev.virtio-rng: "true"}` 这样选节点
+    for d in &n.devices {
+        v.push((format!("ak.agent/dev.{d}"), "true".into()));
+    }
+    for f in &n.features {
+        v.push((format!("ak.agent/feat.{f}"), "true".into()));
     }
     v
 }

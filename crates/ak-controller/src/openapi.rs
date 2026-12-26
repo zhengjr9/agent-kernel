@@ -158,7 +158,9 @@ fn pod_spec() -> String {
     obj(
         "What the agent runs: an AgentScript program executed by the node kernel's agent.",
         &[
-            ("program", s("AgentScript source of the agent (required).")),
+            ("program", s("AgentScript source of the agent (required unless binary is set).")),
+            ("binary", s("Path of a static x86_64 ELF program inside one of the pod's volumes; the node kernel runs it as a ring-3 process instead of program.")),
+            ("args", strings("Arguments of the binary (argv[1..]).")),
             ("caps", strings("Tool capabilities the program may use: kv, ask, notify, call, api, http.")),
             ("fuel", int("Instruction budget for one run (default 100000).")),
             ("requireVmx", boolean("Only schedule onto nodes with hardware virtualization.")),

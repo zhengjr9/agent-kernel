@@ -266,6 +266,14 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .map(String::from),
         pod_ip: None,
         disk_mb: m.get_u64("disk").unwrap_or(0),
+        devices: m
+            .get("dev")
+            .map(|d| ak_proto::split_list(d).map(String::from).collect())
+            .unwrap_or_default(),
+        features: m
+            .get("feat")
+            .map(|d| ak_proto::split_list(d).map(String::from).collect())
+            .unwrap_or_default(),
         user: s.node_users.get(name).cloned().unwrap_or_default(),
     };
     let mut node = node;
@@ -347,6 +355,42 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
 
 fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
     match m.verb {
+        "CRASH" => {
+            // 节点内核上次开机崩溃了（panic 或内核态 CPU 异常），这次开机从磁盘的崩溃记录里读出来报告
+            let text = m.get_text("text").unwrap_or_default();
+            let text = text.trim();
+            eprintln!("[gateway] node {node} reported a kernel crash on its previous boot:\n{text}");
+            let first = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("kernel crash")
+                .trim()
+                .trim_start_matches("!!! ");
+            s.event_for(
+                Some(crate::state::ObjRef::node(node)),
+                node,
+                "kernel",
+                "node.crash",
+                &format!("previous boot crashed: {first}"),
+            );
+            s.crash_reports.insert(node.to_string(), text.to_string());
+        }
+        "POWERED" => {
+            let action = m.get("action").unwrap_or("off");
+            let ok = m.get("status") == Some("ok");
+            let msg = m.get_text("msg").unwrap_or_default();
+            s.event_for(
+                Some(crate::state::ObjRef::node(node)),
+                node,
+                "kernel",
+                "node.power",
+                &if ok {
+                    format!("powering {action} (ACPI)")
+                } else {
+                    format!("power {action} failed: {msg}")
+                },
+            );
+        }
         "HB" => {
             if let Some(n) = s.nodes.get_mut(node) {
                 n.free_mb = m.get_u64("free_mb").unwrap_or(n.free_mb);
@@ -371,6 +415,11 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 if ok { "ok" } else { "err" }
             );
             s.finish_task(node, id, ok, out, fuel);
+            if let Some(code) = m.get_u64("code") {
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.exit_code = Some(code as i32);
+                }
+            }
             // 实时输出不要了（完整输出在 Pod 里），是否实时发留着（Pod 重跑时接着发）
             if let Some(x) = s.stdio.get_mut(&id) {
                 x.live = String::new();
