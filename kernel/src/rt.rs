@@ -1,0 +1,46 @@
+//! 节点 agent 的并发运行时（实现 `ak_agent::Runtime`）：任务线程就是调度器的内核线程，
+//! 大锁是调度器的睡眠锁，事件计数由设备中断（virtio-net 的 MSI-X、串口）、任务结束和
+//! 消息分拣来推进。
+//!
+//! 内核共享数据的锁：
+//! - 节点 agent、网络栈（smoltcp、两块 virtio-net）、akfs 磁盘：这把大锁 [`AGENT`]（睡眠锁）；
+//! - 堆、控制台、调度器：各自的关中断自旋锁（`sync.rs`）。
+use crate::sched;
+use alloc::boxed::Box;
+
+pub static AGENT: sched::Mutex = sched::Mutex::new();
+/// 有事件了：链路上可能有新数据、信箱里有新消息、有任务结束。
+pub static EVENT: sched::Event = sched::Event::new();
+
+pub struct KernelRt;
+pub static RT: KernelRt = KernelRt;
+
+impl ak_agent::Runtime for KernelRt {
+    fn spawn(&self, name: &str, prio: u8, boot_cpu: bool, job: Box<dyn FnOnce() + Send>) -> bool {
+        sched::spawn(name, prio, boot_cpu.then_some(0), job);
+        true
+    }
+    fn lock(&self) {
+        AGENT.lock();
+    }
+    fn unlock(&self) {
+        AGENT.unlock();
+    }
+    fn seq(&self) -> u64 {
+        EVENT.seq()
+    }
+    fn wait(&self, seen: u64, max_ms: u64) {
+        EVENT.wait(seen, max_ms.max(1));
+    }
+    fn notify(&self) {
+        EVENT.notify();
+    }
+    fn now_ms(&self) -> u64 {
+        crate::clock::millis()
+    }
+}
+
+/// 设备中断处理函数：只推进事件计数（真正的收包在拿着大锁的线程里做）。
+pub fn device_irq(_v: u8) {
+    EVENT.notify();
+}

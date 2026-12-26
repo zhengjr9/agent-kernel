@@ -573,10 +573,14 @@ impl Isolator for L2Runtime {
             let mail = &mut *(host_addr(core::ptr::addr_of!(MAIL) as u64) as *mut Mail);
             let mut first = true;
             for _ in 0..MAX_EXITS {
+                // VM 退出后 VMX 把 RFLAGS 设成 0x2（关中断）：恢复成进去之前的样子，
+                // 这个线程照样能被时钟中断抢占（guest 自己一直关着中断，外部中断留到退出以后才处理）
+                let irq = crate::sync::irq_enabled();
                 let exit = match self.backend {
                     Backend::Svm => svm::sandbox_run(),
                     Backend::Vmx => vmx::sandbox_run(first),
                 };
+                crate::sync::irq_restore(irq);
                 first = false;
                 match exit {
                     Exit::Hypercall => {}

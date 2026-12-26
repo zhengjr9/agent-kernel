@@ -115,3 +115,63 @@ pub fn enable(d: &Dev) {
     let cmd = read32(d, 0x04);
     write32(d, 0x04, (cmd & 0xffff) | 0b101);
 }
+
+/// 找一个 PCI 能力（capability），返回它在配置空间里的偏移。
+pub fn find_cap(d: &Dev, id: u8) -> Option<u8> {
+    if read32(d, 0x04) >> 16 & 0x10 == 0 {
+        return None;
+    }
+    let mut p = (read32(d, 0x34) & 0xfc) as u8;
+    let mut n = 0;
+    while p != 0 && n < 48 {
+        let v = read32(d, p);
+        if v as u8 == id {
+            return Some(p);
+        }
+        p = (v >> 8) as u8 & 0xfc;
+        n += 1;
+    }
+    None
+}
+
+/// 打开 MSI-X：表里的前 `n` 项都指向 `dest` CPU 的 `vector`，返回表的项数。
+/// 设备没有 MSI-X、表所在的 BAR 是 I/O 端口或者映射不上时返回 None（驱动接着轮询）。
+pub fn msix_enable(d: &Dev, vector: u8, dest: u32, n: usize) -> Option<usize> {
+    let cap = find_cap(d, 0x11)?;
+    let ctrl = read32(d, cap) >> 16;
+    let size = (ctrl & 0x7ff) as usize + 1;
+    let tbl = read32(d, cap + 4);
+    let bir = (tbl & 7) as u8;
+    let off = (tbl & !7) as u64;
+    let bar_reg = 0x10 + 4 * bir;
+    let bar = read32(d, bar_reg);
+    if bar & 1 != 0 {
+        return None;
+    }
+    let mut base = (bar & !0xf) as u64;
+    if bar >> 1 & 3 == 2 {
+        base |= (read32(d, bar_reg + 4) as u64) << 32;
+    }
+    if base == 0 {
+        return None;
+    }
+    let table = base + off;
+    crate::mmio::map(table, (size * 16) as u64).ok()?;
+    // 内存空间访问、总线主控、关掉 INTx
+    let cmd = read32(d, 0x04);
+    write32(d, 0x04, (cmd & 0xffff) | 0b110 | 1 << 10);
+    let (addr, data) = crate::apic::msi_message(dest, vector);
+    for i in 0..size.min(n.max(1)) {
+        let e = (table + 16 * i as u64) as *mut u32;
+        unsafe {
+            core::ptr::write_volatile(e, addr as u32);
+            core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
+            core::ptr::write_volatile(e.add(2), data);
+            core::ptr::write_volatile(e.add(3), 0);
+        }
+    }
+    // 消息控制：打开 MSI-X（位 15），去掉整体屏蔽（位 14）
+    let v = read32(d, cap);
+    write32(d, cap, (v & 0x3fff_ffff) | 1 << 31);
+    Some(size)
+}

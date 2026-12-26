@@ -225,7 +225,8 @@ impl TcpStack for Net {
     }
     fn udp_open(&mut self) -> Result<SocketHandle, String> {
         let mut s = udp_socket();
-        s.bind(self.port()).map_err(|e| format!("udp bind: {e:?}"))?;
+        s.bind(self.port())
+            .map_err(|e| format!("udp bind: {e:?}"))?;
         Ok(self.sockets.add(s))
     }
     fn udp(&mut self, h: SocketHandle) -> &mut udp::Socket<'static> {

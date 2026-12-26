@@ -1,0 +1,336 @@
+//! 并发模式：一个节点同时跑多个任务。
+//!
+//! [`serve`] 把 agent、链路和平台放到堆上，由一把大锁（[`Runtime::lock`]）保护，然后：
+//!
+//! - 调用它的线程变成**分发线程**：拿着锁处理控制面的消息（注册、心跳、Hook、服务型 Pod 的请求），
+//!   没事做就放锁睡到下一个事件（新消息、设备中断、任务结束，最多 [`WAIT_MS`] 毫秒）；
+//! - 每个 RUN 起一个**任务线程**（[`Runtime::spawn`]，优先级来自 RUN 的 `prio=`）：拿锁做准备
+//!   （task.start Hook、编译、拍一份服务型 Pod 列表的快照），然后**放开锁执行程序**，只在调工具、
+//!   每 [`TICK_MS`] 毫秒的 tick、有新输出要实时送出时拿锁（见 [`Released`]）。所以几个 CPU 密集的
+//!   任务真正并行，等控制面回答 / 等网络 / `sleep` 的任务不占 CPU；
+//! - 链路上收到的消息由拿着锁的那个线程分拣（`Io::pump`）：发给某个任务的进它的信箱，其余的给分发线程；
+//! - 同时跑的普通任务不超过任务槽数（[`Agent::slots`]），多出来的 RUN 排队，有空槽再开始。
+//!
+//! 共享状态的引用（kv、Hook、链路、平台）只在拿着锁时使用：任务线程里的 `TaskHost` 由裸指针构造，
+//! 锁外执行程序时不碰它们。L2 沙箱一次只给一个任务用，用着时别的 L2 任务等着（线程绑在启动处理器上）。
+use super::*;
+use alloc::boxed::Box;
+
+/// 分发线程和等待中的任务没事做时最多睡这么久（兼当网络栈的轮询兜底）
+pub(crate) const WAIT_MS: u64 = 5;
+/// `sleep` 每次最多睡这么久再看一眼信箱（CANCEL 会叫醒它，这只是兜底）
+pub(crate) const SLEEP_SLICE_MS: u64 = 1000;
+/// 锁外跑程序时，至少隔这么久才拿锁做一次 tick（看 CANCEL / STOP / STREAM）
+pub(crate) const TICK_MS: u64 = 10;
+
+/// 一个要在任务线程里跑的 RUN（从 RUN 消息里解析好的全部参数）。
+pub(crate) struct Job {
+    pub id: u64,
+    pub fuel: u64,
+    pub caps: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub iso: Option<String>,
+    pub src: String,
+    pub mem: usize,
+    pub run: u64,
+    pub local: Vec<LocalMount>,
+    pub egress: Option<String>,
+    pub stream: bool,
+    pub prio: u8,
+}
+
+/// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
+#[derive(Clone, Copy)]
+pub(crate) struct Spawner {
+    addr: usize,
+    f: fn(usize, &'static dyn Runtime, Job) -> bool,
+    /// 节点上的隔离运行时（用着的时候 `Agent::isolator` 是 None，任务要等）
+    iso: Option<&'static str>,
+}
+
+struct Node<L, P> {
+    agent: Agent,
+    link: L,
+    plat: P,
+}
+
+/// 并发模式的主循环：调用的线程成为分发线程，不返回。`agent.slots` 由调用方设好（默认 1）。
+pub fn serve<L: Link + 'static, P: Platform + 'static>(
+    mut agent: Agent,
+    link: L,
+    plat: P,
+    rt: &'static dyn Runtime,
+) -> ! {
+    agent.rt = Some(rt);
+    agent.io.routed = true;
+    agent.io.rt = Some(rt);
+    let iso = agent.isolator.as_ref().map(|i| i.kind());
+    let p: *mut Node<L, P> = Box::leak(Box::new(Node { agent, link, plat }));
+    unsafe {
+        (*p).agent.spawner = Some(Spawner {
+            addr: p as usize,
+            f: spawn_worker::<L, P>,
+            iso,
+        });
+    }
+    loop {
+        rt.lock();
+        let seen = rt.seq();
+        // SAFETY: Node 泄漏在堆上、地址不变；拿着大锁时只有这个线程访问它
+        let busy = unsafe { (*p).agent.poll_once(&mut (*p).link, &mut (*p).plat) };
+        if !busy {
+            unsafe { (*p).plat.poll_io() };
+        }
+        rt.unlock();
+        if !busy {
+            rt.wait(seen, WAIT_MS);
+        }
+    }
+}
+
+impl Agent {
+    /// 分发线程收到 RUN（并发模式）：登记、开信箱、起任务线程。
+    pub(crate) fn start_job(&mut self, job: Job, plat: &mut dyn Platform) {
+        if self.running.contains(&job.id) {
+            return;
+        }
+        let (Some(sp), Some(rt)) = (self.spawner, self.rt) else {
+            return;
+        };
+        let id = job.id;
+        self.running.push(id);
+        self.io.mail.entry(id).or_default();
+        if !(sp.f)(sp.addr, rt, job) {
+            self.running.retain(|&r| r != id);
+            self.io.mail.remove(&id);
+            plat.console(&format!("[agent] task {id}: cannot start a task thread\n"));
+        }
+    }
+}
+
+fn spawn_worker<L: Link + 'static, P: Platform + 'static>(
+    addr: usize,
+    rt: &'static dyn Runtime,
+    job: Job,
+) -> bool {
+    let name = format!("task-{}", job.id);
+    let (prio, boot) = (job.prio, job.iso.is_some());
+    rt.spawn(
+        &name,
+        prio,
+        boot,
+        Box::new(move || worker::<L, P>(addr, rt, job)),
+    )
+}
+
+/// 任务线程：准备、锁外执行、发 RESULT、让出任务槽。
+fn worker<L: Link + 'static, P: Platform + 'static>(
+    addr: usize,
+    rt: &'static dyn Runtime,
+    job: Job,
+) {
+    let p = addr as *mut Node<L, P>;
+    rt.lock();
+    // SAFETY: 见 serve；run_job 进出时都拿着锁
+    unsafe {
+        let exec = run_job(p, rt, &job);
+        (*p).agent.task_run = job.run;
+        (*p).agent
+            .finish_task(job.id, exec, &mut (*p).link, &mut (*p).plat);
+        (*p).agent.running.retain(|&r| r != job.id);
+        (*p).agent.io.mail.remove(&job.id);
+    }
+    rt.notify();
+    rt.unlock();
+}
+
+/// 拿着锁进来、拿着锁返回；中间执行程序时放锁。
+unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
+    p: *mut Node<L, P>,
+    rt: &'static dyn Runtime,
+    job: &Job,
+) -> Exec {
+    let id = job.id;
+    (*p).plat.console(&format!(
+        "[agent] task {id}: start (fuel={}, caps={}{}, prio={})\n",
+        job.fuel,
+        job.caps.join(","),
+        job.iso
+            .as_deref()
+            .map(|i| format!(", runtime={i}"))
+            .unwrap_or_default(),
+        job.prio
+    ));
+    // 隔离运行时：节点上有但正被别的任务用着时等它（被取消就不等了）
+    let mut iso: Option<Box<dyn Isolator>> = None;
+    if let Some(kind) = job.iso.as_deref() {
+        loop {
+            match (*p).agent.isolator.take() {
+                Some(i) if i.kind() == kind => {
+                    iso = Some(i);
+                    break;
+                }
+                Some(other) => {
+                    (*p).agent.isolator = Some(other);
+                    return failed(format!("runtime {kind} is not available on this node"));
+                }
+                None => {
+                    let has = (*p).agent.spawner.and_then(|s| s.iso) == Some(kind);
+                    if !has {
+                        return failed(format!("runtime {kind} is not available on this node"));
+                    }
+                    let cancel = (*p)
+                        .agent
+                        .io
+                        .mail
+                        .get(&id)
+                        .is_some_and(|q| q.iter().any(|l| l.starts_with("CANCEL ")));
+                    if cancel {
+                        return failed(CANCELLED.into());
+                    }
+                    let seen = rt.seq();
+                    rt.unlock();
+                    rt.wait(seen, 20);
+                    rt.lock();
+                    (*p).agent.io.pump(&mut (*p).link);
+                }
+            }
+        }
+    }
+    let give_back = move |iso: Option<Box<dyn Isolator>>| {
+        if iso.is_some() {
+            (*p).agent.isolator = iso;
+        }
+    };
+    let caps_ref: Vec<&str> = job.caps.iter().map(String::as_str).collect();
+    let name = (*p).agent.info.name.clone();
+    if let Some(hid) = fire_hooks(
+        &mut (*p).agent.hooks,
+        &mut (*p).agent.kv,
+        &name,
+        HookPoint::TaskStart,
+        vec![Value::Int(id as i64), Value::Str(job.src.clone())],
+        &mut (*p).link,
+        &mut (*p).plat,
+    ) {
+        give_back(iso);
+        return failed(format!("denied by hook #{hid} at task.start"));
+    }
+    let prog = match ak_vm::compile(&job.src, &caps_ref) {
+        Ok(prog) => prog,
+        Err(e) => {
+            give_back(iso);
+            return failed(format!("compile: {e}"));
+        }
+    };
+    let lim = Limits {
+        fuel: job.fuel,
+        max_mem: job.mem,
+        ..Limits::default()
+    };
+    // 这些在任务跑着的时候分发线程可能会改：拍一份快照
+    let hello = (*p).agent.hello_busy(Some(id));
+    let local: Vec<Server> = (*p).agent.servers.clone();
+    let pod_ip = (*p).agent.pod_ip.clone();
+    let node_ip = (*p).agent.info.ip.is_some();
+    let done = (*p).agent.tasks_done;
+    let nhooks = (*p).agent.hooks.len() as u64;
+    let mut host = TaskHost {
+        hello: &hello,
+        mounts: &job.local,
+        task: id,
+        local: &local,
+        pod_ip: pod_ip.as_deref(),
+        depth: 0,
+        node_ip,
+        egress: job.egress.as_deref(),
+        env: &job.env,
+        last_hb: &mut (*p).agent.last_hb,
+        done,
+        nhooks,
+        node: &name,
+        kv: &mut (*p).agent.kv,
+        hooks: &mut (*p).agent.hooks,
+        io: &mut (*p).agent.io,
+        link: &mut (*p).link,
+        plat: &mut (*p).plat,
+        cancelled: false,
+        stopped: false,
+        stream: job.stream,
+        sent: 0,
+        rt: Some(rt),
+    };
+    let exec = match iso.as_mut() {
+        Some(i) => {
+            rt.unlock();
+            let r = i.run(&job.src, &caps_ref, &lim, &mut Released::new(&mut host, rt));
+            rt.lock();
+            r.unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind())))
+        }
+        None => run_unlocked(&prog, &lim, &mut host, rt),
+    };
+    drop(host);
+    give_back(iso);
+    exec
+}
+
+/// 拿着锁调用：放开锁执行程序，工具调用和 tick 时再拿锁；返回时又拿着锁。
+pub(crate) fn run_unlocked(
+    prog: &Program,
+    lim: &Limits,
+    host: &mut TaskHost<'_>,
+    rt: &'static dyn Runtime,
+) -> Exec {
+    rt.unlock();
+    let e = ak_vm::run(prog, Vec::new(), lim, &mut Released::new(host, rt));
+    rt.lock();
+    e
+}
+
+/// 在大锁外执行程序时给虚拟机的宿主：每个回调拿锁再交给真正的 `TaskHost`。
+pub(crate) struct Released<'h, 'a> {
+    host: &'h mut TaskHost<'a>,
+    rt: &'static dyn Runtime,
+    next_tick: u64,
+}
+
+impl<'h, 'a> Released<'h, 'a> {
+    fn new(host: &'h mut TaskHost<'a>, rt: &'static dyn Runtime) -> Self {
+        Released {
+            host,
+            rt,
+            next_tick: 0,
+        }
+    }
+}
+
+impl Host for Released<'_, '_> {
+    fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        self.rt.lock();
+        let r = self.host.call(t, args);
+        self.rt.unlock();
+        r
+    }
+    fn tick(&mut self) {
+        // 每 4096 条指令一次太频繁了（几个任务会抢锁）：隔 TICK_MS 才真正看一眼
+        let now = self.rt.now_ms();
+        if now < self.next_tick {
+            return;
+        }
+        self.next_tick = now + TICK_MS;
+        self.rt.lock();
+        self.host.tick();
+        self.rt.unlock();
+    }
+    fn cancelled(&self) -> Option<String> {
+        self.host.cancelled()
+    }
+    fn flush(&mut self, out: &str) {
+        if !self.host.stream || out.len() <= self.host.sent {
+            return;
+        }
+        self.rt.lock();
+        self.host.flush(out);
+        self.rt.unlock();
+    }
+}

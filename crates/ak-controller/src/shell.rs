@@ -75,7 +75,7 @@ fn is_builtin(w: &str) -> bool {
 fn words() -> Vec<String> {
     let tools = [
         "node", "clock", "kv!", "kv@", "ask", "notify", "env@", "call", "api", "http", "tcp",
-        "udp", "file@", "file!", "file-", "files", "stdin@", "key@", "tty!", "tty@",
+        "udp", "file@", "file!", "file-", "files", "stdin@", "key@", "tty!", "tty@", "time", "ms",
     ];
     let core = [
         "emit", "dup", "drop", "swap", "over", "rot", "cat", "len", "num", "if", "then", "else",
@@ -1112,7 +1112,14 @@ impl Sh {
                                 .get(&id)
                                 .filter(|t| t.phase == Phase::Pending)
                                 .and_then(|t| t.spec.node.clone())
-                                .and_then(|n| Some((s.nodes.get(&n)?.running?, n)))
+                                .and_then(|n| {
+                                    let node = s.nodes.get(&n)?;
+                                    // 节点的任务槽都占满了才提示（取第一个占着槽的）
+                                    (node.running.len() >= node.slots.max(1) as usize)
+                                        .then(|| node.running.first().copied())
+                                        .flatten()
+                                        .map(|b| (b, n))
+                                })
                         };
                         if let Some((b, node)) = busy {
                             let who = self
@@ -1122,7 +1129,7 @@ impl Sh {
                                 .map(|j| format!("job [{}]", j.num))
                                 .unwrap_or_else(|| "another pod".into());
                             self.out.push(Out::Fg(
-                                format!("(waiting: node {node} runs one AgentScript program at a time and {who} is using it; Ctrl-C gives up)\n"),
+                                format!("(waiting: all task slots of node {node} are in use, {who} among them; Ctrl-C gives up)\n"),
                                 None,
                             ));
                         }

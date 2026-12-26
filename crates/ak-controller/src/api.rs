@@ -895,7 +895,15 @@ fn nodes_table(s: &State) -> String {
             n.nested,
             n.done,
             n.hooks,
-            n.running.map(|t| t.to_string()).unwrap_or("-".into())
+            if n.running.is_empty() {
+                "-".to_string()
+            } else {
+                n.running
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
         );
     }
     o

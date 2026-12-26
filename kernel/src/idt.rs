@@ -1,6 +1,12 @@
-//! 异常处理：32 个异常向量的汇编桩 + 统一的 Rust 处理函数（打印现场后停机）。
-//! 内核目前是轮询式的，不开外部中断；这里保证任何 CPU 异常都会留下可读的诊断信息。
+//! 中断描述符表：256 个向量的汇编桩。
+//!
+//! - 0–31 是 CPU 异常：统一的 Rust 处理函数打印现场后停机（任何异常都留下可读的诊断信息）；
+//! - 32–255 是外部中断和 IPI：`irq_common` 保存全部通用寄存器后调 [`ak_irq`]，按向量分发
+//!   （APIC 定时器、调度 IPI、串口、virtio 的 MSI-X，见 `apic.rs` 的向量表），处理完发 EOI，
+//!   需要换线程时在这里调 `sched::preempt`（被打断的线程的现场就留在它自己的栈上，换回来时
+//!   从这里 `iretq` 接着跑）。每个向量收到多少次中断记在 [`COUNTS`] 里。
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 global_asm!(
     r#"
@@ -50,6 +56,62 @@ global_asm!(
     ISR_ERR 30
     ISR_NOERR 31
 
+    .macro IRQ n
+    irq_\n:
+        push 0
+        push \n
+        jmp irq_common
+    .endm
+    .macro IRQ_ENTRY n
+        .quad irq_\n
+    .endm
+    .altmacro
+    .set i, 32
+    .rept 224
+    IRQ %i
+    .set i, i + 1
+    .endr
+
+irq_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    mov rbx, rsp
+    and rsp, -16
+    cld
+    call ak_irq
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
 isr_common:
     push rax
     push rbx
@@ -80,14 +142,20 @@ ak_isr_table:
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     .quad isr_\n
     .endr
+    .set i, 32
+    .rept 224
+    IRQ_ENTRY %i
+    .set i, i + 1
+    .endr
 "#
 );
 
 extern "C" {
-    static ak_isr_table: [u64; 32];
+    static ak_isr_table: [u64; 256];
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 pub struct Frame {
     r15: u64,
     r14: u64,
@@ -187,6 +255,54 @@ struct Idtr {
     base: u64,
 }
 
+/// 每个向量收到的中断次数（所有 CPU 加起来）。
+pub static COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+pub fn count(v: u8) -> u64 {
+    COUNTS[v as usize].load(Ordering::Relaxed)
+}
+
+/// 一段向量收到的中断次数之和。
+pub fn count_range(a: u8, b: u8) -> u64 {
+    (a..=b).map(count).sum()
+}
+
+/// 设备驱动挂的中断处理函数（中断上下文里跑：只能碰自旋锁保护的数据、唤醒等待者）。
+static HANDLERS: crate::sync::SpinLock<[Option<fn(u8)>; 256]> =
+    crate::sync::SpinLock::new([None; 256]);
+
+pub fn set_handler(vector: u8, f: fn(u8)) {
+    HANDLERS.lock()[vector as usize] = Some(f);
+}
+
+#[no_mangle]
+extern "C" fn ak_irq(f: &mut Frame) {
+    let v = f.vector as u8;
+    COUNTS[v as usize].fetch_add(1, Ordering::Relaxed);
+    match v {
+        // APIC 伪中断不发 EOI；8259 已经屏蔽，它的伪中断也不发
+        crate::apic::VEC_SPURIOUS => return,
+        v if v >= crate::apic::VEC_PIC && v < crate::apic::VEC_PIC + 16 => return,
+        crate::apic::VEC_TIMER => {
+            crate::apic::eoi();
+            crate::sched::timer_tick();
+        }
+        crate::apic::VEC_RESCHED => {
+            crate::apic::eoi();
+            crate::sched::need_resched();
+        }
+        v => {
+            let h = unsafe { HANDLERS.get_unchecked()[v as usize] };
+            if let Some(h) = h {
+                h(v);
+            }
+            crate::apic::eoi();
+        }
+    }
+    // 从中断返回前看要不要换线程（时间片用完、更高优先级的线程醒了）
+    crate::sched::preempt();
+}
+
 pub fn init() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
@@ -195,6 +311,14 @@ pub fn init() {
             idt.0[v * 2] = (h & 0xffff) | (0x08 << 16) | (0x8e << 40) | ((h >> 16) & 0xffff) << 48;
             idt.0[v * 2 + 1] = h >> 32;
         }
+    }
+    load();
+}
+
+/// 装载 IDT（每个 CPU 各装一次，表是共用的）。
+pub fn load() {
+    unsafe {
+        let idt = &*core::ptr::addr_of!(IDT);
         let r = Idtr {
             limit: (512 * 8 - 1) as u16,
             base: idt.0.as_ptr() as u64,

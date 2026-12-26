@@ -20,6 +20,9 @@ const QUEUE_SEL: u16 = 0x0e;
 const QUEUE_NOTIFY: u16 = 0x10;
 const STATUS: u16 = 0x12;
 const MAC: u16 = 0x14;
+/// 打开 MSI-X 以后（传统接口）：配置变化和队列的 MSI-X 表项号
+const MSIX_CONFIG: u16 = 0x14;
+const MSIX_QUEUE: u16 = 0x16;
 
 const F_MAC: u32 = 1 << 5;
 
@@ -115,6 +118,8 @@ pub struct VirtioNet {
     tx: Queue,
     pub rx_frames: u64,
     pub tx_frames: u64,
+    /// 收包用中断（MSI-X）；false 时只能轮询
+    pub irq: bool,
 }
 
 impl VirtioNet {
@@ -174,6 +179,7 @@ impl VirtioNet {
                 tx,
                 rx_frames: 0,
                 tx_frames: 0,
+                irq: false,
             };
             // 接收队列里放满缓冲区
             for i in 0..n.rx.size {
@@ -189,6 +195,19 @@ impl VirtioNet {
                 );
                 n.rx.push(i as u16);
             }
+            // MSI-X：收到帧（和发完帧）时来中断，叫醒等着的线程；没有 APIC / MSI-X 时照旧轮询。
+            // 打开 MSI-X 以后设备配置区往后挪 4 个字节（MAC 在这之前已经读好了）
+            n.irq = crate::irq::msix_for(&dev, |vec_entry| {
+                outw(io + MSIX_CONFIG, vec_entry);
+                for q in 0..2 {
+                    outw(io + QUEUE_SEL, q);
+                    outw(io + MSIX_QUEUE, vec_entry);
+                    if inw(io + MSIX_QUEUE) == 0xffff {
+                        return false;
+                    }
+                }
+                true
+            });
             out8(io + STATUS, 1 | 2 | 4); // DRIVER_OK
             outw(io + QUEUE_NOTIFY, 0);
             Some(n)

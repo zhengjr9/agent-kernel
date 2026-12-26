@@ -1,27 +1,38 @@
 //! ak-kernel：AI Native Agent 内核。
 //!
-//! 启动流程：PVH 入口 → 长模式 → 串口/异常/堆 → VMX 探测 → 内置节点 agent 主循环。
-//! 节点 agent 通过 COM2 连接控制面，注册后接收任务和 AI Agent Hook。
+//! 启动流程：PVH 入口 → 长模式 → 串口/异常/堆 → ACPI（MADT）→ 本地 APIC / IOAPIC / APIC 定时器 →
+//! 调度器 → VMX 探测 → 启动其余 CPU（SMP）→ 打开时钟中断 → 设备（中断驱动）→ 内置节点 agent。
+//! 节点 agent 通过 COM2 或网卡连接控制面，注册后接收任务和 AI Agent Hook；每个任务跑在自己的
+//! 内核线程里，几个任务同时跑（任务槽默认等于 CPU 数，命令行 `slots=N` 可以改）。
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod acpi;
+mod apic;
 mod boot;
 mod clock;
 mod heap;
 mod idt;
 mod io;
+mod irq;
 mod l2;
+mod mmio;
 mod net;
 mod pci;
 mod podnet;
 mod pvh;
+mod rt;
 mod rtc;
 mod sandbox;
+mod sched;
+mod selftest;
 #[macro_use]
 mod serial;
+mod smp;
 mod svm;
+mod sync;
 mod virtio_blk;
 mod virtio_net;
 mod vmx;
@@ -39,7 +50,6 @@ fn disk() -> Result<&'static mut ak_proto::akfs::Fs<virtio_blk::VirtioBlk>, Stri
 }
 
 struct KernelPlatform {
-    uptime: rtc::Uptime,
     /// 进行中的不阻塞 http 请求
     conns: alloc::vec::Vec<(u32, net::HttpConn)>,
     next_conn: u32,
@@ -47,7 +57,13 @@ struct KernelPlatform {
 
 impl Platform for KernelPlatform {
     fn uptime_secs(&mut self) -> u64 {
-        self.uptime.secs()
+        clock::millis() / 1000
+    }
+    fn millis(&mut self) -> u64 {
+        clock::millis()
+    }
+    fn wall_secs(&mut self) -> u64 {
+        clock::unix_secs()
     }
     fn free_mem_mb(&mut self) -> u64 {
         ((heap::HEAP_SIZE - heap::HEAP.used()) / (1024 * 1024)) as u64
@@ -56,14 +72,17 @@ impl Platform for KernelPlatform {
         print!("{s}");
     }
     fn idle(&mut self) {
-        // 没事做时推进网络栈（TCP 定时器、ARP、DHCP 续租）
+        self.poll_io();
+        core::hint::spin_loop();
+    }
+    fn poll_io(&mut self) {
+        // 推进网络栈（收包、TCP 定时器、ARP、DHCP 续租）
         if let Some(n) = net::get() {
             n.poll();
         }
         if let Some(p) = podnet::get() {
             p.poll();
         }
-        core::hint::spin_loop();
     }
     fn ip(&mut self) -> Option<String> {
         net::get()
@@ -161,6 +180,8 @@ impl Platform for KernelPlatform {
 
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
+    // GS 基址指向每 CPU 数据（调度器、锁都靠它），所以最先做
+    sched::set_gs(0, 0);
     serial::init(serial::COM1);
     serial::init(serial::COM2);
     println!();
@@ -172,6 +193,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     heap::HEAP.init();
     clock::init();
     let boot = pvh::parse(start_info);
+    clock::init_wall();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot
@@ -191,6 +213,47 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         boot.ram_bytes >> 20,
         heap::HEAP_SIZE >> 20
     );
+
+    // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），
+    // `apic=xapic` 不用 x2APIC
+    let has_acpi = acpi::init(boot.rsdp);
+    let madt = acpi::madt();
+    let ncpu_madt = madt.as_ref().map(|m| m.cpus.len()).unwrap_or(1);
+    let apic_on =
+        boot.arg("irq") != Some("poll") && apic::init_bsp(madt, boot.arg("apic") != Some("xapic"));
+    if apic_on {
+        sched::set_gs(0, apic::id());
+        let per_ms = apic::calibrate_timer();
+        println!(
+            "[cpu]  acpi={has_acpi} madt_cpus={ncpu_madt} apic={} bsp_apic_id={} apic_timer={} kHz (div 16)",
+            apic::mode(),
+            apic::id(),
+            per_ms
+        );
+    } else {
+        println!("[cpu]  acpi={has_acpi} madt_cpus={ncpu_madt} apic=off: polling, cooperative scheduling only");
+    }
+    sched::init_bsp();
+    if apic_on {
+        // 单次模式自检一下：5 ms 后来一次时钟中断
+        let before = idt::count(apic::VEC_TIMER);
+        apic::timer_oneshot(5_000);
+        let t0 = clock::millis();
+        unsafe { core::arch::asm!("sti") };
+        while idt::count(apic::VEC_TIMER) == before && clock::millis() < t0 + 1000 {
+            core::hint::spin_loop();
+        }
+        unsafe { core::arch::asm!("cli") };
+        println!(
+            "[cpu]  one-shot APIC timer fired after {} ms: {}",
+            clock::millis() - t0,
+            if idt::count(apic::VEC_TIMER) > before {
+                "ok"
+            } else {
+                "no interrupt"
+            }
+        );
+    }
 
     let v = vmx::probe_and_enable();
     println!(
@@ -251,6 +314,19 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         );
     }
 
+    // 其余 CPU：MADT 里列出的都启动（命令行 `cpus=N` 最多用 N 个），然后打开所有 CPU 的时钟中断
+    let want = boot
+        .arg("cpus")
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(sched::MAX_CPUS)
+        .max(1);
+    let ncpus = smp::start_aps(want);
+    sched::start();
+    println!(
+        "[smp]  {ncpus} cpu(s) online, preemptive scheduler at {} Hz, {} ms time slices",
+        sched::HZ,
+        sched::TICK_MS * sched::SLICE_TICKS as u64
+    );
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
     let cp = boot.arg("cp").and_then(net::parse_endpoints);
     let net = if boot.arg("selftest") == Some("1") && cp.is_none() {
@@ -303,7 +379,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     let info = NodeInfo {
         name,
-        cpus: 1,
+        cpus: ncpus as u32,
         mem_mb: boot.ram_bytes >> 20,
         vmx: String::from(hw),
         nested: v.under_hypervisor,
@@ -314,10 +390,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         ip,
         // Pod 网络的名字（`podnet=NAME`）：接在同一个交换机、或者经覆盖网络互联的交换机上的节点用同一个名字
         // （默认就是 `l2`）；不同名字的节点不直连，经控制面转发
-        podnet: podnet.then(|| match boot.arg("podnet").filter(|n| ak_proto::valid_net_name(n)) {
-            Some(n) => &*alloc::boxed::Box::leak(alloc::format!("l2/{n}").into_boxed_str()),
-            None => "l2",
-        }),
+        podnet: podnet.then(
+            || match boot.arg("podnet").filter(|n| ak_proto::valid_net_name(n)) {
+                Some(n) => &*alloc::boxed::Box::leak(alloc::format!("l2/{n}").into_boxed_str()),
+                None => "l2",
+            },
+        ),
         disk_mb,
     };
     match &cp {
@@ -338,35 +416,54 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         if vmtest && l2 != "pass" {
             io::qemu_exit(0x11);
         }
-        selftest();
+        selftest(boot.arg("schedtest") != Some("0"));
     }
     let mut agent = Agent::new(info);
     if let Some(rt) = runtime {
         agent.isolator = Some(alloc::boxed::Box::new(rt));
     }
-    let mut plat = KernelPlatform {
-        uptime: rtc::Uptime::new(),
+    // 任务槽：默认每个 CPU 一个，`slots=N` 可以改（CPU 密集的任务多于 CPU 时轮流跑）
+    agent.slots = boot
+        .arg("slots")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(ncpus as u32)
+        .clamp(1, 64);
+    agent.hello_extra.push(("irq", String::from(apic::mode())));
+    println!(
+        "[agent] {} task slot(s); each task runs in its own kernel thread",
+        agent.slots
+    );
+    let plat = KernelPlatform {
         conns: alloc::vec::Vec::new(),
         next_conn: 0,
     };
+    // 统计线程：隔一会儿在控制台打一行中断和调度的计数
+    sched::spawn("stats", 3, None, || loop {
+        println!("[irq]  {}", irq::summary());
+        println!("[sched] {}", sched::top(4));
+        sched::sleep_ms(20_000);
+    });
     match cp {
         Some(eps) if net::get().is_some() => {
-            let mut link = net::TcpLink::new(eps);
-            loop {
-                agent.poll(&mut link, &mut plat);
-            }
+            let link = net::TcpLink::new(eps);
+            ak_agent::serve(agent, link, plat, &rt::RT)
         }
         _ => {
-            let mut link = serial::Com2Link;
-            loop {
-                agent.poll(&mut link, &mut plat);
-            }
+            // 串口链路：收到数据时来中断（IRQ 3）
+            let irq = irq::serial(serial::COM2, 3);
+            println!(
+                "[agent] control link on COM2 ({})",
+                if irq { "interrupt-driven" } else { "polled" }
+            );
+            ak_agent::serve(agent, serial::Com2Link, plat, &rt::RT)
         }
     }
 }
 
-/// 启动自检：在内核里直接跑一段 AgentScript，然后通过 isa-debug-exit 退出 QEMU。
-fn selftest() -> ! {
+/// 启动自检：调度器和中断的自检（`selftest.rs`），再在内核里直接跑一段 AgentScript，
+/// 然后通过 isa-debug-exit 退出 QEMU。
+fn selftest(sched: bool) -> ! {
+    let sched_ok = !sched || selftest::run();
     let src = ": fact dup 1 > if dup 1 - recurse * then ; \"20! = \" emit 20 fact .";
     let e = ak_vm::eval(
         src,
@@ -379,7 +476,8 @@ fn selftest() -> ! {
         "[selftest] {} -> {:?} fuel={}",
         e.out, e.result, e.fuel_used
     );
-    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 ";
+    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 " && sched_ok;
+    println!("[irq]  {}", irq::summary());
     println!("[selftest] {}", if ok { "PASS" } else { "FAIL" });
     io::qemu_exit(if ok { 0x10 } else { 0x11 });
     io::halt_forever()
@@ -486,7 +584,10 @@ fn report_l2(tag: &str, r: &l2::Report) {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("\n!!! kernel panic: {info}");
+    serial::_print_force(format_args!(
+        "\n!!! kernel panic on cpu {}: {info}\n",
+        sched::this_cpu()
+    ));
     io::qemu_exit(0x7e);
     io::halt_forever()
 }

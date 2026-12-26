@@ -22,6 +22,9 @@
 #![no_std]
 extern crate alloc;
 
+mod concurrent;
+pub use concurrent::serve;
+
 use ak_proto::{split_list, Line, Msg};
 use ak_vm::{Exec, Host, Limits, Program, Tool, Value};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -44,6 +47,16 @@ pub trait Platform {
     fn console(&mut self, s: &str);
     /// 没事可做时调用（内核里可以 `pause`）。
     fn idle(&mut self) {}
+    /// 不阻塞地推进一下 I/O（内核里推进网络栈）。并发模式下等待前调用，代替 [`Platform::idle`]。
+    fn poll_io(&mut self) {}
+    /// 开机以来的毫秒数（`ms` 工具、`sleep` 的计时）。
+    fn millis(&mut self) -> u64 {
+        self.uptime_secs() * 1000
+    }
+    /// 墙上时间，Unix 秒（`time` 工具）；不知道时是 0。
+    fn wall_secs(&mut self) -> u64 {
+        0
+    }
     /// 节点的 IPv4 地址（有网卡时）。
     fn ip(&mut self) -> Option<String> {
         None
@@ -133,6 +146,34 @@ pub trait Isolator {
         lim: &Limits,
         host: &mut dyn ak_vm::Host,
     ) -> Result<ak_vm::Exec, String>;
+}
+
+/// 并发运行任务的能力：内核里是调度器的内核线程，模拟节点是宿主线程。
+///
+/// 有了它，节点同时跑多个任务（任务槽 = [`Agent::slots`]），见 [`serve`]。节点 agent 的全部共享状态
+/// （kv、Hook、链路、平台、网络栈）由一把大锁（[`Runtime::lock`]）保护；任务的程序在锁外执行
+/// （多个任务真正并行），每次调工具、每次 tick 时拿锁。等控制面回答、等网络、`sleep` 时放锁睡眠。
+pub trait Runtime: Sync {
+    /// 起一个线程跑 `job`。`prio` 0 最高（Pod 用 1–3）；`boot_cpu` 为 true 时要绑在启动处理器上
+    /// （L2 沙箱的硬件虚拟化状态只在那个 CPU 上）。起不来时返回 false。
+    fn spawn(
+        &self,
+        name: &str,
+        prio: u8,
+        boot_cpu: bool,
+        job: alloc::boxed::Box<dyn FnOnce() + Send>,
+    ) -> bool;
+    /// 大锁。
+    fn lock(&self);
+    fn unlock(&self);
+    /// 事件计数：先读 [`Runtime::seq`]、检查条件，不成立再 [`Runtime::wait`]。
+    fn seq(&self) -> u64;
+    /// 计数还是 `seen` 就睡，最多 `max_ms` 毫秒。调用时不能拿着大锁。
+    fn wait(&self, seen: u64, max_ms: u64);
+    /// 有新消息、任务结束、设备中断：叫醒等着的线程。
+    fn notify(&self);
+    /// 单调毫秒（不用拿锁）。
+    fn now_ms(&self) -> u64;
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +306,7 @@ fn split_lines(body: &str) -> Vec<String> {
 }
 
 /// 节点上一个服务型 Pod（Pod 规格里写了 `ports`）：一直处于 Running，每来一个请求跑一次程序。
+#[derive(Clone)]
 struct Server {
     id: u64,
     proto: Proto,
@@ -337,6 +379,8 @@ const ASK_TIMEOUT_SECS: u64 = 120;
 const HELLO_EVERY: u64 = 3;
 const HB_EVERY: u64 = 5;
 const MAX_LINE: usize = 256 * 1024;
+/// `sleep` 最多睡一天
+const MAX_SLEEP_MS: i64 = 86_400_000;
 
 pub struct Hook {
     pub id: u64,
@@ -377,12 +421,29 @@ pub struct Agent {
     /// 最近发出的 RESULT：重新注册后再发一遍（控制面换了主副本时，旧主副本可能没来得及复制），
     /// 控制面按 Pod 当前的运行次数去重
     recent: VecDeque<String>,
+    /// 任务槽：同时跑几个普通任务（HELLO 的 `slots=`，控制面按它调度）。只有并发模式（[`serve`]）
+    /// 能大于 1；默认等于 CPU 数
+    pub slots: u32,
+    /// HELLO 里额外报告的字段（比如内核报中断方式 `irq=x2apic`）
+    pub hello_extra: Vec<(&'static str, String)>,
+    /// 并发模式：运行时、正在跑的任务、等空槽的 RUN（见 `concurrent.rs`）
+    rt: Option<&'static dyn Runtime>,
+    running: Vec<u64>,
+    queued: VecDeque<String>,
+    spawner: Option<concurrent::Spawner>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
+///
+/// 并发模式（`routed`）下几个任务和分发线程共用一条链路：谁拿着大锁谁就把链路上收齐的行
+/// 全读出来分好（[`Io::pump`]）：发给某个正在跑的任务的（`ANSWER` / `CANCEL` / `STOP` / `CONT` /
+/// `STREAM`，带 `task=`）放进那个任务的信箱，其余的进 `backlog` 给分发线程。
 struct Io {
     buf: Vec<u8>,
     backlog: VecDeque<String>,
+    routed: bool,
+    mail: BTreeMap<u64, VecDeque<String>>,
+    rt: Option<&'static dyn Runtime>,
 }
 
 impl Io {
@@ -400,7 +461,39 @@ impl Io {
         None
     }
     fn next(&mut self, link: &mut dyn Link) -> Option<String> {
+        if self.routed {
+            self.pump(link);
+            return self.backlog.pop_front();
+        }
         self.backlog.pop_front().or_else(|| self.read_line(link))
+    }
+    /// 并发模式：把链路上收齐的行都读出来分进信箱和 backlog。
+    fn pump(&mut self, link: &mut dyn Link) {
+        while let Some(line) = self.read_line(link) {
+            let to = Msg::parse(&line)
+                .filter(|m| matches!(m.verb, "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM"))
+                .and_then(|m| m.get_u64("task"))
+                .filter(|t| self.mail.contains_key(t));
+            match to {
+                Some(t) => {
+                    self.mail.get_mut(&t).unwrap().push_back(line);
+                    if let Some(rt) = self.rt {
+                        rt.notify();
+                    }
+                }
+                None => self.backlog.push_back(line),
+            }
+        }
+    }
+    /// 任务 `task` 要的下一行：单线程模式下就是链路上的下一行；并发模式下只给它信箱里的
+    /// （第一次调用时给它开信箱）。
+    fn read_for(&mut self, link: &mut dyn Link, task: u64) -> Option<String> {
+        if !self.routed {
+            return self.read_line(link);
+        }
+        self.mail.entry(task).or_default();
+        self.pump(link);
+        self.mail.get_mut(&task).and_then(|q| q.pop_front())
     }
 }
 
@@ -411,6 +504,9 @@ impl Agent {
             io: Io {
                 buf: Vec::new(),
                 backlog: VecDeque::new(),
+                routed: false,
+                mail: BTreeMap::new(),
+                rt: None,
             },
             kv: BTreeMap::new(),
             hooks: Vec::new(),
@@ -428,6 +524,12 @@ impl Agent {
             task_run: 0,
             task_local: Vec::new(),
             recent: VecDeque::new(),
+            slots: 1,
+            hello_extra: Vec::new(),
+            rt: None,
+            running: Vec::new(),
+            queued: VecDeque::new(),
+            spawner: None,
         }
     }
 
@@ -491,10 +593,33 @@ impl Agent {
         } else {
             l.kv("finished", &finished.join(","))
         };
-        let l = match busy {
-            Some(b) => l.num("busy", b),
-            None => l,
+        // 手上的任务：正在跑的、排队等空槽的（并发模式下可能有好几个）
+        let mut ids: Vec<u64> = self.running.clone();
+        ids.extend(
+            self.queued
+                .iter()
+                .filter_map(|r| Msg::parse(r).and_then(|m| m.get_u64("task"))),
+        );
+        if let Some(b) = busy {
+            if !ids.contains(&b) {
+                ids.push(b);
+            }
+        }
+        let l = if ids.is_empty() {
+            l
+        } else {
+            l.kv(
+                "busy",
+                &ids.iter()
+                    .map(|i| format!("{i}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
         };
+        let mut l = l.num("slots", self.slots as u64);
+        for (k, v) in &self.hello_extra {
+            l = l.kv(k, v);
+        }
         let l = match &self.info.ip {
             Some(ip) => l.kv("ip", ip),
             None => l,
@@ -511,6 +636,13 @@ impl Agent {
 
     /// 主循环里反复调用：处理收到的消息、注册、心跳。
     pub fn poll(&mut self, link: &mut dyn Link, plat: &mut dyn Platform) {
+        if !self.poll_once(link, plat) {
+            plat.idle();
+        }
+    }
+
+    /// 同 [`Agent::poll`]，但没事做时不调 `idle`；返回这一轮有没有处理什么。
+    pub fn poll_once(&mut self, link: &mut dyn Link, plat: &mut dyn Platform) -> bool {
         let now = plat.uptime_secs();
         if !self.registered && self.last_hello.map_or(true, |t| now >= t + HELLO_EVERY) {
             link.write_str(&self.hello());
@@ -521,7 +653,7 @@ impl Agent {
             let free = plat.free_mem_mb();
             link.write_str(&heartbeat_line(
                 &self.info.name,
-                0,
+                self.running.len() as u64,
                 free,
                 self.tasks_done,
                 self.hooks.len() as u64,
@@ -538,16 +670,25 @@ impl Agent {
             handled = true;
             self.handle(&line, link, plat);
         }
-        // 服务型 Pod 的入站请求：在两个任务之间处理（单核，一次一个）
+        // 服务型 Pod 的入站请求：单线程模式下在两个任务之间处理；并发模式下由分发线程处理，
+        // 和正在跑的任务同时进行
         if !self.servers.is_empty() {
             while let Some(req) = plat.accept() {
                 handled = true;
                 self.serve(req, link, plat);
             }
         }
-        if !handled {
-            plat.idle();
+        // 并发模式：有空槽了就开始排队的任务
+        if self.rt.is_some() {
+            while self.running.len() < self.slots as usize {
+                let Some(line) = self.queued.pop_front() else {
+                    break;
+                };
+                handled = true;
+                self.handle(&line, link, plat);
+            }
         }
+        handled
     }
 
     fn serve(&mut self, mut req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
@@ -618,6 +759,9 @@ impl Agent {
             env.insert("REQUEST_CONN".into(), format!("{}", req.conn));
         }
         let exec = self.exec_program(id, fuel, mem, &caps, &env, None, &src, link, plat);
+        if self.io.routed {
+            self.io.mail.remove(&id);
+        }
         let (code, status, mut out) = match &exec.result {
             Ok(()) => (200, "ok", exec.out.clone()),
             Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
@@ -638,6 +782,16 @@ impl Agent {
 
     fn handle(&mut self, line: &str, link: &mut dyn Link, plat: &mut dyn Platform) {
         let Some(m) = Msg::parse(line) else { return };
+        // 并发模式：发给某个任务的消息和它的 RUN 一起收到（分拣时它还没开信箱）：现在转给它
+        if self.io.routed && matches!(m.verb, "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM") {
+            if let Some(q) = m.get_u64("task").and_then(|t| self.io.mail.get_mut(&t)) {
+                q.push_back(String::from(line));
+                if let Some(rt) = self.rt {
+                    rt.notify();
+                }
+                return;
+            }
+        }
         match m.verb {
             "WELCOME" => {
                 if let Some(p) = m.get_u64("dns") {
@@ -670,12 +824,40 @@ impl Agent {
             "RESYNC" => {
                 self.registered = false;
                 self.last_hello = None;
+                if self.io.routed {
+                    // 并发模式：马上发 HELLO（报告所有正在跑的任务），再告诉等着回答的任务把请求重发一遍
+                    link.write_str(&self.hello());
+                    self.last_hello = Some(plat.uptime_secs());
+                    for q in self.io.mail.values_mut() {
+                        q.push_back(String::from(line));
+                    }
+                    if let Some(rt) = self.rt {
+                        rt.notify();
+                    }
+                }
+            }
+            // 并发模式下还在排队的任务被取消：不跑了（正在跑的任务的 CANCEL 进了它的信箱）
+            "CANCEL" => {
+                if let Some(id) = m.get_u64("task") {
+                    self.queued
+                        .retain(|r| Msg::parse(r).and_then(|q| q.get_u64("task")) != Some(id));
+                }
             }
             "PING" => link.write_str(&Line::new("PONG").kv("node", &self.info.name).finish()),
             "RUN" => {
                 let (Some(id), Some(src)) = (m.get_u64("task"), m.get_text("prog")) else {
                     return;
                 };
+                // 并发模式：任务槽满了就排队（控制面按 slots= 调度，一般不会发生）
+                if self.rt.is_some()
+                    && m.get("serve").is_none()
+                    && self.running.len() >= self.slots as usize
+                {
+                    if !self.running.contains(&id) {
+                        self.queued.push_back(String::from(line));
+                    }
+                    return;
+                }
                 let fuel = m.get_u64("fuel").unwrap_or(100_000).min(MAX_FUEL);
                 let caps: Vec<&str> = m
                     .get("caps")
@@ -756,6 +938,24 @@ impl Agent {
                         }
                         Err(e) => link.write_str(&reply("err", &e)),
                     }
+                    return;
+                }
+                if self.rt.is_some() {
+                    let job = concurrent::Job {
+                        id,
+                        fuel,
+                        caps,
+                        env,
+                        iso,
+                        src,
+                        mem: core::mem::take(&mut self.task_mem),
+                        run: core::mem::take(&mut self.task_run),
+                        local: core::mem::take(&mut self.task_local),
+                        egress: self.task_egress.take(),
+                        stream: core::mem::take(&mut self.task_stream),
+                        prio: m.get_u64("prio").unwrap_or(2).clamp(1, 3) as u8,
+                    };
+                    self.start_job(job, plat);
                     return;
                 }
                 self.run_task_iso(id, fuel, &caps, &env, iso.as_deref(), &src, link, plat);
@@ -1025,13 +1225,16 @@ impl Agent {
                         stopped: false,
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
+                        rt: self.rt,
                     };
-                    match isolator.as_mut() {
+                    match (isolator.as_mut(), self.rt) {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
-                        Some(i) => i
+                        (Some(i), _) => i
                             .run(src, &caps_ref, &lim, &mut host)
                             .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
-                        None => ak_vm::run(&p, Vec::new(), &lim, &mut host),
+                        // 并发模式（分发线程跑服务型 Pod 的请求）：程序在大锁外执行
+                        (None, Some(rt)) => concurrent::run_unlocked(&p, &lim, &mut host, rt),
+                        (None, None) => ak_vm::run(&p, Vec::new(), &lim, &mut host),
                     }
                 }
             }
@@ -1262,6 +1465,8 @@ struct TaskHost<'a> {
     stream: bool,
     /// 已经送出去的输出长度
     sent: usize,
+    /// 并发模式的运行时：等待时放开大锁睡眠（None 是单线程模式，等待时调 `Platform::idle`）
+    rt: Option<&'static dyn Runtime>,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -1303,6 +1508,15 @@ impl Host for TaskHost<'_> {
                 self.env.get(&arg0).cloned().unwrap_or_default(),
             ))),
             Tool::Clock => Ok(Some(Value::Int(self.plat.uptime_secs() as i64))),
+            Tool::Ms => Ok(Some(Value::Int(self.plat.millis() as i64))),
+            Tool::Time => Ok(Some(Value::Int(self.plat.wall_secs() as i64))),
+            Tool::Sleep => {
+                let ms = match args.first() {
+                    Some(Value::Int(n)) => (*n).clamp(0, MAX_SLEEP_MS) as u64,
+                    _ => return Err("sleep needs a number of milliseconds".into()),
+                };
+                self.sleep(ms).map(|()| None)
+            }
             Tool::Ask => self.ask(&arg0).map(|a| Some(Value::Str(a))),
             Tool::Call => {
                 let req = args.get(1).map(|a| a.to_string()).unwrap_or_default();
@@ -1393,7 +1607,7 @@ impl Host for TaskHost<'_> {
         // 算得久的任务也要看控制面发来的消息：CANCEL 停下这个任务，RESYNC 重新注册，
         // 本节点服务型 Pod 的请求就地处理（嵌套运行的不看，消息留给外层）
         if self.depth == 0 {
-            while let Some(line) = self.io.read_line(self.link) {
+            while let Some(line) = self.io.read_for(self.link, self.task) {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
                         self.cancelled = true;
@@ -1662,6 +1876,56 @@ impl TaskHost<'_> {
         Some(Ok((code, out)))
     }
 
+    /// 等待里没事做：单线程模式下调 `Platform::idle`；并发模式下推进一下 I/O，放开大锁睡到有新事件
+    /// （最多几毫秒，兼当轮询的兜底）。
+    fn idle(&mut self) {
+        match self.rt {
+            None => self.plat.idle(),
+            Some(rt) => {
+                self.plat.poll_io();
+                let seen = rt.seq();
+                rt.unlock();
+                rt.wait(seen, concurrent::WAIT_MS);
+                rt.lock();
+            }
+        }
+    }
+
+    /// `sleep` 工具：睡到点为止，不消耗燃料。期间照样处理发给这个任务的消息（CANCEL 马上生效，
+    /// STOP 的话醒来后停在下一个检查点），并发模式下放开大锁真正睡眠。
+    fn sleep(&mut self, ms: u64) -> Result<(), String> {
+        let deadline = self.plat.millis().saturating_add(ms);
+        loop {
+            if let Some(line) = self.io.read_for(self.link, self.task) {
+                if let Some(m) = Msg::parse(&line) {
+                    if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) && self.depth == 0
+                    {
+                        self.cancelled = true;
+                        return Err(CANCELLED.into());
+                    }
+                }
+                self.serve_while_waiting(Some(line));
+                continue;
+            }
+            self.serve_while_waiting(None);
+            let now = self.plat.millis();
+            if now >= deadline {
+                return Ok(());
+            }
+            self.heartbeat();
+            match self.rt {
+                None => self.plat.idle(),
+                Some(rt) => {
+                    self.plat.poll_io();
+                    let seen = rt.seq();
+                    rt.unlock();
+                    rt.wait(seen, (deadline - now).min(concurrent::SLEEP_SLICE_MS));
+                    rt.lock();
+                }
+            }
+        }
+    }
+
     /// 被挂起（STOP）：程序停在这里不往下执行，照常心跳、处理别的消息，直到 CONT 或 CANCEL。
     /// 在 tick 和每次调工具之前看一次（嵌套运行的不看）。
     fn pause(&mut self) {
@@ -1669,7 +1933,7 @@ impl TaskHost<'_> {
             return;
         }
         while self.stopped && !self.cancelled {
-            if let Some(line) = self.io.read_line(self.link) {
+            if let Some(line) = self.io.read_for(self.link, self.task) {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
                         self.cancelled = true;
@@ -1681,7 +1945,7 @@ impl TaskHost<'_> {
             }
             self.serve_while_waiting(None);
             self.heartbeat();
-            self.plat.idle();
+            self.idle();
         }
     }
 
@@ -1702,7 +1966,10 @@ impl TaskHost<'_> {
                     handled = true;
                 } else if m.verb == "RESYNC" {
                     // 控制面重启或换了主副本：马上重新注册并报告这个任务还在跑，免得被当成丢了重排
-                    self.link.write_str(self.hello);
+                    // （并发模式下分发线程已经发过报告了所有任务的 HELLO）
+                    if !self.io.routed {
+                        self.link.write_str(self.hello);
+                    }
                     handled = true;
                 } else if m.verb == "INVOKE" && self.depth < 4 {
                     if let (Some(id), Some(call)) = (m.get_u64("task"), m.get_u64("call")) {
@@ -1762,7 +2029,10 @@ impl TaskHost<'_> {
                 return r;
             }
             self.heartbeat();
-            let line = self.io.read_line(self.link);
+            let line = self.io.read_for(self.link, self.task);
+            if line.is_none() && self.rt.is_some() {
+                self.idle();
+            }
             if self.depth == 0 {
                 if let Some(m) = line.as_deref().and_then(Msg::parse) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
@@ -1848,10 +2118,14 @@ impl TaskHost<'_> {
                     stopped: false,
                     stream: false,
                     sent: 0,
+                    rt: self.rt,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
         };
+        if self.io.routed {
+            self.io.mail.remove(&srv.id);
+        }
         let (code, status, mut out) = match &exec.result {
             Ok(()) => (200, "ok", exec.out.clone()),
             Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
@@ -1990,6 +2264,10 @@ impl TaskHost<'_> {
     }
 
     fn heartbeat(&mut self) {
+        // 并发模式下心跳由分发线程发
+        if self.rt.is_some() {
+            return;
+        }
         let now = self.plat.uptime_secs();
         if now >= *self.last_hb + HB_EVERY {
             *self.last_hb = now;
@@ -2021,7 +2299,7 @@ impl TaskHost<'_> {
         self.link.write_str(&request);
         let deadline = self.plat.uptime_secs() + timeout;
         loop {
-            if let Some(line) = self.io.read_line(self.link) {
+            if let Some(line) = self.io.read_for(self.link, self.task) {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
                         if let Some(e) = m.get_text("error") {
@@ -2037,7 +2315,9 @@ impl TaskHost<'_> {
                     // 控制面重启或换了副本：新的控制面不知道这个请求。重新注册（报告这个任务还在跑），
                     // 再把请求发一遍
                     if m.verb == "RESYNC" {
-                        self.link.write_str(self.hello);
+                        if !self.io.routed {
+                            self.link.write_str(self.hello);
+                        }
                         self.link.write_str(&request);
                         continue;
                     }
@@ -2050,7 +2330,7 @@ impl TaskHost<'_> {
                 return Err("timeout waiting for answer".into());
             }
             self.heartbeat();
-            self.plat.idle();
+            self.idle();
         }
     }
 }
@@ -2151,7 +2431,7 @@ mod tests {
             &Line::new("RUN")
                 .num("task", 9)
                 .num("fuel", 5_000_000)
-                .text("prog", "0 2000000 0 do 1 + loop .")
+                .text("prog", "0 500000 0 do 1 + loop .")
                 .finish(),
         );
         p.feed("CANCEL task=9\n");
@@ -3030,5 +3310,182 @@ mod tests {
         assert!(result_of(&p.take(), 2).1.contains("denied by hook #9"));
         assert!(a.add_hook(10, "tool.call", "x", &["ask"], "1").is_err());
         assert!(a.add_hook(11, "nope", "x", &[], "1").is_err());
+    }
+    /// 并发模式（[`serve`]）：宿主线程当任务线程，两个任务同时跑、回答分到各自的信箱、
+    /// 槽满了排队、`sleep` 不占着节点。
+    mod concurrent {
+        use super::*;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct StdRt {
+            locked: Mutex<bool>,
+            lock_cv: Condvar,
+            seq: Mutex<u64>,
+            seq_cv: Condvar,
+            t0: Instant,
+        }
+        impl Runtime for StdRt {
+            fn spawn(
+                &self,
+                name: &str,
+                _prio: u8,
+                _boot_cpu: bool,
+                job: alloc::boxed::Box<dyn FnOnce() + Send>,
+            ) -> bool {
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(job)
+                    .is_ok()
+            }
+            fn lock(&self) {
+                let mut g = self.locked.lock().unwrap();
+                while *g {
+                    g = self.lock_cv.wait(g).unwrap();
+                }
+                *g = true;
+            }
+            fn unlock(&self) {
+                *self.locked.lock().unwrap() = false;
+                self.lock_cv.notify_one();
+            }
+            fn seq(&self) -> u64 {
+                *self.seq.lock().unwrap()
+            }
+            fn wait(&self, seen: u64, max_ms: u64) {
+                let g = self.seq.lock().unwrap();
+                let _ =
+                    self.seq_cv
+                        .wait_timeout_while(g, Duration::from_millis(max_ms.max(1)), |v| {
+                            *v == seen
+                        });
+            }
+            fn notify(&self) {
+                *self.seq.lock().unwrap() += 1;
+                self.seq_cv.notify_all();
+            }
+            fn now_ms(&self) -> u64 {
+                self.t0.elapsed().as_millis() as u64
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Shared {
+            rx: Arc<Mutex<Q<u8>>>,
+            tx: Arc<Mutex<String>>,
+        }
+        impl Link for Shared {
+            fn read_byte(&mut self) -> Option<u8> {
+                self.rx.lock().unwrap().pop_front()
+            }
+            fn write_str(&mut self, s: &str) {
+                self.tx.lock().unwrap().push_str(s)
+            }
+        }
+        impl Shared {
+            fn feed(&self, s: &str) {
+                self.rx.lock().unwrap().extend(s.bytes())
+            }
+            fn out(&self) -> String {
+                self.tx.lock().unwrap().clone()
+            }
+            /// 等输出里出现 `pat`，返回等了多久
+            fn wait_for(&self, pat: &str, secs: u64) -> Duration {
+                let t = Instant::now();
+                while !self.out().contains(pat) {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(secs),
+                        "timed out waiting for {pat:?} in:\n{}",
+                        self.out()
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                t.elapsed()
+            }
+        }
+        struct Wall(Instant);
+        impl Platform for Wall {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0.elapsed().as_secs()
+            }
+            fn millis(&mut self) -> u64 {
+                self.0.elapsed().as_millis() as u64
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+        }
+
+        fn run(id: u64, caps: &str, prog: &str) -> String {
+            Line::new("RUN")
+                .num("task", id)
+                .num("fuel", 5_000_000)
+                .kv("caps", caps)
+                .text("prog", prog)
+                .finish()
+        }
+
+        #[test]
+        fn two_slots_run_tasks_at_the_same_time() {
+            let rt: &'static StdRt = alloc::boxed::Box::leak(alloc::boxed::Box::new(StdRt {
+                locked: Mutex::new(false),
+                lock_cv: Condvar::new(),
+                seq: Mutex::new(0),
+                seq_cv: Condvar::new(),
+                t0: Instant::now(),
+            }));
+            let link = Shared::default();
+            let l2 = link.clone();
+            std::thread::spawn(move || {
+                let mut a = agent();
+                a.slots = 2;
+                serve(a, l2, Wall(Instant::now()), rt)
+            });
+            link.wait_for("HELLO node=n1", 5);
+            assert!(link.out().contains(" slots=2"), "{}", link.out());
+            link.feed("WELCOME node=n1\n");
+            // 任务 1 睡 400 ms；任务 2 在它睡着的时候问控制面，回答进任务 2 的信箱；
+            // 任务 3 等空槽（RUN 和紧跟着的 CANCEL 一起到的任务 4 不跑）
+            link.feed(&run(1, "-", "\"a\" emit 400 sleep \"b\" emit"));
+            link.feed(&run(2, "ask", "\"q\" ask emit"));
+            link.feed(&run(3, "-", "\"third\" emit"));
+            let t0 = Instant::now();
+            link.wait_for("ASK task=2", 5);
+            link.feed(
+                &Line::new("ANSWER")
+                    .num("task", 2)
+                    .text("text", "hi")
+                    .finish(),
+            );
+            link.wait_for("RESULT task=2", 5);
+            // 任务 2 跑完时任务 1 还在睡
+            assert!(!link.out().contains("RESULT task=1"), "{}", link.out());
+            link.wait_for("RESULT task=3", 5);
+            link.wait_for("RESULT task=1", 5);
+            let took = t0.elapsed();
+            let tx = link.out();
+            assert_eq!(result_of(&tx, 1), ("ok".into(), "ab".into()));
+            assert_eq!(result_of(&tx, 2), ("ok".into(), "hi".into()));
+            assert_eq!(result_of(&tx, 3), ("ok".into(), "third".into()));
+            assert!(took >= Duration::from_millis(390), "{took:?}");
+            // 任务 3 是在任务 2 让出槽以后才开始的
+            let r2 = tx.find("RESULT task=2").unwrap();
+            let r3 = tx.find("RESULT task=3").unwrap();
+            assert!(r2 < r3, "{tx}");
+            link.feed(&run(4, "-", "1000 sleep \"never\" emit"));
+            link.feed(&Line::new("CANCEL").num("task", 4).finish());
+            link.wait_for("RESULT task=4", 5);
+            assert!(result_of(&link.out(), 4).1.contains(CANCELLED));
+            // CPU 密集的任务在大锁外跑：两个一起跑时链路还能及时回 PONG
+            link.feed(&run(5, "-", "0 500000 0 do 1 + loop ."));
+            link.feed(&run(6, "-", "0 500000 0 do 1 + loop ."));
+            std::thread::sleep(Duration::from_millis(20));
+            link.feed("PING\n");
+            let pong = link.wait_for("PONG node=n1", 5);
+            link.wait_for("RESULT task=5", 60);
+            link.wait_for("RESULT task=6", 60);
+            assert!(pong < Duration::from_secs(2), "PONG took {pong:?}");
+        }
     }
 }

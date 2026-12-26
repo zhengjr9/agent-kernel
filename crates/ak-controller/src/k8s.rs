@@ -1372,8 +1372,12 @@ pub fn node_json(n: &Node) -> String {
                 )
                 .raw(
                     "running",
-                    &n.running.map(|t| t.to_string()).unwrap_or("null".into()),
+                    &n.running
+                        .first()
+                        .map(|t| t.to_string())
+                        .unwrap_or("null".into()),
                 )
+                .n("taskSlots", n.slots)
                 .finish(),
         )
         .finish()

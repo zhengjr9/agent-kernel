@@ -17,6 +17,8 @@ struct TcpLink {
     buf: [u8; 4096],
     pending: std::collections::VecDeque<u8>,
     retry_at: Instant,
+    /// 连上的控制面地址，和平台共用（集群 DNS 在控制面那台机器上；高可用切换后跟着变）
+    peer_cell: std::sync::Arc<std::sync::Mutex<std::net::SocketAddr>>,
 }
 
 impl TcpLink {
@@ -31,6 +33,9 @@ impl TcpLink {
                 s.set_nonblocking(true).unwrap();
                 eprintln!("[sim] {} connected to {server}", self.name);
                 self.peer = s.peer_addr().ok();
+                if let Some(p) = self.peer {
+                    *self.peer_cell.lock().unwrap() = p;
+                }
                 self.local = s.local_addr().ok().map(|a| a.ip().to_string());
                 self.s = Some(s);
             }
@@ -83,7 +88,7 @@ impl Link for TcpLink {
 struct Host(
     Instant,
     Option<String>,
-    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<std::net::SocketAddr>>,
     Option<std::net::SocketAddr>,
     PodNet,
     /// 节点本地磁盘：宿主上的一个目录（`--disk DIR`），磁盘上的路径 `/a/b` 是 `DIR/a/b`
@@ -290,6 +295,15 @@ impl Platform for Host {
     fn idle(&mut self) {
         std::thread::sleep(Duration::from_millis(5));
     }
+    fn millis(&mut self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+    fn wall_secs(&mut self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
     fn ip(&mut self) -> Option<String> {
         self.1.clone()
     }
@@ -390,7 +404,8 @@ impl Platform for Host {
         Err(format!("DNS server {dns} did not answer"))
     }
     fn set_dns(&mut self, port: u16) {
-        self.3 = Some(std::net::SocketAddr::new(self.2.ip(), port));
+        let cp = *self.2.lock().unwrap();
+        self.3 = Some(std::net::SocketAddr::new(cp.ip(), port));
     }
     fn disk_read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
         let p = self.disk_path(path)?;
@@ -718,6 +733,11 @@ fn main() {
     let mut virt: Option<String> = None;
     let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
     let mut disk: Option<std::path::PathBuf> = None;
+    // 任务槽：同时跑几个普通 Pod（默认 1，和老的模拟节点一样；`--slots N` 或 AK_SLOTS=N）
+    let mut slots: u32 = std::env::var("AK_SLOTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     // 这台机器的标识（Pod 网络的名字）：/etc/machine-id 的前 12 位，没有时用主机名
     let mut host_id: String = std::fs::read_to_string("/etc/machine-id")
         .ok()
@@ -750,6 +770,7 @@ fn main() {
             "--virt" => virt = Some(args.next().expect("--virt vmx|svm|none")),
             "--token" => token = Some(args.next().expect("--token TOKEN")),
             "--disk" => disk = Some(args.next().expect("--disk DIR").into()),
+            "--slots" => slots = args.next().and_then(|v| v.parse().ok()).expect("--slots N"),
             "--host-id" => {
                 let h = args.next().expect("--host-id ID");
                 assert!(
@@ -760,7 +781,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR] [--host-id ID]"
+                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR] [--host-id ID] [--slots N]"
                 );
                 std::process::exit(2);
             }
@@ -778,17 +799,21 @@ fn main() {
         buf: [0; 4096],
         pending: Default::default(),
         retry_at: Instant::now(),
+        peer_cell: std::sync::Arc::new(std::sync::Mutex::new(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        )))),
     };
     while link.s.is_none() {
         link.ensure();
         std::thread::sleep(Duration::from_millis(100));
     }
-    let peer = link.peer.expect("connected socket");
+    let peer = link.peer_cell.clone();
     if let Some(d) = &disk {
         std::fs::create_dir_all(d).expect("create --disk directory");
     }
     let disk_mb = if disk.is_some() { 1024 } else { 0 };
-    let mut plat = Host(
+    let plat = Host(
         Instant::now(),
         link.local.clone(),
         peer,
@@ -798,7 +823,7 @@ fn main() {
     );
     let info = NodeInfo {
         name: name.clone(),
-        cpus: 1,
+        cpus: slots.max(1),
         mem_mb: 256,
         vmx: vmx.clone(),
         nested: false,
@@ -819,10 +844,67 @@ fn main() {
         disk_mb,
     };
     let mut agent = Agent::new(info);
-    loop {
-        agent.poll(&mut link, &mut plat);
-        if let Some(p) = link.peer {
-            plat.2 = p;
+    agent.slots = slots.clamp(1, 64);
+    // 并发模式：每个任务一个宿主线程，和内核节点用同一套代码（任务槽、信箱、大锁）
+    let rt: &'static SimRt = Box::leak(Box::new(SimRt::new()));
+    ak_agent::serve(agent, link, plat, rt)
+}
+
+/// 模拟节点的并发运行时：任务线程是宿主线程，大锁和事件计数用 Mutex + Condvar。
+/// 宿主操作系统负责调度（RUN 的 `prio=` 在这里不起作用）。
+struct SimRt {
+    locked: std::sync::Mutex<bool>,
+    lock_cv: std::sync::Condvar,
+    seq: std::sync::Mutex<u64>,
+    seq_cv: std::sync::Condvar,
+    t0: Instant,
+}
+
+impl SimRt {
+    fn new() -> SimRt {
+        SimRt {
+            locked: std::sync::Mutex::new(false),
+            lock_cv: std::sync::Condvar::new(),
+            seq: std::sync::Mutex::new(0),
+            seq_cv: std::sync::Condvar::new(),
+            t0: Instant::now(),
         }
+    }
+}
+
+impl ak_agent::Runtime for SimRt {
+    fn spawn(&self, name: &str, _prio: u8, _boot_cpu: bool, job: Box<dyn FnOnce() + Send>) -> bool {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(8 << 20)
+            .spawn(job)
+            .is_ok()
+    }
+    fn lock(&self) {
+        let mut g = self.locked.lock().unwrap();
+        while *g {
+            g = self.lock_cv.wait(g).unwrap();
+        }
+        *g = true;
+    }
+    fn unlock(&self) {
+        *self.locked.lock().unwrap() = false;
+        self.lock_cv.notify_one();
+    }
+    fn seq(&self) -> u64 {
+        *self.seq.lock().unwrap()
+    }
+    fn wait(&self, seen: u64, max_ms: u64) {
+        let g = self.seq.lock().unwrap();
+        let _ = self
+            .seq_cv
+            .wait_timeout_while(g, Duration::from_millis(max_ms.max(1)), |v| *v == seen);
+    }
+    fn notify(&self) {
+        *self.seq.lock().unwrap() += 1;
+        self.seq_cv.notify_all();
+    }
+    fn now_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
     }
 }

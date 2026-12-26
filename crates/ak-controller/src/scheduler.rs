@@ -1,6 +1,7 @@
 //! 调度器：和 kube-scheduler 一样分两步 —— 过滤（filter）不满足条件的节点，再给剩下的打分（score）。
 //!
-//! 过滤条件：节点 Ready、空闲（每个内核实例一个任务槽）、支持任务所需的全部 caps、
+//! 过滤条件：节点 Ready、有空的任务槽（节点在 HELLO 里报 `slots=`：内核节点默认每个 CPU 一个，
+//! 老节点和默认的模拟节点是一个）、支持任务所需的全部 caps、
 //! `require_vmx` 时节点必须已开启硬件虚拟化（VT-x 或 AMD-V）、指定了节点名时只能选它、
 //! `nodeSelector` 的其余键值必须和节点标签（`virt`、`l2`、`nested` 等）完全一致。
 //! 打分：空闲内存越多越好，历史分配越少越好（把任务摊开）。
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 pub fn feasible(n: &Node, t: &Task) -> bool {
     n.ready()
-        && (n.running.is_none() || !t.spec.ports.is_empty())
+        && (n.running.len() < n.slots.max(1) as usize || !t.spec.ports.is_empty())
         // 服务型 Pod 只能去有 Pod 网络的节点，不占任务槽
         && (t.spec.ports.is_empty() || n.pod_ip.is_some())
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
@@ -54,6 +55,22 @@ fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
         })
 }
 
+/// 节点上 CPU 调度的优先级（RUN 的 `prio=`，1 最高、3 最低；0 留给节点内核自己的线程）：
+/// - PriorityClass 是系统级的（`system-cluster-critical` / `system-node-critical`，值 ≥ 10 亿）或者
+///   值大于 0 的（用户定义的高优先级），或者 QoS 是 Guaranteed：1；
+/// - 值小于 0 的 PriorityClass，或者值是 0（默认）且 QoS 是 BestEffort（什么资源都没写）：3；
+/// - 值是 0 且 QoS 是 Burstable：2。
+pub fn cpu_priority(spec: &TaskSpec) -> u8 {
+    let qos = crate::resources::qos(&spec.resources);
+    if spec.priority > 0 || qos == "Guaranteed" {
+        1
+    } else if spec.priority < 0 || qos == "BestEffort" {
+        3
+    } else {
+        2
+    }
+}
+
 pub fn score(n: &Node) -> i64 {
     n.free_mb as i64 - (n.assigned as i64) * 4
 }
@@ -67,7 +84,7 @@ pub fn tick(s: &mut State) -> usize {
         .filter(|n| {
             n.connected
                 && !n.ready()
-                && (n.running.is_some()
+                && (!n.running.is_empty()
                     || s.tasks.values().any(|t| {
                         !t.spec.ports.is_empty()
                             && t.phase == Phase::Running
@@ -328,7 +345,8 @@ pub fn tick(s: &mut State) -> usize {
                 "fuel",
                 crate::resources::effective_fuel(t.spec.fuel, &t.spec.resources),
             )
-            .kv("caps", &caps);
+            .kv("caps", &caps)
+            .num("prio", u64::from(cpu_priority(&t.spec)));
         if t.spec.resources.mem_lim > 0 {
             line = line.num("mem", t.spec.resources.mem_lim);
         }
@@ -387,8 +405,8 @@ pub fn tick(s: &mut State) -> usize {
             continue;
         }
         let node = s.nodes.get_mut(&name).unwrap();
-        if serving.is_none() {
-            node.running = Some(id);
+        if serving.is_none() && !node.running.contains(&id) {
+            node.running.push(id);
         }
         node.assigned += 1;
         let s_ip = node.ip.clone();
@@ -431,7 +449,7 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
     // 已经抢占过、被删的 Pod 还在节点上收尾：等着，不再删别的
     if let Some(n) = t.nominated.clone() {
         if let Some(node) = s.nodes.get(&n) {
-            let freeing = node.running.is_some_and(|r| !s.tasks.contains_key(&r));
+            let freeing = node.running.iter().any(|r| !s.tasks.contains_key(r));
             if freeing && node.ready() {
                 return Some(format!(
                     "Unschedulable: waiting for preempted pods on {n} to finish"
@@ -453,11 +471,18 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
         if !base {
             continue;
         }
-        // 受害者：占着任务槽的（普通 Pod 要槽），和占着不够用的扩展资源的低优先级 Pod
-        let mut victims: Vec<u64> = if serving {
+        // 受害者：任务槽都满了时占着槽的优先级最低的那个（普通 Pod 要槽），和占着不够用的扩展资源的低优先级 Pod
+        let mut victims: Vec<u64> = if serving || n.running.len() < n.slots.max(1) as usize {
             Vec::new()
         } else {
-            n.running.into_iter().collect()
+            n.running
+                .iter()
+                .copied()
+                .filter(|r| s.tasks.contains_key(r))
+                .min_by_key(|r| (s.tasks[r].spec.priority, std::cmp::Reverse(*r)))
+                .or_else(|| n.running.first().copied())
+                .into_iter()
+                .collect()
         };
         let mut enough = true;
         for (k, want) in &t.spec.resources.extended {
@@ -633,7 +658,8 @@ mod tests {
                 conn: 1,
                 connected: true,
                 last_seen: Instant::now(),
-                running: None,
+                running: Vec::new(),
+                slots: 1,
                 tx: Some(tx),
                 assigned: 0,
                 joined: crate::state::unix_now(),
@@ -674,7 +700,49 @@ mod tests {
         assert!(ra.try_recv().unwrap().starts_with("RUN task=2"));
         s.finish_task("b", t1, true, "1 ".into(), 3);
         assert_eq!(s.tasks[&t1].phase, Phase::Succeeded);
-        assert!(s.nodes["b"].running.is_none());
+        assert!(s.nodes["b"].running.is_empty());
+    }
+
+    #[test]
+    fn task_slots_bound_concurrent_pods() {
+        let mut s = State::default();
+        let (mut a, ra) = node("a", "unsupported", 10);
+        a.slots = 2;
+        a.cpus = 2;
+        s.nodes.insert("a".into(), a);
+        let t1 = s.submit(spec("1 ."));
+        let t2 = s.submit(spec("2 ."));
+        let t3 = s.submit(spec("3 ."));
+        // 两个槽：前两个 Pod 同时绑到 a 上，第三个等
+        assert_eq!(tick(&mut s), 2);
+        assert_eq!(s.nodes["a"].running, vec![t1, t2]);
+        assert_eq!(s.tasks[&t3].phase, Phase::Pending);
+        assert_eq!(s.nodes["a"].status(), "Busy");
+        let r1 = ra.try_recv().unwrap();
+        assert!(r1.starts_with("RUN task=1"), "{r1}");
+        // 没写资源、没有 PriorityClass 的 Pod 是 BestEffort：节点上的 CPU 优先级 3
+        assert!(r1.contains(" prio=3"), "{r1}");
+        s.finish_task("a", t1, true, "1 ".into(), 3);
+        assert_eq!(s.nodes["a"].status(), "Ready");
+        assert_eq!(tick(&mut s), 1);
+        assert_eq!(s.nodes["a"].running, vec![t2, t3]);
+    }
+
+    #[test]
+    fn cpu_priority_from_priority_class_and_qos() {
+        let mut t = spec("1 .");
+        assert_eq!(cpu_priority(&t), 3);
+        t.priority = 1000;
+        assert_eq!(cpu_priority(&t), 1);
+        t.priority = -5;
+        assert_eq!(cpu_priority(&t), 3);
+        t.priority = 0;
+        t.resources.cpu_req = 100;
+        assert_eq!(cpu_priority(&t), 2);
+        t.resources.cpu_lim = 100;
+        t.resources.mem_req = 1 << 20;
+        t.resources.mem_lim = 1 << 20;
+        assert_eq!(cpu_priority(&t), 1);
     }
 
     #[test]
@@ -730,15 +798,15 @@ mod tests {
             t.attempts = 1;
             t.adopt_by = Some(Instant::now() + crate::state::ADOPT_GRACE);
         }
-        s.nodes.get_mut("a").unwrap().running = None;
+        s.nodes.get_mut("a").unwrap().running = Vec::new();
         // 节点回来，报告 t1 还在跑：t1 接着用，t2 重排
-        assert!(s.adopt_on_register("a", Some(t1), &[], &[]).is_empty());
+        assert!(s.adopt_on_register("a", &[t1], &[], &[]).is_empty());
         assert_eq!(s.tasks[&t1].phase, Phase::Running);
         assert!(s.tasks[&t1].adopt_by.is_none());
-        assert_eq!(s.nodes["a"].running, Some(t1));
+        assert_eq!(s.nodes["a"].running, vec![t1]);
         assert_eq!(s.tasks[&t2].phase, Phase::Pending);
         // 节点报告了控制面不认的服务型 Pod：要停掉
-        assert_eq!(s.adopt_on_register("a", Some(t1), &[99], &[]), vec![99]);
+        assert_eq!(s.adopt_on_register("a", &[t1], &[99], &[]), vec![99]);
         // 断线后过了宽限期没回来：重排
         s.node_disconnected("a");
         assert!(s.tasks[&t1].adopt_by.is_some());

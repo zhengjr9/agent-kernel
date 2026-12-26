@@ -50,3 +50,28 @@ pub fn millis() -> u64 {
 pub fn tsc_per_ms() -> u64 {
     TSC_PER_MS.load(Ordering::Relaxed)
 }
+
+/// 忙等 `us` 微秒（启动 AP 时 INIT / SIPI 之间的间隔用）。
+pub fn delay_us(us: u64) {
+    let per = TSC_PER_MS.load(Ordering::Relaxed).max(1);
+    let start = rdtsc();
+    let n = per * us / 1000;
+    while rdtsc().wrapping_sub(start) < n {
+        core::hint::spin_loop();
+    }
+}
+
+static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
+
+/// 开机时读一次 CMOS 实时时钟的日期和时间，之后墙上时间 = 开机时刻 + TSC 走过的时间。
+pub fn init_wall() {
+    BOOT_UNIX.store(
+        crate::rtc::unix_now().saturating_sub(millis() / 1000),
+        Ordering::Relaxed,
+    );
+}
+
+/// 墙上时间（Unix 秒，按 CMOS 时钟当作 UTC）。
+pub fn unix_secs() -> u64 {
+    BOOT_UNIX.load(Ordering::Relaxed) + millis() / 1000
+}

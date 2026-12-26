@@ -91,6 +91,12 @@ pub enum Tool {
     TtySet,
     /// `tty@` ( -- size ) 终端大小，`列x行`（比如 `120x40`）；没有终端时是 `80x24`。无需授权
     TtyGet,
+    /// `sleep` ( ms -- ) 睡指定的毫秒数：任务让出 CPU，不消耗燃料（最多一天）。无需授权
+    Sleep,
+    /// `time` ( -- secs ) 墙上时间，Unix 秒（内核节点按 CMOS 实时时钟算）。无需授权
+    Time,
+    /// `ms` ( -- millis ) 节点开机以来的毫秒数（单调递增，量时间用）。无需授权
+    Ms,
 }
 
 impl Tool {
@@ -116,6 +122,9 @@ impl Tool {
             Tool::Key => "key@",
             Tool::TtySet => "tty!",
             Tool::TtyGet => "tty@",
+            Tool::Sleep => "sleep",
+            Tool::Time => "time",
+            Tool::Ms => "ms",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -132,12 +141,14 @@ impl Tool {
             Tool::Udp => Some("udp"),
             Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files | Tool::Stdin => None,
             Tool::Key | Tool::TtySet | Tool::TtyGet => None,
+            Tool::Sleep | Tool::Time | Tool::Ms => None,
         }
     }
     fn arity(self) -> usize {
         match self {
             Tool::Node | Tool::Clock | Tool::Stdin | Tool::Key | Tool::TtyGet => 0,
-            Tool::TtySet => 1,
+            Tool::Time | Tool::Ms => 0,
+            Tool::TtySet | Tool::Sleep => 1,
             Tool::KvGet | Tool::Ask | Tool::Notify | Tool::Env => 1,
             Tool::KvSet | Tool::Call | Tool::Tcp | Tool::Udp => 2,
             Tool::Api | Tool::Http => 3,
@@ -167,6 +178,9 @@ impl Tool {
             "key@" => Tool::Key,
             "tty!" => Tool::TtySet,
             "tty@" => Tool::TtyGet,
+            "sleep" => Tool::Sleep,
+            "time" => Tool::Time,
+            "ms" => Tool::Ms,
             _ => return None,
         })
     }
