@@ -36,8 +36,8 @@
 
 | crate | 环境 | 作用 |
 |-------|------|------|
-| `kernel/`（ak-kernel） | `no_std`，`x86_64-unknown-none` | 启动、串口、异常、堆、时钟、virtio-net + TCP/IP（smoltcp）、VMX/SVM，把平台能力交给 ak-agent |
-| `crates/ak-agent` | `no_std` + alloc | 节点 agent 状态机 + Hook 总线；通过 `Link`/`Platform` trait 与平台解耦 |
+| `kernel/`（ak-kernel） | `no_std`，`x86_64-unknown-none` | 启动、串口、中断（APIC / IOAPIC / MSI-X）、多核、抢占式调度器、堆、时钟、virtio-net + TCP/IP（smoltcp）、VMX/SVM，把平台能力交给 ak-agent |
+| `crates/ak-agent` | `no_std` + alloc | 节点 agent 状态机 + Hook 总线；通过 `Link`/`Platform` trait 与平台解耦，`Runtime` trait（线程、大锁、事件计数）让节点同时跑多个任务（`concurrent.rs`） |
 | `crates/ak-vm` | `no_std` + alloc | AgentScript 编译器和沙箱解释器 |
 | `crates/ak-proto` | `no_std` + alloc | 节点 ↔ 控制面的行协议 |
 | `crates/ak-controller` | std，**无第三方依赖** | `akd`（k8s 风格 API + 控制器 + 调度器 + 网关）和 `akctl` |
@@ -97,7 +97,7 @@
 
 **节点同时跑多个 Pod**：内核的启动线程调 `ak_agent::serve`（见 `crates/ak-agent/src/concurrent.rs`）变成分发线程，每个 RUN 起一个任务线程（名字 `task-<id>`）。任务槽默认每个 CPU 一个，命令行 `slots=N` 可以改（CPU 密集的任务比 CPU 多时按时间片轮流跑）；HELLO 报 `slots=`，`busy=` 是逗号分开的所有正在跑和排队的任务；控制面按槽数调度（Node 的 `status.capacity.pods` 就是槽数），满了的节点 `Busy`。等控制面回答（`ask`、`call`、`api`、`stdin@`……）、等网络、`sleep` 的任务放开大锁睡到下一个事件，不占 CPU；分发线程（优先级 0）在任务跑着时照样处理心跳、Hook、CANCEL、服务型 Pod 的请求，所以 CPU 密集的 Pod 挡不住服务型 Pod。链路上收到的消息由拿着大锁的线程分拣：发给某个任务的（`ANSWER` / `CANCEL` / `STOP` / `CONT` / `STREAM`）进它的信箱，其余的给分发线程；控制面重启后的 `RESYNC` 由分发线程回一个报告所有任务的 HELLO，再转给每个在等回答的任务让它重发请求。模拟节点用同一套代码，任务线程是宿主线程（`--slots N`，默认 1）。
 
-**测量**（开发机，4 vCPU，QEMU 8.2 TCG，`scripts/smp-test.sh`）：两个 CPU 密集的 Pod（各 300 万次循环、900 万条指令）在 2 个 CPU 的节点上同时跑，两个都只比单独跑时多用了几十毫秒，吞吐是单独跑一个的 1.8–2.0 倍（宿主机空闲的 CPU 不够时会低一些）；1 个 CPU 的节点上一个死循环的 Pod 跑着时，服务型 Pod 经 `services/proxy` 十几毫秒回答，第二个 Pod 200 毫秒左右跑完；优先级 1 的 Pod 比先开始的优先级 3 的 Pod 先跑完；内核自检里两个绑在同一个 CPU 上、不让出的忙循环都有进展，优先级 1 的拿到的 CPU 大约是优先级 3 的十几倍；同一个 CPU 上有不让出的优先级 3 的忙循环时，优先级 1 的线程睡 5 毫秒平均晚 5 毫秒、最多晚 6 毫秒醒来（就是下一个 10 毫秒的时钟中断，忙循环不额外拖延）；等事件的线程在通知后 0–1 毫秒醒来；2 个 CPU 上两个忙循环的总计算量是一个的 2.0 倍左右，4 个 CPU 时受宿主机空闲 CPU 的限制在 1–2.3 倍之间。
+**测量**（开发机，4 vCPU，QEMU 8.2 TCG，`scripts/smp-test.sh`）：两个 CPU 密集的 Pod（各 300 万次循环、900 万条指令）在 2 个 CPU 的节点上同时跑，两个都只比单独跑时多用了几十毫秒，吞吐是单独跑一个的 1.8–2.0 倍（宿主机空闲的 CPU 不够时会低一些）；1 个 CPU 的节点上一个死循环的 Pod 跑着时，服务型 Pod 经 `services/proxy` 十几毫秒回答，第二个 Pod 200 毫秒左右跑完；优先级 1 的 Pod 比先开始的优先级 3 的 Pod 先跑完；内核自检里两个绑在同一个 CPU 上、不让出的忙循环都有进展，优先级 1 的拿到的 CPU 大约是优先级 3 的十几倍；同一个 CPU 上有不让出的优先级 3 的忙循环时，优先级 1 的线程睡 5 毫秒平均晚 5 毫秒、最多晚 6 毫秒醒来（就是下一个 10 毫秒的时钟中断，忙循环不额外拖延）；等事件的线程在通知后 0–1 毫秒醒来；2 个 CPU 上两个忙循环的总计算量是一个的 2.0 倍左右，4 个 CPU 时受宿主机空闲 CPU 的限制在 1–2.3 倍之间。空闲的内核节点（注册好、没有 Pod）以前一直轮询，占满宿主机的一个 CPU；现在 `hlt` 等中断，只占 1.7% 左右（QEMU TCG 进程 10 秒里的 CPU 时间），所以同一台机器上的几个 QEMU 节点不再互相抢 CPU，`scripts/smoke.sh` 在空闲的开发机上不到一分钟跑完。
 
 **尚未完成**：没有页保护的线程栈（栈溢出就是内存踩坏，没有保护页）；大锁让同一个节点上的任务访问共享状态时串行（工具调用、网络、kv 的吞吐是单线程的），服务型 Pod 的请求都在分发线程上一个一个地跑（不按 Pod 并发）；调度器一把全局锁、没有 NUMA 和缓存亲和的考虑，负载均衡只有空闲时偷和就绪时挑空闲 CPU；设备中断都发给启动处理器，没有中断亲和；时钟是固定的 100 Hz（没有无时钟空闲）；磁盘请求同步地等完成（等的时候放开 CPU，但拿着大锁）；x2APIC 在 QEMU TCG 上没有（TCG 的 `-cpu max` 不报 x2APIC，那里用 xAPIC），x2APIC 的路径只在真机 / KVM 上跑；没有 CPU 热插拔和关机时停掉其余 CPU；模拟节点的优先级不起作用（交给宿主操作系统调度）；CPU 的配额只有燃料（指令数），没有按时间片的 CPU 份额（`requests.cpu` 不影响节点上的调度）。
 

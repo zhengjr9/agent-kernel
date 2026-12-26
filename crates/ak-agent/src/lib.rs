@@ -695,6 +695,17 @@ impl Agent {
                     break;
                 };
                 handled = true;
+                // 排队的时候就被取消了：不跑
+                let id = Msg::parse(&line).and_then(|m| m.get_u64("task"));
+                let cancelled = id
+                    .and_then(|t| self.io.mail.get(&t))
+                    .is_some_and(|q| q.iter().any(|l| l.starts_with("CANCEL ")));
+                if cancelled {
+                    if let Some(t) = id {
+                        self.io.mail.remove(&t);
+                    }
+                    continue;
+                }
                 self.handle(&line, link, plat);
             }
         }
@@ -864,6 +875,8 @@ impl Agent {
                     && self.running.len() >= self.slots as usize
                 {
                     if !self.running.contains(&id) {
+                        // 排队时就开信箱：STREAM / STOP / CANCEL 先存着，开始跑时就能看到
+                        self.io.mail.entry(id).or_default();
                         self.queued.push_back(String::from(line));
                     }
                     return;
