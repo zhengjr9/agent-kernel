@@ -522,6 +522,27 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" 
 sleep 1
 has '"phase":"Pending"' $A get pod needs-intel && pass "nodeSelector virt=vmx stays Pending (no Intel nodes)" || fail "needs-intel pending"
 
+echo "== live output and stdin (attach -i, logs -f) on a kernel node"
+# kernel-2 走串口链路：Pod 的 stdin@ 等 attach 送来的输入，输出边跑边送上来
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: repl}
+spec:
+  nodeName: kernel-2
+  containers: [{name: agent, stdin: true}]
+  program: |
+    "waiting" emit cr begin stdin@ dup len 0 = if drop 1 else "got " swap cat emit 0 then until "bye" emit
+POD
+wait_for "the stdin pod runs on kernel-2" 60 bash -c "$A get pods | grep -qE 'repl .*Running'"
+( timeout 120 curl -sN -H "Authorization: Bearer $ADMIN" "http://$API/api/v1/namespaces/default/pods/repl/log?follow=true" > target/smoke-logs-f.out 2>&1 & echo $! > target/smoke-logs-f.pid )
+wait_for "logs -f shows the kernel pod's output while it waits for input" 20 grep -q waiting target/smoke-logs-f.out
+out=$(python3 scripts/wsattach.py "$API" "$ADMIN" "/api/v1/namespaces/default/pods/repl/attach?stdin=true&stdout=true" alpha beta); rc=$?
+[[ $rc == 0 && $out == *"got alpha"*"got beta"*bye* ]] \
+  && pass "attach -i feeds the kernel pod's stdin@ line by line and gets each answer live" || fail "attach -i: rc=$rc $out"
+wait_for "logs -f streams the answers and ends when the pod ends" 20 bash -c '! kill -0 $(cat target/smoke-logs-f.pid) 2>/dev/null && grep -q "got beta" target/smoke-logs-f.out && grep -q bye target/smoke-logs-f.out'
+$A delete pod repl >/dev/null 2>&1 || true
+
 echo "== resources"
 $A apply -f examples/manifests/resources.yaml
 wait_for "limits.memory: the kernel node's VM kills a memory hog (OOMKilled)" 40 has '"reason":"OOMKilled"' $A get pod mem-hog -o json

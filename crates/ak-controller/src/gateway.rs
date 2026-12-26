@@ -371,6 +371,41 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 if ok { "ok" } else { "err" }
             );
             s.finish_task(node, id, ok, out, fuel);
+            // 实时输出不要了（完整输出在 Pod 里），是否实时发留着（Pod 重跑时接着发）
+            if let Some(x) = s.stdio.get_mut(&id) {
+                x.live = String::new();
+                x.input = Vec::new();
+                x.waiting = false;
+            }
+        }
+        "OUT" => {
+            // 正在跑的任务实时送上来的一段输出（exec、attach、logs -f 在看）
+            let Some(id) = m.get_u64("task") else { return };
+            let on_node = s
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.node.as_deref() == Some(node));
+            if on_node {
+                crate::stdio::on_out(s, id, &m.get_text("text").unwrap_or_default());
+            }
+        }
+        "READ" => {
+            // 程序调了 stdin@：有输入就回一行，没有就等
+            let Some(id) = m.get_u64("task") else { return };
+            let on_node = s
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.node.as_deref() == Some(node));
+            if on_node {
+                crate::stdio::on_read(s, id);
+            } else {
+                let _ = tx.send(
+                    Line::new("ANSWER")
+                        .num("task", id)
+                        .text("error", "task is not running on this node")
+                        .finish(),
+                );
+            }
         }
         "CALL" => {
             let (Some(id), Some(svc)) = (m.get_u64("task"), m.get("svc")) else {

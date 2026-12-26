@@ -158,6 +158,10 @@ pub struct TaskSpec {
     pub raw_ports: Vec<(u16, String)>,
     /// `protocol: UDP` 的端口：每个数据报跑一次程序，输出作为一个数据报回给发送方
     pub udp_ports: Vec<u16>,
+    /// `stdin: true`：程序的 `stdin@` 等 `kubectl attach -i` / `exec -i` 送来的输入（不写时读到结束）
+    pub stdin: bool,
+    /// `tty: true`：attach 时按终端处理（回显、行编辑、`\r\n`）
+    pub tty: bool,
     /// `priorityClassName` 和准入时填上的 `priority`（见 `priority.rs`）
     pub priority_class: Option<String>,
     pub priority: i64,
@@ -479,6 +483,8 @@ pub struct State {
     pub pod_index: BTreeMap<String, u32>,
     /// 控制面转给服务型 Pod 的请求（`INVOKE`）：编号 → 等结果的一方
     pub invokes: BTreeMap<u64, Invoke>,
+    /// Pod 的实时输出和标准输入（见 `stdio.rs`，不持久化）
+    pub stdio: BTreeMap<u64, crate::stdio::Stdio>,
     pub next_invoke: u64,
     /// 高可用时调度结果先复制给多数副本再下发（写前复制）：等着发的 RUN（节点名, 消息）
     pub held_runs: Vec<(String, String)>,
@@ -545,6 +551,7 @@ impl State {
         };
         // emptyDir 跟着 Pod 走
         self.empty_dirs.retain(|(task, _), _| *task != id);
+        self.stdio.remove(&id);
         // 服务型 Pod：让节点停止监听；正在跑的任务：让节点停下来（下一个 tick 就停，结果不再要）
         if t.phase == Phase::Running {
             if let Some(n) = t.node.as_ref().and_then(|n| self.nodes.get(n)) {

@@ -49,6 +49,7 @@ pub mod serviceaccount;
 pub mod smp;
 pub mod ssa;
 pub mod state;
+pub mod stdio;
 pub mod storage;
 pub mod strict;
 pub mod topology;

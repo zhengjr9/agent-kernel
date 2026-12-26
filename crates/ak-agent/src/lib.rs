@@ -366,6 +366,8 @@ pub struct Agent {
     servers: Vec<Server>,
     /// 下一个任务的 NetworkPolicy 出站白名单（RUN 的 `egress=`；None 不限）
     task_egress: Option<String>,
+    /// 下一个任务的输出要实时送回控制面（RUN 的 `stream=1`：exec、带 stdin 的 Pod）
+    task_stream: bool,
     /// 控制面分配的 Pod IP
     pod_ip: Option<String>,
     /// 当前任务是这个 Pod 的第几次运行（RUN 的 `run=`，RESULT 原样带回）
@@ -421,6 +423,7 @@ impl Agent {
             task_mem: 0,
             servers: Vec::new(),
             task_egress: None,
+            task_stream: false,
             pod_ip: None,
             task_run: 0,
             task_local: Vec::new(),
@@ -688,6 +691,7 @@ impl Agent {
                     .map(|l| parse_local_mounts(&l))
                     .unwrap_or_default();
                 self.task_egress = m.get_text("egress");
+                self.task_stream = m.get("stream") == Some("1");
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
                     let port = port as u16;
@@ -1018,6 +1022,8 @@ impl Agent {
                         link,
                         plat,
                         cancelled: false,
+                        stream: core::mem::take(&mut self.task_stream),
+                        sent: 0,
                     };
                     match isolator.as_mut() {
                         // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
@@ -1248,7 +1254,15 @@ struct TaskHost<'a> {
     plat: &'a mut dyn Platform,
     /// 控制面发了 CANCEL（Pod 被删掉、或者已经在别的节点上重跑）
     cancelled: bool,
+    /// 输出实时送回控制面（`OUT`）：RUN 带 `stream=1`，或者跑着的时候控制面发了 `STREAM`
+    /// （有人 attach 或者 `logs -f`）
+    stream: bool,
+    /// 已经送出去的输出长度
+    sent: usize,
 }
+
+/// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
+const STDIN_TIMEOUT_SECS: u64 = 3600;
 
 /// 被取消的任务的错误信息
 pub const CANCELLED: &str = "cancelled by the control plane";
@@ -1326,6 +1340,12 @@ impl Host for TaskHost<'_> {
                     Err(alloc::format!("HTTP {code}: {}", snippet.trim_end()))
                 }
             }
+            Tool::Stdin => {
+                // 控制面有一行就回一行（带换行），输入结束时回空串
+                let line = Line::new("READ").num("task", self.task).finish();
+                self.wait_answer_for(line, STDIN_TIMEOUT_SECS)
+                    .map(|a| Some(Value::Str(a)))
+            }
             Tool::Tcp | Tool::Udp => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
                 self.tcp(&get(0), &get(1), t == Tool::Udp)
@@ -1365,6 +1385,19 @@ impl Host for TaskHost<'_> {
 
     fn cancelled(&self) -> Option<String> {
         self.cancelled.then(|| CANCELLED.to_string())
+    }
+
+    fn flush(&mut self, out: &str) {
+        if !self.stream || out.len() <= self.sent {
+            return;
+        }
+        self.link.write_str(
+            &Line::new("OUT")
+                .num("task", self.task)
+                .text("text", &out[self.sent..])
+                .finish(),
+        );
+        self.sent = out.len();
     }
 }
 
@@ -1611,7 +1644,11 @@ impl TaskHost<'_> {
         if let Some(line) = line {
             let mut handled = false;
             if let Some(m) = Msg::parse(&line) {
-                if m.verb == "RESYNC" {
+                if m.verb == "STREAM" && m.get_u64("task") == Some(self.task) {
+                    // 有人要实时看这个任务的输出：下一次 flush 把到目前为止的都送出去
+                    self.stream = true;
+                    handled = true;
+                } else if m.verb == "RESYNC" {
                     // 控制面重启或换了主副本：马上重新注册并报告这个任务还在跑，免得被当成丢了重排
                     self.link.write_str(self.hello);
                     handled = true;
@@ -1756,6 +1793,8 @@ impl TaskHost<'_> {
                     link: self.link,
                     plat: self.plat,
                     cancelled: false,
+                    stream: false,
+                    sent: 0,
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -1922,8 +1961,12 @@ impl TaskHost<'_> {
 
     /// 发出请求（ASK / CALL），阻塞等待同一任务的 ANSWER；ANSWER 带 error 字段表示失败。
     fn wait_answer(&mut self, request: String) -> Result<String, String> {
+        self.wait_answer_for(request, ASK_TIMEOUT_SECS)
+    }
+
+    fn wait_answer_for(&mut self, request: String, timeout: u64) -> Result<String, String> {
         self.link.write_str(&request);
-        let deadline = self.plat.uptime_secs() + ASK_TIMEOUT_SECS;
+        let deadline = self.plat.uptime_secs() + timeout;
         loop {
             if let Some(line) = self.io.read_line(self.link) {
                 if let Some(m) = Msg::parse(&line) {
@@ -2745,6 +2788,55 @@ mod tests {
         assert!(out.contains("INVOKED call=4 code=200"), "{out}");
         assert!(
             out.contains(&Line::new("x").text("body", "<a>\n<b>\n").finish()[2..]),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn live_output_and_stdin() {
+        let mut a = agent();
+        let (mut p, mut w) = (Pipe::default(), Clock(0));
+        a.poll(&mut p, &mut w);
+        p.take();
+        // stream=1：调工具之前把已有的输出送上来；stdin@ 发 READ，等 ANSWER 里的一行
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("stream", "1")
+                .text("prog", "\"hi \" emit stdin@ emit stdin@ len . \"end\" emit")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "x\n")
+                .finish(),
+        );
+        p.feed(&Line::new("ANSWER").num("task", 1).text("text", "").finish());
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        let first_out = out.find("OUT task=1").expect(&out);
+        let first_read = out.find("READ task=1").expect(&out);
+        assert!(first_out < first_read, "{out}");
+        assert!(
+            out.contains(&Line::new("OUT").num("task", 1).text("text", "x\n").finish()),
+            "{out}"
+        );
+        assert_eq!(result_of(&out, 1), ("ok".into(), "hi x\n0 end".into()));
+        // 没有 stream=1：不发 OUT，直到控制面发 STREAM，之后第一次 flush 把到目前为止的都送上来
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 2)
+                .text("prog", "\"a\" emit stdin@ drop \"b\" emit node drop")
+                .finish(),
+        );
+        p.feed(&Line::new("STREAM").num("task", 2).finish());
+        p.feed(&Line::new("ANSWER").num("task", 2).text("text", "").finish());
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert_eq!(out.matches("OUT task=2").count(), 1, "{out}");
+        assert!(
+            out.contains(&Line::new("OUT").num("task", 2).text("text", "ab").finish()),
             "{out}"
         );
     }
