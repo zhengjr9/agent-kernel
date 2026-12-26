@@ -69,7 +69,9 @@ for _ in $(seq 1 100); do
   sleep 0.3
 done
 expect "agent loop runs model tool calls on a kernel node" "[mock-llm] done: kv_set=ok; word_triple=42" "$out"
-expect "the tool really ran in the kernel" "14" "$($A run - --caps kv --node kernel-1 --wait <<<'"n" kv@ .')"
+# 记忆按 Pod 隔离、存在控制面里：模型经内核节点写的 kv 落在这个 Pod 自己的作用域里，程序最后也读得到
+expect "the tool really ran in the kernel" "14" "$($A memory get pod/default/agent-loop n)"
+expect "the pod reads back what the model's tool call stored" "14" "$($A logs agent-loop)"
 
 echo "== failover (kernel node killed mid-task)"
 kill $SIM; sleep 0.5   # 只留两个内核节点，保证任务落在内核上

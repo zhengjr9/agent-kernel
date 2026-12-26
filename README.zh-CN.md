@@ -39,7 +39,7 @@
 | 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。还有每个 Pod 的执行记录、Prometheus 的 `/metrics` 和评测工具。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 150 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 

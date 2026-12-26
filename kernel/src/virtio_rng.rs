@@ -62,7 +62,11 @@ pub fn init() -> Option<(usize, alloc::string::String)> {
 }
 
 /// 再从设备补一点熵（启动用户进程时调用）。
+/// 几个任务线程可能同时启动用户进程：设备的队列一次只给一个用
+static LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
 pub fn reseed() {
+    let _g = LOCK.lock();
     if let Some(r) = dev() {
         let mut b = [0u8; 32];
         let n = read(r, &mut b);

@@ -39,7 +39,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 🤖 **A model-side agent harness** | `akd` talks to the Anthropic Messages API and OpenAI-compatible endpoints itself (streaming, retries, rate limits, token and cost accounting, budgets), configured per namespace from a ConfigMap and a Secret. `chat` keeps conversations, and `agent` lets the model drive: its tool calls (builtin tools, words the pod exports, MCP servers) run back on the pod's node under the pod's caps, hooks and NetworkPolicy. Per-pod transcripts, Prometheus `/metrics` and an eval runner come with it. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
-| 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 150 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
+| 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 149 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
 

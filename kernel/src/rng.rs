@@ -53,12 +53,16 @@ fn block(key: &[u32; 8], counter: u64) -> [u8; 64] {
     out
 }
 
+/// 多个 CPU 上的线程都会取随机数（几个用户进程同时启动、系统调用 `random`）：状态由一把关中断的自旋锁保护
+static LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
 fn st() -> &'static mut State {
     unsafe { &mut *core::ptr::addr_of_mut!(ST) }
 }
 
 /// 把一段熵混进密钥。
 pub fn mix(data: &[u8]) {
+    let _g = LOCK.lock();
     let s = st();
     for (i, b) in data.iter().enumerate() {
         let k = &mut s.key[(i / 4) % 8];
@@ -141,6 +145,7 @@ pub fn seed_hw(data: &[u8], src: &'static str) {
 }
 
 pub fn fill(out: &mut [u8]) {
+    let _g = LOCK.lock();
     let s = st();
     // 每次都先混一点新的 TSC
     s.key[0] ^= crate::clock::rdtsc() as u32;

@@ -230,7 +230,7 @@ pub const STACK_PAGES: u64 = 32;
 /// `mem_grow` 的堆从这里往上长
 pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
 
-static mut NEXT_PID: u32 = 1;
+static NEXT_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 pub struct Process {
     pub pid: u32,
@@ -263,10 +263,7 @@ impl Process {
     ) -> Result<Process, SpawnErr> {
         let asp = AddressSpace::new().ok_or(SpawnErr::NoMemory)?;
         let mut p = Process {
-            pid: unsafe {
-                NEXT_PID += 1;
-                NEXT_PID - 1
-            },
+            pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             asp,
             ctx: Box::default(),
             fx: Box::new(Fx([0; 512])),

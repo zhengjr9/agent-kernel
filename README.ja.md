@@ -39,7 +39,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🤖 **モデル側のエージェント・ハーネス** | `akd` が Anthropic Messages API と OpenAI 互換のエンドポイントに自分でつなぎます（ストリーミング、リトライ、レート制限、トークンと費用の記録、予算）。設定は名前空間ごとの ConfigMap と Secret です。`chat` は会話を保ち、`agent` ではモデルが主導します。モデルのツール呼び出し（組み込みツール、Pod が公開するワード、MCP サーバー）は Pod のノードに戻って実行され、Pod の caps、フック、NetworkPolicy がそのまま効きます。Pod ごとの実行記録、Prometheus の `/metrics`、評価ツールも付いています。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 150 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
