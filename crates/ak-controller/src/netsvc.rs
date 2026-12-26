@@ -860,6 +860,26 @@ pub fn invoke(
     source: &str,
     to: crate::state::Invoke,
 ) -> Result<(), String> {
+    invoke_conn(s, pod, node, req, source, to, 0)
+}
+
+/// 一条连接上的会话：按行的端口一条连接转多次，`conn` 让 Pod 看到同一个 `REQUEST_CONN`。
+static NEXT_CONN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// 给控制面这一侧的连接（NodePort、port-forward）分一个连接号，和节点自己的连接号不重。
+pub fn new_conn() -> u32 {
+    0x8000_0000 | NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn invoke_conn(
+    s: &mut State,
+    pod: u64,
+    node: &str,
+    req: &HttpReq,
+    source: &str,
+    to: crate::state::Invoke,
+    conn: u32,
+) -> Result<(), String> {
     let n = s.nodes.get(node).ok_or("endpoint node is gone")?;
     s.next_invoke += 1;
     let call = s.next_invoke;
@@ -870,8 +890,13 @@ pub fn invoke(
         .kv("method", &req.method)
         .text("path", &path)
         .text("body", &req.body)
-        .text("source", source)
-        .finish();
+        .text("source", source);
+    let line = if conn != 0 {
+        line.num("conn", u64::from(conn))
+    } else {
+        line
+    }
+    .finish();
     if !n.send(line) {
         return Err("endpoint node is not connected".into());
     }

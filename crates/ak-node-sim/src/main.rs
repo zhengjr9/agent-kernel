@@ -1,4 +1,5 @@
 //! ak-node-sim：和内核用的是同一份 `ak-agent`，只是链路换成 TCP、时钟换成宿主时钟。
+use ak_agent::Proto;
 use ak_agent::{Agent, Link, NodeInfo, Platform};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -117,14 +118,32 @@ fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, u6
 #[derive(Default)]
 struct PodNet {
     ip: Option<std::net::Ipv4Addr>,
-    /// (Pod IP, 端口, 原始 TCP, 监听)：每个服务型 Pod 在自己的 127.10.x.y 上监听
-    listeners: Vec<(std::net::Ipv4Addr, u16, bool, std::net::TcpListener)>,
-    /// 连接号 → (连接, 原始 TCP)
+    /// (Pod IP, 端口, 协议, 监听)：每个服务型 Pod 在自己的 127.10.x.y 上监听
+    listeners: Vec<(std::net::Ipv4Addr, u16, Proto, std::net::TcpListener)>,
+    /// 连接号 → (连接, 原始 TCP)：交给 agent、等 respond 的一次性连接
     conns: std::collections::BTreeMap<u32, (TcpStream, bool)>,
+    /// 按行的连接（一直开着）
+    lines: Vec<LineConn>,
     next: u32,
     /// 不阻塞的 http：每个请求一个线程，结果从通道取
     pending:
         std::collections::BTreeMap<u32, std::sync::mpsc::Receiver<Result<(u16, String), String>>>,
+}
+
+/// 按行协议的一条连接：不阻塞地读，收齐一行交给 agent，等它回答再交下一行。
+struct LineConn {
+    id: u32,
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    s: TcpStream,
+    buf: Vec<u8>,
+    /// 对方关了写方向
+    eof: bool,
+    /// 有一行交给 agent 了，还没回答
+    busy: bool,
+    /// 第一行是别的 agent 发的 `AK-SOURCE …` 时记下的来源
+    source: String,
+    first: bool,
 }
 
 type Request = (String, String, Vec<(String, String)>, String);
@@ -381,7 +400,7 @@ impl Platform for Host {
     fn set_pod_ip(&mut self, ip: &str) {
         self.4.ip = ip.parse().ok();
     }
-    fn listen(&mut self, ip: &str, port: u16, raw: bool) -> Result<(), String> {
+    fn listen(&mut self, ip: &str, port: u16, proto: Proto) -> Result<(), String> {
         let ip: std::net::Ipv4Addr = if ip.is_empty() {
             self.4.ip.ok_or("no pod IP assigned yet")?
         } else {
@@ -393,7 +412,7 @@ impl Platform for Host {
         let l = std::net::TcpListener::bind((ip, port))
             .map_err(|e| format!("listen {ip}:{port}: {e}"))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
-        self.4.listeners.push((ip, port, raw, l));
+        self.4.listeners.push((ip, port, proto, l));
         Ok(())
     }
     fn unlisten(&mut self, ip: &str, port: u16) {
@@ -408,9 +427,89 @@ impl Platform for Host {
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         let pn = &mut self.4;
-        for (ip, port, raw, l) in &pn.listeners {
-            if let Ok((mut s, _)) = l.accept() {
-                if *raw {
+        // 按行的连接：收齐一行就交出去
+        let mut i = 0;
+        while i < pn.lines.len() {
+            let c = &mut pn.lines[i];
+            if !c.eof {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match c.s.read(&mut tmp) {
+                        Ok(0) => {
+                            c.eof = true;
+                            break;
+                        }
+                        Ok(n) => c.buf.extend_from_slice(&tmp[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            c.eof = true;
+                            break;
+                        }
+                    }
+                    if c.buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+            }
+            if !c.busy {
+                let line = match c.buf.iter().position(|b| *b == b'\n') {
+                    Some(k) => Some(c.buf.drain(..=k).collect::<Vec<u8>>()),
+                    None if c.eof && !c.buf.is_empty() => Some(std::mem::take(&mut c.buf)),
+                    None => None,
+                };
+                if let Some(l) = line {
+                    let text = String::from_utf8_lossy(&l)
+                        .trim_end_matches('\n')
+                        .trim_end_matches('\r')
+                        .to_string();
+                    let first = std::mem::replace(&mut c.first, false);
+                    if first {
+                        if let Some(src) = text.strip_prefix(ak_agent::RAW_SOURCE) {
+                            c.source = src.trim().to_string();
+                            continue;
+                        }
+                    }
+                    c.busy = true;
+                    return Some(ak_agent::Incoming {
+                        conn: c.id,
+                        ip: c.ip.to_string(),
+                        port: c.port,
+                        method: "LINE".into(),
+                        path: String::new(),
+                        body: text,
+                        source: c.source.clone(),
+                    });
+                }
+                if c.eof {
+                    let _ = c.s.shutdown(std::net::Shutdown::Both);
+                    pn.lines.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        for (ip, port, proto, l) in &pn.listeners {
+            if let Ok((s, _)) = l.accept() {
+                if *proto == Proto::Line {
+                    if s.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    pn.next += 1;
+                    pn.lines.push(LineConn {
+                        id: pn.next,
+                        ip: *ip,
+                        port: *port,
+                        s,
+                        buf: Vec::new(),
+                        eof: false,
+                        busy: false,
+                        source: String::new(),
+                        first: true,
+                    });
+                    continue;
+                }
+                let mut s = s;
+                if *proto == Proto::Tcp {
                     let Some(body) = read_raw(&mut s) else {
                         continue;
                     };
@@ -452,6 +551,13 @@ impl Platform for Host {
         None
     }
     fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if let Some(c) = self.4.lines.iter_mut().find(|c| c.id == conn) {
+            let _ = c.s.set_nonblocking(false);
+            let _ = c.s.write_all(body.as_bytes());
+            let _ = c.s.set_nonblocking(true);
+            c.busy = false;
+            return;
+        }
         if let Some((mut s, raw)) = self.4.conns.remove(&conn) {
             if raw {
                 let _ = s.write_all(body.as_bytes());

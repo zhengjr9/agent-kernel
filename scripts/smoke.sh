@@ -379,6 +379,40 @@ while True:
 print(out.decode(), end="")' 2>&1 || true)
 [[ "$np_out" == "raw:from-host from " ]] && pass "a host client reaches the kernel pod through NodePort 30070 (raw TCP via the node link)" || fail "nodeport: $np_out"
 $A delete pod raw-echo >/dev/null 2>&1; $A delete service raw-echo >/dev/null 2>&1 || true
+# 按行的交互式 TCP：kernel-1 上的 line-… 端口，kernel-2 的 Agent 按 Pod IP 一次发两行（节点的 Pod 网卡按行交给 Pod），
+# 宿主机经 NodePort 在一条连接上一行一行地问
+cat <<'POD' | $A apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: line-echo, labels: {app: line-echo}}
+spec:
+  nodeName: kernel-1
+  containers: [{name: agent, ports: [{name: line-echo, containerPort: 7100}]}]
+  program: |
+    "<" "REQUEST" env@ cat ">" cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: line-echo}
+spec:
+  type: NodePort
+  selector: {app: line-echo}
+  ports: [{port: 71, targetPort: 7100, nodePort: 30071}]
+POD
+wait_for "a line-protocol pod serves on kernel-1" 60 bash -c "$A get pods | grep -qE 'line-echo .*Running'"
+LIP=$($A get pod line-echo -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"].get("podIP",""))')
+printf '"%s:7100" "a\nb\n" tcp emit' "$LIP" | $A run - --caps tcp --node kernel-2 --wait > target/smoke-line.out 2>&1 || true
+grep -q "^<a>$" target/smoke-line.out && grep -q "^<b>$" target/smoke-line.out \
+  && pass "the kernel pod NIC hands a line-protocol pod one line at a time" || fail "line: $(cat target/smoke-line.out)"
+line_out=$(python3 -c '
+import socket
+s = socket.create_connection(("127.0.0.1", 30071), timeout=20)
+f = s.makefile("rwb"); got = []
+for m in ("x", "y"):
+    f.write((m + "\n").encode()); f.flush(); got.append(f.readline().decode().strip())
+print("|".join(got), end="")' 2>&1 || true)
+[[ "$line_out" == "<x>|<y>" ]] && pass "a host client talks line by line to the kernel pod through NodePort 30071" || fail "line nodeport: $line_out"
+$A delete pod line-echo >/dev/null 2>&1; $A delete service line-echo >/dev/null 2>&1 || true
 wait_for "the denial is reported back as an event and counted on the pod" 10 has "networkpolicy.deny" $A events
 $A delete networkpolicy counter-clients
 printf '"GET" "http://%s:8080/direct" "" http emit' "$IP2" | $A run - --caps http --node kernel-1 --wait > target/smoke-podip.out 2>&1 || true

@@ -119,56 +119,62 @@ pub fn read_raw(c: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// 把一段原始字节交给 Service 的一个原始 TCP 端点，等它的输出。
-/// Ok(None)：Service 的端点不是原始 TCP 的（调用方按 HTTP 处理）。
-pub fn raw_to_service(
+/// 给这条连接选一个端点：(Pod, 节点, 端口, 协议 `http` / `tcp` / `line`)。按行的连接整条用同一个端点。
+pub fn pick(st: &Shared, ns: &str, name: &str) -> Result<(u64, String, u16, &'static str), String> {
+    let mut s = st.lock().unwrap();
+    crate::netpol::check_proxy(&s, ns, name)?;
+    let (pod, node, _, port) = crate::netsvc::pick_endpoint(&mut s, ns, name)
+        .ok_or_else(|| format!("service {ns}/{name} has no endpoints"))?;
+    let proto = s
+        .tasks
+        .get(&pod)
+        .map(|t| t.spec.port_proto(port))
+        .unwrap_or("http");
+    Ok((pod, node, port, proto))
+}
+
+/// 经端点所在节点的链路把一段字节交给 Pod（`INVOKE method=TCP` 或 `LINE`），等它的输出。
+pub fn invoke_pod(
     st: &Shared,
-    ns: &str,
-    name: &str,
+    pod: u64,
+    node: &str,
+    port: u16,
+    method: &str,
     data: &[u8],
     who: &str,
-) -> Result<Option<Vec<u8>>, String> {
+    conn: u32,
+) -> Result<Vec<u8>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let mut s = st.lock().unwrap();
-        crate::netpol::check_proxy(&s, ns, name)?;
-        let Some((pod, node, _, port)) = crate::netsvc::pick_endpoint(&mut s, ns, name) else {
-            return Err(format!("service {ns}/{name} has no endpoints"));
-        };
-        let raw = s
-            .tasks
-            .get(&pod)
-            .is_some_and(|t| t.spec.raw_ports.iter().any(|(p, _)| *p == port));
-        if !raw {
-            return Ok(None);
-        }
         s.event(
-            &node,
+            node,
             &format!("task:{pod}"),
             "service.tcp",
-            &format!("{who} -> {ns}/{name} ({} bytes)", data.len()),
+            &format!("{who} {method} ({} bytes)", data.len()),
         );
         let req = crate::netsvc::HttpReq {
-            method: "TCP".into(),
-            url: format!("tcp://{name}.{ns}:{port}"),
+            method: method.into(),
+            url: format!("tcp://pod:{port}"),
             body: String::from_utf8_lossy(data).into_owned(),
         };
-        crate::netsvc::invoke(
+        crate::netsvc::invoke_conn(
             &mut s,
             pod,
-            &node,
+            node,
             &req,
             "",
             crate::state::Invoke::Waiter(tx),
+            conn,
         )?;
     }
     match rx.recv_timeout(Duration::from_secs(120)) {
-        Ok((_, body)) => Ok(Some(body.into_bytes())),
+        Ok((_, body)) => Ok(body.into_bytes()),
         Err(_) => Err("service backend did not answer in 120s".into()),
     }
 }
 
-/// 有没有原始 TCP 的端点（先看一眼决定按什么读）。
+/// 有没有不是 HTTP 的端点（先看一眼决定按什么读）。
 fn raw_endpoint(s: &crate::state::State, ns: &str, name: &str) -> bool {
     let Some(svc) = s.services.get(&(ns.to_string(), name.to_string())) else {
         return false;
@@ -178,7 +184,7 @@ fn raw_endpoint(s: &crate::state::State, ns: &str, name: &str) -> bool {
         .any(|(pod, _, _, port)| {
             s.tasks
                 .get(pod)
-                .is_some_and(|t| t.spec.raw_ports.iter().any(|(p, _)| p == port))
+                .is_some_and(|t| t.spec.port_proto(*port) != "http")
         })
 }
 
@@ -200,12 +206,35 @@ fn handle(mut c: TcpStream, port: u16, st: &Shared) -> std::io::Result<()> {
     };
     let who = format!("nodePort {port}");
     if raw {
-        let data = read_raw(&mut c)?;
-        let out = match raw_to_service(st, &ns, &name, &data, &who) {
-            Ok(Some(out)) => out,
-            Ok(None) => b"service endpoint is not a raw TCP port\n".to_vec(),
-            Err(e) => format!("{e}\n").into_bytes(),
+        let (pod, node, ep_port, proto) = match pick(st, &ns, &name) {
+            Ok(x) => x,
+            Err(e) => return c.write_all(format!("{e}\n").as_bytes()),
         };
+        if proto == "line" {
+            // 按行：连接一直开着，每收到一行交给同一个 Pod，回答写回去，直到对方关掉
+            c.set_read_timeout(Some(Duration::from_secs(300)))?;
+            let mut r = std::io::BufReader::new(c.try_clone()?);
+            let conn = crate::netsvc::new_conn();
+            loop {
+                let mut line = Vec::new();
+                if std::io::BufRead::read_until(&mut r, b'\n', &mut line)? == 0 {
+                    break;
+                }
+                let text: Vec<u8> = line
+                    .strip_suffix(b"\n")
+                    .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+                    .unwrap_or(&line)
+                    .to_vec();
+                let out = invoke_pod(st, pod, &node, ep_port, "LINE", &text, &who, conn)
+                    .unwrap_or_else(|e| format!("{e}\n").into_bytes());
+                c.write_all(&out)?;
+            }
+            let _ = c.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
+        let data = read_raw(&mut c)?;
+        let out = invoke_pod(st, pod, &node, ep_port, "TCP", &data, &who, 0)
+            .unwrap_or_else(|e| format!("{e}\n").into_bytes());
         c.write_all(&out)?;
         let _ = c.shutdown(std::net::Shutdown::Both);
         return Ok(());

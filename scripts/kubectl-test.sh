@@ -967,6 +967,51 @@ wait_for "an agent's tcp tool reaches the raw pod through its Service by name" 3
 has "echo:GET / HTTP/1.1" bash -c "curl -s --http0.9 --noproxy '*' --max-time 5 http://$TIP:7000/ 2>&1" \
   && pass "HTTP sent to a raw TCP port arrives as raw bytes" || fail "http on raw: $(curl -s --http0.9 --noproxy '*' --max-time 5 http://$TIP:7000/ 2>&1)"
 kubectl delete pod tcp-echo tcp-client >/dev/null; kubectl delete svc tcp-echo >/dev/null
+# 按行的交互式 TCP：line-… 端口，连接一直开着，每一行跑一次程序；kv 按连接号记住会话里的状态
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: line-echo, labels: {app: line-echo}}
+spec:
+  caps: [kv]
+  containers: [{name: agent, ports: [{name: line-chat, containerPort: 7100}]}]
+  program: |
+    "REQUEST_CONN" env@ "n" cat dup kv@ dup len 0 = if drop "0" then num 1 + dup rot swap kv!
+    "#" emit . "REQUEST" env@ emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: line-echo}
+spec:
+  type: NodePort
+  selector: {app: line-echo}
+  ports: [{port: 71, targetPort: 7100, nodePort: 30071}]
+Q
+wait_for "a line-protocol pod runs" 20 has "^Running$" kubectl get pod line-echo -o jsonpath='{.status.phase}'
+LIP=$(kubectl get pod line-echo -o jsonpath='{.status.podIP}')
+lineq() { python3 - "$@" <<'PY'
+import socket, sys
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
+f = s.makefile("rwb")
+got = []
+for msg in sys.argv[3:]:
+    f.write((msg + "\n").encode()); f.flush()
+    got.append(f.readline().decode().rstrip("\n"))
+s.shutdown(socket.SHUT_WR)
+rest = f.read().decode()
+print("|".join(got) + ("" if not rest else "+" + rest), end="")
+PY
+}
+export -f lineq
+[[ $(lineq "$LIP" 7100 hello again) == "#1 hello|#2 again" ]] \
+  && pass "a line-protocol client gets an answer per line on one open connection (pod IP)" || fail "line: $(lineq "$LIP" 7100 hello again 2>&1)"
+wait_for "the same works through NodePort 30071, with state per connection" 10 bash -c '[[ $(lineq 127.0.0.1 30071 a b c) == "#1 a|#2 b|#3 c" ]]'
+( kubectl port-forward pod/line-echo 38193:7100 > target/kubectl-pf-line.log 2>&1 & echo $! > target/kubectl-pf-line.pid )
+wait_for "kubectl port-forward listens on the line port" 10 grep -q "Forwarding from 127.0.0.1:38193 -> 7100" target/kubectl-pf-line.log
+[[ $(lineq 127.0.0.1 38193 x y) == "#1 x|#2 y" ]] \
+  && pass "kubectl port-forward answers each line as it arrives" || fail "pf line: $(lineq 127.0.0.1 38193 x y 2>&1) $(cat target/kubectl-pf-line.log)"
+kill "$(cat target/kubectl-pf-line.pid)" 2>/dev/null || true
+kubectl delete pod line-echo >/dev/null; kubectl delete svc line-echo >/dev/null
 kubectl create namespace prio-ns >/dev/null
 kubectl apply -n prio-ns -f - >/dev/null <<'Q'
 apiVersion: v1

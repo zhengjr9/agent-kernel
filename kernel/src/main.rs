@@ -123,10 +123,10 @@ impl Platform for KernelPlatform {
             p.set_ip(ip);
         }
     }
-    fn listen(&mut self, ip: &str, port: u16, raw: bool) -> Result<(), String> {
+    fn listen(&mut self, ip: &str, port: u16, proto: ak_agent::Proto) -> Result<(), String> {
         podnet::get()
             .ok_or_else(|| String::from("this node has no pod network"))?
-            .listen(ip, port, raw)
+            .listen(ip, port, proto)
     }
     fn unlisten(&mut self, ip: &str, port: u16) {
         if let Some(p) = podnet::get() {

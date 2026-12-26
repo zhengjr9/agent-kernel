@@ -5,7 +5,8 @@
 //! HTTP/1.1 请求（经节点链路的 `INVOKE`，和 services/proxy 一样），所以这里把 data 流里的字节按
 //! HTTP/1.1 请求拆开，逐个转给 Pod，再把响应写成 HTTP/1.1 写回去；不是 HTTP 的流量在 error 流里报错。
 //! 原始 TCP 的端口（端口名 `tcp` / `tcp-…`）不拆：本地连接关掉写的一半（data 流的 FIN）时，收到的全部
-//! 字节作为一个请求交给 Pod（`INVOKE method=TCP`），输出原样写回，再回 FIN。
+//! 字节作为一个请求交给 Pod（`INVOKE method=TCP`），输出原样写回，再回 FIN。按行的端口（`line` /
+//! `line-…`）每收齐一行就交给 Pod（`INVOKE method=LINE`），回答马上写回，连接一直开着。
 //! 只实现了 port-forward 用到的 SPDY 帧：SYN_STREAM / SYN_REPLY / DATA / RST_STREAM / SETTINGS /
 //! PING / GOAWAY / WINDOW_UPDATE。客户端的头部块用 `inflate.rs` 解（带 SPDY 字典），
 //! 回给客户端的头部块用不压缩的 stored 块。所有本地连接共用一条 WebSocket，请求按到达顺序一个个处理。
@@ -189,6 +190,10 @@ struct Stream {
     failed: bool,
     /// 原始 TCP 的端口：攒到 FIN 再整段转给 Pod
     raw: bool,
+    /// 按行的端口：每收齐一行转一次
+    line: bool,
+    /// 这条本地连接的连接号（Pod 里的 `REQUEST_CONN`）
+    conn: u32,
 }
 
 /// 从缓冲区里拆出一个完整的 HTTP/1.1 请求：Ok(Some((方法, 路径, 请求体))) / Ok(None) 还不完整 / Err 不是 HTTP。
@@ -256,7 +261,15 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// 把一段原始字节转给 Pod 的原始 TCP 端口，返回它的输出（出错时是错误说明）。
-fn forward_raw(st: &Shared, ns: &str, name: &str, port: u16, data: &[u8]) -> Vec<u8> {
+fn forward_raw(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    port: u16,
+    method: &str,
+    data: &[u8],
+    conn: u32,
+) -> Vec<u8> {
     let (tx, rx) = std::sync::mpsc::channel();
     let started = {
         let mut s = st.lock().unwrap();
@@ -267,17 +280,18 @@ fn forward_raw(st: &Shared, ns: &str, name: &str, port: u16, data: &[u8]) -> Vec
         match pod {
             Some((id, Phase::Running, Some(node))) => {
                 let hr = crate::netsvc::HttpReq {
-                    method: "TCP".into(),
+                    method: method.into(),
                     url: format!("tcp://{name}:{port}"),
                     body: String::from_utf8_lossy(data).into_owned(),
                 };
-                crate::netsvc::invoke(
+                crate::netsvc::invoke_conn(
                     &mut s,
                     id,
                     &node,
                     &hr,
                     "port-forward",
                     crate::state::Invoke::Waiter(tx),
+                    conn,
                 )
             }
             Some(_) => Err(format!("pod {name} is not running")),
@@ -351,8 +365,8 @@ fn forward(
     .into_bytes()
 }
 
-/// (Pod 写的端口, 其中原始 TCP 的端口)
-type Ports = (Vec<u16>, Vec<u16>);
+/// (Pod 写的端口, 其中不是 HTTP 的端口和它们的协议)
+type Ports = (Vec<u16>, Vec<(u16, &'static str)>);
 
 fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Ports, crate::api::Resp> {
     use crate::k8s_api::status_err;
@@ -392,7 +406,11 @@ fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Ports, crate:
     }
     Ok((
         t.spec.ports.clone(),
-        t.spec.raw_ports.iter().map(|(p, _)| *p).collect(),
+        t.spec
+            .raw_ports
+            .iter()
+            .map(|(p, _)| (*p, t.spec.port_proto(*p)))
+            .collect(),
     ))
 }
 
@@ -494,7 +512,9 @@ pub fn serve<S: Read + Write>(
                             port,
                             buf: Vec::new(),
                             failed,
-                            raw: raw_ports.contains(&port),
+                            raw: raw_ports.contains(&(port, "tcp")),
+                            line: raw_ports.contains(&(port, "line")),
+                            conn: crate::netsvc::new_conn(),
                         },
                     );
                     if failed {
@@ -540,7 +560,28 @@ pub fn serve<S: Read + Write>(
                     }
                     s.buf.extend_from_slice(&data);
                     let (port, request) = (s.port, s.request.clone());
-                    if s.raw {
+                    if s.line {
+                        // 收齐的每一行马上转给 Pod；FIN 时最后不带换行的那段也算一行
+                        let fin = flags & FLAG_FIN != 0;
+                        loop {
+                            let Some(s) = streams.get_mut(&id) else { break };
+                            let one = match s.buf.iter().position(|b| *b == b'\n') {
+                                Some(k) => s.buf.drain(..=k).collect::<Vec<u8>>(),
+                                None if fin && !s.buf.is_empty() => std::mem::take(&mut s.buf),
+                                None => break,
+                            };
+                            let text = one
+                                .strip_suffix(b"\n")
+                                .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+                                .unwrap_or(&one)
+                                .to_vec();
+                            let conn = s.conn;
+                            let out = forward_raw(st, ns, name, port, "LINE", &text, conn);
+                            for chunk in out.chunks(16 * 1024) {
+                                send(stream, data_frame(id, 0, chunk))?;
+                            }
+                        }
+                    } else if s.raw {
                         if s.buf.len() > 64 * 1024 {
                             s.failed = true;
                             let msg = format!(
@@ -553,13 +594,13 @@ pub fn serve<S: Read + Write>(
                             continue;
                         }
                         let data = std::mem::take(&mut s.buf);
-                        let out = forward_raw(st, ns, name, port, &data);
+                        let out = forward_raw(st, ns, name, port, "TCP", &data, 0);
                         for chunk in out.chunks(16 * 1024) {
                             send(stream, data_frame(id, 0, chunk))?;
                         }
                     }
                     loop {
-                        if streams.get(&id).is_some_and(|s| s.raw) {
+                        if streams.get(&id).is_some_and(|s| s.raw || s.line) {
                             break;
                         }
                         let Some(s) = streams.get_mut(&id) else { break };

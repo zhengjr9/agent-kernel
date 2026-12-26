@@ -18,7 +18,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 use crate::println;
 use crate::virtio_net::{is_pod_mac, VirtioNet};
-use ak_agent::Incoming;
+use ak_agent::{Incoming, Proto};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -35,6 +35,8 @@ const REQ_TIMEOUT_MS: u64 = 5_000;
 const ANNOUNCE_MS: u64 = 10_000;
 /// 原始 TCP：收到一些字节后停顿这么久，就当请求收完了（对方没关写方向时）
 const RAW_IDLE_MS: u64 = 300;
+/// 按行的连接空闲这么久没有新的一行就关掉
+const LINE_IDLE_MS: u64 = 300_000;
 
 /// Pod 网卡：在交给 smoltcp 之前过滤 ARP 请求，只回本节点有的地址。
 pub(crate) struct PodDev {
@@ -72,8 +74,11 @@ struct Conn {
     /// 连接打到的本地地址（哪个 Pod）
     ip: Ipv4Address,
     port: u16,
-    /// 原始 TCP（不按 HTTP 解析）
-    raw: bool,
+    /// 按什么收请求
+    proto: Proto,
+    /// 按行的连接：第一行是别的 agent 发的 `AK-SOURCE …` 时记下的来源
+    source: String,
+    first: bool,
     h: SocketHandle,
     buf: Vec<u8>,
     since: u64,
@@ -91,8 +96,8 @@ pub struct PodNet {
     sockets: SocketSet<'static>,
     pub ip: Option<Ipv4Address>,
     next_port: u16,
-    /// (Pod IP, 端口, 原始 TCP, 监听 socket)
-    listeners: Vec<(Ipv4Address, u16, bool, SocketHandle)>,
+    /// (Pod IP, 端口, 协议, 监听 socket)
+    listeners: Vec<(Ipv4Address, u16, Proto, SocketHandle)>,
     conns: Vec<Conn>,
     next_conn: u32,
     announced: u64,
@@ -257,18 +262,18 @@ impl PodNet {
         Ok(a)
     }
 
-    pub fn listen(&mut self, ip: &str, port: u16, raw: bool) -> Result<(), String> {
+    pub fn listen(&mut self, ip: &str, port: u16, proto: Proto) -> Result<(), String> {
         let a = self.pod_addr(ip)?;
         if let Some(l) = self
             .listeners
             .iter_mut()
             .find(|(x, p, _, _)| *x == a && *p == port)
         {
-            l.2 = raw;
+            l.2 = proto;
             return Ok(());
         }
         let h = self.new_listener(a, port)?;
-        self.listeners.push((a, port, raw, h));
+        self.listeners.push((a, port, proto, h));
         let o = a.octets();
         if !self.dev.mine.contains(&o) {
             self.dev.mine.push(o);
@@ -299,7 +304,7 @@ impl PodNet {
     fn pump(&mut self) {
         let mut i = 0;
         while i < self.listeners.len() {
-            let (ip, port, raw, h) = self.listeners[i];
+            let (ip, port, proto, h) = self.listeners[i];
             let s = self.sockets.get_mut::<tcp::Socket>(h);
             if s.is_active() {
                 let id = self.next_conn;
@@ -308,7 +313,9 @@ impl PodNet {
                     id,
                     ip,
                     port,
-                    raw,
+                    proto,
+                    source: String::new(),
+                    first: true,
                     h,
                     buf: Vec::new(),
                     since: clock::millis(),
@@ -344,6 +351,16 @@ impl PodNet {
             }
             let done = if c.closing {
                 s.send_queue() == 0 || now > c.since + REQ_TIMEOUT_MS * 2
+            } else if c.proto == Proto::Line {
+                // 按行的连接：对方关了、收完了最后一行，或者空闲太久
+                let up = !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived);
+                if up && !s.may_recv() && c.buf.is_empty() && !c.handed {
+                    c.closing = true;
+                    c.since = now;
+                    false
+                } else {
+                    !s.is_open() || (!c.handed && now > c.last + LINE_IDLE_MS)
+                }
             } else {
                 !s.is_open() || (!c.handed && now > c.since + REQ_TIMEOUT_MS)
             };
@@ -388,7 +405,41 @@ impl PodNet {
         self.poll();
         let now = clock::millis();
         for c in self.conns.iter_mut().filter(|c| !c.handed && !c.closing) {
-            if c.raw {
+            if c.proto == Proto::Line {
+                let s = self.sockets.get_mut::<tcp::Socket>(c.h);
+                let up = !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived);
+                let eof = up && !s.may_recv();
+                loop {
+                    let line = match c.buf.iter().position(|b| *b == b'\n') {
+                        Some(k) => c.buf.drain(..=k).collect::<Vec<u8>>(),
+                        None if eof && !c.buf.is_empty() => core::mem::take(&mut c.buf),
+                        None => break,
+                    };
+                    let text = String::from_utf8_lossy(&line)
+                        .trim_end_matches('\n')
+                        .trim_end_matches('\r')
+                        .to_string();
+                    if core::mem::replace(&mut c.first, false) {
+                        if let Some(src) = text.strip_prefix(ak_agent::RAW_SOURCE) {
+                            c.source = src.trim().to_string();
+                            continue;
+                        }
+                    }
+                    c.handed = true;
+                    let o = c.ip.octets();
+                    return Some(Incoming {
+                        conn: c.id,
+                        ip: format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
+                        port: c.port,
+                        method: "LINE".into(),
+                        path: String::new(),
+                        body: text,
+                        source: c.source.clone(),
+                    });
+                }
+                continue;
+            }
+            if c.proto == Proto::Tcp {
                 // 原始 TCP：对方关掉了写方向、停顿了一会儿、收满了，或者快超时了
                 let s = self.sockets.get_mut::<tcp::Socket>(c.h);
                 // 握手还没完成时 may_recv 也是 false：先等连接建立
@@ -442,7 +493,8 @@ impl PodNet {
             404 => "Not Found",
             _ => "Error",
         };
-        let resp = if c.raw {
+        let line = c.proto == Proto::Line;
+        let resp = if c.proto != Proto::Http {
             String::from(body)
         } else {
             format!(
@@ -452,8 +504,14 @@ impl PodNet {
         };
         let mut sent = 0;
         let deadline = clock::millis() + REQ_TIMEOUT_MS;
-        c.closing = true;
-        c.since = clock::millis();
+        if line {
+            // 按行的连接写完不关，等下一行
+            c.handed = false;
+            c.last = clock::millis();
+        } else {
+            c.closing = true;
+            c.since = clock::millis();
+        }
         let h = c.h;
         while sent < resp.len() {
             let s2 = self.sockets.get_mut::<tcp::Socket>(h);

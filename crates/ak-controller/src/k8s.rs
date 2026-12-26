@@ -575,7 +575,10 @@ fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
             }
         }
         if let Some(name) = p.get("name").and_then(Json::str) {
-            if name == "tcp" || name.starts_with("tcp-") {
+            if ["tcp", "line"]
+                .iter()
+                .any(|k| name == *k || name.starts_with(&format!("{k}-")))
+            {
                 raw.push((port as u16, name.to_string()));
             }
         }

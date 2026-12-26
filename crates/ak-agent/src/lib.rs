@@ -105,10 +105,9 @@ pub trait Platform {
     fn set_dns(&mut self, _port: u16) {}
     /// 控制面分配的 Pod 网络地址（WELCOME 的 `podip=`）。
     fn set_pod_ip(&mut self, _ip: &str) {}
-    /// 服务型 Pod：在 Pod 网络上的这个 Pod 自己的地址（`ip`，空表示节点的 Pod IP）上监听一个端口。
-    /// `raw`：这个端口收原始 TCP（读到对方关闭写方向或停顿，整段字节作为请求体、方法是 `TCP`，
-    /// 响应原样写回后关闭），不按 HTTP 解析。
-    fn listen(&mut self, _ip: &str, _port: u16, _raw: bool) -> Result<(), String> {
+    /// 服务型 Pod：在 Pod 网络上的这个 Pod 自己的地址（`ip`，空表示节点的 Pod IP）上监听一个端口，
+    /// 按 `proto` 收请求（见 [`Proto`]）。
+    fn listen(&mut self, _ip: &str, _port: u16, _proto: Proto) -> Result<(), String> {
         Err("this node has no pod network".into())
     }
     fn unlisten(&mut self, _ip: &str, _port: u16) {}
@@ -116,7 +115,7 @@ pub trait Platform {
     fn accept(&mut self) -> Option<Incoming> {
         None
     }
-    /// 给入站请求回响应并关掉连接。
+    /// 给入站请求回响应并关掉连接（[`Proto::Line`] 的连接写完不关，等下一行）。
     fn respond(&mut self, _conn: u32, _code: u16, _body: &str) {}
 }
 
@@ -216,9 +215,55 @@ pub struct Incoming {
     pub source: String,
 }
 
+/// 服务型 Pod 的端口按什么收请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    /// HTTP/1.1：一个请求跑一次程序，输出是响应体
+    Http,
+    /// 原始 TCP（端口名 `tcp` / `tcp-…`）：读到对方关掉写方向或停顿，整段字节是请求（方法 `TCP`），
+    /// 输出原样写回后关闭
+    Tcp,
+    /// 按行的交互式 TCP（端口名 `line` / `line-…`）：连接一直开着，每收到一行跑一次程序
+    /// （方法 `LINE`，请求体是这一行，不带换行），输出加上换行写回；对方关掉连接时结束
+    Line,
+}
+
+impl Proto {
+    pub fn parse(s: &str) -> Proto {
+        match s {
+            "tcp" => Proto::Tcp,
+            "line" => Proto::Line,
+            _ => Proto::Http,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Proto::Http => "http",
+            Proto::Tcp => "tcp",
+            Proto::Line => "line",
+        }
+    }
+}
+
+/// 按行协议的一条输出：末尾没有换行时补一个。
+fn line_out(mut s: String) -> String {
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// 整段字节按行拆开（最后一行可以不带换行；`\r\n` 也算一行）。
+fn split_lines(body: &str) -> Vec<String> {
+    body.split_inclusive('\n')
+        .map(|l| l.trim_end_matches('\n').trim_end_matches('\r').to_string())
+        .collect()
+}
+
 /// 节点上一个服务型 Pod（Pod 规格里写了 `ports`）：一直处于 Running，每来一个请求跑一次程序。
 struct Server {
     id: u64,
+    proto: Proto,
     /// 这个 Pod 自己的 IP（RUN 的 `podip=`；老的控制面不给时是节点的 Pod IP）
     ip: String,
     port: u16,
@@ -517,6 +562,29 @@ impl Agent {
         link: &mut dyn Link,
         plat: &mut dyn Platform,
     ) -> (u16, String) {
+        // 按行的端口收到整段字节（控制面转来的、tcp 工具发来的）：一行一行地跑
+        if self.servers[i].proto == Proto::Line && req.method == "TCP" {
+            let mut code = 200;
+            let mut out = String::new();
+            for line in split_lines(&req.body) {
+                let one = Incoming {
+                    conn: req.conn,
+                    ip: req.ip.clone(),
+                    port: req.port,
+                    method: "LINE".into(),
+                    path: String::new(),
+                    body: line,
+                    source: req.source.clone(),
+                };
+                let (c, o) = self.run_request(i, &one, link, plat);
+                out.push_str(&o);
+                if c != 200 {
+                    code = c;
+                    break;
+                }
+            }
+            return (code, out);
+        }
         let s = &self.servers[i];
         if let Some(allow) = &s.allow {
             if !allow.iter().any(|a| *a == req.source) {
@@ -539,11 +607,17 @@ impl Agent {
         env.insert("REQUEST_METHOD".into(), req.method.clone());
         env.insert("REQUEST_PATH".into(), req.path.clone());
         env.insert("REQUEST_SOURCE".into(), req.source.clone());
+        if req.conn != 0 {
+            env.insert("REQUEST_CONN".into(), format!("{}", req.conn));
+        }
         let exec = self.exec_program(id, fuel, mem, &caps, &env, None, &src, link, plat);
-        let (code, status, out) = match &exec.result {
+        let (code, status, mut out) = match &exec.result {
             Ok(()) => (200, "ok", exec.out.clone()),
             Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
         };
+        if req.method == "LINE" {
+            out = line_out(out);
+        }
         link.write_str(
             &Line::new("SERVED")
                 .num("task", id)
@@ -640,15 +714,20 @@ impl Agent {
                             old.id
                         ));
                     }
-                    let raw = m.get("raw") == Some("1");
-                    match plat.listen(&ip, port, raw) {
+                    let proto = match m.get("proto") {
+                        Some(p) => Proto::parse(p),
+                        None if m.get("raw") == Some("1") => Proto::Tcp,
+                        None => Proto::Http,
+                    };
+                    match plat.listen(&ip, port, proto) {
                         Ok(()) => {
                             plat.console(&format!(
                                 "[agent] pod task {id}: serving {} on {ip}:{port}\n",
-                                if raw { "tcp" } else { "http" }
+                                proto.name()
                             ));
                             self.servers.push(Server {
                                 id,
+                                proto,
                                 ip,
                                 port,
                                 fuel,
@@ -682,7 +761,7 @@ impl Agent {
                     None => (404, String::from("this pod is not serving on this node\n")),
                     Some(i) => {
                         let req = Incoming {
-                            conn: 0,
+                            conn: m.get_u64("conn").unwrap_or(0) as u32,
                             ip: self.servers[i].ip.clone(),
                             port: self.servers[i].port,
                             method: m.get("method").unwrap_or("GET").into(),
@@ -1586,6 +1665,19 @@ impl TaskHost<'_> {
         body: &str,
         source: &str,
     ) -> (u16, String) {
+        if self.local[idx].proto == Proto::Line && method == "TCP" {
+            let mut code = 200;
+            let mut out = String::new();
+            for line in split_lines(body) {
+                let (c, o) = self.serve_local(idx, "LINE", "", &line, source);
+                out.push_str(&o);
+                if c != 200 {
+                    code = c;
+                    break;
+                }
+            }
+            return (code, out);
+        }
         let srv = &self.local[idx];
         if let Some(allow) = &srv.allow {
             if !allow.iter().any(|a| a == source) {
@@ -1637,10 +1729,13 @@ impl TaskHost<'_> {
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
         };
-        let (code, status, out) = match &exec.result {
+        let (code, status, mut out) = match &exec.result {
             Ok(()) => (200, "ok", exec.out.clone()),
             Err(e) => (500, "err", format!("{}error: {e}\n", exec.out)),
         };
+        if method == "LINE" {
+            out = line_out(out);
+        }
         self.link.write_str(
             &Line::new("SERVED")
                 .num("task", srv.id)
@@ -2123,7 +2218,7 @@ mod tests {
             fn set_pod_ip(&mut self, ip: &str) {
                 self.ip = ip.into();
             }
-            fn listen(&mut self, _ip: &str, port: u16, _raw: bool) -> Result<(), String> {
+            fn listen(&mut self, _ip: &str, port: u16, _proto: Proto) -> Result<(), String> {
                 self.listening.push(port);
                 Ok(())
             }
@@ -2388,7 +2483,7 @@ mod tests {
     fn raw_tcp_serving_and_tool() {
         #[derive(Default)]
         struct RawPlat {
-            raw: Vec<(u16, bool)>,
+            raw: Vec<(u16, Proto)>,
             incoming: Q<Incoming>,
             responses: Vec<(u32, u16, String)>,
             sent: Vec<(String, String)>,
@@ -2401,8 +2496,8 @@ mod tests {
                 100
             }
             fn console(&mut self, _: &str) {}
-            fn listen(&mut self, _ip: &str, port: u16, raw: bool) -> Result<(), String> {
-                self.raw.push((port, raw));
+            fn listen(&mut self, _ip: &str, port: u16, proto: Proto) -> Result<(), String> {
+                self.raw.push((port, proto));
                 Ok(())
             }
             fn accept(&mut self) -> Option<Incoming> {
@@ -2446,7 +2541,7 @@ mod tests {
         );
         a.poll(&mut p, &mut w);
         assert!(p.take().contains("SERVING task=1 port=7000 status=ok"));
-        assert_eq!(w.raw, [(7000, true)]);
+        assert_eq!(w.raw, [(7000, Proto::Tcp)]);
         let req = |conn: u32, body: &str| Incoming {
             conn,
             ip: "10.244.0.2".into(),
@@ -2507,6 +2602,43 @@ mod tests {
         p.feed(&run(6, "\"10.0.2.2\" \"x\" tcp emit"));
         a.poll(&mut p, &mut w);
         assert!(result_of(&p.take(), 6).1.contains("host:port"));
+        // 按行的端口：每一行跑一次，输出补上换行；整段字节（控制面转来的）按行拆开
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 7)
+                .num("serve", 7100)
+                .kv("proto", "line")
+                .kv("podip", "10.244.0.3")
+                .text("prog", "\"<\" \"REQUEST\" env@ cat \">\" cat emit")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        assert!(p.take().contains("SERVING task=7 port=7100 status=ok"));
+        assert_eq!(w.raw.last().unwrap(), &(7100, Proto::Line));
+        let mut l = req(9, "one");
+        l.ip = "10.244.0.3".into();
+        l.port = 7100;
+        l.method = "LINE".into();
+        w.incoming.push_back(l);
+        a.poll(&mut p, &mut w);
+        assert_eq!(w.responses.last().unwrap(), &(9, 200, "<one>\n".into()));
+        p.feed(
+            &Line::new("INVOKE")
+                .num("task", 7)
+                .num("call", 4)
+                .kv("method", "TCP")
+                .text("path", "")
+                .text("body", "a\r\nb\n")
+                .text("source", "")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert!(out.contains("INVOKED call=4 code=200"), "{out}");
+        assert!(
+            out.contains(&Line::new("x").text("body", "<a>\n<b>\n").finish()[2..]),
+            "{out}"
+        );
     }
 
     #[test]

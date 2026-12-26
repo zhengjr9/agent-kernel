@@ -153,8 +153,8 @@ pub struct TaskSpec {
     pub resources: crate::resources::Resources,
     /// `ports[].containerPort`：写了就是服务型 Pod（一直 Running，在 Pod 网络上接请求）
     pub ports: Vec<u16>,
-    /// 名字是 `tcp` 或 `tcp-…` 的端口（Istio 那样按端口名约定协议）和它们的名字：收原始 TCP
-    /// （读到对方关闭写方向或停顿，整段字节是请求，输出原样写回），不按 HTTP 解析
+    /// 不按 HTTP 收请求的端口和它们的名字（Istio 那样按端口名约定协议）：`tcp` / `tcp-…` 是原始 TCP
+    /// （读到对方关闭写方向或停顿，整段字节是请求，输出原样写回），`line` / `line-…` 是按行的交互式 TCP
     pub raw_ports: Vec<(u16, String)>,
     /// `priorityClassName` 和准入时填上的 `priority`（见 `priority.rs`）
     pub priority_class: Option<String>,
@@ -166,6 +166,17 @@ pub struct TaskSpec {
     pub affinity: crate::placement::Affinity,
     /// topologySpreadConstraints（见 `topology.rs`）
     pub spread: Vec<crate::topology::Spread>,
+}
+
+impl TaskSpec {
+    /// 端口按什么收请求：`http`、`tcp`（原始 TCP）或 `line`（按行）。
+    pub fn port_proto(&self, port: u16) -> &'static str {
+        match self.raw_ports.iter().find(|(p, _)| *p == port) {
+            Some((_, n)) if n == "line" || n.starts_with("line-") => "line",
+            Some(_) => "tcp",
+            None => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

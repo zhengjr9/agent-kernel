@@ -351,8 +351,9 @@ pub fn tick(s: &mut State) -> usize {
         let mut allow_sent = None;
         if let Some(port) = serving {
             line = line.num("serve", u64::from(port));
-            if t.spec.raw_ports.iter().any(|(p, _)| *p == port) {
-                line = line.kv("raw", "1");
+            match t.spec.port_proto(port) {
+                "http" => {}
+                p => line = line.kv("proto", p),
             }
             if let Some(ip) = &own_ip {
                 line = line.kv("podip", ip);
