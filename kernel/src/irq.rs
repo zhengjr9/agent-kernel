@@ -62,14 +62,25 @@ pub fn summary() -> alloc::string::String {
     let ticks: alloc::vec::Vec<alloc::string::String> = (0..n)
         .map(|i| alloc::format!("{}", crate::sched::cpu(i).ticks.load(Ordering::Relaxed)))
         .collect();
+    // 每个 CPU 不在空闲线程里的时钟中断数（≈ 忙了多少个 10 ms）
+    let busy: alloc::vec::Vec<alloc::string::String> = (0..n)
+        .map(|i| {
+            let c = crate::sched::cpu(i);
+            alloc::format!(
+                "{}",
+                c.ticks.load(Ordering::Relaxed) - c.idle_ticks.load(Ordering::Relaxed)
+            )
+        })
+        .collect();
     let switches: u64 = (0..n)
         .map(|i| crate::sched::cpu(i).switches.load(Ordering::Relaxed))
         .sum();
     alloc::format!(
-        "mode={} cpus={n} timer={} (per cpu {}) resched_ipi={} msix={} serial={} spurious={} switches={switches} preemptions={} steals={}",
+        "mode={} cpus={n} timer={} (per cpu {}, busy {}) resched_ipi={} msix={} serial={} spurious={} switches={switches} preemptions={} steals={}",
         apic::mode(),
         crate::idt::count(apic::VEC_TIMER),
         ticks.join("/"),
+        busy.join("/"),
         crate::idt::count(apic::VEC_RESCHED),
         msi_count(),
         crate::idt::count_range(apic::VEC_ISA, apic::VEC_ISA + 15),

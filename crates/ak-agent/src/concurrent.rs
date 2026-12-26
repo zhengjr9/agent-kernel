@@ -3,7 +3,7 @@
 //! [`serve`] 把 agent、链路和平台放到堆上，由一把大锁（[`Runtime::lock`]）保护，然后：
 //!
 //! - 调用它的线程变成**分发线程**：拿着锁处理控制面的消息（注册、心跳、Hook、服务型 Pod 的请求），
-//!   没事做就放锁睡到下一个事件（新消息、设备中断、任务结束，最多 [`WAIT_MS`] 毫秒）；
+//!   没事做就放锁睡到下一个事件（新消息、设备中断、任务结束，最多 [`Runtime::poll_ms`] 毫秒）；
 //! - 每个 RUN 起一个**任务线程**（[`Runtime::spawn`]，优先级来自 RUN 的 `prio=`）：拿锁做准备
 //!   （task.start Hook、编译、拍一份服务型 Pod 列表的快照），然后**放开锁执行程序**，只在调工具、
 //!   每 [`TICK_MS`] 毫秒的 tick、有新输出要实时送出时拿锁（见 [`Released`]）。所以几个 CPU 密集的
@@ -16,8 +16,6 @@
 use super::*;
 use alloc::boxed::Box;
 
-/// 分发线程和等待中的任务没事做时最多睡这么久（兼当网络栈的轮询兜底）
-pub(crate) const WAIT_MS: u64 = 5;
 /// `sleep` 每次最多睡这么久再看一眼信箱（CANCEL 会叫醒它，这只是兜底）
 pub(crate) const SLEEP_SLICE_MS: u64 = 1000;
 /// 锁外跑程序时，至少隔这么久才拿锁做一次 tick（看 CANCEL / STOP / STREAM）
@@ -83,7 +81,7 @@ pub fn serve<L: Link + 'static, P: Platform + 'static>(
         }
         rt.unlock();
         if !busy {
-            rt.wait(seen, WAIT_MS);
+            rt.wait(seen, rt.poll_ms());
         }
     }
 }

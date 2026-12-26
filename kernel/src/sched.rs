@@ -403,7 +403,12 @@ fn make_ready(s: &mut Sched, id: Tid) {
         (level(t) as u8, t.pin, t.cpu)
     };
     s.timed.retain(|&x| x != id);
-    let idle = |c: usize| cpu(c).online.load(Ordering::Relaxed) && cpu(c).current == cpu(c).idle;
+    // 空闲：在跑空闲线程、而且队列里也没有别人在等（刚放进去还没来得及换上去的也算）
+    let idle = |c: usize| {
+        cpu(c).online.load(Ordering::Relaxed)
+            && cpu(c).current == cpu(c).idle
+            && s.queues[c].iter().all(|q| q.is_empty())
+    };
     let target = match pin {
         Some(c) => c,
         None if last < n && idle(last) => last,
@@ -417,11 +422,12 @@ fn make_ready(s: &mut Sched, id: Tid) {
                     .unwrap_or(0)
             }),
     };
+    let was_idle = idle(target);
     s.queues[target][prio as usize].push_back(id);
     // 目标 CPU 空闲，或者在跑更低优先级的线程：让它重新挑
     let cur = cpu(target).current;
     let cur_prio = s.threads.get(&cur).map(|t| level(t) as u8).unwrap_or(0);
-    if idle(target) || prio < cur_prio {
+    if was_idle || cur == cpu(target).idle || prio < cur_prio {
         cpu(target).need_resched.store(true, Ordering::Release);
         if target != this_cpu() && started() {
             crate::apic::send_ipi(cpu(target).apic_id, crate::apic::VEC_RESCHED);

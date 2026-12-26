@@ -174,6 +174,10 @@ pub trait Runtime: Sync {
     fn notify(&self);
     /// 单调毫秒（不用拿锁）。
     fn now_ms(&self) -> u64;
+    /// 没有事件时最多睡多久再自己看一眼（毫秒）：设备有中断时可以长一些，全靠轮询的平台要短。
+    fn poll_ms(&self) -> u64 {
+        5
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -444,6 +448,8 @@ struct Io {
     routed: bool,
     mail: BTreeMap<u64, VecDeque<String>>,
     rt: Option<&'static dyn Runtime>,
+    /// 最近一次 [`Io::read_for`] 开始时的事件计数：之后等待时用它，查完信箱到睡下之间来的事件不会丢
+    seen: u64,
 }
 
 impl Io {
@@ -491,6 +497,9 @@ impl Io {
         if !self.routed {
             return self.read_line(link);
         }
+        if let Some(rt) = self.rt {
+            self.seen = rt.seq();
+        }
         self.mail.entry(task).or_default();
         self.pump(link);
         self.mail.get_mut(&task).and_then(|q| q.pop_front())
@@ -507,6 +516,7 @@ impl Agent {
                 routed: false,
                 mail: BTreeMap::new(),
                 rt: None,
+                seen: 0,
             },
             kv: BTreeMap::new(),
             hooks: Vec::new(),
@@ -1883,9 +1893,9 @@ impl TaskHost<'_> {
             None => self.plat.idle(),
             Some(rt) => {
                 self.plat.poll_io();
-                let seen = rt.seq();
+                let seen = self.io.seen;
                 rt.unlock();
-                rt.wait(seen, concurrent::WAIT_MS);
+                rt.wait(seen, rt.poll_ms());
                 rt.lock();
             }
         }
@@ -1917,7 +1927,7 @@ impl TaskHost<'_> {
                 None => self.plat.idle(),
                 Some(rt) => {
                     self.plat.poll_io();
-                    let seen = rt.seq();
+                    let seen = self.io.seen;
                     rt.unlock();
                     rt.wait(seen, (deadline - now).min(concurrent::SLEEP_SLICE_MS));
                     rt.lock();

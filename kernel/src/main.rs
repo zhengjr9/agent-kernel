@@ -216,6 +216,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），
     // `apic=xapic` 不用 x2APIC
+    apic::mask_pic();
     let has_acpi = acpi::init(boot.rsdp);
     let madt = acpi::madt();
     let ncpu_madt = madt.as_ref().map(|m| m.cpus.len()).unwrap_or(1);
@@ -322,11 +323,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         .max(1);
     let ncpus = smp::start_aps(want);
     sched::start();
-    println!(
-        "[smp]  {ncpus} cpu(s) online, preemptive scheduler at {} Hz, {} ms time slices",
-        sched::HZ,
-        sched::TICK_MS * sched::SLICE_TICKS as u64
-    );
+    if apic_on {
+        println!(
+            "[smp]  {ncpus} cpu(s) online, preemptive scheduler at {} Hz, {} ms time slices",
+            sched::HZ,
+            sched::TICK_MS * sched::SLICE_TICKS as u64
+        );
+    } else {
+        println!("[smp]  {ncpus} cpu(s) online, cooperative scheduler (no timer interrupts)");
+    }
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
     let cp = boot.arg("cp").and_then(net::parse_endpoints);
     let net = if boot.arg("selftest") == Some("1") && cp.is_none() {
@@ -437,20 +442,38 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         conns: alloc::vec::Vec::new(),
         next_conn: 0,
     };
-    // 统计线程：隔一会儿在控制台打一行中断和调度的计数
-    sched::spawn("stats", 3, None, || loop {
+    // 统计线程：隔一会儿（`stats=秒`，默认 20）在控制台打一行中断和调度的计数
+    let every = boot
+        .arg("stats")
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(20)
+        .max(1);
+    sched::spawn("stats", 3, None, move || loop {
         println!("[irq]  {}", irq::summary());
         println!("[sched] {}", sched::top(4));
-        sched::sleep_ms(20_000);
+        sched::sleep_ms(every * 1000);
     });
+    // 链路和 Pod 网卡都有中断时，等待的线程不用频繁醒来轮询
+    let pod_irq = podnet::get().is_none_or(|p| p.irq());
     match cp {
         Some(eps) if net::get().is_some() => {
+            let link_irq = net::get().is_some_and(|n| n.irq());
+            rt::DEVICE_IRQS.store(link_irq && pod_irq, core::sync::atomic::Ordering::Relaxed);
+            println!(
+                "[agent] control link on virtio-net ({})",
+                if link_irq {
+                    "MSI-X interrupts"
+                } else {
+                    "polled"
+                }
+            );
             let link = net::TcpLink::new(eps);
             ak_agent::serve(agent, link, plat, &rt::RT)
         }
         _ => {
             // 串口链路：收到数据时来中断（IRQ 3）
             let irq = irq::serial(serial::COM2, 3);
+            rt::DEVICE_IRQS.store(irq && pod_irq, core::sync::atomic::Ordering::Relaxed);
             println!(
                 "[agent] control link on COM2 ({})",
                 if irq { "interrupt-driven" } else { "polled" }

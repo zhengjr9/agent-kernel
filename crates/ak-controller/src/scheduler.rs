@@ -55,16 +55,16 @@ fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
         })
 }
 
-/// 节点上 CPU 调度的优先级（RUN 的 `prio=`，1 最高、3 最低；0 留给节点内核自己的线程）：
-/// - PriorityClass 是系统级的（`system-cluster-critical` / `system-node-critical`，值 ≥ 10 亿）或者
-///   值大于 0 的（用户定义的高优先级），或者 QoS 是 Guaranteed：1；
-/// - 值小于 0 的 PriorityClass，或者值是 0（默认）且 QoS 是 BestEffort（什么资源都没写）：3；
-/// - 值是 0 且 QoS 是 Burstable：2。
+/// 节点上 CPU 调度的优先级（RUN 的 `prio=`，1 最高、3 最低；0 留给节点内核自己的线程）。
+/// k8s 只按 QoS 给 cgroup 分 CPU 份额，这里把 PriorityClass 的值也算进来：
+/// - 值 ≥ 1000（用户定义的高优先级、系统级的 `system-*-critical`），或者 QoS 是 Guaranteed：1；
+/// - 值小于 0，或者值是 0（默认）且 QoS 是 BestEffort（什么资源都没写）：3；
+/// - 其余（值在 1–999 之间、Burstable）：2。
 pub fn cpu_priority(spec: &TaskSpec) -> u8 {
     let qos = crate::resources::qos(&spec.resources);
-    if spec.priority > 0 || qos == "Guaranteed" {
+    if spec.priority >= 1000 || qos == "Guaranteed" {
         1
-    } else if spec.priority < 0 || qos == "BestEffort" {
+    } else if spec.priority < 0 || (spec.priority == 0 && qos == "BestEffort") {
         3
     } else {
         2
@@ -734,6 +734,8 @@ mod tests {
         assert_eq!(cpu_priority(&t), 3);
         t.priority = 1000;
         assert_eq!(cpu_priority(&t), 1);
+        t.priority = 10;
+        assert_eq!(cpu_priority(&t), 2);
         t.priority = -5;
         assert_eq!(cpu_priority(&t), 3);
         t.priority = 0;

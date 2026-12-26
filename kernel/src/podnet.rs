@@ -165,6 +165,11 @@ fn parse_ip(s: &str) -> Option<Ipv4Address> {
 
 impl PodNet {
     /// 10.244.0.0/16 走这张网卡（有地址的时候）
+    /// Pod 网卡收包有中断（MSI-X）。
+    pub fn irq(&self) -> bool {
+        self.dev.nic.irq
+    }
+
     pub fn covers(&self, a: Ipv4Address) -> bool {
         let o = a.octets();
         self.ip.is_some() && o[0] == 10 && o[1] == 244

@@ -12,6 +12,9 @@ pub static AGENT: sched::Mutex = sched::Mutex::new();
 /// 有事件了：链路上可能有新数据、信箱里有新消息、有任务结束。
 pub static EVENT: sched::Event = sched::Event::new();
 
+/// 控制面链路和 Pod 网卡都有中断：等待的线程不用频繁醒来轮询
+pub static DEVICE_IRQS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub struct KernelRt;
 pub static RT: KernelRt = KernelRt;
 
@@ -37,6 +40,14 @@ impl ak_agent::Runtime for KernelRt {
     }
     fn now_ms(&self) -> u64 {
         crate::clock::millis()
+    }
+    fn poll_ms(&self) -> u64 {
+        // 有中断时 20 ms 一次只是给网络栈的定时器（TCP 重传、DHCP 续租）兜底
+        if DEVICE_IRQS.load(core::sync::atomic::Ordering::Relaxed) {
+            20
+        } else {
+            5
+        }
     }
 }
 

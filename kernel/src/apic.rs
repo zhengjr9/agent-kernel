@@ -94,8 +94,9 @@ fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
-/// 把 8259 重映射到 0xE0–0xEF 再全部屏蔽（不重映射的话它的伪中断会落在异常向量上）。
-fn mask_pic() {
+/// 把 8259 重映射到 0xE0–0xEF 再全部屏蔽（不重映射的话它的中断会落在异常向量上：
+/// 固件留下的映射里 PIT 的 IRQ 0 是向量 8，也就是“双重错误”）。不开 APIC 的轮询模式也要做。
+pub fn mask_pic() {
     unsafe {
         outb(0x20, 0x11);
         outb(0xa0, 0x11);
@@ -119,7 +120,7 @@ pub fn init_bsp(madt: Option<crate::acpi::Madt>, want_x2: bool) -> bool {
         return false;
     }
     let Some(m) = madt else { return false };
-    // 有 PCAT 兼容的双片 8259：重映射后全部屏蔽
+    // 有 PCAT 兼容的双片 8259：重映射后全部屏蔽（启动时已经做过一次，这里再确认）
     if m.pcat {
         mask_pic();
     }

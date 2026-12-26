@@ -116,6 +116,11 @@ pub fn init(wait_ms: u64) -> Option<&'static mut Net> {
 }
 
 impl Net {
+    /// 网卡收包有中断（MSI-X）。
+    pub fn irq(&self) -> bool {
+        self.dev.0.irq
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.dev.0.mac
     }
