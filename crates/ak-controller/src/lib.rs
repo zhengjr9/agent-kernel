@@ -11,12 +11,15 @@
 //! - [`persist`]：状态快照持久化
 //! - [`ha`]：多副本高可用（选主 + 状态复制）
 //! - [`storage`]：存储卷（PVC / PV / StorageClass）
+//! - [`fed`]：多集群联邦（`akd --federation`：成员注册、分发、调度、故障转移）
+//! - [`mcs`]：多集群服务的成员一侧（clusterset DNS、跨集群调用、联邦网关）
 pub mod api;
 pub mod auth;
 pub mod cel;
 pub mod certs;
 pub mod crd;
 pub mod exec;
+pub mod fed;
 pub mod gateway;
 pub mod ha;
 pub mod inflate;
@@ -26,6 +29,7 @@ pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
 pub mod llm;
+pub mod mcs;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;

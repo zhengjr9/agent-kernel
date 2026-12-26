@@ -40,6 +40,12 @@ const HELP: &str = "akd [选项]
                       ChaCha20-Poly1305 加密和认证，不收明文包；没有它覆盖网络是明文。文件里一行一个密钥
                       （至少 32 字节，`openssl rand -base64 32`），第一行用来发，第二行（可选）也收，
                       换密钥时用；文件每 2 秒重新读一次，改了马上生效
+  --federation NAME   联邦控制面模式：不接节点、不跑工作负载控制器，管理成员集群（Cluster、PropagationPolicy、
+                      OverridePolicy……，见 `akctl fed`）；NAME 是联邦的名字，写进成员里对象的 fed.ak.agent/managed-by 标签
+  --pod-index-base N  第一个节点的 Pod 网段编号（默认 1，节点的网段是 10.244.<编号>.0/24 或 127.10.<编号>.0/24）；
+                      几个集群的模拟节点在同一台机器上时给每个集群不重叠的起点
+  --fed-gateway ADDR  成员集群：联邦网关监听地址（比如 0.0.0.0:7443）。别的成员经这里访问本集群导出的 Service
+                      （双向 TLS，证书由联邦签发、写在 Secret fed-system/fed-gateway 里，加入联邦之前拒绝所有连接）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
   AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
@@ -72,6 +78,8 @@ fn main() {
     let mut pod_vni = ak_controller::overlay::DEFAULT_VNI;
     let mut pod_key: Option<ak_controller::overlay_crypto::KeySource> = None;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
+    let mut federation: Option<String> = None;
+    let mut fed_gateway: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -105,6 +113,23 @@ fn main() {
             "--ha-token" => ha_token = Some(val("--ha-token")),
             "--join" => ha_join = true,
             "--dns" => dns = Some(val("--dns")),
+            "--federation" => {
+                let n = val("--federation");
+                if !ak_controller::k8s::valid_name(&n) {
+                    die("--federation needs a DNS label (lowercase letters, digits, -)");
+                }
+                federation = Some(n)
+            }
+            "--fed-gateway" => fed_gateway = Some(val("--fed-gateway")),
+            "--pod-index-base" => {
+                let v: u32 = val("--pod-index-base")
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=254).contains(v))
+                    .unwrap_or_else(|| die("--pod-index-base needs a number from 1 to 254"));
+                ak_controller::netsvc::POD_INDEX_BASE
+                    .store(v, std::sync::atomic::Ordering::Relaxed);
+            }
             "--ingress" => ingress = Some(val("--ingress")),
             "--ingress-https" => ingress_https = Some(val("--ingress-https")),
             "--node-ports" => {
@@ -315,15 +340,29 @@ fn main() {
             }
         });
     }
-    let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
     let http =
         TcpListener::bind(&api_addr).unwrap_or_else(|e| die(&format!("bind {api_addr}: {e}")));
-    eprintln!("[akd] node gateway on {nodes}, API on http://{api_addr}");
-    {
+    if let Some(addr) = &fed_gateway {
+        if federation.is_some() {
+            die("--fed-gateway is for member clusters, not the federation control plane");
+        }
+        let l =
+            TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("--fed-gateway {addr}: {e}")));
+        eprintln!("[akd] federation gateway on {addr} (mutual TLS; waiting for a certificate from the federation)");
         let st = st.clone();
-        thread::spawn(move || gateway::serve(gw, st));
+        thread::spawn(move || ak_controller::mcs::serve(l, st));
     }
-    {
+    if let Some(name) = federation {
+        // 联邦控制面：没有节点，资源模板不在这里跑，由联邦控制器分发到成员集群
+        eprintln!("[akd] federation control plane, API on http://{api_addr}");
+        ak_controller::fed::start(st.clone(), name);
+    } else {
+        let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
+        eprintln!("[akd] node gateway on {nodes}, API on http://{api_addr}");
+        {
+            let st = st.clone();
+            thread::spawn(move || gateway::serve(gw, st));
+        }
         let st = st.clone();
         thread::spawn(move || scheduler::run(st));
     }

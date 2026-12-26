@@ -38,6 +38,16 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   hook rm <ID>                        卸载 Hook
   events [--since N] [--follow]       查看事件流
 
+  多集群联邦（--server 指向 akd --federation）：
+  fed join <名> --cluster-server URL [--cluster-token T] [--cluster-ca FILE] [--gateway 地址]
+               [--labels k=v,...] [--region R] [--zone Z]
+                                      注册成员集群（令牌存进 Secret fed-system/<名>-credentials），等它 Ready
+  fed unjoin <名> [--no-wait]          退出：联邦先删掉它在成员里建的东西，再删 Cluster
+  fed clusters                        成员集群的健康和容量
+  fed bindings [-n 命名空间|-A]        每个被分发的资源放在哪些集群、各几个副本、几个 Ready
+  资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies resourcebindings
+              serviceexports serviceimports
+
   高可用（管理员）：
   ha status                           第一个连得上的副本的 Raft 和复制状态
   ha members                          控制面的成员（投票成员和 learner）
@@ -215,15 +225,47 @@ fn res(word: &str) -> Option<Res> {
             "rbac.authorization.k8s.io",
             false,
         ),
+        // 多集群联邦（akd --federation）和多集群服务
+        "cluster" | "clusters" | "mc" | "Cluster" => r("Cluster", "clusters", FED_API, false),
+        "propagationpolicy" | "propagationpolicies" | "pp" | "PropagationPolicy" => {
+            r("PropagationPolicy", "propagationpolicies", FED_API, true)
+        }
+        "clusterpropagationpolicy"
+        | "clusterpropagationpolicies"
+        | "cpp"
+        | "ClusterPropagationPolicy" => r(
+            "ClusterPropagationPolicy",
+            "clusterpropagationpolicies",
+            FED_API,
+            false,
+        ),
+        "overridepolicy" | "overridepolicies" | "op" | "OverridePolicy" => {
+            r("OverridePolicy", "overridepolicies", FED_API, true)
+        }
+        "resourcebinding" | "resourcebindings" | "rb" | "ResourceBinding" => {
+            r("ResourceBinding", "resourcebindings", FED_API, true)
+        }
+        "serviceexport" | "serviceexports" | "svcex" | "ServiceExport" => {
+            r("ServiceExport", "serviceexports", MCS_API, true)
+        }
+        "serviceimport" | "serviceimports" | "svcim" | "ServiceImport" => {
+            r("ServiceImport", "serviceimports", MCS_API, true)
+        }
         _ => return None,
     })
 }
+
+const FED_API: &str = "fed.ak.agent/v1alpha1";
+const MCS_API: &str = "multicluster.x-k8s.io/v1alpha1";
 
 impl Res {
     /// 集合路径；`ns` 为 None 时（命名空间资源）跨命名空间列出。
     fn path(&self, ns: Option<&str>) -> String {
         let base = if self.group.is_empty() {
             "/api/v1".to_string()
+        } else if self.group.contains('/') {
+            // 组里带了版本（CRD 的 v1alpha1）
+            format!("/apis/{}", self.group)
         } else {
             format!("/apis/{}/v1", self.group)
         };
@@ -839,6 +881,7 @@ fn main() {
             Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
             Err(e) => die(&e),
         },
+        ["fed", rest @ ..] => fed(&server, rest, ns.as_deref(), all_ns),
         ["ha", "status"] => match http(&server, "GET", "/ha/status", "") {
             Ok((200, b)) => print_obj(&b, true),
             Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
@@ -945,5 +988,307 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ 多集群联邦
+
+fn fed_get(server: &str, path: &str) -> Json {
+    match http(server, "GET", path, "") {
+        Ok((200, b)) => Json::parse(&b).unwrap_or_else(|e| die(&format!("{path}: {e}"))),
+        Ok((404, _)) => die("not a federation control plane (start it with akd --federation NAME)"),
+        Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+        Err(e) => die(&e),
+    }
+}
+
+fn s_at<'a>(j: &'a Json, p: &[&str]) -> &'a str {
+    j.at(p).and_then(Json::str).unwrap_or("")
+}
+
+fn table(rows: Vec<Vec<String>>) {
+    let w: Vec<usize> = (0..rows[0].len())
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    for r in rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<width$}", width = w[i]))
+            .collect();
+        println!("{}", line.join("   ").trim_end());
+    }
+}
+
+fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let o = |k: &str| opt(&owned, k);
+    match args {
+        ["join", name, ..] => {
+            let url = o("--cluster-server")
+                .unwrap_or_else(|| die("fed join needs --cluster-server http(s)://HOST:PORT"));
+            let token = o("--cluster-token")
+                .or_else(|| o("--cluster-token-file").map(|f| read_src(&f).trim().to_string()));
+            let mut data = Vec::new();
+            if let Some(t) = &token {
+                data.push(format!(
+                    "\"token\":{}",
+                    json::esc(&json::b64_encode(t.as_bytes()))
+                ));
+            }
+            if let Some(f) = o("--cluster-ca") {
+                data.push(format!(
+                    "\"ca.crt\":{}",
+                    json::esc(&json::b64_encode(read_src(&f).as_bytes()))
+                ));
+            }
+            let secret = format!("{name}-credentials");
+            let sbody = format!(
+                r#"{{"apiVersion":"v1","kind":"Secret","metadata":{{"name":"{secret}","namespace":"fed-system"}},"type":"Opaque","data":{{{}}}}}"#,
+                data.join(",")
+            );
+            match http(
+                server,
+                "POST",
+                "/api/v1/namespaces/fed-system/secrets",
+                &sbody,
+            ) {
+                Ok((201, _)) => {}
+                Ok((409, _)) => {
+                    let _ = http(
+                        server,
+                        "PUT",
+                        &format!("/api/v1/namespaces/fed-system/secrets/{secret}"),
+                        &sbody,
+                    );
+                }
+                Ok((c, b)) => die(&format!("store credentials: HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+            let mut labels: Vec<String> = Vec::new();
+            for kv in o("--labels")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|x| !x.is_empty())
+            {
+                let (k, v) = kv
+                    .split_once('=')
+                    .unwrap_or_else(|| die(&format!("--labels: {kv:?} is not k=v")));
+                labels.push(format!("{}:{}", json::esc(k), json::esc(v)));
+            }
+            let mut spec = vec![
+                format!("\"apiEndpoint\":{}", json::esc(&url)),
+                format!(r#""secretRef":{{"namespace":"fed-system","name":"{secret}"}}"#),
+            ];
+            for (flag, key) in [
+                ("--gateway", "gatewayEndpoint"),
+                ("--region", "region"),
+                ("--zone", "zone"),
+            ] {
+                if let Some(v) = o(flag) {
+                    spec.push(format!("\"{key}\":{}", json::esc(&v)));
+                }
+            }
+            let body = format!(
+                r#"{{"apiVersion":"{FED_API}","kind":"Cluster","metadata":{{"name":"{name}","labels":{{{}}}}},"spec":{{{}}}}}"#,
+                labels.join(","),
+                spec.join(",")
+            );
+            match http(server, "POST", &format!("/apis/{FED_API}/clusters"), &body) {
+                Ok((201, _)) => println!("cluster {name} joined"),
+                Ok((409, _)) => die(&format!(
+                    "cluster {name} is already a member (fed unjoin it first)"
+                )),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+            if owned.iter().any(|a| a == "--no-wait") {
+                return;
+            }
+            for _ in 0..60 {
+                let j = fed_get(server, &format!("/apis/{FED_API}/clusters/{name}"));
+                if s_at(&j, &["status", "ready"]) == "True" {
+                    println!(
+                        "cluster {name} is Ready ({} node(s))",
+                        s_at(&j, &["status", "nodes"])
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let j = fed_get(server, &format!("/apis/{FED_API}/clusters/{name}"));
+            let msg = j
+                .at(&["status", "conditions"])
+                .and_then(Json::arr)
+                .and_then(|c| c.first())
+                .map(|c| s_at(c, &["message"]).to_string())
+                .unwrap_or_default();
+            println!("cluster {name} is not Ready yet: {msg}");
+        }
+        ["unjoin", name, ..] => {
+            let patch = r#"{"metadata":{"labels":{"fed.ak.agent/unjoin":"true"}}}"#;
+            match http(
+                server,
+                "PATCH",
+                &format!("/apis/{FED_API}/clusters/{name}"),
+                patch,
+            ) {
+                Ok((200, _)) => println!("cluster {name} is leaving the federation"),
+                Ok((404, _)) => die(&format!("cluster {name} is not a member")),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+            if owned.iter().any(|a| a == "--no-wait") {
+                return;
+            }
+            for _ in 0..120 {
+                if let Ok((404, _)) = http(
+                    server,
+                    "GET",
+                    &format!("/apis/{FED_API}/clusters/{name}"),
+                    "",
+                ) {
+                    println!("cluster {name} left; the federation removed what it had put there");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            die(&format!(
+                "cluster {name} is still leaving (see the federation's log)"
+            ));
+        }
+        ["clusters", ..] => {
+            let j = fed_get(server, &format!("/apis/{FED_API}/clusters"));
+            let mut rows = vec![[
+                "NAME", "READY", "NODES", "REGION", "ZONE", "CPU", "MEMORY", "PODS", "ENDPOINT",
+                "GATEWAY", "MESSAGE",
+            ]
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()];
+            for c in j.get("items").and_then(Json::arr).unwrap_or(&[]) {
+                let lab = |k: &str| s_at(c, &["metadata", "labels", k]).to_string();
+                let or = |a: &str, b: String| if a.is_empty() { b } else { a.to_string() };
+                let cond = c
+                    .at(&["status", "conditions"])
+                    .and_then(Json::arr)
+                    .and_then(|x| x.first())
+                    .map(|x| s_at(x, &["message"]).to_string())
+                    .unwrap_or_default();
+                let mut ready = or(s_at(c, &["status", "ready"]), "Unknown".into());
+                if lab("fed.ak.agent/unjoin") == "true" {
+                    ready = "Leaving".into();
+                }
+                rows.push(vec![
+                    s_at(c, &["metadata", "name"]).to_string(),
+                    ready,
+                    or(s_at(c, &["status", "nodes"]), "-".into()),
+                    or(s_at(c, &["spec", "region"]), or(&lab("region"), "-".into())),
+                    or(s_at(c, &["spec", "zone"]), or(&lab("zone"), "-".into())),
+                    format!(
+                        "{}/{}",
+                        or(
+                            s_at(c, &["status", "resourceSummary", "allocated", "cpu"]),
+                            "0".into()
+                        ),
+                        or(
+                            s_at(c, &["status", "resourceSummary", "allocatable", "cpu"]),
+                            "0".into()
+                        )
+                    ),
+                    format!(
+                        "{}/{}",
+                        or(
+                            s_at(c, &["status", "resourceSummary", "allocated", "memory"]),
+                            "0".into()
+                        ),
+                        or(
+                            s_at(c, &["status", "resourceSummary", "allocatable", "memory"]),
+                            "0".into()
+                        )
+                    ),
+                    c.at(&["status", "resourceSummary", "allocated", "pods"])
+                        .map(|x| x.to_string())
+                        .unwrap_or("-".into()),
+                    s_at(c, &["spec", "apiEndpoint"]).to_string(),
+                    or(s_at(c, &["spec", "gatewayEndpoint"]), "-".into()),
+                    cond,
+                ]);
+            }
+            table(rows);
+        }
+        ["bindings", ..] => {
+            let path = match (all_ns, ns) {
+                (true, _) => format!("/apis/{FED_API}/resourcebindings"),
+                (false, n) => format!(
+                    "/apis/{FED_API}/namespaces/{}/resourcebindings",
+                    n.unwrap_or("default")
+                ),
+            };
+            let j = fed_get(server, &path);
+            let mut rows = vec![[
+                "NAMESPACE",
+                "NAME",
+                "KIND",
+                "RESOURCE",
+                "POLICY",
+                "PLACEMENT",
+                "READY",
+                "APPLIED",
+                "MESSAGE",
+            ]
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()];
+            for b in j.get("items").and_then(Json::arr).unwrap_or(&[]) {
+                let conds = b
+                    .at(&["status", "conditions"])
+                    .and_then(Json::arr)
+                    .unwrap_or(&[]);
+                let cond = |t: &str| conds.iter().find(|c| s_at(c, &["type"]) == t);
+                let mut msg = cond("Scheduled")
+                    .map(|c| s_at(c, &["message"]).to_string())
+                    .unwrap_or_default();
+                for a in b
+                    .at(&["status", "aggregatedStatus"])
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                {
+                    let m = s_at(a, &["appliedMessage"]);
+                    if !m.is_empty() && msg.is_empty() {
+                        msg = format!("{}: {m}", s_at(a, &["clusterName"]));
+                    }
+                }
+                let evict = b
+                    .at(&["status", "gracefulEvictionTasks"])
+                    .and_then(Json::arr)
+                    .unwrap_or(&[]);
+                if !evict.is_empty() && msg.is_empty() {
+                    msg = format!(
+                        "evicting from {}",
+                        evict
+                            .iter()
+                            .map(|e| s_at(e, &["fromCluster"]).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                }
+                rows.push(vec![
+                    s_at(b, &["metadata", "namespace"]).to_string(),
+                    s_at(b, &["metadata", "name"]).to_string(),
+                    s_at(b, &["spec", "resource", "kind"]).to_string(),
+                    s_at(b, &["spec", "resource", "name"]).to_string(),
+                    s_at(b, &["spec", "policy", "name"]).to_string(),
+                    s_at(b, &["status", "placement"]).to_string(),
+                    s_at(b, &["status", "ready"]).to_string(),
+                    cond("FullyApplied")
+                        .map(|c| s_at(c, &["status"]).to_string())
+                        .unwrap_or_default(),
+                    msg,
+                ]);
+            }
+            table(rows);
+        }
+        _ => die("usage: akctl fed join|unjoin|clusters|bindings (see akctl --help)"),
     }
 }

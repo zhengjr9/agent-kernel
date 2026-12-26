@@ -49,7 +49,7 @@ pub struct Signer {
 
 // ------------------------------------------------------------------ DER
 
-fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let tag = *b.first()?;
     let first = *b.get(1)? as usize;
     let (len, hdr) = if first < 0x80 {
@@ -70,12 +70,12 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// 整个 TLV（含标签和长度）和剩下的部分。
-fn tlv_full(b: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn tlv_full(b: &[u8]) -> Option<(&[u8], &[u8])> {
     let (_, _, rest) = tlv(b)?;
     Some((&b[..b.len() - rest.len()], rest))
 }
 
-fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn der(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut v = vec![tag];
     let n = body.len();
     if n < 0x80 {
@@ -89,14 +89,14 @@ fn der(tag: u8, body: &[u8]) -> Vec<u8> {
     v
 }
 
-fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
     der(0x30, &parts.concat())
 }
 
 const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const RSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 
-fn pem_decode(text: &str, label: &str) -> Option<Vec<u8>> {
+pub(crate) fn pem_decode(text: &str, label: &str) -> Option<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let a = text.find(&begin)? + begin.len();
@@ -105,7 +105,7 @@ fn pem_decode(text: &str, label: &str) -> Option<Vec<u8>> {
     json::b64_decode(&b64)
 }
 
-fn pem_encode(der: &[u8], label: &str) -> String {
+pub(crate) fn pem_encode(der: &[u8], label: &str) -> String {
     let b = json::b64_encode(der);
     let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in b.as_bytes().chunks(64) {
@@ -161,7 +161,7 @@ pub fn parse_request(der_csr: &[u8]) -> Result<(Vec<u8>, Vec<u8>, String, Vec<St
     Ok((subject.to_vec(), spki.to_vec(), cn, orgs))
 }
 
-fn utc_time(t: u64) -> Vec<u8> {
+pub(crate) fn utc_time(t: u64) -> Vec<u8> {
     // rfc3339：2026-12-25T19:44:20Z → 261225194420Z
     let r = crate::k8s::rfc3339(t);
     let digits: String = r.chars().filter(|c| c.is_ascii_digit()).collect();

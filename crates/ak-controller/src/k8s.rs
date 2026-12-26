@@ -2123,6 +2123,21 @@ fn reconcile_sets(s: &mut State, kind: &str) {
                 current.retain(|(a, _)| *a != id);
                 excess -= 1;
             }
+            // 服务型 Pod 一直 Running、不会自己结束：还多的话删掉正在服务的（新建的先删）
+            let surplus: Vec<u64> = current
+                .iter()
+                .rev()
+                .filter(|(id, p)| *p == Phase::Running && serving(s, *id))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in surplus {
+                if excess == 0 {
+                    break;
+                }
+                s.delete_pod(id);
+                current.retain(|(a, _)| *a != id);
+                excess -= 1;
+            }
         }
         // 回收旧的已结束 Pod
         if finished.len() > KEEP_FINISHED {

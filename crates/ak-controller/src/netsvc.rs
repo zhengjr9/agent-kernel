@@ -7,6 +7,7 @@
 //!   正在运行的 Pod 的 IP；`<pod>.<svc>.<ns>.svc.cluster.local` → 那个 Pod 的 IP（StatefulSet 的固定名字）；
 //!   `a-b-c-d.<ns>.pod.cluster.local` → a.b.c.d（这个命名空间里有 Pod 用这个地址时）；
 //!   `kubernetes.default.svc.cluster.local` → 10.96.0.1（API 服务器）；
+//!   `<svc>.<ns>.svc.clusterset.local` → 多集群服务的虚拟 IP（ServiceImport 的 `spec.ips`，见 `mcs.rs`）；
 //! - SRV：`_<端口名>._<协议>.<svc>.<ns>.svc.cluster.local` → 这个命名端口（目标是 Service 的名字，
 //!   无头服务是每个后端 Pod），`<svc>.<ns>.svc.cluster.local` 的 SRV 列出所有端口；附加段带目标的 A 记录；
 //! - PTR：`d.c.b.a.in-addr.arpa` → ClusterIP 反查 Service 名字，Pod IP 反查 `a-b-c-d.<ns>.pod.cluster.local`；
@@ -58,6 +59,10 @@ fn pod_ip_namespaces(s: &State, ip: [u8; 4]) -> Vec<String> {
 
 /// 按集群状态解析名字。Some(Ok(地址)) / Some(Err(NXDOMAIN)) / None（不是集群域名）。
 pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>> {
+    // 多集群服务：`<svc>.<ns>.svc.clusterset.local` → ServiceImport 的虚拟 IP（见 mcs.rs）
+    if let Some(r) = crate::mcs::clusterset_lookup(s, name) {
+        return Some(r);
+    }
     let n = name.trim_end_matches('.').to_ascii_lowercase();
     if let Some(rest) = n.strip_suffix(".pod.cluster.local") {
         // Pod 的 A 记录（CoreDNS 的 pods verified）：这个命名空间里真有 Pod 用这个地址
@@ -626,6 +631,10 @@ pub fn start_service_http(
 }
 
 // ------------------------------------------------------------------ Pod 网络、服务型 Pod
+
+/// 第一个节点的 Pod 网段编号（`akd --pod-index-base`，默认 1）。几个集群的模拟节点在同一台机器上时
+/// （`127.10.<编号>.0/24` 都在本机回环上）给每个集群一个不重叠的起点，比如多集群测试。
+pub static POD_INDEX_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// 节点的 Pod 网络地址：`l2` 是内核接的二层网段（10.244.0.0/16，akd 当交换机），`host` 是模拟节点
 /// （127.10.0.0/16）。每个节点一个 /24：节点自己是 `.1`，节点上的 Pod 从 `.2` 到 `.254`（[`alloc_pod_ip`]）。

@@ -400,6 +400,91 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 
 **还没有覆盖的部分**：TLS（没有 `https://` 和客户端证书，gRPC 也只有明文的 h2c）和认证（etcd 的 auth / RBAC：`AuthStatus` 回没开，`Authenticate` 回 “authentication is not enabled”，别的 Auth 接口回 UNIMPLEMENTED）、gRPC 的压缩（gzip 的消息回 UNIMPLEMENTED；etcdctl 和 clientv3 默认不压缩）、`MemberUpdate` 和 `Downgrade`（回 UNIMPLEMENTED）、watch 的分片（`fragment`，大的回答整个送）、`member promote` 不检查 learner 有没有追上（etcd 会拒绝没追上的）、`HashKV` 的算法和 etcd 的不一样（只能在 akv 的副本之间比）、`snapshot save` 存的是 akv 自己的状态机格式（按 etcd 的样子补齐并带 SHA-256，所以 etcdctl 能存下来，但 `etcdutl snapshot restore` 用不了，akv 也还不能从它恢复）、`endpoint status` 的 DB SIZE 是键的个数（状态机在内存里，没有 boltdb 文件）、按别的字段排序和按修订号过滤只对顶层的 Range 有效（事务里的读不支持）、联合共识（joint consensus，一次换多个成员）、learner 自动提升（akv 自己不升；akd 的副本由 akd 的主副本升，见上面“高可用”）、租约的检查点（主副本换了以后租约从头计时，和 etcd 默认一样）、`--auto-compaction-mode periodic`、v2 接口、状态机不在内存里的大数据量（键值都在内存里；10 万个键 256 字节的值约占几十 MB）、快照的分块传输（一次发整个快照）、存快照时的停顿（在事件循环里编码状态机，几十毫秒；写文件在后台）。
 
+## 6.6 多集群联邦（`akd --federation`）
+
+仿照 Karmada / KubeFed 和 Kubernetes 的 Multi-Cluster Services API（KEP-1645）。代码在 `crates/ak-controller/src/fed/`（联邦一侧：`mod.rs` 控制器、`placement.rs` 调度和副本划分、`overrides.rs` 覆盖、`ca.rs` 联邦 CA 和网关证书、`client.rs` 访问成员 API）和 `mcs.rs`（成员一侧：clusterset DNS、跨集群调用、联邦网关），测试是 `scripts/multicluster-test.sh`。
+
+```
+                ┌──────── 联邦控制面：akd --federation fed（API、RBAC、watch、持久化都是 akd 的） ────────┐
+ kubectl/akctl ─►│ Deployment/Service/ConfigMap/CR…（模板） + PropagationPolicy + OverridePolicy            │
+                │ 联邦控制器（每秒一轮）：探测 → 调度 → ResourceBinding → 分发 / 回收 → 状态汇总 → MCS        │
+                └──────┬─────────────────────────────┬─────────────────────────────┬─────────────────────┘
+                       │ 成员的 k8s API（令牌，HTTP/HTTPS）                           │
+                ┌──────▼──────┐               ┌──────▼──────┐               ┌──────▼──────┐
+                │ akd m1      │◄══ mTLS ═════►│ akd m2      │◄══ mTLS ═════►│ akd m3      │  联邦网关（--fed-gateway）
+                │ 节点、Pod网络│               │ 节点、Pod网络│               │ 节点、Pod网络│  证书由联邦 CA 签发
+                └─────────────┘               └─────────────┘               └─────────────┘
+```
+
+**为什么是 akd 的一种模式**：联邦控制面要存任意资源（Deployment、Service、CRD 的对象……）、要认证和 RBAC、要 watch 和持久化，akd 都有；`--federation NAME` 只是不开节点网关、不跑调度器和工作负载控制器（模板放在那里不会起 Pod），改起联邦控制器。和 Karmada 用一个不带 kube-controller-manager 的 kube-apiserver 当模板存储是一个思路，官方 kubectl 照样能连（要 HTTPS 的话照常加 `--https`）。联邦的状态在 `--data-dir` 里持久化；联邦控制面本身没有做高可用（见下面“还没有覆盖的部分”）。
+
+**API**（组 `fed.ak.agent/v1alpha1`，联邦启动时注册成 CRD，所以 kubectl / akctl 都能 get、apply、watch）：
+
+| 资源 | 范围 | 写的人 | 内容 |
+|---|---|---|---|
+| `Cluster` | 集群 | `akctl fed join` | `spec.apiEndpoint`（`http://` 或 `https://`）、`secretRef`（`fed-system` 里的凭据 Secret：`token`，HTTPS 时还有 `ca.crt`）、`gatewayEndpoint`（别的成员访问它的联邦网关的地址）、`region` / `zone`（不写时取标签 `region` / `zone` / `topology.kubernetes.io/*`）；`status` 由控制器写：`Ready` 条件（原因 `ClusterReady` / `ClusterNotReady` / `ClusterUnreachable`）、`nodeSummary`、`resourceSummary`（可分配和已请求的 CPU、内存，Pod 数）、`kubernetesVersion`、`lastProbeTime` |
+| `PropagationPolicy` | 命名空间 | 用户 | `resourceSelectors`（apiVersion + kind，可选 name / labelSelector）、`placement`、`failover`、`conflictResolution`、`priority`；`status.valid` 和 `Valid` 条件报解析错误 |
+| `ClusterPropagationPolicy` | 集群 | 用户 | 同上，还能选集群范围的资源（ClusterRole、CRD、Hook）和任意命名空间的资源（选择器里写 `namespace`） |
+| `OverridePolicy` | 命名空间 | 用户 | `resourceSelectors` + `overrideRules[].targetCluster`（clusterNames / labelSelector）+ `overriders` |
+| `ResourceBinding` | 命名空间 | 控制器 | 每个被分发的资源一个（名字 `<资源名>-<kind 小写>`，集群范围资源和 Hook 的放在 `fed-system`）：`spec.clusters`（集群和副本数）、`evictedClusters`、`scheduleKey`；`status.aggregatedStatus`（每个集群：applied、appliedMessage、health、成员里对象的 status）、`readyReplicas`、`gracefulEvictionTasks`、`Scheduled` / `FullyApplied` 条件 |
+
+成员集群里（`multicluster.x-k8s.io/v1alpha1`，联邦在成员第一次 Ready 时装上这两个 CRD）：`ServiceExport`（用户建，名字同要导出的 Service）、`ServiceImport`（联邦建：`spec.type: ClusterSetIP`、`spec.ips`、`spec.ports`，`status.clusters` 列出导出它的集群，akd 另外加了 `gateway`、`endpoints`、`backends`、`ready` 字段）。
+
+能分发的资源：Namespace、ConfigMap、Secret、ServiceAccount、PVC、Service、Role / ClusterRole / RoleBinding / ClusterRoleBinding、NetworkPolicy、Ingress、PriorityClass、PodDisruptionBudget、Deployment、StatefulSet、DaemonSet、ReplicaSet、Job、CronJob、CustomResourceDefinition、联邦里注册了 CRD 的任意自定义资源，以及 AI Agent Hook（`apiVersion: ak.agent/v1, kind: Hook, name: <owner>`）。系统自带的对象（`default` ServiceAccount、`kube-root-ca.crt`、`system:*` 和内置的 ClusterRole、ServiceAccount 令牌 Secret、`fed-system` / `kube-system` 里的东西）不分发。
+
+**加入**：`akctl fed join m1 --cluster-server https://10.0.1.5:6443 --cluster-ca ca.crt --cluster-token T --gateway 10.0.1.5:7443 --labels region=ap,zone=ap-a`：令牌存进 Secret `fed-system/m1-credentials`，建 Cluster，等它 Ready。令牌要有成员里的管理员权限（建 CRD、各种对象、Secret、Hook）。联邦随后：
+1. 每秒探测：`/version`、`/api/v1/nodes`（Ready 节点数、可分配资源）、`/api/v1/pods`（没结束的 Pod 的 requests）；连不上、或者没有 Ready 节点就是不健康，状态有变化或者每 30 秒写一次 `Cluster.status`；
+2. 成员第一次健康时（之后每 30 秒查一次）装 MCS 的 CRD，用联邦 CA 签网关证书，写进成员的 Secret `fed-system/fed-gateway`（`tls.crt`、`tls.key`、`ca.crt`、`cluster`、`federation`）。成员 akd 的 `--fed-gateway` 发现这个 Secret 就开始用它服务（换了证书自动重建 TLS 配置）。一个成员只能在一个联邦里（Secret 属于别的联邦时报错）。
+
+**调度**（`placement.rs`，纯函数，单元测试覆盖）：
+1. `clusterAffinity`：`clusterNames`、`exclude`、`labelSelector`（matchLabels / matchExpressions；`region` / `zone` 也当标签用）；只选 Ready 的集群；
+2. `spreadConstraints`：按 `spreadByField`（`cluster` / `region` / `zone`）或 `spreadByLabel` 分组，选 `minGroups`..`maxGroups` 个组：已经有副本的组优先（结果稳定），再按容量（可放副本数）从大到小、按名字。组不够 `minGroups` 时调度失败（ResourceBinding 的 `Scheduled=False`，原来的结果保留）。按 `cluster` 限个数时在前面选出的 region / zone 之间轮流挑，保证每个 region 都有；
+3. `replicaScheduling`（只对有整数 `spec.replicas` 的对象：Deployment、StatefulSet、ReplicaSet，以及有 `spec.replicas` 的自定义资源）：
+   - `Duplicated`（默认）：每个集群完整的副本数；
+   - `Divided` + `Weighted`：`staticWeightList`（第一个匹配的规则生效，没匹配的集群权重 0、不放对象）或 `dynamicWeight: AvailableReplicas`（按集群还能放几个副本：(可分配 − 已请求) / 每个副本的 requests；副本没写 requests 时按 Ready 节点数），没写权重时平分；最大余数法，余数相同时先给原来副本多的集群，再按权重、名字；
+   - `Divided` + `Aggregated`：原来有副本的、容量大的先装满，尽量少用集群；都装不下时多出来的给第一个；
+   - 分到 0 个的集群不放对象；总数是 0 时每个集群放一份 0 副本的（按请求起 Pod 的 Service 后端就是这样）。
+4. 覆盖在划分之后：先把 `spec.replicas` 改成这个集群的份数，再按 OverridePolicy（按名字排序，规则按顺序）改：`plaintext`（JSON Pointer 的 add / replace / remove）、`labelsOverrider` / `annotationsOverrider`、`imageOverrider`（Registry / Repository / Tag 或整个镜像）、`programOverrider`（AgentScript 程序，akd 里相当于镜像）、`envOverrider`（Pod 级别和容器里的 env 都改，akd 两处合并）。
+
+一个资源用哪条策略：同命名空间的 PropagationPolicy 优先于 ClusterPropagationPolicy，同一类里 `priority` 大的优先，再按名字。Karmada 还按选择器的精确程度排，这里没有。策略改坏了（比如 `purgeMode` 写错，解析不了）时，它的 `status.valid` 是 False、`Valid` 条件里有错误；用它的资源保留上一次 ResourceBinding 里的调度结果（`Scheduled=False`，消息是 “… is invalid; keeping the last placement”），成员里的对象不删，改好以后照常重新调度。
+
+**分发**：发给成员的对象是模板去掉服务端字段（uid、resourceVersion、creationTimestamp、managedFields、ownerReferences、status、last-applied 注解）和成员自己分配的字段（Service 的 clusterIP / nodePort、PVC 的 volumeName、Job 的 selector、ServiceAccount 的 secrets），加上标签 `fed.ak.agent/managed-by=<联邦名>`、注解 `fed.ak.agent/binding=<命名空间>/<ResourceBinding>` 和 `fed.ak.agent/hash`（内容的哈希）。每轮对每个健康成员（并行）：GET；不存在就 POST；存在而且归这个联邦管、哈希和副本数都一样就不动，否则 PUT 整个对象（带成员里的 resourceVersion）。所以有人在成员里改了副本数会被改回来；改了别的字段不会（只比较哈希和副本数）。PUT Service 时沿用成员自己分配的 ClusterIP。**冲突**：成员里已有同名对象而且不归这个联邦管（没有标签或者属于别的联邦）时不碰它，ResourceBinding 里这个集群 `applied: false`、`appliedMessage` 说明，`FullyApplied=False`；策略写了 `conflictResolution: Overwrite` 才接管（打上标签）。**回收**：每 3 秒在每个健康成员里按标签列一遍所有能分发的种类（加上联邦里注册的 CRD），注解里的 ResourceBinding 不再把对象放在这个集群（模板删了、策略删了、调度结果变了）的就删掉；等着优雅驱逐的除外。Hook 不能改：成员里 owner 以 `fed.<联邦名>.<联邦里的 id>.` 开头的是联邦装的，内容不一样就删了重装。
+
+**状态汇总**：读回的 status 写进 ResourceBinding 的 `aggregatedStatus`；只算健康集群的 replicas / readyReplicas / availableReplicas / updatedReplicas，加总写回联邦里的 Deployment / StatefulSet（`kubectl get deploy` 在联邦上看到的是全局的 READY，`observedGeneration` 也写上，`kubectl rollout status` 能等）。这一轮没访问到的集群沿用上一轮的状态，health 是 `Unknown`。
+
+**故障转移**（`failover`）：
+- `tolerationSeconds`（默认 60）：集群不健康（连不上，或者没有 Ready 节点）不超过这么久时它的副本原地不动（看作还健康）；超过以后从候选里去掉，副本按策略分给别的集群，ResourceBinding 记一个 `gracefulEvictionTasks`（来源集群、原来的份数、开始时间）；
+- `purgeMode`：`Graciously`（默认）：别处的副本 Ready 数够了，或者过了 `gracePeriodSeconds`（默认 600），旧副本才可以删；`Immediately`：马上可以删；`Never`：不删（留给人处理）。坏掉的集群连不上时删不了，恢复后能连上时才删；
+- `recovery`：`Return`（默认）：集群恢复后重新参加调度，副本按权重搬回来（多出来的那边缩容），驱逐任务结束；`Stay`：集群记进 `evictedClusters`，以后不再放这个资源（它那边的旧对象按 `purgeMode` 删掉），直到策略或者模板的副本数变了才重新调度；
+- 测试里杀掉 m2 的 akd：4 秒后 web 从 4/2/2 变成 m1 5、m3 3，新副本 Ready；m2 重启（同一个 `--data-dir`）后 Return 的 web 回到 4/2/2，Stay 的 api 不回去，m2 里它的旧 Deployment 被删掉。Agent 的状态不迁移：被挪走的副本在新集群里从头开始（带检查点的迁移以后再说）。
+
+**多集群服务**（KEP-1645 的子集）：
+- 在成员 A 里给 Service 建同名的 `ServiceExport`；联邦每轮列出所有健康成员的 ServiceExport，读 Service 的端口、`status.backends`（有没有后端 Deployment）和 Endpoints 的地址数，在**每个**成员（包括 A）里建同名的 `ServiceImport`；`ServiceExport.status` 写 `Valid` / `Conflict` 条件（Service 不存在是 `ServiceNotFound`；几个集群导出的端口不一样时用最早导出的那个，其他的报 `PortConflict`）；没有集群导出了就删掉 ServiceImport；
+- clusterset 虚拟 IP：每个导出的 `(命名空间, 名字)` 一个，从 10.96.255.254 往下分（ClusterIP 从 10.96.0.10 往上分，节点把 10.96.0.0/16 的请求都交给控制面），记在联邦的 ConfigMap `fed-system/clusterset-ips` 里，所有成员一样；
+- DNS：每个成员的集群 DNS 把 `<svc>.<ns>.svc.clusterset.local` 解析成虚拟 IP（`netsvc.rs` 的 `cluster_lookup` 先问 `mcs::clusterset_lookup`），没有 ServiceImport 的名字是 NXDOMAIN；
+- 调用：Agent 的 `call "<svc>.<ns>.svc.clusterset.local" 请求` 和发往虚拟 IP 的 `http` 照常交给自己的控制面（`CALL` / `HTTP mode=service`），控制面按 ServiceImport 选端点集群：本集群也导出了而且有后端时走本地（和普通 Service 一样，本地的 NetworkPolicy 照常检查）；否则在 Ready 的远端集群里轮流选，连不上或者对方回 503（没有后端、Service 没了）就换下一个；
+- **数据路径**：Pod 网络是每个集群自己的（地址段可能重叠），集群之间不打通 Pod 网络，走联邦网关：
+
+```
+m3 的 Pod ─节点链路(CALL)─► m3 的 akd ─TLS，客户端证书 CN=m3─► m1 的 --fed-gateway ─► m1 的 akd ─节点链路(RUN/INVOKE)─► m1 的后端 Pod
+                                 POST /v1/call/default/greeter                       按请求起一次性 Pod，或交给服务型 Pod
+                                 GET  /v1/http/default/greeter/hello                 （和 services/proxy 一样）
+   ◄────────────── ANSWER ◄──────────────── HTTP 响应 ◄────────────────── 输出 / INVOKED ◄──────────────────
+```
+
+  请求头带调用方的身份：`X-AK-Source-Namespace`、`X-AK-Source-Pod`、`X-AK-Source-Labels`、`X-AK-Source-ServiceAccount`、`X-AK-Source-Node`。服务端网关：只收联邦 CA 签的客户端证书（CN 是调用方集群）；只放行本集群导出了的 Service（否则 403）；Service 没有后端时 503（调用方换下一个集群）；按本集群的 NetworkPolicy 检查入站：调用方当成本集群里**同名命名空间**（KEP-1645 的命名空间相同性）里带这些标签的 Pod，所以 `podSelector` / `namespaceSelector`（按本集群里那个命名空间的标签）都能用；没带身份头的客户端（比如运维直接用 curl 和证书访问）当成集群外的客户端。被调用的 Pod 看到的 `CALLER` 是 `<调用方集群>:<节点>/task-<id>`。网关每个连接处理一个请求（`Connection: close`），每次调用新建一个 TLS 连接。
+- **身份和信任**：联邦 CA 是 ECDSA P-256 自签名证书，第一次启动时生成，存在联邦的 Secret `fed-system/fed-ca` 里（随状态持久化）。每个成员一张网关证书（一年），CN 是集群名，SAN 是 `<集群>.gateway.fed.ak.agent` 和网关地址的 IP，extKeyUsage 同时有 serverAuth 和 clientAuth：同一张证书既当网关的服务端证书，也当它访问别的网关时的客户端证书。客户端按 `<目标集群>.gateway.fed.ak.agent` 校验服务端证书，所以拿着自己证书的 A 冒充不了 B 的网关；测试里别的 CA 签的证书、不带证书、用 m1 的证书冒充 m3 都被拒绝。ServiceAccount 跨集群的身份就是“对方网关证书担保的集群 + 它声明的命名空间、Pod 标签、ServiceAccount 名字”：**信任的粒度是集群**，一个成员集群被攻破了就能冒充它里面任何 Pod 的身份去访问别的集群导出的 Service（Istio 多集群共用根 CA 时也是这样）。目标集群的 NetworkPolicy 按标签和命名空间放行；ServiceAccount 名字只传过去、记在事件里，NetworkPolicy 本来也不按 ServiceAccount 选。调用方集群的出站 NetworkPolicy 不检查跨集群的调用（目标的标签在别的集群里，本地算不出来）。
+
+**配置和策略同步**：RBAC（Role、ClusterRole、RoleBinding、ClusterRoleBinding）、NetworkPolicy、Hook 都是普通的可分发资源，用 ClusterPropagationPolicy 选中就发到选中的集群；测试里一条 ClusterPropagationPolicy 把 ClusterRole、RoleBinding、NetworkPolicy 和一个 `task.exit` Hook 发到三个集群，Hook 装到了每个节点上（`installed` 都是 ok），在联邦里 `akctl hook rm` 以后三个集群里也删掉了。
+
+**退出**：`akctl fed unjoin m3` 给 Cluster 打标签 `fed.ak.agent/unjoin=true` 并等它消失；控制器删掉联邦在 m3 里建的所有东西（带 managed-by 标签的对象、ServiceImport、Hook、网关证书 Secret；装的 CRD 留着，里面可能有用户自己的 ServiceExport），再删掉 Cluster 和凭据 Secret；m3 的份额按策略分给剩下的集群。成员连不上时等 30 秒，然后只在联邦里删掉（日志里说明成员里的对象留下了）。Cluster 被直接删掉（kubectl delete）时，控制器用内存里记着的凭据尽量清理一次（联邦重启过就清理不了）。
+
+**akctl**：`fed join|unjoin|clusters|bindings`；`get|apply|delete` 认识 `clusters`、`propagationpolicies`（`pp`）、`clusterpropagationpolicies`（`cpp`）、`overridepolicies`（`op`）、`resourcebindings`（`rb`）、`serviceexports`、`serviceimports`。
+
+**顺带修的 akd 问题**：Deployment 缩容原来只删还没跑起来的 Pod（循环型 Pod 会自己结束），服务型 Pod 一直 Running，缩容不起作用；现在多出来的服务型 Pod 也删掉（新建的先删）。故障恢复后副本搬回来、多出来的那边缩容要靠它。`akd --pod-index-base N` 给第一个节点的 Pod 网段编号一个起点：几个集群的模拟节点在同一台机器上时 `127.10.<编号>.0/24` 都在本机回环上，要错开（多集群测试用 10、20、30）。
+
+**还没有覆盖的部分**：联邦控制面的高可用（`--federation` 和 `--peers` 可以一起用，但联邦控制器没有只在主副本上跑的判断，没测过）；拉模式（Karmada 的 agent 装在成员里、从成员往外连）——现在是推模式，联邦要能连到每个成员的 API，并且拿着成员的管理员令牌；网关证书的私钥由联邦生成再写进成员（联邦知道所有网关的私钥，被攻破就等于所有网关被攻破），没有 CSR 流程、没有吊销，证书一年后不会自动续（每 30 秒检查一次，只在集群名、网关地址或 CA 变了时重签）；信任粒度是集群（见上）；集群之间的 Pod 网络不打通（跨集群只有经网关的 `call` / `http`，没有 `tcp` / `udp`、Pod IP 直连、headless 的 clusterset 名字 `<pod>.<cluster>.<svc>.<ns>.svc.clusterset.local`、SRV 记录、`sessionAffinity`）；端点集群的选择只有“本地优先、远端轮流”，没有按权重、拓扑或延迟；按请求起 Pod 的后端每次调用都要起一个 Pod；调用方的出站 NetworkPolicy 不管跨集群调用；ServiceImport 只有 ClusterSetIP 类型，`ips` 只有一个；漂移检测只比较内容哈希和副本数（在成员里改了别的字段不会被改回来，要等模板变）；Job 和 CronJob 不按 `parallelism` / `completions` 划分，只能 Duplicated；DaemonSet 不划分；没有 ClusterOverridePolicy 和 ClusterResourceBinding（集群范围资源的 ResourceBinding 放在 `fed-system`）；策略的选择只按 PropagationPolicy 优先于 ClusterPropagationPolicy、`priority`、名字，不按选择器的精确程度；删掉策略会删掉成员里的对象（Karmada 默认保留）；没有依赖分发（Deployment 用的 ConfigMap 要自己选上）；Namespace 不自动分发（akd 的命名空间随对象隐式存在）；资源模型里的“可放副本数”只按 CPU / 内存的 requests 估，不看节点亲和、污点和每个节点的碎片；故障判断只看 API 能不能连、有没有 Ready 节点，不看应用健康（Karmada 的 application failover）；被挪走的 Agent 不带状态（`kv` 记忆留在原来的节点上，没有检查点迁移）；ServiceImport 的状态和网关地址要等联邦下一轮（约 1 秒）才更新，导出集群挂掉以后在 `tolerationSeconds` 之前它仍在 ServiceImport 里（调用方连不上会换下一个集群）。
+
 ## 7. 线协议
 
 一行一条消息，`VERB k=v …`，任意文本十六进制编码（见 `crates/ak-proto/src/lib.rs` 顶部注释）。
@@ -428,6 +513,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 - `scripts/ha-test.sh`：3 个 akd 副本 + 2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点（给了 3 个控制面地址）：选出且只选出一个主副本，经跟随者写入的对象落到主副本并复制到跟随者，Pod 在内核节点上跑完；模拟节点和内核节点上各有一个 Pod 正在等一个 8 秒才回的 Web 服务、另有一个服务型 Pod 在跑时 `kill -9` 主副本，剩下的两个在几秒内选出新主副本，之前写的 ConfigMap 和 Pod 输出都在，3 个节点（包括内核节点）都连到新主副本，两个正在跑的 Pod 各只跑了一次（kv 里的启动次数是 1、attempts=1，有 `pod.adopted` 事件），服务型 Pod 没重启、计数接着涨，新 Pod 照常调度；旧主副本重启后作为跟随者追上状态；`kill -9` 之前刚得到确认的写入在新主副本上还在；停掉一个跟随者后写入 150 个 ConfigMap，主副本压缩日志，跟随者重启后收到快照（日志里有 installed a snapshot，`snapshotsSent` > 0），追上提交序号并有最后写的对象；两个跟随者都停掉后主副本的写入回 503（not committed by a majority）、几秒内退位、读也回 503，跟随者回来后重新选出主副本；三个副本全部停掉并删掉 `state.json` 后重启，从 akv 的 WAL 和快照恢复出主副本（任期比之前大），ConfigMap、确认过的写入和 Pod 输出都在；再杀掉两个副本后剩下的一个不会自己当主副本，API 返回 503，多数副本回来后重新选出主副本、数据完整；主副本的状态里记着它写的是一个个对象的操作（`/ha/status` 的 `operations`，`store` 是 akv）；在线改成员：一边连续写 120 个 ConfigMap 一边用 `akctl ha add` 加第 4 个副本并用 `akd --join` 启动，它先是 learner、追上后被升为投票成员，120 个写入都得到确认，它有全部数据、能转发读写；`akctl ha remove` 删掉一个跟随者后 3 个副本照常提交，再删掉主副本自己，它退位（`role` 是 `removed`），剩下的两个选出新主副本，之前所有的数据都在、写入照常；所有副本都开着交叉检查（`AKD_HA_CHECK=1`），切换前和最后都要求检查跑过而且没有对不上的；`cargo test` 里有 `ha.rs` 的测试（状态的改动变成一个对象一个键的 Put/Delete、再拼回来一模一样，列表和普通值互相切换，`--peers` 解析，随机改动 600 步、每步比较增量的操作和整个比较的结果以及跟随者增量应用和整个恢复的结果，进程里起 3 个副本：选主、事务提交后跟随者的状态一样、跟随者不回答读、交叉检查没有对不上，令牌不对的副本连不进集群，进程里在线加第 4 个副本、删主副本、删跟随者），`track.rs` 的测试（记下改了哪些键），Raft 本身的测试在 akv 里；
 - `scripts/e2e.sh`：akd + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点，端到端检查注册、调度、Agent 记忆、ask、权限拒绝、燃料耗尽、Hook 拦截与审计、`require=vmx` 放置、内核节点被杀后任务自动重排，全部通过；
 - `scripts/akv-test.sh`：akv 的 3 副本集成测试（29 项 JSON 网关的检查；有 etcdctl 时再加 28 项官方 etcdctl 走 gRPC 的检查；设了 `ETCD_BIN` 时再加 4 项和 etcd 3.6.4 的对照：JSON 网关的回答逐字节一样、etcdctl 的输出一样；一共 61 项），见 6.5 节；`scripts/akv-bench.sh` 是和 etcd 的对照压测（两边都测 JSON 网关和 gRPC）；
+- `scripts/multicluster-test.sh`（多集群联邦，80 项，不用 QEMU，约三分钟）：一个 `akd --federation` + 3 个成员 akd（各 2 个模拟节点，m3 的 API 走 HTTPS），见 6.6 节：加入和健康探测、Deployment 按 2:1:1 分成 4/2/2、OverridePolicy 只改 eu 集群、全局 Ready 数和每个集群的状态、改模板副本数重新划分、成员里手改的副本数被改回来、CRD 和它的对象分发到三个集群（对象的 `spec.replicas` 按 2/1/1 划分）、冲突和 Overwrite、策略改坏了保留上一次的调度结果、改 Service 时成员的 ClusterIP 不变、杀掉一个成员 akd 后的故障转移（Return 搬回来、Stay 不回去并删掉旧对象）、ServiceExport / ServiceImport、clusterset.local 的 DNS、m3 的 Agent 用 `call` 和 `http` 访问 m1 的 Service、curl 带联邦证书经网关访问（别的 CA 的证书、没有证书、冒充别的集群名都被拒绝，没导出的 Service 403）、m1 的 NetworkPolicy 按 m3 调用方 Pod 的标签放行和拒绝、RBAC / NetworkPolicy / Hook 的分发和删除、退出后成员里干净；
 - **未验证**：在 Firecracker / cloud-hypervisor 上的 PVH 启动。
 
 ## 9. 路线图
@@ -438,6 +524,7 @@ Pod 写 `runtimeClassName: l2` 时，任务不在 L1 里执行，而是放进一
 4. WASM 运行时（与 AgentScript 并存），让任意语言写的 Agent 工具跑在内核沙箱里。
 5. 高可用：把新副本的地址告诉节点（WELCOME 里带控制面列表，或者跟随者替节点转发到主副本）；控制器的改动先提交再生效；字段级的增量（现在改一个对象写整个对象）；akv 的 gRPC 接口和 TLS；节点上中止任务（被重排的 Pod 在旧节点上停下来）。
 6. Hook 的 Agent 身份与签名、按命名空间隔离、更多 Hook 点（内存压力、调度决策）。
+7. 多集群：联邦控制面的高可用、拉模式的成员 agent、网关证书的 CSR 和轮换、带检查点的 Agent 迁移、按工作负载健康的故障转移、跨集群的 `tcp` / `udp`（见 6.6 节）。
 
 ## 10. 构建与发布
 

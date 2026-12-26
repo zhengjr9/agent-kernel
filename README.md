@@ -34,6 +34,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
+| 🌍 **Multi-cluster federation** | `akd --federation` spreads ordinary resources over member clusters with PropagationPolicy and OverridePolicy (divided replicas, region spread, failover and failback), and the Multi-Cluster Services API lets an agent `call` a Service in another cluster by its `clusterset.local` name through mutual-TLS gateways. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
 | 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
 | 🧪 **Tested against the real thing** | The official `kubectl` runs 332 checks in CI. A smoke test runs 149 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
@@ -291,6 +292,81 @@ head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every 
 
 The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy. `scripts/podnet-crypto-test.sh` and `scripts/smoke.sh` run this setup on one machine.
 
+## Multi-cluster federation
+
+`akd --federation NAME` turns akd into a federation control plane, modelled on Karmada and the Kubernetes Multi-Cluster Services API (KEP-1645). It keeps akd's API, RBAC, watch and persistence but runs no nodes and no workload controllers: you submit ordinary resources there together with a `PropagationPolicy`, and the federation creates, updates and deletes them in the member clusters, reports their status back and moves replicas away from a cluster that fails.
+
+```bash
+# three ordinary akd clusters, each with a federation gateway, and a federation control plane
+for i in 1 2 3; do
+  ./target/release/akd --api 127.0.0.1:19${i}80 --nodes 127.0.0.1:19${i}70 --dns 127.0.0.1:19${i}53 \
+    --fed-gateway 127.0.0.1:19${i}43 --pod-index-base ${i}0 --data-dir /tmp/member$i &
+  ./target/release/ak-node-sim --name m$i-a --server 127.0.0.1:19${i}70 &
+done
+./target/release/akd --federation fed --api 127.0.0.1:19080 --data-dir /tmp/fed &
+sleep 1
+export AK_SERVER=127.0.0.1:19080
+./target/release/akctl fed join m1 --cluster-server http://127.0.0.1:19180 --gateway 127.0.0.1:19143 --labels region=ap
+./target/release/akctl fed join m2 --cluster-server http://127.0.0.1:19280 --gateway 127.0.0.1:19243 --labels region=ap
+./target/release/akctl fed join m3 --cluster-server http://127.0.0.1:19380 --gateway 127.0.0.1:19343 --labels region=eu
+./target/release/akctl fed clusters
+```
+
+```yaml
+# web-fed.yaml: 8 replicas divided 4/2/2, a different greeting in the eu cluster, moved away after 30s of failure
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  replicas: 8
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      env: [{name: GREETING, value: hello}]
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: '"GREETING" env@ emit " from " emit node emit'
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: PropagationPolicy
+metadata: {name: web}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  placement:
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      weightPreference:
+        staticWeightList:
+        - {targetCluster: {clusterNames: [m1]}, weight: 2}
+        - {targetCluster: {clusterNames: [m2, m3]}, weight: 1}
+  failover: {tolerationSeconds: 30, purgeMode: Graciously, recovery: Return}
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: OverridePolicy
+metadata: {name: web-eu}
+spec:
+  resourceSelectors: [{apiVersion: apps/v1, kind: Deployment, name: web}]
+  overrideRules:
+  - targetCluster: {labelSelector: {matchLabels: {region: eu}}}
+    overriders:
+      envOverrider: [{operator: replace, value: [{name: GREETING, value: hallo}]}]
+```
+
+```bash
+./target/release/akctl apply -f web-fed.yaml && sleep 3
+./target/release/akctl fed bindings          # web-deployment  m1:4,m2:2,m3:2  8/8
+./target/release/akctl get deployments       # the federation's Deployment shows the global READY count
+```
+
+A Service exported from one member is reachable from the others by its `clusterset.local` name. Pod networks stay per cluster: the caller's akd sends the request to the exporting cluster's federation gateway over mutual TLS, with a gateway certificate that the federation CA issued to each member when it joined.
+
+```bash
+printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadata: {name: greeter}\n' \
+  | ./target/release/akctl --server 127.0.0.1:19180 apply -f -     # export greeter from m1
+# in m3: "greeter.default.svc.clusterset.local" "hi" call emit   resolves to the ServiceImport's IP and runs in m1
+```
+
+What is covered: a cluster registry with health and capacity, propagation of built-in resources, custom resources, RBAC, NetworkPolicies and AI agent Hooks, placement by names, labels and region/zone spread, duplicated or divided replicas (static weights, available capacity, aggregated), per-cluster overrides (program, image, env, labels, JSON pointer), aggregated status, conflict handling, failover with graceful eviction and a choice to move back or stay, ServiceExport/ServiceImport with cluster DNS, cross-cluster `call` and `http`, NetworkPolicy checks on callers from other clusters, and clean unjoin. Trust is per cluster: a member's gateway vouches for the identity of its own pods. The federation control plane is not highly available, members are reached in push mode with an admin token, and there is no cross-cluster TCP/UDP or pod-to-pod network. docs/DESIGN.md section 6.6 has the APIs, the data path, the failover rules and the full list of what is missing. `scripts/multicluster-test.sh` runs a federation and three member clusters on one machine.
+
 ## Repository layout
 
 ```
@@ -298,7 +374,8 @@ kernel/                    bare-metal kernel (no_std): boot, drivers, smoltcp, L
 crates/ak-agent            built-in node agent = kubelet, plus the AI hook bus (no_std)
 crates/ak-vm               AgentScript compiler and sandboxed interpreter (no_std)
 crates/ak-proto            node <-> control-plane line protocol and DNS codec (no_std)
-crates/ak-controller       akd and akctl: API server, scheduler, controllers, gateway, DNS, ingress
+crates/ak-controller       akd and akctl: API server, scheduler, controllers, gateway, DNS, ingress,
+                           multi-cluster federation (src/fed/) and multi-cluster services (src/mcs.rs)
 crates/ak-node-sim         simulated node: the same agent code in a host process
 crates/ak-kv               akv: etcd-style replicated store (Raft, MVCC, WAL) and akv-bench
 examples/                  tasks, hooks, and manifests for akctl and kubectl
@@ -321,12 +398,13 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
 | `scripts/akv-test.sh` | 61 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, the official `etcdctl` over gRPC, and the same answers and etcdctl output as etcd 3.6.4 |
 | `scripts/akv-bench.sh` | akv against etcd on the same machine, over gRPC and the JSON gateway |
+| `scripts/multicluster-test.sh` | 80 checks on a federation and three member clusters without QEMU: join, divided replicas and overrides, aggregated status, conflicts, failover when a member dies and failback, ServiceExport/ServiceImport with clusterset DNS, a cross-cluster `call` and `http` from an agent, the gateway's mutual TLS (wrong certificates refused), NetworkPolicy across clusters, RBAC and Hook propagation, unjoin |
 
 GitHub Actions runs all of them on every push to `main`. It also boots the kernel under real KVM on AMD and Intel runners and runs L2 guests with nested paging. Images are published to GHCR as `ghcr.io/zhengjr9/agent-kernel/controller` `ghcr.io/zhengjr9/agent-kernel/node` and `ghcr.io/zhengjr9/agent-kernel/akv`, and each run uploads the kernel image as the `ak-kernel` artifact. `deploy/docker-compose.yml` starts a local cluster from those images.
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: it has pipes, `;` `&&` `||`, variables, redirection on built-ins and job control (`&`, `jobs`, `fg`, `bg`, `kill`, `wait`, Ctrl-Z), but no globbing, subshells, command substitution, functions or `if`/`for`/`while`, and pipeline stages run one after another, not concurrently. Multi-cluster federation is push mode from one federation control plane without HA, and cross-cluster traffic is limited to `call` and `http` through the gateways. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
 **Latest:** five pieces landed together. akv speaks the etcd v3 gRPC API, so the official etcdctl works against it (52 outputs identical to etcd 3.6.4), and with the same client on both sides it is 1.3x to 2.5x etcd. The control plane's HA records only the objects that changed (with 1,000 ConfigMaps a commit went from about 5 ms to under 0.1 ms), and replicas can be added and removed online. Cross-host pod traffic is encrypted and authenticated with a shared key. The `exec -it` shell has pipes, variables and job control. Every Quick start command runs in CI. Before that: the control plane's HA moved onto akv, and a real terminal for `kubectl exec -it`, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage landed.
 
