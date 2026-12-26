@@ -21,6 +21,7 @@ mod net;
 mod paging;
 mod pci;
 mod podnet;
+mod acpi_pm;
 mod process;
 mod pvh;
 mod rng;
@@ -35,6 +36,9 @@ mod utimer;
 mod vfs;
 mod virtio_blk;
 mod virtio_net;
+mod virtio_pci;
+mod virtio_rng;
+mod virtio_vsock;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
@@ -207,6 +211,20 @@ impl Platform for KernelPlatform {
             r.crash_reported();
         }
     }
+    fn power(&mut self, action: &str) -> Result<(), String> {
+        // 先让网络栈把“POWERED”那一行送出去
+        let t0 = clock::millis();
+        while clock::millis() - t0 < 300 {
+            if let Some(n) = net::get() {
+                n.poll();
+            }
+        }
+        println!("[acpi] power {action} requested by the control plane");
+        match action {
+            "reboot" => acpi_pm::reboot(),
+            _ => acpi_pm::power_off(),
+        }
+    }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         podnet::get()?.accept()
     }
@@ -365,6 +383,27 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     if utimer::available() {
         devices.push("lapic-timer".into());
     }
+    match acpi_pm::init(boot.rsdp) {
+        Some(a) => {
+            println!(
+                "[acpi] RSDP rev {} at {:#x}, {} tables, PM1a_CNT {:#x}, S5 SLP_TYP {}/{}, reset {:?}",
+                a.revision, a.rsdp, a.tables, a.pm1a_cnt, a.slp_typa, a.slp_typb, a.reset
+            );
+            devices.push("acpi".into());
+        }
+        None => println!("[acpi] no ACPI tables (power off falls back to isa-debug-exit)"),
+    }
+    match virtio_rng::init() {
+        Some(n) => {
+            println!("[rng]  virtio-rng: {n} bytes of seed");
+            devices.push("virtio-rng".into());
+        }
+        None => println!("[rng]  no virtio-rng; seeded from {}", rng::sources().join(" + ")),
+    }
+    if let Some(cid) = virtio_vsock::probe() {
+        println!("[vsock] virtio-vsock, guest cid {cid}");
+        devices.push("virtio-vsock".into());
+    }
     // 本地磁盘：有 virtio-blk 就挂上 akfs v2（空盘格式化，v1 盘迁移，没做完的事务重放）
     let mut disk_mb = 0;
     let mut crash = None;
@@ -467,6 +506,16 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     if let Some(t) = boot.arg("crashtest") {
         selftest::crash_test(t);
     }
+    if let Some(t) = boot.arg("acpitest") {
+        println!("[acpitest] {t} through ACPI");
+        let r = if t == "reboot" {
+            acpi_pm::reboot()
+        } else {
+            acpi_pm::power_off()
+        };
+        println!("[acpitest] FAIL: {r:?}");
+        io::qemu_exit(0x11);
+    }
     if boot.arg("selftest") == Some("1") {
         if vmtest && l2 != "pass" {
             io::qemu_exit(0x11);
@@ -485,6 +534,18 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         next_conn: 0,
         cred: Cred::ROOT,
     };
+    let vsock = boot.arg("vsock").map(String::from);
+    if let Some(spec) = &vsock {
+        match virtio_vsock::VsockLink::new(spec) {
+            Some(mut link) => {
+                println!("[agent] control plane on vsock {spec} (guest cid {})", link.cid);
+                loop {
+                    agent.poll(&mut link, &mut plat);
+                }
+            }
+            None => println!("[vsock] no usable virtio-vsock device for vsock={spec}, falling back"),
+        }
+    }
     match cp {
         Some(eps) if net::get().is_some() => {
             let mut link = net::TcpLink::new(eps);

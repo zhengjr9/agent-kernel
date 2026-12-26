@@ -94,6 +94,7 @@ impl ProcessRuntime for KernelProcs {
         } else {
             DEFAULT_MEM.min(crate::mm::free_bytes() / 2)
         };
+        crate::virtio_rng::reseed();
         let mut p = match Process::spawn(spec.elf, &argv, &envp, limit) {
             Ok(p) => p,
             Err(SpawnErr::Bad(e)) => return Ok(done(String::new(), Err(format!("exec: {e}")), 0, 126)),
