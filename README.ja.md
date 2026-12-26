@@ -30,11 +30,12 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。 |
 | 🪝 **AI エージェント向けフック** | `boot`、`task.start`、`tool.call`、`task.exit`、`heartbeat` にロジックを掛けられます。フックはカーネル内で同期実行され、観察も拒否もできます。 |
 | 📜 **AgentScript サンドボックス** | 小さな Forth 方言。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file` など。 |
-| ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、高可用性も備えます。 |
+| ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、永続化された Raft ログによる高可用性も備えます。 |
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
-| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を、共有の L2 ネットワーク上に割り当てます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
+| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
+| 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it`、`attach -i`、`logs -f` はリアルタイムで、プログラムは `stdin@` で入力を読みます。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 305 項目を検査し、スモークテストは QEMU 上のカーネルノードで 138 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 320 項目を検査し、スモークテストは QEMU 上のカーネルノードで 143 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -238,19 +239,19 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト |
-| `scripts/smoke.sh` | 138 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、Pod ネットワーク、生の TCP、UDP、NodePort を含みます |
-| `scripts/kubectl-test.sh` | 305 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
+| `scripts/smoke.sh` | 143 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、Pod ネットワーク、生の TCP、UDP、NodePort を含みます |
+| `scripts/kubectl-test.sh` | 320 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
-| `scripts/ha-test.sh` | コントロールプレーン 3 レプリカ：リーダーを落としても自動で切り替わり、データは残ります |
+| `scripts/ha-test.sh` | Raft の 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
 
 `main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller` と `ghcr.io/zhengjr9/agent-kernel/node` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。高可用ストアが複製するのは状態の差分で、etcd ではありません。`exec` にはまだ TTY がありません。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。高可用ストアは状態の差分を記録する Raft ログで、etcd ではありません。`exec -t` は行単位で、本物の疑似端末ではありません。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
-**ロードマップ**：ホストをまたぐ Pod ネットワーク、対話型の `exec`/`attach`、Raft による強い整合性のストレージに取り組んでいます。
+**最新**：ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 
 ## ライセンス
 

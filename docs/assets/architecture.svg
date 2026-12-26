@@ -76,9 +76,9 @@
     <rect x="40" y="200" width="1120" height="290" rx="16" fill="url(#cp)" stroke="#4f5fa8"/>
   </g>
   <rect x="1098" y="214" width="46" height="22" rx="6" fill="#0f172a" stroke="#4f5fa8"/>
-  <text x="1121" y="230" font-size="12" text-anchor="middle" fill="#a5b4fc">×3 HA</text>
+  <text x="1121" y="230" font-size="12" text-anchor="middle" fill="#a5b4fc">×3 Raft</text>
   <text x="62" y="232" font-size="18" font-weight="700" fill="#e0e7ff">akd · control plane</text>
-  <text x="250" y="232" font-size="13" fill="#a5b4fc">std + rustls + ring · state journal · majority leader election · replicated to followers</text>
+  <text x="250" y="232" font-size="13" fill="#a5b4fc">std + rustls + ring · persistent Raft log · elections, majority commit, snapshots</text>
 
   <g font-size="13">
     <rect x="62" y="250" width="260" height="104" rx="10" fill="#0f172a" stroke="#3b4a86"/>
@@ -112,8 +112,8 @@
     <text x="78" y="456" fill="#94a3b8">tool calls that need the cluster: ask · api · call · file · https egress</text>
 
     <rect x="614" y="370" width="526" height="100" rx="10" fill="#0f172a" stroke="#f472b6" stroke-opacity="0.8"/>
-    <text x="630" y="394" font-size="15" font-weight="600" fill="#fbcfe8">Pod network switch</text>
-    <text x="630" y="416" fill="#94a3b8">L2 switch over UDP (akd --pod-net), MAC learning, 10.244.0.0/16</text>
+    <text x="630" y="394" font-size="15" font-weight="600" fill="#fbcfe8">Pod network switch + overlay</text>
+    <text x="630" y="416" fill="#94a3b8">per-host L2 switches, VXLAN between hosts, 10.244.0.0/16</text>
     <text x="630" y="436" fill="#94a3b8">one /24 per node, one IP per pod · HTTP · raw TCP · line TCP · UDP</text>
     <text x="630" y="456" fill="#94a3b8">direct node-to-node traffic, control-plane relay across networks</text>
   </g>
