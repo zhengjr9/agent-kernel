@@ -28,6 +28,10 @@ const HELP: &str = "akd [选项]
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
+  --pod-net-overlay ADDR 跨宿主机：这台机器的交换机的覆盖端口（UDP，比如 0.0.0.0:4789），
+                      别的宿主机的交换机（akd 或 ak-podnet）把 VXLAN 包发到这里
+  --pod-net-peer LIST 跨宿主机：别的宿主机上交换机的覆盖端口，`10.0.0.2:4789,10.0.0.3:4789`
+  --pod-net-vni N     跨宿主机：VXLAN 的 VNI（默认 1，所有宿主机要一样）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）";
 
@@ -53,6 +57,9 @@ fn main() {
     let mut ingress_https: Option<String> = None;
     let mut node_ports: Option<std::net::IpAddr> = None;
     let mut pod_net: Option<String> = None;
+    let mut pod_overlay: Option<String> = None;
+    let mut pod_peers: Vec<std::net::SocketAddr> = Vec::new();
+    let mut pod_vni = ak_controller::overlay::DEFAULT_VNI;
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -96,6 +103,18 @@ fn main() {
                 );
             }
             "--pod-net" => pod_net = Some(val("--pod-net")),
+            "--pod-net-overlay" => pod_overlay = Some(val("--pod-net-overlay")),
+            "--pod-net-peer" => pod_peers.extend(
+                ak_controller::overlay::parse_peers(&val("--pod-net-peer"))
+                    .unwrap_or_else(|e| die(&e)),
+            ),
+            "--pod-net-vni" => {
+                pod_vni = val("--pod-net-vni")
+                    .parse()
+                    .ok()
+                    .filter(|v| *v < 1 << 24)
+                    .unwrap_or_else(|| die("--pod-net-vni needs a number below 16777216"))
+            }
             "--dns-upstream" => {
                 let v = val("--dns-upstream");
                 let v = if v.contains(':') {
@@ -236,11 +255,27 @@ fn main() {
         let st = st.clone();
         thread::spawn(move || netsvc::serve_dns(st, sock, dns_upstream));
     }
+    if pod_net.is_none() && (pod_overlay.is_some() || !pod_peers.is_empty()) {
+        die("--pod-net-overlay / --pod-net-peer need --pod-net");
+    }
+    if pod_overlay.is_none() && !pod_peers.is_empty() {
+        die("--pod-net-peer needs --pod-net-overlay (the address peers send to)");
+    }
     if let Some(addr) = &pod_net {
-        let sock =
-            std::net::UdpSocket::bind(addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
-        eprintln!("[akd] pod network switch on udp://{addr} (10.244.0.0/16)");
-        thread::spawn(move || netsvc::serve_pod_switch(sock));
+        let cfg = ak_controller::overlay::Config {
+            local: addr.clone(),
+            overlay: pod_overlay.clone(),
+            peers: pod_peers.clone(),
+            vni: pod_vni,
+            name: "akd".into(),
+        };
+        // 先在这里绑一次，端口被占时直接报错退出
+        std::net::UdpSocket::bind(addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+        thread::spawn(move || {
+            if let Err(e) = ak_controller::overlay::serve(cfg) {
+                eprintln!("[akd] pod network switch stopped: {e}");
+            }
+        });
     }
     let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
     let http =

@@ -312,7 +312,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         arch: "x86_64",
         token: boot.arg("token").map(String::from),
         ip,
-        podnet: podnet.then_some("l2"),
+        // Pod 网络的名字（`podnet=NAME`）：接在同一个交换机、或者经覆盖网络互联的交换机上的节点用同一个名字
+        // （默认就是 `l2`）；不同名字的节点不直连，经控制面转发
+        podnet: podnet.then(|| match boot.arg("podnet").filter(|n| ak_proto::valid_net_name(n)) {
+            Some(n) => &*alloc::boxed::Box::leak(alloc::format!("l2/{n}").into_boxed_str()),
+            None => "l2",
+        }),
         disk_mb,
     };
     match &cp {

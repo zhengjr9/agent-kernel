@@ -259,7 +259,10 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .unwrap_or_else(crate::state::unix_now),
         podnet: m
             .get("podnet")
-            .filter(|p| matches!(*p, "l2" | "host"))
+            .filter(|p| {
+                let (kind, name) = p.split_once('/').unwrap_or((p, "l2"));
+                matches!(kind, "l2" | "host") && ak_proto::valid_net_name(name)
+            })
             .map(String::from),
         pod_ip: None,
         disk_mb: m.get_u64("disk").unwrap_or(0),

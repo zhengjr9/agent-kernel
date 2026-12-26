@@ -4,7 +4,9 @@
 # 环境变量：AK_KERNEL 内核路径，AK_LOGDIR 日志目录，AK_CONSOLE=stdio 控制台输出到 stdout，
 #           AK_NODE_TOKEN 加入集群的引导令牌（控制面开了 --node-token 时需要），
 #           AK_NET=1 用 virtio-net 网卡 + TCP/IP 连控制面（节点有 IP，Agent 能用 http 工具），
-#           AK_PODNET=127.0.0.1:47100 再加一块网卡接到 akd --pod-net 的二层交换机（Pod 网络，节点之间直连），
+#           AK_PODNET=127.0.0.1:47100 再加一块网卡接到这台宿主机的 Pod 网络交换机（akd --pod-net 或 ak-podnet），
+#           交换机之间经覆盖网络互联时，不同宿主机上的节点也直连；交换机在别的机器上时用 AK_PODNET_LOCAL=本机地址，
+#           AK_PODNET_NAME=名字 给 Pod 网络起名字（默认 l2；名字不同的节点不直连，经控制面转发），
 #           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
@@ -53,8 +55,10 @@ if [[ -n "${AK_PODNET:-}" ]]; then
   LPORT=${AK_PODNET_PORT:-$((47200 + H % 700))}
   MAC=$(printf '52:54:00:a4:%02x:%02x' $(( (H >> 8) % 256 )) $(( H % 256 )))
   SWHOST=${AK_PODNET%:*}; SWPORT=${AK_PODNET##*:}
-  PODNET=(-netdev "dgram,id=pod,local.type=inet,local.host=127.0.0.1,local.port=$LPORT,remote.type=inet,remote.host=$SWHOST,remote.port=$SWPORT"
+  LHOST=${AK_PODNET_LOCAL:-127.0.0.1}
+  PODNET=(-netdev "dgram,id=pod,local.type=inet,local.host=$LHOST,local.port=$LPORT,remote.type=inet,remote.host=$SWHOST,remote.port=$SWPORT"
           -device "virtio-net-pci,netdev=pod,disable-modern=on,romfile=,mac=$MAC")
+  [[ -n "${AK_PODNET_NAME:-}" ]] && CMDLINE="$CMDLINE podnet=$AK_PODNET_NAME"
 fi
 DISK=()
 if [[ -n "${AK_DISK:-}" ]]; then

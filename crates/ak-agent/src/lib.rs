@@ -1440,7 +1440,15 @@ impl TaskHost<'_> {
         if ak_proto::dns::is_pod_ip(ip) && own.map(|o| o[..2] != ip[..2]).unwrap_or(true) {
             return self.http_via_cp("pod", method, url, body, Some(ip));
         }
-        self.net_http(method, url, body, literal.is_none().then_some(ip), &source)
+        let r = self.net_http(method, url, body, literal.is_none().then_some(ip), &source);
+        // 同一个地址段、但其实在别的宿主机上的 Pod（模拟节点的 127.10.0.0/16 每台机器都有一份；没有覆盖网络
+        // 互联的内核节点也一样）：直连不上时经控制面转发
+        match r {
+            Err(e) if ak_proto::dns::is_pod_ip(ip) && e != CANCELLED => self
+                .http_via_cp("pod", method, url, body, Some(ip))
+                .map_err(|e2| format!("{e}; via the control plane: {e2}")),
+            r => r,
+        }
     }
 
     /// 主机名 → 地址：IP 字面量直接用；域名按 k8s 的 search 规则查 DNS（只有 Pod 网卡的节点经控制面解析）。
@@ -1555,8 +1563,17 @@ impl TaskHost<'_> {
             data.to_string()
         };
         let url = format!("{scheme}://{}:{port}", text(ip));
-        self.net_http(method, &url, &payload, Some(ip), &source)
-            .map(|(_, body)| body)
+        match self.net_http(method, &url, &payload, Some(ip), &source) {
+            Ok((_, body)) => Ok(body),
+            // 直连不上的 Pod IP（在别的宿主机上）：经控制面转发
+            Err(e) if pod && e != CANCELLED => {
+                let (code, body) = self
+                    .http_via_cp("pod", method, &url, data, Some(ip))
+                    .map_err(|e2| format!("{e}; via the control plane: {e2}"))?;
+                via_cp(code, body)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 目标是本节点 Pod IP 上的服务型 Pod：直接在这里跑它的程序（和从网络进来的请求一样检查来源、记 SERVED）。
@@ -2491,6 +2508,66 @@ mod tests {
         assert!(tx.contains("ASK task=1"));
         assert_eq!(result_of(&tx, 1).1, "yes ");
         assert_eq!(result_of(&tx, 2).1, "2 ");
+    }
+
+    #[test]
+    fn unreachable_pod_ip_falls_back_to_the_control_plane() {
+        // 模拟节点：127.10.0.0/16 每台机器都有一份，别的机器上的 Pod 直连不上时经控制面转发
+        struct NoRoute;
+        impl Platform for NoRoute {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn http(
+                &mut self,
+                _m: &str,
+                u: &str,
+                _b: &str,
+                _ip: Option<[u8; 4]>,
+                _s: &str,
+            ) -> Result<(u16, String), String> {
+                Err(alloc::format!("connection to {u} failed: refused"))
+            }
+        }
+        let mut a = agent();
+        a.info.podnet = Some("host/b");
+        let (mut p, mut w) = (Pipe::default(), NoRoute);
+        a.poll(&mut p, &mut w);
+        p.feed("WELCOME node=n1 podip=127.10.2.1\n");
+        a.poll(&mut p, &mut w);
+        p.take();
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "http,tcp")
+                .text(
+                    "prog",
+                    "\"GET\" \"http://127.10.1.2:8080/x\" \"\" http emit \"127.10.1.2:7000\" \"d\" tcp emit",
+                )
+                .finish(),
+        );
+        // 控制面的两个回答先排好（任务等回答时从链路上读）
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "200\nvia-cp ")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "200\ntcp")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert!(out.contains("HTTP task=1 mode=pod method=GET"), "{out}");
+        assert!(out.contains("HTTP task=1 mode=pod method=TCP"), "{out}");
+        assert_eq!(result_of(&out, 1), ("ok".into(), "via-cp tcp".into()));
     }
 
     #[test]

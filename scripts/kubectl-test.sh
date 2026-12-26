@@ -1269,4 +1269,44 @@ has "secret/ks created" kubectl create secret generic ks --from-literal=pw=s3cre
 has 'pod "kubectl-hello" deleted' kubectl delete pod kubectl-hello && pass "kubectl delete (waits via fieldSelector watch)" || fail "delete: $(kubectl delete pod kubectl-hello 2>&1)"
 has 'deployment.apps "kubectl-loop" deleted' kubectl delete deployment kubectl-loop && pass "kubectl delete deployment" || fail "delete deploy"
 has "NotFound|not found" kubectl get pod kubectl-hello && pass "deleted pod is gone" || fail "still there"
+echo "== pod networks on different hosts"
+# 模拟节点按机器报 Pod 网络的名字；--host-id 不同的模拟节点当作在别的宿主机上，Service 的请求经控制面转过去
+./target/release/ak-node-sim --name sim-c --server $GW --host-id other-host 2>/dev/null &
+PIDS+=($!); SIMC=$!
+wait_for "a sim node that says it is on another host joins" 15 has "^host.other-host$" kubectl get node sim-c -o jsonpath='{.metadata.labels.ak\.agent/podnet}'
+[[ $(kubectl get node sim-a -o jsonpath='{.metadata.labels.ak\.agent/podnet}') == host.* && $(kubectl get node sim-a -o jsonpath='{.metadata.labels.ak\.agent/podnet}') != host.other-host ]] \
+  && pass "nodes report which pod network (host) they are on as ak.agent/podnet" || fail "podnet label: $(kubectl get node sim-a --show-labels 2>&1)"
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: xh-web, labels: {app: xh-web}}
+spec:
+  nodeName: sim-c
+  containers: [{name: agent, ports: [{containerPort: 8095}]}]
+  program: |
+    "on " emit node emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: xh-web}
+spec:
+  selector: {app: xh-web}
+  ports: [{port: 80, targetPort: 8095}]
+Q
+wait_for "a serving pod runs on the other host" 20 has "^Running$" kubectl get pod xh-web -o jsonpath='{.status.phase}'
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: v1
+kind: Pod
+metadata: {name: xh-client}
+spec:
+  nodeName: sim-a
+  caps: [http]
+  program: |
+    "GET" "http://xh-web/" "" http emit
+Q
+wait_for "a pod on this host reaches it through the Service" 20 has "^on sim-c$" kubectl logs xh-client
+has "default/xh-web -> 127\.10\.[0-9.]+:8095 on sim-c \(via the control plane\)" kubectl get events --field-selector reason=service.route \
+  && pass "between pod networks of different hosts the control plane relays instead of connecting directly" || fail "xhost route: $(kubectl get events 2>&1 | grep xh-web | tail -3)"
+kubectl delete pod xh-web xh-client >/dev/null; kubectl delete svc xh-web >/dev/null
+kill $SIMC 2>/dev/null || true
 echo "kubectl compatibility test passed"

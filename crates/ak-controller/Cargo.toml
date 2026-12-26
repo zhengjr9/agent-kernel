@@ -21,3 +21,7 @@ path = "src/bin/akd.rs"
 [[bin]]
 name = "akctl"
 path = "src/bin/akctl.rs"
+
+[[bin]]
+name = "ak-podnet"
+path = "src/bin/ak-podnet.rs"

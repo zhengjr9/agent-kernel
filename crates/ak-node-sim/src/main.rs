@@ -718,6 +718,29 @@ fn main() {
     let mut virt: Option<String> = None;
     let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
     let mut disk: Option<std::path::PathBuf> = None;
+    // 这台机器的标识（Pod 网络的名字）：/etc/machine-id 的前 12 位，没有时用主机名
+    let mut host_id: String = std::fs::read_to_string("/etc/machine-id")
+        .ok()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| ak_proto::valid_net_name(s))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname").ok().map(|h| {
+                h.trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(32)
+                    .collect()
+            })
+        })
+        .filter(|s: &String| ak_proto::valid_net_name(s))
+        .unwrap_or_else(|| "local".into());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -727,9 +750,17 @@ fn main() {
             "--virt" => virt = Some(args.next().expect("--virt vmx|svm|none")),
             "--token" => token = Some(args.next().expect("--token TOKEN")),
             "--disk" => disk = Some(args.next().expect("--disk DIR").into()),
+            "--host-id" => {
+                let h = args.next().expect("--host-id ID");
+                assert!(
+                    ak_proto::valid_net_name(&h),
+                    "--host-id: lowercase letters, digits and '-', at most 32"
+                );
+                host_id = h;
+            }
             _ => {
                 eprintln!(
-                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR]"
+                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR] [--host-id ID]"
                 );
                 std::process::exit(2);
             }
@@ -782,7 +813,9 @@ fn main() {
         arch: "x86_64",
         token: token.clone(),
         ip: plat.1.clone(),
-        podnet: Some("host"),
+        // 模拟节点的 Pod 地址在本机的回环网段（127.10.0.0/16）上，只有同一台机器上的模拟节点能直连：
+        // 按机器报一个 Pod 网络的名字（`--host-id`，默认取 /etc/machine-id），不同机器上的经控制面转发
+        podnet: Some(&*Box::leak(format!("host/{host_id}").into_boxed_str())),
         disk_mb,
     };
     let mut agent = Agent::new(info);
