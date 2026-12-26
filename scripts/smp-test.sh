@@ -128,7 +128,7 @@ pod l2-b smp-a '"\"l2:\" emit node emit 0 300000 0 do 1 + loop drop"' '  runtime
 waitp 120 l2-busy l2-a l2-b || fail "L2 pods: $($A get pods)"
 has '^l2:smp-a' $A logs l2-a && has '^l2:smp-a' $A logs l2-b && pass "two runtimeClassName: l2 pods ran in the L2 sandbox next to a CPU-bound pod" \
   || fail "l2 logs: $($A logs l2-a) / $($A logs l2-b)"
-grep -q "task-[0-9]*" $LOGS/smp-a.log && grep -q "runtime=l2" $LOGS/smp-a.log && pass "L2 tasks started with runtime=l2" || fail "no runtime=l2 in the log"
+[[ $(grep -cE "task [0-9]+: start \(.*runtime=l2" $LOGS/smp-a.log) -ge 2 ]] && pass "L2 tasks started with runtime=l2" || fail "no runtime=l2 in the log"
 
 echo "== preemption on a 1-cpu node: a busy loop does not starve a second pod or a serving pod"
 pod spin smp-b '"0 3000000 0 do 1 + loop ."'
