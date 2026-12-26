@@ -56,6 +56,32 @@ jobs:
             target/smoke-nodes/
             target/nodes/
 
+  akv:
+    name: akv (etcd-style store, checked against etcd 3.6.4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: download etcd 3.6.4 (sha256 checked)
+        run: |
+          curl -sSL -o /tmp/etcd.tgz https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz
+          echo "4d5f3101daa534e45ccaf3eec8d21c19b7222db377bcfd5e5a9144155238c105  /tmp/etcd.tgz" | sha256sum -c -
+          tar -xzf /tmp/etcd.tgz -C /tmp
+      - name: raft fuzz (100 random seeds)
+        run: RAFT_SEEDS=1-100 cargo test --release --locked -p ak-kv --lib randomized
+      - name: akv integration test, with byte-for-byte answers compared against etcd
+        run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ./scripts/akv-test.sh
+      - name: akv vs etcd on the same runner (informational)
+        run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ./scripts/akv-bench.sh
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: akv-logs
+          path: target/akv-test/
+
   nested-virt:
     # GitHub 的机器有时是 AMD EPYC、有时是 Intel Xeon：并行跑几份，尽量两条路径（SVM / VMX）都覆盖到
     name: nested virtualization (KVM ${{ matrix.slot }})
@@ -105,7 +131,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        target: [controller, node]
+        target: [controller, node, akv]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

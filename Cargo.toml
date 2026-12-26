@@ -6,6 +6,7 @@ members = [
     "crates/ak-agent",
     "crates/ak-controller",
     "crates/ak-node-sim",
+    "crates/ak-kv",
 ]
 # kernel/ 是独立的 no_std 包（目标 x86_64-unknown-none），不放进 workspace
 exclude = ["kernel"]
@@ -18,3 +19,7 @@ license = "Apache-2.0"
 [profile.release]
 opt-level = "s"
 lto = true
+
+# 存储要的是吞吐，不是体积
+[profile.release.package.ak-kv]
+opt-level = 3

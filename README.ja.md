@@ -35,6 +35,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
+| 🗄️ **etcd 流のストア** | `akv` は etcd v3 の JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 3.6.4 の 1.7〜6.5 倍です。 |
 | 🧪 **本物で検証** | CI で公式 `kubectl` が 325 項目を検査し、スモークテストは QEMU 上のカーネルノードで 145 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
@@ -215,6 +216,38 @@ echo:/$ tty@ emit
 echo:/$ exit
 ```
 
+## akv：etcd 流のストア
+
+`crates/ak-kv` は etcd と同じ作り方で書いた、std だけの複製キーバリューストアです。Raft は go.etcd.io/raft の構造に沿っています：パイプライン複製（AppendEntries を最大 256 本並行）、提案のまとめ書き（1 バッチ 1 回の fsync）、リーダーとフォロワーの並行ディスク書き込み、PreVote、CheckQuorum、ReadIndex 読み取り、learner 付きの 1 台ずつのメンバー変更、リーダー移譲、スナップショット。ログには操作（put、delete、txn、compact、lease）を記録し、リビジョン、履歴、コンパクション、トランザクション、リース、watch を持つ MVCC 状態機械に適用します。
+
+クライアントは etcd v3 の JSON ゲートウェイで話します。同じ 41 個のリクエストを新しい etcd 3.6.4 クラスタと新しい akv クラスタに送ると、クラスタ ID とメンバー ID を除けば応答はバイト単位で一致します（`scripts/akv-compat.py`、CI で実行）。
+
+```bash
+cargo build --release -p ak-kv
+CL=1=http://127.0.0.1:12380,2=http://127.0.0.1:22380,3=http://127.0.0.1:32380
+for i in 1 2 3; do
+  target/release/akv --name $i --data-dir /tmp/akv$i --initial-cluster $CL \
+    --listen-client-urls http://127.0.0.1:${i}2379 --listen-peer-urls http://127.0.0.1:${i}2380 &
+done
+curl -s 127.0.0.1:12379/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}'
+curl -s 127.0.0.1:32379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
+```
+
+4 vCPU の VM 1 台で測りました。どちらも 3 レプリカ、fsync あり、同時に動かすのは 1 クラスタだけです（`scripts/akv-bench.sh`）。etcd は自身の `benchmark` ツールで、いちばん速い gRPC 経由で測っています：
+
+| シナリオ | akv 件/秒 | etcd 件/秒（gRPC） | akv / etcd |
+|---|---:|---:|---:|
+| 書き込み、クライアント 1 | 2,185 | 1,192 | 1.8× |
+| 書き込み、クライアント 100 | 39,803 | 11,991 | 3.3× |
+| 書き込み、クライアント 1000 | 50,457 | 19,637 | 2.6× |
+| 比較してから書くトランザクション、クライアント 100 | 35,618 | 10,631 | 3.4× |
+| 線形化可能な読み取り、クライアント 1 | 4,024 | 1,711 | 2.4× |
+| 線形化可能な読み取り、クライアント 100 | 84,897 | 22,749 | 3.7× |
+| 線形化可能な読み取り、クライアント 1000 | 74,441 | 43,282 | 1.7× |
+| ローカル読み取り、クライアント 100 | 217,631 | 33,537 | 6.5× |
+
+同じマシンで etcd の 1.7〜6.5 倍で、100 倍ではありません。どのレプリカも etcd と同じく fsync とネットワーク 1 往復を待つ必要があります。gRPC エンドポイント、TLS、認証はまだありません。詳細は docs/DESIGN.md の 6.5 節にあります。
+
 ## AgentScript ひとめぐり
 
 ```forth
@@ -240,6 +273,7 @@ crates/ak-vm               AgentScript のコンパイラとサンドボック�
 crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック（no_std）
 crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress
 crates/ak-node-sim         シミュレーションノード：同じエージェントのコードをホストのプロセスで
+crates/ak-kv               akv：etcd 流の複製ストア（Raft、MVCC、WAL）と akv-bench
 examples/                  タスク、フック、akctl と kubectl 用のマニフェスト
 scripts/                   run-node.sh、gen-cert.sh、各テストスイート
 deploy/docker-compose.yml  公開イメージでローカルにクラスタを立てる
@@ -256,14 +290,16 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | Raft の 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
+| `scripts/akv-test.sh` | 3 レプリカの akv で 32 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、etcd 3.6.4 とのバイト単位の比較 |
+| `scripts/akv-bench.sh` | 同じマシンでの akv と etcd の比較ベンチマーク |
 
-`main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller` と `ghcr.io/zhengjr9/agent-kernel/node` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
+`main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`、`ghcr.io/zhengjr9/agent-kernel/akv` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。高可用ストアは状態の差分を記録する Raft ログで、etcd ではありません。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、変数、ジョブ制御はありません。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく AgentScript です。コントロールプレーンの高可用ストアはまだ状態の差分を記録する Raft ログで、akv への移行が次の作業です。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、変数、ジョブ制御はありません。何が対応済みで何が未対応かは、docs/DESIGN.md の第 6 節に正直に書いてあります。
 
-**最新**：`kubectl exec -it` に本物の端末と組み込みシェルが入りました。ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
+**最新**：etcd 3.6.4 と同じ応答を返し、同じマシンで 1.7〜6.5 倍速い etcd 流のストア akv が入りました。`kubectl exec -it` に本物の端末と組み込みシェルが入りました。ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 
 ## ライセンス
 

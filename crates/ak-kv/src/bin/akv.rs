@@ -1,0 +1,113 @@
+//! akv：etcd 风格的复制键值存储的服务端。参数尽量和 etcd 一样：
+//!
+//! ```text
+//! akv --name 1 --data-dir /var/lib/akv/1 \
+//!     --listen-client-urls http://127.0.0.1:2379 --listen-peer-urls http://127.0.0.1:2380 \
+//!     --initial-cluster 1=http://127.0.0.1:2380,2=http://127.0.0.1:22380,3=http://127.0.0.1:32380 \
+//!     --initial-cluster-state new
+//! ```
+//!
+//! 成员的名字是数字时就是成员编号，否则编号由副本地址算出来（和 `member add` 一样）。
+//! `--initial-cluster-clients 1=http://127.0.0.1:2379,…` 告诉每个副本别的成员的客户端地址（转发租约续期用）。
+use ak_kv::node::{member_id, Node, NodeConfig};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+fn strip(u: &str) -> String {
+    u.trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn parse_cluster(s: &str) -> Vec<(String, String)> {
+    s.split(',')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            p.split_once('=')
+                .map(|(n, u)| (n.trim().to_string(), strip(u.trim())))
+        })
+        .collect()
+}
+
+fn id_of(name: &str, peer: &str) -> u64 {
+    name.parse().unwrap_or_else(|_| member_id(peer))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut flags: BTreeMap<String, String> = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim_start_matches('-').to_string();
+        if let Some((k, v)) = a.split_once('=') {
+            flags.insert(k.to_string(), v.to_string());
+        } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            flags.insert(a, args[i + 1].clone());
+            i += 1;
+        } else {
+            flags.insert(a, "true".into());
+        }
+        i += 1;
+    }
+    let get = |k: &str, d: &str| flags.get(k).cloned().unwrap_or_else(|| d.to_string());
+    if flags.contains_key("help") || flags.contains_key("h") {
+        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-retention 100000] [--unsafe-no-fsync]");
+        return;
+    }
+    let name = get("name", "1");
+    let peer = strip(&get("listen-peer-urls", "127.0.0.1:2380"));
+    let client = strip(&get("listen-client-urls", "127.0.0.1:2379"));
+    let id = id_of(&name, &peer);
+    let cluster = parse_cluster(&get("initial-cluster", &format!("{name}=http://{peer}")));
+    let clients: BTreeMap<String, String> = parse_cluster(&get("initial-cluster-clients", ""))
+        .into_iter()
+        .collect();
+    let mut initial = BTreeMap::new();
+    for (n, p) in &cluster {
+        let mid = id_of(n, p);
+        let c = if mid == id {
+            client.clone()
+        } else {
+            clients.get(n).cloned().unwrap_or_default()
+        };
+        initial.insert(mid, (p.clone(), c));
+    }
+    let hb: u64 = get("heartbeat-interval", "100").parse().unwrap_or(100);
+    let el: u64 = get("election-timeout", "1000").parse().unwrap_or(1000);
+    let cfg = NodeConfig {
+        id,
+        name: name.clone(),
+        data_dir: get("data-dir", &format!("{name}.akv")).into(),
+        listen_peer: peer.clone(),
+        client_addr: client.clone(),
+        initial,
+        join: get("initial-cluster-state", "new") == "existing",
+        tick: Duration::from_millis(hb.max(1)),
+        election_ticks: (el / hb.max(1)).max(2) as u32,
+        snapshot_count: get("snapshot-count", "100000").parse().unwrap_or(100_000),
+        cluster_id: member_id(&get("initial-cluster-token", "akv-cluster")),
+        no_sync: flags.contains_key("unsafe-no-fsync"),
+    };
+    let retention: i64 = get("auto-compaction-retention", "100000")
+        .parse()
+        .unwrap_or(100_000);
+    let (node, shared) = match Node::open(cfg) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("akv: {e}");
+            std::process::exit(1);
+        }
+    };
+    shared.mvcc.write().unwrap().retention = retention;
+    let l = match std::net::TcpListener::bind(&client) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("akv: listen {client}: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("[akv] member {id:x} ({name}) serving clients on {client}, peers on {peer}");
+    std::thread::spawn(move || ak_kv::server::serve(l, shared));
+    node.run();
+}

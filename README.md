@@ -35,6 +35,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
+| 🗄️ **An etcd-style store** | `akv` speaks the etcd v3 JSON gateway and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. On the same machine it is 1.7x to 6.5x etcd 3.6.4. |
 | 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 145 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
@@ -215,6 +216,38 @@ echo:/$ tty@ emit
 echo:/$ exit
 ```
 
+## akv: an etcd-style store
+
+`crates/ak-kv` is a replicated key-value store written the way etcd is, with std only. Raft follows go.etcd.io/raft: pipelined replication with up to 256 appends in flight, batched proposals with one fsync per batch, the leader writing to disk in parallel with its followers, PreVote, CheckQuorum, ReadIndex reads, single-step membership changes with learners, leadership transfer and snapshots. The log records operations (put, delete, txn, compact, lease), applied to an MVCC state machine with revisions, history, compaction, transactions, leases and watch.
+
+Clients speak the etcd v3 JSON gateway. Sent the same 41 requests, a fresh etcd 3.6.4 cluster and a fresh akv cluster give the same answers, byte for byte once cluster and member IDs are set aside (`scripts/akv-compat.py`, run in CI).
+
+```bash
+cargo build --release -p ak-kv
+CL=1=http://127.0.0.1:12380,2=http://127.0.0.1:22380,3=http://127.0.0.1:32380
+for i in 1 2 3; do
+  target/release/akv --name $i --data-dir /tmp/akv$i --initial-cluster $CL \
+    --listen-client-urls http://127.0.0.1:${i}2379 --listen-peer-urls http://127.0.0.1:${i}2380 &
+done
+curl -s 127.0.0.1:12379/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}'
+curl -s 127.0.0.1:32379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
+```
+
+Measured on one 4-vCPU VM, 3 replicas each, fsync on, one cluster running at a time (`scripts/akv-bench.sh`). etcd is driven by its own `benchmark` tool over gRPC, its fastest path:
+
+| Scenario | akv req/s | etcd req/s (gRPC) | akv / etcd |
+|---|---:|---:|---:|
+| Writes, 1 client | 2,185 | 1,192 | 1.8× |
+| Writes, 100 clients | 39,803 | 11,991 | 3.3× |
+| Writes, 1000 clients | 50,457 | 19,637 | 2.6× |
+| Compare-and-put txn, 100 clients | 35,618 | 10,631 | 3.4× |
+| Linearizable reads, 1 client | 4,024 | 1,711 | 2.4× |
+| Linearizable reads, 100 clients | 84,897 | 22,749 | 3.7× |
+| Linearizable reads, 1000 clients | 74,441 | 43,282 | 1.7× |
+| Serializable reads, 100 clients | 217,631 | 33,537 | 6.5× |
+
+That is 1.7x to 6.5x etcd on the same box, not 100x: every replica still has to fsync and wait for a network round trip, as etcd does. There is no gRPC endpoint, TLS or auth yet. Full details are in docs/DESIGN.md section 6.5.
+
 ## AgentScript at a glance
 
 ```forth
@@ -240,6 +273,7 @@ crates/ak-vm               AgentScript compiler and sandboxed interpreter (no_st
 crates/ak-proto            node <-> control-plane line protocol and DNS codec (no_std)
 crates/ak-controller       akd and akctl: API server, scheduler, controllers, gateway, DNS, ingress
 crates/ak-node-sim         simulated node: the same agent code in a host process
+crates/ak-kv               akv: etcd-style replicated store (Raft, MVCC, WAL) and akv-bench
 examples/                  tasks, hooks, and manifests for akctl and kubectl
 scripts/                   run-node.sh, gen-cert.sh and the test suites
 deploy/docker-compose.yml  a local cluster from the published images
@@ -256,14 +290,16 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three Raft replicas: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
+| `scripts/akv-test.sh` | 32 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, byte-for-byte answers against etcd 3.6.4 |
+| `scripts/akv-bench.sh` | akv against etcd on the same machine |
 
-GitHub Actions runs all of them on every push to `main`. It also boots the kernel under real KVM on AMD and Intel runners and runs L2 guests with nested paging. Images are published to GHCR as `ghcr.io/zhengjr9/agent-kernel/controller` and `ghcr.io/zhengjr9/agent-kernel/node`, and each run uploads the kernel image as the `ak-kernel` artifact. `deploy/docker-compose.yml` starts a local cluster from those images.
+GitHub Actions runs all of them on every push to `main`. It also boots the kernel under real KVM on AMD and Intel runners and runs L2 guests with nested paging. Images are published to GHCR as `ghcr.io/zhengjr9/agent-kernel/controller` `ghcr.io/zhengjr9/agent-kernel/node` and `ghcr.io/zhengjr9/agent-kernel/akv`, and each run uploads the kernel image as the `ak-kernel` artifact. `deploy/docker-compose.yml` starts a local cluster from those images.
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The HA store is a Raft log of state deltas, not etcd. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane's HA store is still a Raft log of state deltas; moving it onto akv is next. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
-**Latest:** a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
+**Latest:** akv, an etcd-style store that answers like etcd 3.6.4 and runs 1.7x to 6.5x faster on the same machine, a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
 
 ## License
 

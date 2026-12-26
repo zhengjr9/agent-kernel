@@ -1,0 +1,16 @@
+[package]
+name = "ak-kv"
+description = "etcd 风格的复制键值存储：Raft（流水线复制、批量写盘、PreVote、CheckQuorum、ReadIndex、成员变更、换主）+ MVCC，接口兼容 etcd v3 的 JSON 网关（只用 std）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "akv"
+path = "src/bin/akv.rs"
+
+[[bin]]
+name = "akv-bench"
+path = "src/bin/akv-bench.rs"

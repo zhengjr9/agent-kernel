@@ -35,6 +35,7 @@
 | 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
+| 🗄️ **etcd 风格的存储** | `akv` 用 etcd v3 的 JSON 网关接口，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上是 etcd 3.6.4 的 1.7 到 6.5 倍。 |
 | 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 325 项检查，冒烟测试在 QEMU 内核节点上跑 145 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
@@ -215,6 +216,38 @@ echo:/$ tty@ emit
 echo:/$ exit
 ```
 
+## akv：etcd 风格的存储
+
+`crates/ak-kv` 是照 etcd 的做法写的复制键值存储，只用 std。Raft 照 go.etcd.io/raft 的结构：流水线复制（最多 256 条 AppendEntries 在路上）、提案攒批（一批一次 fsync）、主副本和跟随者并行写盘、PreVote、CheckQuorum、ReadIndex 读、一次一个的成员变更（带 learner）、换主、快照。日志里记的是操作（put、delete、txn、compact、lease），应用到 MVCC 状态机上：修订号、历史版本、压缩、事务、租约、watch。
+
+客户端用 etcd v3 的 JSON 网关接口。同样的 41 个请求发给全新的 etcd 3.6.4 集群和全新的 akv 集群，除了集群和成员的编号，回答逐字节一样（`scripts/akv-compat.py`，CI 里跑）。
+
+```bash
+cargo build --release -p ak-kv
+CL=1=http://127.0.0.1:12380,2=http://127.0.0.1:22380,3=http://127.0.0.1:32380
+for i in 1 2 3; do
+  target/release/akv --name $i --data-dir /tmp/akv$i --initial-cluster $CL \
+    --listen-client-urls http://127.0.0.1:${i}2379 --listen-peer-urls http://127.0.0.1:${i}2380 &
+done
+curl -s 127.0.0.1:12379/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}'
+curl -s 127.0.0.1:32379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
+```
+
+在一台 4 个 vCPU 的虚拟机上测的：两边都是 3 个副本、开着 fsync，同一时间只跑一个集群（`scripts/akv-bench.sh`）。etcd 用它自己的 `benchmark` 工具走 gRPC，这是它最快的路：
+
+| 场景 | akv 每秒 | etcd 每秒（gRPC） | akv / etcd |
+|---|---:|---:|---:|
+| 写，1 个客户端 | 2,185 | 1,192 | 1.8× |
+| 写，100 个客户端 | 39,803 | 11,991 | 3.3× |
+| 写，1000 个客户端 | 50,457 | 19,637 | 2.6× |
+| 比较后写的事务，100 个客户端 | 35,618 | 10,631 | 3.4× |
+| 线性一致读，1 个客户端 | 4,024 | 1,711 | 2.4× |
+| 线性一致读，100 个客户端 | 84,897 | 22,749 | 3.7× |
+| 线性一致读，1000 个客户端 | 74,441 | 43,282 | 1.7× |
+| 本地读，100 个客户端 | 217,631 | 33,537 | 6.5× |
+
+同一台机器上是 etcd 的 1.7 到 6.5 倍，不是 100 倍：每个副本照样要 fsync、要等一次网络往返，这一点和 etcd 一样。还没有 gRPC 接口、TLS 和认证。细节在 docs/DESIGN.md 第 6.5 节。
+
 ## AgentScript 速览
 
 ```forth
@@ -240,6 +273,7 @@ crates/ak-vm               AgentScript 编译器和沙箱解释器（no_std）
 crates/ak-proto            节点和控制面之间的行协议、DNS 编解码（no_std）
 crates/ak-controller       akd 和 akctl：API 服务器、调度器、控制器、网关、DNS、Ingress
 crates/ak-node-sim         模拟节点：宿主进程里的同一份 agent 代码
+crates/ak-kv               akv：etcd 风格的复制存储（Raft、MVCC、WAL）和 akv-bench
 examples/                  任务、Hook，以及给 akctl 和 kubectl 的清单
 scripts/                   run-node.sh、gen-cert.sh 和各套测试
 deploy/docker-compose.yml  用发布的镜像在本地起一个集群
@@ -256,14 +290,16 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/e2e.sh` | Hook、ask、权限、燃料、VMX 放置、节点挂掉后重新调度 |
 | `scripts/ha-test.sh` | 三个 Raft 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG） |
+| `scripts/akv-test.sh` | 3 副本 akv 的 32 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主，以及和 etcd 3.6.4 的逐字节对照 |
+| `scripts/akv-bench.sh` | 同一台机器上 akv 和 etcd 的对照压测 |
 
-每次推到 `main`，GitHub Actions 都把它们全跑一遍。它还在 AMD 和 Intel 的 runner 上用真实 KVM 启动内核、用嵌套页表跑 L2 guest。镜像发布到 GHCR：`ghcr.io/zhengjr9/agent-kernel/controller` 和 `ghcr.io/zhengjr9/agent-kernel/node`，每次运行还把内核镜像作为 `ak-kernel` 产物上传。`deploy/docker-compose.yml` 用这些镜像在本地起一个集群。
+每次推到 `main`，GitHub Actions 都把它们全跑一遍。它还在 AMD 和 Intel 的 runner 上用真实 KVM 启动内核、用嵌套页表跑 L2 guest。镜像发布到 GHCR：`ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node` 和 `ghcr.io/zhengjr9/agent-kernel/akv`，每次运行还把内核镜像作为 `ak-kernel` 产物上传。`deploy/docker-compose.yml` 用这些镜像在本地起一个集群。
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；高可用存储是记录状态差异的 Raft 日志，不是 etcd；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript，不是 OCI 容器；控制面的高可用存储现在还是记录状态差异的 Raft 日志，下一步搬到 akv 上；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh，没有管道、变量和作业控制。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 6 节如实列着。
 
-**最新进展**：`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：akv 合入了，它是 etcd 风格的存储，回答和 etcd 3.6.4 一样，同一台机器上快 1.7 到 6.5 倍；`kubectl exec -it` 有了真正的终端和内置 shell；跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 
