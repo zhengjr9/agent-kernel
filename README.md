@@ -35,7 +35,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🔐 **Security when you need it** | HTTPS with rustls, token and client-certificate auth, ServiceAccount JWTs, CSR signing, bootstrap tokens for nodes, and RBAC. |
-| 🗄️ **An etcd-style store** | `akv` speaks the etcd v3 JSON gateway and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. On the same machine it is 1.7x to 6.5x etcd 3.6.4. |
+| 🗄️ **An etcd-style store** | `akv` speaks etcd v3 gRPC (the official `etcdctl` and Go clientv3 work) and the JSON gateway, and answers the way etcd does, on a Raft built like etcd's: pipelining, batching, PreVote, ReadIndex, membership changes. Driven by etcd's own benchmark tool on the same machine it is 1.3x to 2.5x etcd 3.6.4. |
 | 🧪 **Tested against the real thing** | The official `kubectl` runs 325 checks in CI. A smoke test runs 145 checks on QEMU kernel nodes, and nested virtualization is verified under real KVM on both AMD and Intel. |
 
 ## Architecture
@@ -220,7 +220,7 @@ echo:/$ exit
 
 `crates/ak-kv` is a replicated key-value store written the way etcd is, with std only. Raft follows go.etcd.io/raft: pipelined replication with up to 256 appends in flight, batched proposals with one fsync per batch, the leader writing to disk in parallel with its followers, PreVote, CheckQuorum, ReadIndex reads, single-step membership changes with learners, leadership transfer and snapshots. The log records operations (put, delete, txn, compact, lease), applied to an MVCC state machine with revisions, history, compaction, transactions, leases and watch.
 
-Clients speak the etcd v3 JSON gateway. Sent the same 41 requests, a fresh etcd 3.6.4 cluster and a fresh akv cluster give the same answers, byte for byte once cluster and member IDs are set aside (`scripts/akv-compat.py`, run in CI).
+Clients speak etcd v3 gRPC or the JSON gateway, both on the client port. The gRPC side is written from scratch with std only: HTTP/2 over cleartext (h2c, what `etcdctl` uses with `http://` endpoints), HPACK, flow control, hand-written protobuf for the KV, Watch, Lease, Cluster and Maintenance services, and etcd's error codes and messages. The official `etcdctl` works: put, get (prefix, revisions, sorting, limits), del, `txn -i`, watch (history, prev-kv, compacted revisions), leases with keep-alive, member add/remove/promote, endpoint status/health/hashkv, move-leader, compaction, defrag, snapshot save. Run against a fresh etcd 3.6.4 cluster and a fresh akv cluster, 52 etcdctl commands print the same output once IDs and timings are masked (`scripts/akv-etcdctl.py`), and 46 JSON gateway requests get the same answers byte for byte (`scripts/akv-compat.py`); both run in CI.
 
 ```bash
 cargo build --release -p ak-kv
@@ -229,24 +229,25 @@ for i in 1 2 3; do
   target/release/akv --name $i --data-dir /tmp/akv$i --initial-cluster $CL \
     --listen-client-urls http://127.0.0.1:${i}2379 --listen-peer-urls http://127.0.0.1:${i}2380 &
 done
-curl -s 127.0.0.1:12379/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}'
-curl -s 127.0.0.1:32379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
+etcdctl --endpoints=127.0.0.1:12379,127.0.0.1:22379,127.0.0.1:32379 put foo bar
+etcdctl --endpoints=127.0.0.1:32379 get foo
+curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 ```
 
-Measured on one 4-vCPU VM, 3 replicas each, fsync on, one cluster running at a time (`scripts/akv-bench.sh`). etcd is driven by its own `benchmark` tool over gRPC, its fastest path:
+Measured on one 4-vCPU VM, 3 replicas each, fsync on, one cluster running at a time (`scripts/akv-bench.sh`). Both are driven by etcd's own `benchmark` tool over gRPC; the last column is akv's JSON gateway driven by the much lighter `akv-bench` client:
 
-| Scenario | akv req/s | etcd req/s (gRPC) | akv / etcd |
-|---|---:|---:|---:|
-| Writes, 1 client | 2,185 | 1,192 | 1.8× |
-| Writes, 100 clients | 39,803 | 11,991 | 3.3× |
-| Writes, 1000 clients | 50,457 | 19,637 | 2.6× |
-| Compare-and-put txn, 100 clients | 35,618 | 10,631 | 3.4× |
-| Linearizable reads, 1 client | 4,024 | 1,711 | 2.4× |
-| Linearizable reads, 100 clients | 84,897 | 22,749 | 3.7× |
-| Linearizable reads, 1000 clients | 74,441 | 43,282 | 1.7× |
-| Serializable reads, 100 clients | 217,631 | 33,537 | 6.5× |
+| Scenario | akv req/s (gRPC) | etcd req/s (gRPC) | akv / etcd | akv req/s (JSON, akv-bench) |
+|---|---:|---:|---:|---:|
+| Writes, 1 client | 1,472 | 1,052 | 1.4× | 1,923 |
+| Writes, 100 clients | 20,525 | 10,069 | 2.0× | 32,727 |
+| Writes, 1000 clients | 43,260 | 17,424 | 2.5× | 38,003 |
+| Compare-and-put txn, 100 clients | 18,259 | 9,594 | 1.9× | 26,872 |
+| Linearizable reads, 1 client | 2,755 | 1,664 | 1.7× | 3,679 |
+| Linearizable reads, 100 clients | 28,491 | 21,712 | 1.3× | 78,772 |
+| Linearizable reads, 1000 clients | 76,329 | 40,169 | 1.9× | 58,417 |
+| Serializable reads, 100 clients | 44,179 | 30,964 | 1.4× | 145,565 |
 
-That is 1.7x to 6.5x etcd on the same box, not 100x: every replica still has to fsync and wait for a network round trip, as etcd does. There is no gRPC endpoint, TLS or auth yet. Full details are in docs/DESIGN.md section 6.5.
+With the same client on both sides, that is 1.3x to 2.5x etcd, not 100x: every replica still has to fsync and wait for a network round trip, as etcd does. Up to 100 clients akv's gRPC numbers are below its JSON ones: the Go benchmark client itself needs tens of microseconds of CPU per request on a 4-core box shared with three replicas, and gRPC costs akv more per request than HTTP/1.1 (HTTP/2 frames, HPACK, and an extra write to acknowledge the PING the client sends with almost every response). There is no TLS or auth yet, and the snapshot that `etcdctl snapshot save` stores is akv's own format, not a bolt file. Full details are in docs/DESIGN.md section 6.5.
 
 ## AgentScript at a glance
 
@@ -290,8 +291,8 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/e2e.sh` | Hooks, ask, capabilities, fuel, VMX placement, rescheduling when a node dies |
 | `scripts/ha-test.sh` | Three akd replicas on akv: kill the leader right after a write, minority partitions, snapshot catch-up, restart all from the logs |
 | `scripts/nested-test.sh` | An L2 guest under the kernel (KVM when available, TCG otherwise) |
-| `scripts/akv-test.sh` | 32 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, byte-for-byte answers against etcd 3.6.4 |
-| `scripts/akv-bench.sh` | akv against etcd on the same machine |
+| `scripts/akv-test.sh` | 61 checks on a 3-replica akv: leader crash, restart all, torn WAL, snapshot catch-up, leases, watch, learner join and promotion, leader removal and transfer, the official `etcdctl` over gRPC, and the same answers and etcdctl output as etcd 3.6.4 |
+| `scripts/akv-bench.sh` | akv against etcd on the same machine, over gRPC and the JSON gateway |
 
 GitHub Actions runs all of them on every push to `main`. It also boots the kernel under real KVM on AMD and Intel runners and runs L2 guests with nested paging. Images are published to GHCR as `ghcr.io/zhengjr9/agent-kernel/controller` `ghcr.io/zhengjr9/agent-kernel/node` and `ghcr.io/zhengjr9/agent-kernel/akv`, and each run uploads the kernel image as the `ak-kernel` artifact. `deploy/docker-compose.yml` starts a local cluster from those images.
 

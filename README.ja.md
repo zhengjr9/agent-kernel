@@ -35,7 +35,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
-| 🗄️ **etcd 流のストア** | `akv` は etcd v3 の JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 3.6.4 の 1.7〜6.5 倍です。 |
+| 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
 | 🧪 **本物で検証** | CI で公式 `kubectl` が 325 項目を検査し、スモークテストは QEMU 上のカーネルノードで 145 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
@@ -220,7 +220,7 @@ echo:/$ exit
 
 `crates/ak-kv` は etcd と同じ作り方で書いた、std だけの複製キーバリューストアです。Raft は go.etcd.io/raft の構造に沿っています：パイプライン複製（AppendEntries を最大 256 本並行）、提案のまとめ書き（1 バッチ 1 回の fsync）、リーダーとフォロワーの並行ディスク書き込み、PreVote、CheckQuorum、ReadIndex 読み取り、learner 付きの 1 台ずつのメンバー変更、リーダー移譲、スナップショット。ログには操作（put、delete、txn、compact、lease）を記録し、リビジョン、履歴、コンパクション、トランザクション、リース、watch を持つ MVCC 状態機械に適用します。
 
-クライアントは etcd v3 の JSON ゲートウェイで話します。同じ 41 個のリクエストを新しい etcd 3.6.4 クラスタと新しい akv クラスタに送ると、クラスタ ID とメンバー ID を除けば応答はバイト単位で一致します（`scripts/akv-compat.py`、CI で実行）。
+クライアントは etcd v3 の gRPC か JSON ゲートウェイで話します。どちらもクライアントポートで受けます。gRPC 側は std だけで一から書いています：平文の HTTP/2（h2c。`etcdctl` が `http://` のエンドポイントで使う方式）、HPACK、フロー制御、手書きの protobuf（KV、Watch、Lease、Cluster、Maintenance の各サービス）、etcd と同じエラーコードとメッセージ。公式の `etcdctl` が動きます：put、get（プレフィックス、リビジョン、ソート、limit）、del、`txn -i`、watch（履歴、prev-kv、コンパクション済みのリビジョン）、リースと keep-alive、member add/remove/promote、endpoint status/health/hashkv、move-leader、compaction、defrag、snapshot save。新しい etcd 3.6.4 クラスタと新しい akv クラスタに同じ 52 個の etcdctl コマンドを流すと、ID と所要時間を伏せれば出力は一致し（`scripts/akv-etcdctl.py`）、同じ 46 個の JSON ゲートウェイのリクエストの応答はバイト単位で一致します（`scripts/akv-compat.py`）。どちらも CI で実行しています。
 
 ```bash
 cargo build --release -p ak-kv
@@ -229,24 +229,25 @@ for i in 1 2 3; do
   target/release/akv --name $i --data-dir /tmp/akv$i --initial-cluster $CL \
     --listen-client-urls http://127.0.0.1:${i}2379 --listen-peer-urls http://127.0.0.1:${i}2380 &
 done
-curl -s 127.0.0.1:12379/v3/kv/put -XPOST -d '{"key":"Zm9v","value":"YmFy"}'
-curl -s 127.0.0.1:32379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
+etcdctl --endpoints=127.0.0.1:12379,127.0.0.1:22379,127.0.0.1:32379 put foo bar
+etcdctl --endpoints=127.0.0.1:32379 get foo
+curl -s 127.0.0.1:22379/v3/kv/range -XPOST -d '{"key":"Zm9v"}'
 ```
 
-4 vCPU の VM 1 台で測りました。どちらも 3 レプリカ、fsync あり、同時に動かすのは 1 クラスタだけです（`scripts/akv-bench.sh`）。etcd は自身の `benchmark` ツールで、いちばん速い gRPC 経由で測っています：
+4 vCPU の VM 1 台で測りました。どちらも 3 レプリカ、fsync あり、同時に動かすのは 1 クラスタだけです（`scripts/akv-bench.sh`）。どちらも etcd 自身の `benchmark` ツールで gRPC 経由で測っています。最後の列は akv の JSON ゲートウェイを、ずっと軽い `akv-bench` クライアントで測ったものです：
 
-| シナリオ | akv 件/秒 | etcd 件/秒（gRPC） | akv / etcd |
-|---|---:|---:|---:|
-| 書き込み、クライアント 1 | 2,185 | 1,192 | 1.8× |
-| 書き込み、クライアント 100 | 39,803 | 11,991 | 3.3× |
-| 書き込み、クライアント 1000 | 50,457 | 19,637 | 2.6× |
-| 比較してから書くトランザクション、クライアント 100 | 35,618 | 10,631 | 3.4× |
-| 線形化可能な読み取り、クライアント 1 | 4,024 | 1,711 | 2.4× |
-| 線形化可能な読み取り、クライアント 100 | 84,897 | 22,749 | 3.7× |
-| 線形化可能な読み取り、クライアント 1000 | 74,441 | 43,282 | 1.7× |
-| ローカル読み取り、クライアント 100 | 217,631 | 33,537 | 6.5× |
+| シナリオ | akv 件/秒（gRPC） | etcd 件/秒（gRPC） | akv / etcd | akv 件/秒（JSON、akv-bench） |
+|---|---:|---:|---:|---:|
+| 書き込み、クライアント 1 | 1,472 | 1,052 | 1.4× | 1,923 |
+| 書き込み、クライアント 100 | 20,525 | 10,069 | 2.0× | 32,727 |
+| 書き込み、クライアント 1000 | 43,260 | 17,424 | 2.5× | 38,003 |
+| 比較してから書くトランザクション、クライアント 100 | 18,259 | 9,594 | 1.9× | 26,872 |
+| 線形化可能な読み取り、クライアント 1 | 2,755 | 1,664 | 1.7× | 3,679 |
+| 線形化可能な読み取り、クライアント 100 | 28,491 | 21,712 | 1.3× | 78,772 |
+| 線形化可能な読み取り、クライアント 1000 | 76,329 | 40,169 | 1.9× | 58,417 |
+| ローカル読み取り、クライアント 100 | 44,179 | 30,964 | 1.4× | 145,565 |
 
-同じマシンで etcd の 1.7〜6.5 倍で、100 倍ではありません。どのレプリカも etcd と同じく fsync とネットワーク 1 往復を待つ必要があります。gRPC エンドポイント、TLS、認証はまだありません。詳細は docs/DESIGN.md の 6.5 節にあります。
+同じクライアントで比べると etcd の 1.3〜2.5 倍で、100 倍ではありません。どのレプリカも etcd と同じく fsync とネットワーク 1 往復を待つ必要があります。クライアント 100 までは akv の gRPC が JSON ゲートウェイより遅くなります：Go の benchmark クライアント自身が 1 リクエストあたり数十マイクロ秒の CPU を使い、4 コアのマシンで 3 つのレプリカと CPU を取り合うこと、そして gRPC は akv 側でも HTTP/1.1 より手間がかかること（HTTP/2 のフレーム、HPACK、クライアントがほぼ応答ごとに送る PING への確認の書き込み）が理由です。TLS と認証はまだありません。`etcdctl snapshot save` が保存するのは akv 独自の形式で、bolt のファイルではありません。詳細は docs/DESIGN.md の 6.5 節にあります。
 
 ## AgentScript ひとめぐり
 
@@ -290,8 +291,8 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/e2e.sh` | フック、ask、権限、燃料、VMX への配置、ノード障害時の再スケジュール |
 | `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG） |
-| `scripts/akv-test.sh` | 3 レプリカの akv で 32 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、etcd 3.6.4 とのバイト単位の比較 |
-| `scripts/akv-bench.sh` | 同じマシンでの akv と etcd の比較ベンチマーク |
+| `scripts/akv-test.sh` | 3 レプリカの akv で 61 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、公式 `etcdctl` による gRPC、etcd 3.6.4 との応答と etcdctl 出力の比較 |
+| `scripts/akv-bench.sh` | 同じマシンでの akv と etcd の比較ベンチマーク（gRPC と JSON ゲートウェイ） |
 
 `main` に push するたびに GitHub Actions がすべてを実行します。さらに AMD と Intel のランナーで実機 KVM 上にカーネルを起動し、ネストページングで L2 ゲストを動かします。イメージは GHCR に `ghcr.io/zhengjr9/agent-kernel/controller`、`ghcr.io/zhengjr9/agent-kernel/node`、`ghcr.io/zhengjr9/agent-kernel/akv` として公開され、毎回の実行でカーネルイメージも `ak-kernel` 成果物としてアップロードされます。`deploy/docker-compose.yml` はそのイメージでローカルにクラスタを立てます。
 
