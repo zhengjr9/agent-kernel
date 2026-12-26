@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# 控制面高可用测试：3 个 akd 副本选主、复制状态；杀掉主副本后剩下的两个选出新主副本，
+# 控制面高可用测试：3 个 akd 副本用 Raft 选主、复制日志；杀掉主副本后剩下的两个选出新主副本，
 # 节点（2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点）自动连到新主副本，数据都在，
-# 新任务照常调度；只剩一个副本时没有多数派，不能写。
+# 新任务照常调度；确认过的写入在主副本马上被杀掉后还在；落后太多的副本用快照追上；主副本只剩
+# 自己时写入回 503 而且它退位；三个副本全部重启后状态从 Raft 日志恢复；只剩一个副本时没有主副本。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -189,12 +190,16 @@ wait_for "the serving pod is up before the failover" 3 has "hit 1 on sim-b" prox
 sleep 1
 
 echo "== kill the leader"
+# 确认过的写入：回复以后马上杀掉主副本，新主副本上也要有
+AK_SERVER=${API[$L]} $A create configmap acked --from-literal k=committed >/dev/null \
+  && pass "a write is acknowledged by the leader" || fail "acked write"
 kill -9 "${RPID[$L]}"
 unset "RPID[$L]"
 wait_for "the two remaining replicas elect a new leader" 15 leader
 NL=$(leader)
 [[ "$NL" != "$L" ]] && pass "new leader is replica $NL" || fail "leader did not change"
 has '"mode":"ha"' $A get configmap settings -o json && pass "configmap written before the failover is still there" || fail "configmap lost"
+has '"k":"committed"' $A get configmap acked -o json && pass "the write acknowledged just before the leader was killed survived" || fail "acked write lost: $($A get configmaps 2>&1)"
 has "ran before the failover on ha-kernel" $A logs before && pass "pod output survived the failover" || fail "pod lost"
 wait_for "all three nodes reconnect to the new leader" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -eq 3 ]]"
 grep -qE "connection lost|connected to control plane 10.0.2.2:4700" "$D/ha-kernel.log" \
@@ -222,9 +227,59 @@ wait_for "it catches up with the new state" 15 bash -c \
   "AK_SERVER=${API[$L]} $A logs after | grep -q 'ran after the failover'"
 [[ $(count_leaders) == 1 ]] && pass "still exactly one leader" || fail "leaders: $(count_leaders)"
 
-echo "== without a majority there is no leader"
+raft() { status "$1" | grep -oE "\"$2\":[0-9]+" | cut -d: -f2; }
+
+echo "== a lagging replica catches up through a snapshot"
 NL=$(leader)
 others() { for i in 1 2 3; do [[ " $* " == *" $i "* ]] || echo "$i"; done; }
+LAG=$(others "$NL" | sed -n 1p)
+kill -9 "${RPID[$LAG]}"
+unset "RPID[$LAG]"
+for i in $(seq 1 150); do
+  AK_SERVER=${API[$NL]} $A create configmap "bulk-$i" --from-literal "n=$i" >/dev/null || fail "bulk write $i"
+done
+wait_for "the leader compacts its log into a snapshot" 20 bash -c "[[ \$(curl -s http://${API[$NL]}/ha/status | grep -oE '\"snapshotIndex\":[0-9]+' | cut -d: -f2) -gt 0 ]]"
+BEFORE=$(wc -l < "$D/r$LAG.log")
+start "$LAG"
+wait_for "the lagging replica installs the leader's snapshot" 30 bash -c "tail -n +$((BEFORE + 1)) '$D/r$LAG.log' | grep -q 'installed a snapshot'"
+wait_for "it applies everything the leader committed" 30 bash -c \
+  "c=\$(curl -s http://${API[$NL]}/ha/status | grep -oE '\"commitIndex\":[0-9]+' | cut -d: -f2); a=\$(curl -s http://${API[$LAG]}/ha/status | grep -oE '\"lastApplied\":[0-9]+' | cut -d: -f2); [[ \$a -gt 0 && \$(( c - a )) -le 3 ]]"
+wait_for "its own state has the writes it missed" 15 grep -q 'bulk-150' "$D/r$LAG/state.json"
+[[ $(raft "$NL" fullSnapshots) -gt 0 ]] && pass "the leader sent a snapshot ($(raft "$NL" fullSnapshots) so far)" || fail "no snapshot sent: $(status "$NL")"
+
+echo "== a leader without a majority refuses writes and steps down"
+NL=$(leader)
+read -r O1 O2 <<<"$(others "$NL" | tr '\n' ' ')"
+kill -9 "${RPID[$O1]}" "${RPID[$O2]}"
+unset "RPID[$O1]" "RPID[$O2]"
+code=$(curl -s -m 10 -o "$D/minority.out" -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"minority"},"data":{"a":"b"}}' \
+  "http://${API[$NL]}/api/v1/namespaces/default/configmaps")
+[[ $code == 503 ]] && grep -q "not committed by a majority" "$D/minority.out" \
+  && pass "a write on a leader that lost its majority gets 503 instead of an acknowledgement" || fail "minority write: $code $(cat "$D/minority.out")"
+wait_for "the isolated leader steps down" 8 bash -c "curl -s http://${API[$NL]}/ha/status | grep -q '\"role\":\"follower\"'"
+code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "http://${API[$NL]}/api/v1/namespaces/default/configmaps")
+[[ $code == 503 ]] && pass "it no longer answers reads (503)" || fail "isolated read: $code"
+start "$O1"; start "$O2"
+wait_for "a leader is elected once the majority is back" 20 leader
+
+echo "== all replicas restart; the state comes back from the raft logs"
+for i in 1 2 3; do kill -9 "${RPID[$i]}" 2>/dev/null || true; unset "RPID[$i]"; done
+sleep 0.5
+# 不用 state.json：状态只能从 raft/ 下的快照和日志恢复
+rm -f "$D"/r*/state.json
+for i in 1 2 3; do start "$i"; done
+wait_for "the restarted replicas elect a leader" 20 leader
+L2=$(leader)
+[[ $(raft "$L2" term) -gt 1 ]] && pass "the term kept counting up across the restart (term $(raft "$L2" term))" || fail "term: $(status "$L2")"
+has '"mode":"ha"' $A get configmap settings -o json && has '"k":"committed"' $A get configmap acked -o json \
+  && has '"n":"150"' $A get configmap bulk-150 -o json && pass "configmaps are restored from the logs" || fail "restore: $($A get configmaps 2>&1)"
+has "ran after the failover on ha-kernel" $A logs after && pass "pod output is restored from the logs" || fail "pod restore"
+all_applied() { for i in 1 2 3; do [[ $(raft "$i" lastApplied) -gt 0 ]] || return 1; done; }
+wait_for "every replica applied the restored log" 20 all_applied
+
+echo "== without a majority there is no leader"
+NL=$(leader)
 OTHER=$(others "$NL" | sed -n 1p)
 kill -9 "${RPID[$NL]}" "${RPID[$OTHER]}"
 unset "RPID[$NL]" "RPID[$OTHER]"

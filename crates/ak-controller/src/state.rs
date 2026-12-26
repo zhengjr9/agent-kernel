@@ -500,7 +500,7 @@ impl State {
     pub fn is_leader(&self) -> bool {
         self.ha
             .as_ref()
-            .is_none_or(|h| h.role == crate::ha::Role::Leader)
+            .is_none_or(|h| h.raft.role == crate::ha::Role::Leader)
     }
 
     /// 替换状态时保留只在本进程里有意义的计数器。

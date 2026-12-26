@@ -378,7 +378,7 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         let fwd = {
             let s = st.lock().unwrap();
             match &s.ha {
-                Some(h) if h.role != crate::ha::Role::Leader => Some(h.leader_api()),
+                Some(h) if h.raft.role != crate::ha::Role::Leader => Some(h.leader_api()),
                 _ => None,
             }
         };
@@ -477,26 +477,52 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             return crate::portforward::serve(stream, &req, &st, &ns, &name);
         }
     }
+    // 高可用：主副本确认自己还是主副本（最近联系上多数副本）才回答读请求
+    if req.method == "GET" && !crate::ha::read_ok(&st) {
+        return write_resp(
+            stream,
+            &crate::k8s_api::status_err(
+                503,
+                "ServiceUnavailable",
+                "this replica cannot confirm it is still the leader (no majority); retry in a moment",
+            ),
+        );
+    }
     if is_k8s && watch && req.method == "GET" {
         return crate::k8s_api::watch(stream, &req, &st);
     }
-    let resp = route(&req, &st);
+    let mut resp = route(&req, &st);
     if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") && resp.code < 300 {
         crate::k8s_api::observe_watched(&st.lock().unwrap());
     }
-    sync_write(&st, &req.method, resp.code);
+    if !sync_write(&st, &req.method, resp.code) {
+        resp = not_committed();
+    }
     write_resp(stream, &resp)
 }
 
-/// 高可用：写请求成功后，等多数副本收到新状态再回复客户端。
-fn sync_write(st: &Shared, method: &str, code: u16) {
-    if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
-        && code < 300
-        && st.lock().unwrap().ha.is_some()
-        && !crate::ha::replicate(st, true)
+fn not_committed() -> Resp {
+    crate::k8s_api::status_err(
+        503,
+        "ServiceUnavailable",
+        "the write was not committed by a majority of replicas within 2s; it may or may not take effect",
+    )
+}
+
+/// 高可用：写请求成功后，把变化追加成一条 Raft 日志，等它提交（多数副本写盘确认）再回复客户端。
+/// 提交不了返回 false。
+fn sync_write(st: &Shared, method: &str, code: u16) -> bool {
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+        || code >= 300
+        || st.lock().unwrap().ha.is_none()
     {
-        eprintln!("[ha] write was not confirmed by a majority of replicas");
+        return true;
     }
+    let ok = crate::ha::replicate(st, true);
+    if !ok {
+        eprintln!("[ha] write was not committed by a majority of replicas");
+    }
+    ok
 }
 
 /// 以某个身份执行一次 API 请求（RBAC 检查 + 路由），给 Agent 的 `api` 工具用。
@@ -516,7 +542,10 @@ pub fn call_as(st: &Shared, user: crate::auth::User, mut req: Req) -> (u16, Stri
     req.user = Some(user);
     let method = req.method.clone();
     let r = route(&req, st);
-    sync_write(st, &method, r.code);
+    if !sync_write(st, &method, r.code) {
+        let r = not_committed();
+        return (r.code, r.body);
+    }
     (r.code, r.body)
 }
 

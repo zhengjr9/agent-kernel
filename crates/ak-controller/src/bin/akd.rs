@@ -178,6 +178,8 @@ fn main() {
             token,
             dir: data_dir.clone(),
         }));
+        // 日志压缩过：先从 Raft 快照恢复已提交的状态（state.json 可能是没提交的）
+        ha::boot(&st);
         let st = st.clone();
         thread::spawn(move || ha::run(st));
     }

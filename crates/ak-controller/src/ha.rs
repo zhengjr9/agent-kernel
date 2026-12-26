@@ -1,32 +1,29 @@
-//! 控制面高可用：多个 akd 副本，多数派选主，主副本把状态复制给其他副本。
+//! 控制面高可用：多个 akd 副本用 Raft（`raft.rs`）复制状态。
 //!
-//! - 选主照 Raft 的做法：每个副本有任期（term）；跟随者在随机的 1.5–3 秒里没收到主副本的心跳就
-//!   发起选举（任期加一、投自己、向其他副本要票），拿到多数票就成为主副本。投票时只投给状态不比
-//!   自己旧的候选者（比较已应用的状态序号），一个任期只投一次。任期和投票记录写到数据目录的
-//!   `ha.json`，重启后不会在同一任期里投两次票。
-//! - 复制：主副本每 200 ms 给其他副本发一次心跳；状态有变化时附上完整的状态快照（和 `state.json`
-//!   同一格式），跟随者用它整体替换自己的状态。API 的写请求在主副本处理完以后，要等多数副本确认
-//!   收到新状态（最多等 2 秒）再返回，所以确认过的写入在切换主副本后不会丢。
-//! - 主副本连续 3 秒联系不上多数副本时自己退位，避免网络分区时两边都在写。
-//! - 只有主副本运行调度器和控制器、接受节点连接。跟随者收到的 API 请求原样转发给主副本
-//!   （包括 watch）；节点连到跟随者时被拒绝（`REJECT reason=not-leader`），节点换下一个地址。
-//!
-//! - 写前复制：调度器绑好的 Pod 先复制给多数副本，再把 RUN 发给节点（`State::held_runs`）。
-//!   新主副本接手 Running 的 Pod，节点重新注册时报告还在跑的就接着用（见 `State::adopt_on_register`），
-//!   所以切换主副本时 Pod 不会两处都跑。
-//!
-//! - 增量复制：主副本把每一版状态和上一版的差异记成一条日志（按序号排列，保留最近 64 条）：
-//!   哪些顶层字段变了，列表类的字段（Pod、Job、ConfigMap……）按对象的身份（`id` 或命名空间/名字）
-//!   只带变了的对象和新的顺序。跟随者确认过序号 `a` 时，主副本只发 `a` 之后的日志；跟随者按顺序
-//!   应用到自己那份快照上，用哈希核对结果和主副本的一致，再整体替换状态。跟随者落后太多（日志
-//!   已经滚掉）、核对不上或者刚重启时，主副本改发完整快照。
-//!
-//! 这不是完整的 Raft：日志里是状态的差异而不是操作本身，跟随者还是要整体重建状态（省的是网络，
-//! 不是 CPU）；调度绑定以外的控制器改动在两次心跳之间还没复制时主副本挂了会丢，新主副本重新算出来。
+//! - 状态机就是控制面的状态（和 `state.json` 同一格式的快照）。日志里的每一条是“上一条之后状态的
+//!   变化”：主副本把当前快照和日志末尾那一版的差异记成一条（哪些顶层字段变了，列表类的字段按对象的
+//!   身份只带变了的对象和新的顺序，再带上结果的哈希）；日志的第一条是完整状态。所有副本按同样的顺序
+//!   应用同样的条目，应用后核对哈希，所以每一条提交过的条目在所有副本上得到同样的状态。
+//! - Raft 的部分都在 `raft.rs`：任期、投票（只投给日志不比自己旧的候选者）、AppendEntries 的日志
+//!   匹配和冲突截断、只按本任期的条目推进提交（论文图 8）、新主副本上任先追加一条空条目、日志压缩和
+//!   InstallSnapshot。这里负责网络（副本之间 `POST /ha/raft`，带 `X-AK-HA-Token`）、计时（心跳
+//!   200 ms，选举超时 1.5–3 秒随机）和磁盘：每个副本的数据目录下 `raft/meta.json`（任期、投票）、
+//!   `raft/log.jsonl`（日志，每条一行，追加后 fsync）、`raft/snapshot.json`（压缩到哪一条和那时的状态）。
+//!   回答任何消息之前先把任期、投票和日志写盘。
+//! - 主副本：API 的写请求处理完以后把状态变化追加成一条日志，等它提交（多数副本写盘确认）才回复；
+//!   2 秒内提交不了就回 503（这次写入可能生效也可能不生效，和 etcd 超时一样）。调度器绑好的 Pod 等
+//!   包含这次绑定的条目提交以后才把 RUN 发给节点（`State::held_runs`）。控制器和调度器的其他改动每次
+//!   心跳追加一条。主副本的内存状态可以跑在已提交的状态前面；退位时丢掉没提交的部分，回到已提交的状态。
+//! - 跟随者只应用已提交的条目，内存状态总是已提交的状态。
+//! - 读：主副本在最近 1 秒内联系上多数副本（比最短的选举超时短）才直接回答读请求，否则先发一轮心跳
+//!   确认自己还是主副本，确认不了回 503（租约读）。
+//! - 主副本连续 3 秒联系不上多数副本时自己退位。只有主副本运行调度器和控制器、接受节点连接；跟随者
+//!   把 API 请求转发给主副本，节点连到跟随者时被拒绝（`REJECT reason=not-leader`）。
 use crate::json::{Json, Obj};
+use crate::raft::{Entry, Msg, Raft};
 use crate::state::State;
 use crate::Shared;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -34,11 +31,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::raft::Role;
+
 const HEARTBEAT: Duration = Duration::from_millis(200);
 const QUORUM_LOST: Duration = Duration::from_secs(3);
 const SYNC_WAIT: Duration = Duration::from_secs(2);
-/// 主副本保留的差异日志条数
-const LOG_KEEP: usize = 64;
+/// 租约读：最近这么久联系上多数副本就直接回答读请求（比最短的选举超时 1.5 秒短）
+const READ_LEASE: Duration = Duration::from_millis(1000);
+/// 内存里的日志超过这么多条就压缩成快照
+const COMPACT_AT: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct HaConfig {
@@ -49,13 +50,6 @@ pub struct HaConfig {
     /// 副本之间互相调用 /ha/* 用的共享令牌
     pub token: String,
     pub dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Follower,
-    Candidate,
-    Leader,
 }
 
 impl Role {
@@ -71,24 +65,24 @@ impl Role {
 #[derive(Debug)]
 pub struct HaState {
     pub cfg: HaConfig,
+    pub raft: Raft,
+    /// 和 raft.role 一样（每次处理完消息同步一次）
     pub role: Role,
-    pub term: u64,
-    pub voted_for: Option<u64>,
-    pub leader: Option<u64>,
-    /// 已应用（跟随者）/ 已产生（主副本）的状态序号
-    pub seq: u64,
-    last_snap: String,
     heard: Instant,
     timeout: Duration,
-    /// 主副本：每个副本确认过的序号
-    acked: BTreeMap<u64, u64>,
-    majority_at: Instant,
-    /// 主副本：差异日志（序号, 差异的 JSON），和上一版快照解析后的样子
-    log: VecDeque<(u64, String)>,
-    last_json: Option<Json>,
-    /// 要发完整快照的副本（核对失败、刚重启）
-    need_full: BTreeSet<u64>,
-    /// 统计：发了多少次完整快照 / 差异，各多少字节
+    /// 主副本：每个副本最后一次回答的时间
+    contact: BTreeMap<u64, Instant>,
+    leader_since: Instant,
+    /// 状态机在 raft.applied 时的样子（JSON 和文本）
+    applied_json: Json,
+    applied_text: String,
+    /// 主副本：日志末尾那一条之后的状态
+    tip_json: Json,
+    tip_text: String,
+    was_leader: bool,
+    /// 主副本：最近一次给每个副本发快照的时间
+    snap_sent: BTreeMap<u64, Instant>,
+    /// 统计：发了多少次快照 / 日志条目，各多少字节
     pub sent_full: u64,
     pub sent_delta: u64,
     pub bytes_full: u64,
@@ -97,28 +91,30 @@ pub struct HaState {
 
 impl HaState {
     pub fn new(cfg: HaConfig) -> HaState {
+        let peers = cfg.peers.iter().map(|(i, _)| *i).collect();
         let mut h = HaState {
+            raft: Raft::new(cfg.id, peers),
             cfg,
             role: Role::Follower,
-            term: 0,
-            voted_for: None,
-            leader: None,
-            seq: 0,
-            last_snap: String::new(),
             heard: Instant::now(),
             timeout: Duration::ZERO,
-            acked: BTreeMap::new(),
-            majority_at: Instant::now(),
-            log: VecDeque::new(),
-            last_json: None,
-            need_full: BTreeSet::new(),
+            contact: BTreeMap::new(),
+            leader_since: Instant::now(),
+            applied_json: Json::Null,
+            applied_text: String::new(),
+            tip_json: Json::Null,
+            tip_text: String::new(),
+            was_leader: false,
+            snap_sent: BTreeMap::new(),
             sent_full: 0,
             sent_delta: 0,
             bytes_full: 0,
             bytes_delta: 0,
         };
         h.reset_timeout();
-        h.load_meta();
+        if let Err(e) = h.load() {
+            eprintln!("[ha] could not read the raft log: {e}");
+        }
         h
     }
 
@@ -131,8 +127,12 @@ impl HaState {
         self.heard = Instant::now();
     }
 
+    pub fn leader(&self) -> Option<u64> {
+        self.raft.leader
+    }
+
     pub fn leader_api(&self) -> Option<String> {
-        let l = self.leader?;
+        let l = self.raft.leader?;
         self.cfg
             .peers
             .iter()
@@ -140,56 +140,147 @@ impl HaState {
             .map(|(_, a)| a.clone())
     }
 
-    fn meta_file(&self) -> Option<PathBuf> {
-        self.cfg.dir.as_ref().map(|d| d.join("ha.json"))
+    fn majority_contact(&self, within: Duration) -> bool {
+        let fresh = self
+            .contact
+            .values()
+            .filter(|t| t.elapsed() <= within)
+            .count();
+        fresh + 1 >= self.raft.majority()
     }
 
-    fn load_meta(&mut self) {
-        let Some(f) = self.meta_file() else { return };
-        let Ok(t) = std::fs::read_to_string(f) else {
-            return;
+    // ---------------------------------------------------------------- 磁盘
+
+    fn raft_dir(&self) -> Option<PathBuf> {
+        self.cfg.dir.as_ref().map(|d| d.join("raft"))
+    }
+
+    fn load(&mut self) -> Result<(), String> {
+        let Some(dir) = self.raft_dir() else {
+            return Ok(());
         };
-        let Ok(j) = Json::parse(&t) else { return };
-        self.term = j.get("term").and_then(Json::u64).unwrap_or(0);
-        self.voted_for = j.get("voted_for").and_then(Json::u64);
-        self.seq = j.get("seq").and_then(Json::u64).unwrap_or(0);
-    }
-
-    fn save_meta(&self) {
-        let Some(f) = self.meta_file() else { return };
-        let mut o = Obj::new().n("term", self.term).n("seq", self.seq);
-        if let Some(v) = self.voted_for {
-            o = o.n("voted_for", v);
+        if let Ok(t) = std::fs::read_to_string(dir.join("meta.json")) {
+            let j = Json::parse(&t)?;
+            self.raft.term = j.get("term").and_then(Json::u64).unwrap_or(0);
+            self.raft.voted_for = j.get("voted_for").and_then(Json::u64);
         }
-        let tmp = f.with_extension("json.tmp");
-        if std::fs::write(&tmp, o.finish()).is_ok() {
-            let _ = std::fs::rename(tmp, f);
+        if let Ok(t) = std::fs::read_to_string(dir.join("snapshot.json")) {
+            let j = Json::parse(&t)?;
+            let index = j.get("index").and_then(Json::u64).unwrap_or(0);
+            let data = j.get("data").and_then(Json::str).unwrap_or("").to_string();
+            self.raft.snap_index = index;
+            self.raft.snap_term = j.get("term").and_then(Json::u64).unwrap_or(0);
+            self.raft.commit = index;
+            self.raft.applied = index;
+            self.applied_json = Json::parse(&data).unwrap_or(Json::Null);
+            self.applied_text = data.clone();
+            self.raft.snap_data = data;
         }
-    }
-
-    fn step_down(&mut self, term: u64) {
-        if term > self.term {
-            self.term = term;
-            self.voted_for = None;
+        if let Ok(t) = std::fs::read_to_string(dir.join("log.jsonl")) {
+            for line in t.lines() {
+                // 写到一半崩溃的最后一行：丢掉
+                let Ok(j) = Json::parse(line) else { break };
+                let (Some(i), Some(term)) = (
+                    j.get("i").and_then(Json::u64),
+                    j.get("t").and_then(Json::u64),
+                ) else {
+                    break;
+                };
+                if i <= self.raft.snap_index {
+                    continue;
+                }
+                if i != self.raft.last_index() + 1 {
+                    break;
+                }
+                self.raft.log.push(Entry {
+                    term,
+                    data: j.get("d").and_then(Json::str).unwrap_or("").to_string(),
+                });
+            }
         }
-        if self.role == Role::Leader {
+        self.raft.persisted = self.raft.last_index();
+        if self.raft.last_index() > 0 || self.raft.term > 0 {
             eprintln!(
-                "[ha] replica {} steps down (term {})",
-                self.cfg.id, self.term
+                "[ha] replica {} read its raft log: term {}, snapshot at {}, {} entries",
+                self.cfg.id,
+                self.raft.term,
+                self.raft.snap_index,
+                self.raft.log.len()
             );
         }
-        self.role = Role::Follower;
-        self.leader = None;
-        self.reset_timeout();
-        self.save_meta();
+        Ok(())
+    }
+
+    /// 按 raft 的脏标记写盘。回答消息、发出消息之前调用。
+    fn persist(&mut self) {
+        let r = &mut self.raft;
+        let Some(dir) = self.cfg.dir.as_ref().map(|d| d.join("raft")) else {
+            r.meta_dirty = false;
+            r.snap_dirty = false;
+            r.log_rewrite = false;
+            r.persisted = r.last_index();
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let line =
+            |i: u64, e: &Entry| Obj::new().n("i", i).n("t", e.term).s("d", &e.data).finish() + "\n";
+        let res = (|| -> std::io::Result<()> {
+            if r.meta_dirty {
+                let mut o = Obj::new().n("term", r.term);
+                if let Some(v) = r.voted_for {
+                    o = o.n("voted_for", v);
+                }
+                write_atomic(&dir.join("meta.json"), &o.finish())?;
+                r.meta_dirty = false;
+            }
+            if r.snap_dirty {
+                let o = Obj::new()
+                    .n("index", r.snap_index)
+                    .n("term", r.snap_term)
+                    .s("data", &r.snap_data)
+                    .finish();
+                write_atomic(&dir.join("snapshot.json"), &o)?;
+                r.snap_dirty = false;
+            }
+            if r.log_rewrite {
+                let mut text = String::new();
+                for (k, e) in r.log.iter().enumerate() {
+                    text.push_str(&line(r.snap_index + 1 + k as u64, e));
+                }
+                write_atomic(&dir.join("log.jsonl"), &text)?;
+                r.log_rewrite = false;
+                r.persisted = r.last_index();
+            } else if r.persisted < r.last_index() {
+                let mut text = String::new();
+                for i in (r.persisted + 1).max(r.snap_index + 1)..=r.last_index() {
+                    text.push_str(&line(i, r.entry(i).unwrap()));
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("log.jsonl"))?;
+                f.write_all(text.as_bytes())?;
+                f.sync_data()?;
+                r.persisted = r.last_index();
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("[ha] could not write the raft log: {e}");
+        }
     }
 
     pub fn status_json(&self) -> String {
+        let r = &self.raft;
         let mut o = Obj::new()
             .n("id", self.cfg.id)
             .s("role", self.role.name())
-            .n("term", self.term)
-            .n("seq", self.seq)
+            .n("term", r.term)
+            .n("commitIndex", r.commit)
+            .n("lastApplied", r.applied)
+            .n("lastIndex", r.last_index())
+            .n("logLength", r.log.len() as u64)
+            .n("snapshotIndex", r.snap_index)
             .n("replicas", self.cfg.peers.len() as u64)
             .raw(
                 "replication",
@@ -198,19 +289,38 @@ impl HaState {
                     .n("fullBytes", self.bytes_full)
                     .n("deltas", self.sent_delta)
                     .n("deltaBytes", self.bytes_delta)
-                    .n("logEntries", self.log.len() as u64)
+                    .n("logEntries", r.log.len() as u64)
                     .finish(),
             );
-        if let Some(l) = self.leader {
+        if self.role == Role::Leader {
+            let m = Obj::new();
+            let m = self
+                .cfg
+                .peers
+                .iter()
+                .fold(m, |m, (p, _)| m.n(&p.to_string(), r.match_of(*p)));
+            o = o.raw("matchIndex", &m.finish());
+        }
+        if let Some(l) = r.leader {
             o = o.n("leader", l);
         }
         o.finish()
     }
 }
 
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
 // ------------------------------------------------------------------ 状态替换
 
-/// 用主副本发来的快照整体替换状态，保留本地才有的东西（认证配置、高可用状态、节点连接、事件）。
+/// 用一份快照整体替换状态，保留本地才有的东西（认证配置、高可用状态、节点连接、事件）。
 fn apply_snapshot(s: &mut State, snap: &str) -> Result<(), String> {
     let mut fresh = State::default();
     crate::persist::restore(&mut fresh, snap)?;
@@ -222,6 +332,156 @@ fn apply_snapshot(s: &mut State, snap: &str) -> Result<(), String> {
     fresh.copy_counters_from(s);
     *s = fresh;
     Ok(())
+}
+
+/// 启动时：日志压缩过的副本先从快照恢复状态（`state.json` 可能是主副本没提交的状态）。
+pub fn boot(st: &Shared) {
+    let mut s = st.lock().unwrap();
+    let text = match s.ha.as_ref() {
+        Some(h) if !h.applied_text.is_empty() => h.applied_text.clone(),
+        _ => return,
+    };
+    if let Err(e) = apply_snapshot(&mut s, &text) {
+        eprintln!("[ha] could not restore the raft snapshot: {e}");
+    }
+}
+
+/// 把一条日志的内容（差异）应用到 `cur` 上，核对哈希。空条目不变。
+fn apply_entry(cur: &Json, data: &str) -> Result<Option<Json>, String> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let d = Json::parse(data).map_err(|e| format!("bad entry: {e}"))?;
+    let new = apply_delta(cur, &d)?;
+    let want = d.get("hash").and_then(Json::str).unwrap_or("");
+    if format!("{:016x}", crate::json::fnv(&new.to_string())) != want {
+        return Err("state after the entry does not match the leader's".into());
+    }
+    Ok(Some(new))
+}
+
+/// 每次 raft 状态变化以后：写盘，应用已提交的条目，处理当选和退位，必要时压缩日志。
+fn after(s: &mut State) {
+    let Some(h) = s.ha.as_mut() else { return };
+    h.persist();
+    if h.raft.heard {
+        h.raft.heard = false;
+        h.reset_timeout();
+    }
+    // 已提交的条目应用到状态机
+    let mut changed = false;
+    if let Some(data) = h.raft.installed.take() {
+        h.applied_json = Json::parse(&data).unwrap_or(Json::Null);
+        h.applied_text = data;
+        changed = true;
+        eprintln!(
+            "[ha] replica {} installed a snapshot at {}",
+            h.cfg.id, h.raft.snap_index
+        );
+    }
+    for (i, e) in h.raft.take_apply() {
+        match apply_entry(&h.applied_json, &e.data) {
+            Ok(Some(j)) => {
+                h.applied_json = j;
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "[ha] replica {} cannot apply entry {i}: {err}; asking for a snapshot",
+                    h.cfg.id
+                );
+                h.raft.applied = i - 1;
+                h.raft.force_snapshot();
+                break;
+            }
+        }
+    }
+    if changed {
+        h.applied_text = h.applied_json.to_string();
+    }
+    let leader = h.raft.role == Role::Leader;
+    h.role = h.raft.role;
+    if leader && !h.was_leader {
+        // 当选：日志末尾的状态（已应用的加上前任留下、还没提交的条目）就是新的内存状态
+        let mut tip = h.applied_json.clone();
+        for i in h.raft.applied + 1..=h.raft.last_index() {
+            let data = h.raft.entry(i).map(|e| e.data.clone()).unwrap_or_default();
+            match apply_entry(&tip, &data) {
+                Ok(Some(j)) => tip = j,
+                Ok(None) => {}
+                Err(e) => eprintln!("[ha] entry {i} in the log does not apply: {e}"),
+            }
+        }
+        h.tip_text = if tip == Json::Null {
+            String::new()
+        } else {
+            tip.to_string()
+        };
+        h.tip_json = tip;
+        h.leader_since = Instant::now();
+        h.contact.clear();
+        h.was_leader = true;
+        eprintln!(
+            "[ha] replica {} is the leader (term {}, log at {}, committed {})",
+            h.cfg.id,
+            h.raft.term,
+            h.raft.last_index(),
+            h.raft.commit
+        );
+        let text = h.tip_text.clone();
+        if !text.is_empty() {
+            if let Err(e) = apply_snapshot(s, &text) {
+                eprintln!("[ha] could not load the log's state: {e}");
+            }
+        }
+    } else if !leader && h.was_leader {
+        // 退位：丢掉没提交的改动，回到已提交的状态
+        h.was_leader = false;
+        h.tip_json = Json::Null;
+        h.tip_text.clear();
+        eprintln!(
+            "[ha] replica {} steps down (term {})",
+            h.cfg.id, h.raft.term
+        );
+        let text = h.applied_text.clone();
+        s.held_runs.clear();
+        if !text.is_empty() {
+            let _ = apply_snapshot(s, &text);
+        }
+    } else if !leader && changed {
+        let text = h.applied_text.clone();
+        if let Err(e) = apply_snapshot(s, &text) {
+            eprintln!("[ha] could not apply the committed state: {e}");
+        }
+    }
+    // 日志太长、或者有副本要完整快照：压缩到已应用的那一条
+    let Some(h) = s.ha.as_mut() else { return };
+    let r = &h.raft;
+    if (r.log.len() > COMPACT_AT || r.snap_wanted)
+        && r.applied > r.snap_index
+        && !h.applied_text.is_empty()
+    {
+        let (at, text) = (h.raft.applied, h.applied_text.clone());
+        h.raft.compact(at, text);
+        h.persist();
+    }
+}
+
+/// 主副本：当前状态和日志末尾的状态不一样时，把变化追加成一条日志，返回它的下标。
+fn propose_state(s: &mut State) -> Option<u64> {
+    let snap = crate::persist::snapshot(s);
+    let h = s.ha.as_mut()?;
+    if h.raft.role != Role::Leader || snap == h.tip_text {
+        return None;
+    }
+    let new = Json::parse(&snap).ok()?;
+    let idx = h.raft.last_index() + 1;
+    let data = delta(&h.tip_json, &new, idx - 1, idx);
+    let i = h.raft.propose(data)?;
+    h.tip_json = new;
+    h.tip_text = snap;
+    Some(i)
 }
 
 // ------------------------------------------------------------------ 差异日志
@@ -354,35 +614,149 @@ pub fn apply_delta(old: &Json, d: &Json) -> Result<Json, String> {
     Ok(Json::Obj(out))
 }
 
-/// 主副本：状态变了，记一条差异日志。快照不能无损地往返 JSON 解析时（不会发生，保险起见）只发完整快照。
-fn record_delta(h: &mut HaState, snap: &str) {
-    let new = Json::parse(snap).ok().filter(|j| j.to_string() == snap);
-    match (&h.last_json, &new) {
-        (Some(old), Some(n)) => {
-            let d = delta(old, n, h.seq - 1, h.seq);
-            h.log.push_back((h.seq, d));
-            while h.log.len() > LOG_KEEP {
-                h.log.pop_front();
-            }
-        }
-        _ => h.log.clear(),
-    }
-    h.last_json = new;
+// ------------------------------------------------------------------ 消息编码
+
+fn entries_json(es: &[Entry]) -> String {
+    crate::json::arr(
+        es.iter()
+            .map(|e| Obj::new().n("t", e.term).s("d", &e.data).finish()),
+    )
 }
 
-/// 主副本：给确认到 `acked` 的副本发哪些日志（不连续或已经滚掉时返回 None）
-fn deltas_since(h: &HaState, acked: u64) -> Option<String> {
-    let first = h.log.front()?.0;
-    if acked + 1 < first || acked >= h.seq {
-        return None;
+pub fn encode(m: &Msg) -> String {
+    match m {
+        Msg::Vote {
+            term,
+            from,
+            last_index,
+            last_term,
+        } => Obj::new()
+            .s("type", "vote")
+            .n("term", *term)
+            .n("from", *from)
+            .n("last_index", *last_index)
+            .n("last_term", *last_term)
+            .finish(),
+        Msg::VoteResp {
+            term,
+            from,
+            granted,
+        } => Obj::new()
+            .s("type", "vote_resp")
+            .n("term", *term)
+            .n("from", *from)
+            .b("granted", *granted)
+            .finish(),
+        Msg::Append {
+            term,
+            from,
+            prev_index,
+            prev_term,
+            entries,
+            commit,
+        } => Obj::new()
+            .s("type", "append")
+            .n("term", *term)
+            .n("from", *from)
+            .n("prev_index", *prev_index)
+            .n("prev_term", *prev_term)
+            .raw("entries", &entries_json(entries))
+            .n("commit", *commit)
+            .finish(),
+        Msg::AppendResp {
+            term,
+            from,
+            ok,
+            match_index,
+            hint,
+            need_snap,
+        } => Obj::new()
+            .s("type", "append_resp")
+            .n("term", *term)
+            .n("from", *from)
+            .b("ok", *ok)
+            .n("match_index", *match_index)
+            .n("hint", *hint)
+            .b("need_snap", *need_snap)
+            .finish(),
+        Msg::Snap {
+            term,
+            from,
+            index,
+            snap_term,
+            data,
+        } => Obj::new()
+            .s("type", "snap")
+            .n("term", *term)
+            .n("from", *from)
+            .n("index", *index)
+            .n("snap_term", *snap_term)
+            .s("data", data)
+            .finish(),
+        Msg::SnapResp { term, from, index } => Obj::new()
+            .s("type", "snap_resp")
+            .n("term", *term)
+            .n("from", *from)
+            .n("index", *index)
+            .finish(),
     }
-    let items: Vec<String> = h
-        .log
-        .iter()
-        .filter(|(s, _)| *s > acked)
-        .map(|(_, d)| d.clone())
-        .collect();
-    (items.len() as u64 == h.seq - acked).then(|| crate::json::arr(items))
+}
+
+pub fn decode(j: &Json) -> Result<Msg, String> {
+    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
+    let b = |k: &str| j.get(k).and_then(Json::bool).unwrap_or(false);
+    let (term, from) = (n("term"), n("from"));
+    Ok(match j.get("type").and_then(Json::str).unwrap_or("") {
+        "vote" => Msg::Vote {
+            term,
+            from,
+            last_index: n("last_index"),
+            last_term: n("last_term"),
+        },
+        "vote_resp" => Msg::VoteResp {
+            term,
+            from,
+            granted: b("granted"),
+        },
+        "append" => Msg::Append {
+            term,
+            from,
+            prev_index: n("prev_index"),
+            prev_term: n("prev_term"),
+            entries: j
+                .get("entries")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|e| Entry {
+                    term: e.get("t").and_then(Json::u64).unwrap_or(0),
+                    data: e.get("d").and_then(Json::str).unwrap_or("").to_string(),
+                })
+                .collect(),
+            commit: n("commit"),
+        },
+        "append_resp" => Msg::AppendResp {
+            term,
+            from,
+            ok: b("ok"),
+            match_index: n("match_index"),
+            hint: n("hint"),
+            need_snap: b("need_snap"),
+        },
+        "snap" => Msg::Snap {
+            term,
+            from,
+            index: n("index"),
+            snap_term: n("snap_term"),
+            data: j.get("data").and_then(Json::str).unwrap_or("").to_string(),
+        },
+        "snap_resp" => Msg::SnapResp {
+            term,
+            from,
+            index: n("index"),
+        },
+        t => return Err(format!("unknown raft message {t:?}")),
+    })
 }
 
 // ------------------------------------------------------------------ 副本之间的 HTTP
@@ -428,7 +802,7 @@ fn token_ok(h: &HaState, got: Option<&str>) -> bool {
     })
 }
 
-/// `/ha/*` 请求：投票、心跳/复制、状态。返回 (状态码, JSON)。
+/// `/ha/*` 请求：Raft 消息（`POST /ha/raft`，回答是要回给发送方的消息列表）和状态（`GET /ha/status`）。
 pub fn handle(
     st: &Shared,
     method: &str,
@@ -449,333 +823,204 @@ pub fn handle(
     if !token_ok(h, token) {
         return (401, r#"{"message":"bad replica token"}"#.into());
     }
-    let Ok(j) = Json::parse(body) else {
-        return (400, r#"{"message":"bad JSON"}"#.into());
+    if path != "/ha/raft" || method != "POST" {
+        return (404, r#"{"message":"not found"}"#.into());
+    }
+    let Ok(m) = Json::parse(body)
+        .map_err(|e| e.to_string())
+        .and_then(|j| decode(&j))
+    else {
+        return (400, r#"{"message":"bad raft message"}"#.into());
     };
-    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
-    match path {
-        "/ha/vote" => {
-            let (term, cand, cseq) = (n("term"), n("candidate"), n("seq"));
-            if term > h.term {
-                h.step_down(term);
+    let out = h.raft.step(m);
+    // 先写盘再回答
+    after(&mut s);
+    (200, crate::json::arr(out.iter().map(|(_, m)| encode(m))))
+}
+
+// ------------------------------------------------------------------ 发消息
+
+/// 要发出去的消息：快照每个副本 3 秒内只发一份（对方没回答前不重复发整份状态），记统计。
+fn admit(h: &mut HaState, msgs: Vec<(u64, Msg)>) -> Vec<(u64, Msg)> {
+    let mut out = Vec::new();
+    for (to, m) in msgs {
+        if matches!(m, Msg::Snap { .. }) {
+            if h.snap_sent
+                .get(&to)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            {
+                continue;
             }
-            let granted = term == h.term && h.voted_for.is_none_or(|v| v == cand) && cseq >= h.seq;
-            if granted {
-                h.voted_for = Some(cand);
-                h.reset_timeout();
-                h.save_meta();
-            }
-            (
-                200,
-                Obj::new().n("term", h.term).b("granted", granted).finish(),
-            )
+            h.snap_sent.insert(to, Instant::now());
         }
-        "/ha/append" => {
-            let (term, leader, seq) = (n("term"), n("leader"), n("seq"));
-            if term < h.term {
-                return (
-                    200,
-                    Obj::new()
-                        .b("ok", false)
-                        .n("term", h.term)
-                        .n("seq", h.seq)
-                        .finish(),
-                );
-            }
-            if term > h.term || h.role != Role::Follower {
-                h.step_down(term);
-            }
-            if h.leader != Some(leader) {
-                eprintln!(
-                    "[ha] replica {} follows leader {leader} (term {term})",
-                    h.cfg.id
-                );
-            }
-            h.leader = Some(leader);
-            h.reset_timeout();
-            let my_seq = h.seq;
-            if let Some(ds) = j.get("deltas").and_then(Json::arr) {
-                if seq != my_seq {
-                    let result = (|| -> Result<String, String> {
-                        let mut cur = Json::parse(&h.last_snap).map_err(|_| "no base snapshot")?;
-                        let mut at = my_seq;
-                        let mut hash = String::new();
-                        for d in ds {
-                            // 两次复制交错时可能收到已经应用过的条目：跳过
-                            if d.get("seq").and_then(Json::u64).is_some_and(|x| x <= at) {
-                                continue;
-                            }
-                            if d.get("base").and_then(Json::u64) != Some(at) {
-                                return Err(format!("delta does not start at {at}"));
-                            }
-                            cur = apply_delta(&cur, d)?;
-                            at = d.get("seq").and_then(Json::u64).unwrap_or(0);
-                            hash = d.get("hash").and_then(Json::str).unwrap_or("").to_string();
-                        }
-                        if at != seq {
-                            return Err(format!("deltas end at {at}, not {seq}"));
-                        }
-                        if hash.is_empty() {
-                            return Err("no deltas to apply".into());
-                        }
-                        let text = cur.to_string();
-                        if format!("{:016x}", crate::json::fnv(&text)) != hash {
-                            return Err("state after the deltas does not match the leader".into());
-                        }
-                        Ok(text)
-                    })();
-                    match result.and_then(|text| apply_snapshot(&mut s, &text).map(|_| text)) {
-                        Ok(text) => {
-                            if let Some(h) = s.ha.as_mut() {
-                                h.seq = seq;
-                                h.last_snap = text;
-                                h.save_meta();
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[ha] could not apply deltas up to {seq}: {e}; asking for a full snapshot");
-                            let h = s.ha.as_ref().unwrap();
-                            return (
-                                200,
-                                Obj::new()
-                                    .b("ok", true)
-                                    .n("term", h.term)
-                                    .n("seq", h.seq)
-                                    .b("need_full", true)
-                                    .finish(),
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(snap) = j.get("snapshot").and_then(Json::str) {
-                if seq != my_seq {
-                    let snap = snap.to_string();
-                    if let Err(e) = apply_snapshot(&mut s, &snap) {
-                        eprintln!("[ha] could not apply snapshot {seq}: {e}");
-                    } else if let Some(h) = s.ha.as_mut() {
-                        h.seq = seq;
-                        h.last_snap = snap;
-                        h.save_meta();
-                    }
-                }
-            }
-            let h = s.ha.as_ref().unwrap();
-            (
-                200,
-                Obj::new()
-                    .b("ok", true)
-                    .n("term", h.term)
-                    .n("seq", h.seq)
-                    .finish(),
-            )
+        count_sent(h, &m);
+        out.push((to, m));
+    }
+    out
+}
+
+fn count_sent(h: &mut HaState, m: &Msg) {
+    match m {
+        Msg::Snap { data, .. } => {
+            h.sent_full += 1;
+            h.bytes_full += data.len() as u64;
         }
-        _ => (404, r#"{"message":"not found"}"#.into()),
+        Msg::Append { entries, .. } if !entries.is_empty() => {
+            h.sent_delta += entries.len() as u64;
+            h.bytes_delta += entries.iter().map(|e| e.data.len() as u64).sum::<u64>();
+        }
+        _ => {}
     }
 }
 
-// ------------------------------------------------------------------ 主副本：复制
-
-/// 把当前状态推给其他副本。`wait` 时等到多数副本确认收到这一版（最多 2 秒），返回是否确认。
-pub fn replicate(st: &Shared, wait: bool) -> bool {
-    let (term, id, seq, mut payload, peers, token) = {
-        let mut s = st.lock().unwrap();
-        let snap = crate::persist::snapshot(&s);
-        let Some(h) = s.ha.as_mut() else { return true };
-        if h.role != Role::Leader {
-            return false;
-        }
-        if snap != h.last_snap {
-            h.seq += 1;
-            record_delta(h, &snap);
-            h.last_snap = snap;
-            h.save_meta();
-        }
-        // 每个副本发什么：已经是最新的什么都不带，日志接得上就发差异，否则发完整快照
-        let mut payload: BTreeMap<u64, Option<(bool, String)>> = BTreeMap::new();
-        for (pid, _) in h.cfg.peers.iter().filter(|(p, _)| *p != h.cfg.id) {
-            let a = h.acked.get(pid).copied();
-            let p = if a == Some(h.seq) {
-                None
-            } else if let Some(d) = a
-                .filter(|_| !h.need_full.contains(pid))
-                .and_then(|a| deltas_since(h, a))
-            {
-                Some((false, d))
-            } else {
-                Some((true, h.last_snap.clone()))
-            };
-            payload.insert(*pid, p);
-        }
-        for (pid, p) in &payload {
-            match p {
-                Some((true, body)) => {
-                    h.sent_full += 1;
-                    h.bytes_full += body.len() as u64;
-                    h.need_full.remove(pid);
-                }
-                Some((false, body)) => {
-                    h.sent_delta += 1;
-                    h.bytes_delta += body.len() as u64;
-                }
-                None => {}
-            }
-        }
-        (
-            h.term,
-            h.cfg.id,
-            h.seq,
-            payload,
-            h.cfg.peers.clone(),
-            h.cfg.token.clone(),
-        )
-    };
-    let (tx, rx) = mpsc::channel();
-    let mut sent = 0;
-    for (pid, addr) in peers.iter().filter(|(p, _)| *p != id) {
-        let mut body = Obj::new().n("term", term).n("leader", id).n("seq", seq);
-        match payload.remove(pid).flatten() {
-            Some((true, snap)) => body = body.s("snapshot", &snap),
-            Some((false, deltas)) => body = body.raw("deltas", &deltas),
-            None => {}
-        }
-        let body = body.finish();
-        let (tx, addr, token, pid) = (tx.clone(), addr.clone(), token.clone(), *pid);
-        sent += 1;
-        thread::spawn(move || {
-            let _ = tx.send((
-                pid,
-                post(&addr, "/ha/append", &token, &body, Duration::from_secs(2)),
-            ));
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + if wait { SYNC_WAIT } else { HEARTBEAT * 2 };
-    let mut got = 0;
-    let mut confirmed = 1usize;
-    let majority = peers.len() / 2 + 1;
-    while got < sent {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Ok((pid, r)) = rx.recv_timeout(left) else {
-            break;
-        };
-        got += 1;
-        let Ok(j) = r else { continue };
-        let rterm = j.get("term").and_then(Json::u64).unwrap_or(0);
+/// 把消息发出去，处理回答（回答可能带出新的消息，接着发），直到 `done` 成立、没有消息在路上或者到期。
+fn drive(
+    st: &Shared,
+    msgs: Vec<(u64, Msg)>,
+    deadline: Instant,
+    done: impl Fn(&HaState) -> bool,
+) -> bool {
+    let (peers, token, msgs) = {
         let mut s = st.lock().unwrap();
         let Some(h) = s.ha.as_mut() else { return false };
-        if rterm > h.term {
-            h.step_down(rterm);
+        let msgs = admit(h, msgs);
+        (h.cfg.peers.clone(), h.cfg.token.clone(), msgs)
+    };
+    let (tx, rx) = mpsc::channel::<(u64, Result<Json, String>)>();
+    let send = |to: u64, m: &Msg| {
+        let Some(addr) = peers.iter().find(|(p, _)| *p == to).map(|(_, a)| a.clone()) else {
+            return false;
+        };
+        let (tx, token, body) = (tx.clone(), token.clone(), encode(m));
+        let wait = if matches!(m, Msg::Snap { .. }) {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(2)
+        };
+        thread::spawn(move || {
+            let _ = tx.send((to, post(&addr, "/ha/raft", &token, &body, wait)));
+        });
+        true
+    };
+    let mut inflight = 0usize;
+    for (to, m) in &msgs {
+        if send(*to, m) {
+            inflight += 1;
+        }
+    }
+    while inflight > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Ok((from, r)) = rx.recv_timeout(left) else {
+            break;
+        };
+        inflight -= 1;
+        let Ok(j) = r else { continue };
+        let mut s = st.lock().unwrap();
+        let Some(h) = s.ha.as_mut() else { return false };
+        h.contact.insert(from, Instant::now());
+        let mut out = Vec::new();
+        for m in j.arr().unwrap_or(&[]).iter().filter_map(|x| decode(x).ok()) {
+            if let Msg::SnapResp { .. } = m {
+                h.snap_sent.remove(&from);
+            }
+            out.extend(h.raft.step(m));
+        }
+        after(&mut s);
+        let Some(h) = s.ha.as_mut() else { return false };
+        let out = admit(h, out);
+        let ok = done(h);
+        drop(s);
+        if ok {
+            return true;
+        }
+        for (to, m) in &out {
+            if send(*to, m) {
+                inflight += 1;
+            }
+        }
+    }
+    let s = st.lock().unwrap();
+    s.ha.as_ref().is_some_and(&done)
+}
+
+/// 主副本：把当前状态的变化追加成一条日志并发给其他副本（没有变化时就是心跳）。
+/// `wait` 时等到这一条提交（最多 2 秒），返回是否提交。
+pub fn replicate(st: &Shared, wait: bool) -> bool {
+    let (msgs, target, term) = {
+        let mut s = st.lock().unwrap();
+        if s.ha.as_ref().is_none_or(|h| h.raft.role != Role::Leader) {
             return false;
         }
-        if j.get("ok").and_then(Json::bool) == Some(true) {
-            let rseq = j.get("seq").and_then(Json::u64).unwrap_or(0);
-            h.acked.insert(pid, rseq);
-            if j.get("need_full").and_then(Json::bool) == Some(true) {
-                h.need_full.insert(pid);
-            }
-            if rseq == seq {
-                confirmed += 1;
-            }
+        propose_state(&mut s);
+        after(&mut s);
+        let Some(h) = s.ha.as_mut() else { return false };
+        if h.raft.role != Role::Leader {
+            return false;
         }
-        if confirmed >= majority {
-            h.majority_at = Instant::now();
-            if wait {
-                return true;
-            }
-        }
-    }
+        (h.raft.broadcast(), h.raft.last_index(), h.raft.term)
+    };
+    let committed = move |h: &HaState| {
+        h.raft.role == Role::Leader && h.raft.term == term && h.raft.commit >= target
+    };
+    let deadline = Instant::now() + if wait { SYNC_WAIT } else { HEARTBEAT * 2 };
+    let ok = drive(st, msgs, deadline, |h| wait && committed(h)) || {
+        let s = st.lock().unwrap();
+        s.ha.as_ref().is_some_and(committed)
+    };
     let mut s = st.lock().unwrap();
     let Some(h) = s.ha.as_mut() else { return false };
-    if confirmed >= majority {
-        h.majority_at = Instant::now();
-        return true;
-    }
     // 联系不上多数副本太久：退位，免得分区的两边各有一个主副本
-    if h.role == Role::Leader && h.majority_at.elapsed() > QUORUM_LOST {
+    if h.raft.role == Role::Leader
+        && !h.majority_contact(QUORUM_LOST)
+        && h.leader_since.elapsed() > QUORUM_LOST
+    {
         eprintln!("[ha] replica {} lost contact with a majority", h.cfg.id);
-        h.step_down(h.term);
+        h.raft.step_down();
+        after(&mut s);
+        return false;
     }
-    false
+    ok
+}
+
+/// 读请求能不能在这个副本上直接回答：不是高可用、或者是主副本而且最近联系上了多数副本
+/// （联系不上时先发一轮心跳确认）。
+pub fn read_ok(st: &Shared) -> bool {
+    {
+        let s = st.lock().unwrap();
+        match s.ha.as_ref() {
+            None => return true,
+            Some(h) if h.raft.role != Role::Leader => return false,
+            Some(h) if h.majority_contact(READ_LEASE) => return true,
+            _ => {}
+        }
+    }
+    replicate(st, false);
+    let s = st.lock().unwrap();
+    s.ha.as_ref()
+        .is_some_and(|h| h.raft.role == Role::Leader && h.majority_contact(READ_LEASE))
 }
 
 // ------------------------------------------------------------------ 选举
 
 fn election(st: &Shared) {
-    let (term, id, seq, peers, token) = {
+    let (msgs, term) = {
         let mut s = st.lock().unwrap();
         let Some(h) = s.ha.as_mut() else { return };
-        h.term += 1;
-        h.role = Role::Candidate;
-        h.voted_for = Some(h.cfg.id);
-        h.leader = None;
+        let msgs = h.raft.campaign();
         h.reset_timeout();
-        h.save_meta();
-        (
-            h.term,
-            h.cfg.id,
-            h.seq,
-            h.cfg.peers.clone(),
-            h.cfg.token.clone(),
-        )
+        let term = h.raft.term;
+        after(&mut s);
+        (msgs, term)
     };
-    let body = Obj::new()
-        .n("term", term)
-        .n("candidate", id)
-        .n("seq", seq)
-        .finish();
-    let (tx, rx) = mpsc::channel();
-    let mut asked = 0;
-    for (_, addr) in peers.iter().filter(|(p, _)| *p != id) {
-        let (tx, addr, token, body) = (tx.clone(), addr.clone(), token.clone(), body.clone());
-        asked += 1;
-        thread::spawn(move || {
-            let _ = tx.send(post(
-                &addr,
-                "/ha/vote",
-                &token,
-                &body,
-                Duration::from_millis(800),
-            ));
-        });
-    }
-    drop(tx);
-    let majority = peers.len() / 2 + 1;
-    let mut votes = 1;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    for _ in 0..asked {
-        if votes >= majority {
-            break;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(r) = rx.recv_timeout(left) else { break };
-        let Ok(j) = r else { continue };
-        let rterm = j.get("term").and_then(Json::u64).unwrap_or(0);
-        if rterm > term {
-            let mut s = st.lock().unwrap();
-            if let Some(h) = s.ha.as_mut() {
-                h.step_down(rterm);
-            }
-            return;
-        }
-        if j.get("granted").and_then(Json::bool) == Some(true) {
-            votes += 1;
-        }
-    }
-    let mut s = st.lock().unwrap();
-    let Some(h) = s.ha.as_mut() else { return };
-    if h.role == Role::Candidate && h.term == term && votes >= majority {
-        h.role = Role::Leader;
-        h.leader = Some(h.cfg.id);
-        h.acked.clear();
-        h.majority_at = Instant::now();
-        // 新主副本：下一份快照的序号接着自己已应用的往后数
-        h.last_snap.clear();
-        eprintln!(
-            "[ha] replica {} is the leader (term {term}, {votes}/{} votes)",
-            h.cfg.id,
-            peers.len()
-        );
+    drive(st, msgs, Instant::now() + Duration::from_secs(1), |h| {
+        h.raft.role != Role::Candidate || h.raft.term != term
+    });
+    // 当选后马上发一轮（带上任时的空条目），让其他副本知道新主副本
+    if st.lock().unwrap().is_leader() {
+        replicate(st, false);
     }
 }
 
@@ -785,11 +1030,11 @@ pub fn run(st: Shared) {
         let (role, expired) = {
             let s = st.lock().unwrap();
             let Some(h) = s.ha.as_ref() else { return };
-            (h.role, h.heard.elapsed() > h.timeout)
+            (h.raft.role, h.heard.elapsed() > h.timeout)
         };
         match role {
             Role::Leader => {
-                // 写前复制：调度器绑好的 Pod 先让多数副本知道，再把 RUN 发给节点
+                // 写前复制：调度器绑好的 Pod 等包含绑定的条目提交以后，才把 RUN 发给节点
                 let runs = std::mem::take(&mut st.lock().unwrap().held_runs);
                 if runs.is_empty() {
                     replicate(&st, false);
@@ -798,7 +1043,7 @@ pub fn run(st: Shared) {
                 }
                 let ok = replicate(&st, true);
                 let mut s = st.lock().unwrap();
-                let leader = s.ha.as_ref().is_some_and(|h| h.role == Role::Leader);
+                let leader = s.is_leader();
                 if ok {
                     for (node, line) in runs {
                         if let Some(n) = s.nodes.get(&node) {
@@ -806,12 +1051,12 @@ pub fn run(st: Shared) {
                         }
                     }
                 } else if leader {
-                    // 没等到多数确认：下一轮再试（不发 RUN，节点不会先跑起来）
+                    // 没提交：下一轮再试（不发 RUN，节点不会先跑起来）
                     let later = std::mem::take(&mut s.held_runs);
                     s.held_runs = runs;
                     s.held_runs.extend(later);
                 }
-                // 不再是主副本：丢掉，新的主副本按复制过去的状态接手
+                // 不再是主副本：丢掉，新的主副本按提交过的状态接手
             }
             _ if expired => {
                 st.lock().unwrap().held_runs.clear();
@@ -847,25 +1092,27 @@ pub fn parse_peers(s: &str) -> Result<Vec<(u64, String)>, String> {
 mod tests {
     use super::*;
 
-    fn replica(id: u64) -> Shared {
+    fn replica(id: u64, n: u64) -> Shared {
         let st = crate::new_state();
         st.lock().unwrap().ha = Some(HaState::new(HaConfig {
             id,
-            peers: vec![
-                (1, "127.0.0.1:1".into()),
-                (2, "127.0.0.1:2".into()),
-                (3, "127.0.0.1:3".into()),
-            ],
+            peers: (1..=n).map(|i| (i, format!("127.0.0.1:{i}"))).collect(),
             token: "t".into(),
             dir: None,
         }));
         st
     }
 
-    fn call(st: &Shared, path: &str, body: &str) -> Json {
-        let (c, b) = handle(st, "POST", path, Some("t"), body);
+    fn call(st: &Shared, m: &Msg) -> Vec<Msg> {
+        let (c, b) = handle(st, "POST", "/ha/raft", Some("t"), &encode(m));
         assert_eq!(c, 200, "{b}");
-        Json::parse(&b).unwrap()
+        Json::parse(&b)
+            .unwrap()
+            .arr()
+            .unwrap()
+            .iter()
+            .map(|x| decode(x).unwrap())
+            .collect()
     }
 
     #[test]
@@ -905,56 +1152,213 @@ mod tests {
     }
 
     #[test]
-    fn votes_and_snapshots() {
-        let a = replica(1);
-        // 令牌不对
-        assert_eq!(handle(&a, "POST", "/ha/vote", Some("x"), "{}").0, 401);
-        // 一个任期只投一次
-        let r = call(&a, "/ha/vote", r#"{"term":1,"candidate":2,"seq":0}"#);
-        assert_eq!(r.get("granted"), Some(&Json::Bool(true)));
-        let r = call(&a, "/ha/vote", r#"{"term":1,"candidate":3,"seq":0}"#);
-        assert_eq!(r.get("granted"), Some(&Json::Bool(false)));
-        // 主副本发来快照：整体替换状态
-        let src = crate::new_state();
-        crate::storage::bootstrap(&mut src.lock().unwrap());
-        let snap = crate::persist::snapshot(&src.lock().unwrap());
-        let body = Obj::new()
-            .n("term", 1)
-            .n("leader", 2)
-            .n("seq", 5)
-            .s("snapshot", &snap)
-            .finish();
-        let r = call(&a, "/ha/append", &body);
-        assert_eq!(r.get("seq").and_then(Json::u64), Some(5));
-        {
-            let s = a.lock().unwrap();
-            assert!(s.storage_classes.contains_key("standard"));
-            assert_eq!(s.ha.as_ref().unwrap().leader, Some(2));
-            assert_eq!(
-                s.ha.as_ref().unwrap().leader_api().as_deref(),
-                Some("127.0.0.1:2")
-            );
+    fn messages_round_trip() {
+        let ms = [
+            Msg::Vote {
+                term: 3,
+                from: 1,
+                last_index: 7,
+                last_term: 2,
+            },
+            Msg::VoteResp {
+                term: 3,
+                from: 2,
+                granted: true,
+            },
+            Msg::Append {
+                term: 3,
+                from: 1,
+                prev_index: 4,
+                prev_term: 2,
+                entries: vec![Entry {
+                    term: 3,
+                    data: "{\"a\":\"x\\ny\"}".into(),
+                }],
+                commit: 4,
+            },
+            Msg::AppendResp {
+                term: 3,
+                from: 2,
+                ok: false,
+                match_index: 0,
+                hint: 3,
+                need_snap: true,
+            },
+            Msg::Snap {
+                term: 3,
+                from: 1,
+                index: 9,
+                snap_term: 2,
+                data: "{}".into(),
+            },
+            Msg::SnapResp {
+                term: 3,
+                from: 2,
+                index: 9,
+            },
+        ];
+        for m in ms {
+            assert_eq!(decode(&Json::parse(&encode(&m)).unwrap()).unwrap(), m);
         }
-        // 状态比自己旧的候选者拿不到票，任期更旧的心跳被拒绝
-        let r = call(&a, "/ha/vote", r#"{"term":2,"candidate":3,"seq":4}"#);
-        assert_eq!(r.get("granted"), Some(&Json::Bool(false)));
-        let r = call(&a, "/ha/append", r#"{"term":1,"leader":2,"seq":5}"#);
-        assert_eq!(r.get("ok"), Some(&Json::Bool(false)));
-        let r = call(&a, "/ha/vote", r#"{"term":3,"candidate":3,"seq":5}"#);
-        assert_eq!(r.get("granted"), Some(&Json::Bool(true)));
+    }
+
+    /// 两个副本在内存里直接传消息：主副本的状态变化追加成日志、提交后跟随者应用，状态一样；
+    /// 跟随者装快照；令牌不对的请求被拒绝。
+    #[test]
+    fn leader_state_reaches_the_follower_through_the_log() {
+        let (a, b) = (replica(1, 2), replica(2, 2));
+        assert_eq!(handle(&a, "POST", "/ha/raft", Some("x"), "{}").0, 401);
+        // 1 参选，把消息交给 2，回答交回 1
+        let pump = |from: &Shared, to: &Shared, msgs: Vec<(u64, Msg)>| {
+            let mut q = msgs;
+            let mut turn = 0;
+            while !q.is_empty() && turn < 20 {
+                let (src, dst) = if turn % 2 == 0 {
+                    (from, to)
+                } else {
+                    (to, from)
+                };
+                let _ = src;
+                let mut next = Vec::new();
+                for (_, m) in q {
+                    for r in call(dst, &m) {
+                        next.push((0, r));
+                    }
+                }
+                q = next;
+                turn += 1;
+            }
+        };
+        let msgs = {
+            let mut s = a.lock().unwrap();
+            let m = s.ha.as_mut().unwrap().raft.campaign();
+            after(&mut s);
+            m
+        };
+        pump(&a, &b, msgs);
+        assert!(a.lock().unwrap().is_leader());
+        {
+            let mut s = a.lock().unwrap();
+            crate::storage::bootstrap(&mut s);
+            s.submit(crate::state::TaskSpec {
+                src: "1 .".into(),
+                fuel: 1000,
+                ..Default::default()
+            });
+            propose_state(&mut s);
+            after(&mut s);
+        }
+        for _ in 0..3 {
+            let msgs = {
+                let mut s = a.lock().unwrap();
+                let m = s.ha.as_mut().unwrap().raft.broadcast();
+                after(&mut s);
+                m
+            };
+            pump(&a, &b, msgs);
+        }
+        let (sa, sb) = (a.lock().unwrap(), b.lock().unwrap());
+        let (ha, hb) = (sa.ha.as_ref().unwrap(), sb.ha.as_ref().unwrap());
+        assert_eq!(ha.raft.commit, ha.raft.last_index());
+        assert_eq!(hb.raft.applied, ha.raft.commit);
+        assert_eq!(
+            sb.tasks.len(),
+            1,
+            "the follower applied the committed entry"
+        );
+        assert!(sb.storage_classes.contains_key("standard"));
+        assert_eq!(hb.leader(), Some(1));
+        assert_eq!(hb.leader_api().as_deref(), Some("127.0.0.1:1"));
+        assert_eq!(crate::persist::snapshot(&sa), crate::persist::snapshot(&sb));
+    }
+
+    /// 日志和快照写到数据目录，重启后读回来；跟随者重启后用快照恢复状态。
+    #[test]
+    fn log_and_snapshot_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ak-raft-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = HaConfig {
+            id: 1,
+            peers: vec![(1, "127.0.0.1:1".into())],
+            token: "t".into(),
+            dir: Some(dir.clone()),
+        };
+        let st = crate::new_state();
+        st.lock().unwrap().ha = Some(HaState::new(cfg.clone()));
+        election(&st);
+        assert!(st.lock().unwrap().is_leader());
+        for i in 0..(COMPACT_AT + 5) {
+            let mut s = st.lock().unwrap();
+            s.submit(crate::state::TaskSpec {
+                src: format!("{i} ."),
+                ..Default::default()
+            });
+            drop(s);
+            assert!(replicate(&st, true));
+        }
+        let (want, term, last) = {
+            let s = st.lock().unwrap();
+            let h = s.ha.as_ref().unwrap();
+            assert!(h.raft.snap_index > 0, "the log was compacted");
+            (
+                crate::persist::snapshot(&s),
+                h.raft.term,
+                h.raft.last_index(),
+            )
+        };
+        // “重启”：新的进程从磁盘读回任期、快照和日志
+        let st2 = crate::new_state();
+        st2.lock().unwrap().ha = Some(HaState::new(cfg));
+        boot(&st2);
+        {
+            let s = st2.lock().unwrap();
+            let h = s.ha.as_ref().unwrap();
+            assert_eq!(h.raft.term, term);
+            assert_eq!(h.raft.last_index(), last);
+        }
+        election(&st2);
+        assert!(replicate(&st2, true));
+        assert_eq!(
+            crate::persist::snapshot(&st2.lock().unwrap()).len(),
+            want.len()
+        );
+        assert_eq!(st2.lock().unwrap().tasks.len(), COMPACT_AT + 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn single_replica_elects_itself() {
-        let st = crate::new_state();
-        st.lock().unwrap().ha = Some(HaState::new(HaConfig {
-            id: 1,
-            peers: vec![(1, "127.0.0.1:1".into())],
-            token: "t".into(),
-            dir: None,
-        }));
+        let st = replica(1, 1);
         election(&st);
         assert!(st.lock().unwrap().is_leader());
         assert!(replicate(&st, true));
+        assert!(read_ok(&st));
+    }
+
+    #[test]
+    fn a_follower_does_not_serve_reads_and_a_lone_leader_cannot_commit() {
+        let st = replica(1, 3);
+        assert!(!read_ok(&st));
+        // 自己当选不了（另外两个副本不在）；硬当上主副本也提交不了
+        {
+            let mut s = st.lock().unwrap();
+            let h = s.ha.as_mut().unwrap();
+            h.raft.campaign();
+            h.raft.step(Msg::VoteResp {
+                term: 1,
+                from: 2,
+                granted: true,
+            });
+            after(&mut s);
+        }
+        assert!(st.lock().unwrap().is_leader());
+        st.lock().unwrap().submit(crate::state::TaskSpec {
+            src: "1 .".into(),
+            ..Default::default()
+        });
+        assert!(
+            !replicate(&st, true),
+            "no majority, so the write is not committed"
+        );
     }
 }

@@ -37,6 +37,7 @@ pub mod placement;
 pub mod portforward;
 pub mod priority;
 pub mod quota;
+pub mod raft;
 pub mod regex;
 pub mod replicaset;
 pub mod resources;
