@@ -5078,6 +5078,7 @@ mod tests {
                 disk_mb: 0,
                 devices: Vec::new(),
                 features: Vec::new(),
+                mem_pressure: false,
                 nested: false,
                 caps: vec!["kv".into()],
                 version: "0.1".into(),

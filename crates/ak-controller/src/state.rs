@@ -51,6 +51,8 @@ pub struct Node {
     pub disk_mb: u64,
     /// 节点开机时找到的设备（HELLO 的 `dev=`）：标签 `ak.agent/dev.<名字>=true`
     pub devices: Vec<String>,
+    /// 节点在心跳里报告内存紧张（`pressure=1`）：MemoryPressure 条件为真，调度器不再往这里放 Pod
+    pub mem_pressure: bool,
     /// 节点内核的能力（HELLO 的 `feat=`，比如 `usermode`）：标签 `ak.agent/feat.<名字>=true`
     pub features: Vec<String>,
     pub podnet: Option<String>,

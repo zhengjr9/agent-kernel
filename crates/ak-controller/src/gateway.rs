@@ -266,6 +266,7 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
             .map(String::from),
         pod_ip: None,
         disk_mb: m.get_u64("disk").unwrap_or(0),
+        mem_pressure: false,
         devices: m
             .get("dev")
             .map(|d| ak_proto::split_list(d).map(String::from).collect())
@@ -396,6 +397,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
         "HB" => {
             if let Some(n) = s.nodes.get_mut(node) {
                 n.free_mb = m.get_u64("free_mb").unwrap_or(n.free_mb);
+                n.mem_pressure = m.get_u64("pressure") == Some(1);
                 n.done = m.get_u64("done").unwrap_or(n.done);
                 n.hooks = m.get_u64("hooks").unwrap_or(n.hooks);
             }

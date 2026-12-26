@@ -1392,7 +1392,19 @@ pub fn node_json(n: &Node) -> String {
                 .raw(
                     "conditions",
                     &format!(
-                        "[{}]",
+                        "[{},{}]",
+                        Obj::new()
+                            .s("type", "MemoryPressure")
+                            .s("status", if n.mem_pressure { "True" } else { "False" })
+                            .s(
+                                "reason",
+                                if n.mem_pressure {
+                                    "NodeHasInsufficientMemory"
+                                } else {
+                                    "NodeHasSufficientMemory"
+                                }
+                            )
+                            .finish(),
                         Obj::new()
                             .s("type", "Ready")
                             .s("status", if ready { "True" } else { "False" })

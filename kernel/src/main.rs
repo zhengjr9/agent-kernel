@@ -70,6 +70,10 @@ impl Platform for KernelPlatform {
     fn free_mem_mb(&mut self) -> u64 {
         free_mem_bytes() >> 20
     }
+    fn mem_pressure(&mut self) -> bool {
+        // 空闲内存不到总量的 10%（至少 16 MiB）就算紧张
+        free_mem_bytes() < (mm::total_bytes() / 10).max(16 << 20)
+    }
     fn console(&mut self, s: &str) {
         print!("{s}");
     }

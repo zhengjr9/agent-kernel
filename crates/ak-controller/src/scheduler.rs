@@ -46,6 +46,8 @@ fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
         && (!spec.require_vmx || n.vmx == "on")
         // runtimeClassName: l2 只能落到 L2 自检通过的节点
         && (spec.runtime.as_deref() != Some("l2") || n.l2 == "pass")
+        // 节点自己报告内存紧张时不再往上放（相当于 kubelet 的 memory-pressure 污点）
+        && !n.mem_pressure
         // 用户态程序（binary）只能落到内核支持 ring 3 进程的节点
         && (spec.binary.is_none() || n.features.iter().any(|f| f == "usermode"))
         && (spec.selector.is_empty() || {
@@ -639,6 +641,7 @@ mod tests {
                 disk_mb: 0,
                 devices: Vec::new(),
                 features: Vec::new(),
+                mem_pressure: false,
                 caps: vec!["kv".into(), "ask".into()],
                 version: "0.1".into(),
                 free_mb: free,

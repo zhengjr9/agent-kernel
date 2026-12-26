@@ -40,6 +40,10 @@ pub trait Platform {
     /// 单调递增的运行秒数。
     fn uptime_secs(&mut self) -> u64;
     fn free_mem_mb(&mut self) -> u64;
+    /// 内存紧张（心跳里 `pressure=1`，控制面据此给节点报 MemoryPressure、不再往这里调度）
+    fn mem_pressure(&mut self) -> bool {
+        false
+    }
     /// 本地控制台日志。
     fn console(&mut self, s: &str);
     /// 没事可做时调用（内核里可以 `pause`）。
@@ -595,12 +599,14 @@ impl Agent {
         if self.registered && now >= self.last_hb + HB_EVERY {
             self.last_hb = now;
             let free = plat.free_mem_mb();
+            let pressure = plat.mem_pressure();
             link.write_str(&heartbeat_line(
                 &self.info.name,
                 0,
                 free,
                 self.tasks_done,
                 self.hooks.len() as u64,
+                pressure,
             ));
             self.fire(
                 HookPoint::Heartbeat,
@@ -1677,13 +1683,21 @@ impl Host for TaskHost<'_> {
     }
 }
 
-fn heartbeat_line(node: &str, busy: u64, free_mb: u64, done: u64, hooks: u64) -> String {
+fn heartbeat_line(
+    node: &str,
+    busy: u64,
+    free_mb: u64,
+    done: u64,
+    hooks: u64,
+    pressure: bool,
+) -> String {
     Line::new("HB")
         .kv("node", node)
         .num("busy", busy)
         .num("free_mb", free_mb)
         .num("done", done)
         .num("hooks", hooks)
+        .num("pressure", pressure as u64)
         .finish()
 }
 
@@ -2278,12 +2292,15 @@ impl TaskHost<'_> {
         let now = self.plat.uptime_secs();
         if now >= *self.last_hb + HB_EVERY {
             *self.last_hb = now;
+            let free = self.plat.free_mem_mb();
+            let pressure = self.plat.mem_pressure();
             self.link.write_str(&heartbeat_line(
                 self.node,
                 1,
-                self.plat.free_mem_mb(),
+                free,
                 self.done,
                 self.nhooks,
+                pressure,
             ));
         }
     }
