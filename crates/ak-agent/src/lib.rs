@@ -2710,7 +2710,18 @@ impl TaskHost<'_> {
         self.link.write_str(&request);
         let deadline = self.plat.uptime_secs() + timeout;
         loop {
-            if let Some(line) = self.io.read_line(self.link) {
+            // 嵌套运行（等回答时就地处理了本节点服务型 Pod 的请求，那个程序又等它自己的回答）时，
+            // 给这个任务的 ANSWER / CANCEL 可能已经被放进积压里了：先从积压里找
+            let mine = self.io.backlog.iter().position(|l| {
+                Msg::parse(l).is_some_and(|m| {
+                    matches!(m.verb, "ANSWER" | "CANCEL") && m.get_u64("task") == Some(self.task)
+                })
+            });
+            let line = match mine {
+                Some(i) => self.io.backlog.remove(i),
+                None => self.io.read_line(self.link),
+            };
+            if let Some(line) = line {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "ANSWER" && m.get_u64("task") == Some(self.task) {
                         if let Some(e) = m.get_text("error") {
@@ -4067,5 +4078,52 @@ mod tests {
         c = Low(30, 20);
         a.poll(&mut p, &mut c);
         assert!(!p.take().contains("EVENT"));
+    }
+    #[test]
+    fn answer_arriving_during_a_nested_wait_is_not_lost() {
+        // 外层任务 1 等 call 的回答；这时本节点服务型 Pod 7 的请求进来，它的程序要 kv（等控制面回答）。
+        // 任务 1 的 ANSWER 在 Pod 7 等 kv 的时候到达，不能丢在积压里。
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        a.servers.push(Server {
+            id: 7,
+            proto: Proto::Http,
+            ip: String::new(),
+            port: 8080,
+            fuel: 10_000,
+            mem: 0,
+            caps: vec!["kv".into()],
+            env: BTreeMap::new(),
+            src: r#""n" kv@ emit"#.into(),
+            allow: None,
+            egress: None,
+            local: Vec::new(),
+        });
+        p.store.insert("n".into(), "42".into());
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "call")
+                .text("prog", r#""svc" "x" call emit"#)
+                .finish(),
+        );
+        // 控制面转来的请求先到，然后是任务 1 的回答；Pod 7 的 kv 回答由 Pipe 在它发 KV 时排在后面
+        p.feed(
+            &Line::new("INVOKE")
+                .num("task", 7)
+                .num("call", 1)
+                .kv("method", "GET")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "pong")
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1), ("ok".into(), "pong".into()));
+        assert!(tx.contains("INVOKED"));
     }
 }
