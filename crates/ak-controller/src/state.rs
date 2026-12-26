@@ -1,5 +1,6 @@
 //! 集群状态：节点、任务、Hook、事件。
 use crate::json::{self, Obj};
+use crate::track::Tracked;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -417,50 +418,50 @@ pub struct Call {
 #[derive(Default)]
 pub struct State {
     /// 显式创建过（或打过标签）的命名空间；其余命名空间由里面的对象隐式存在
-    pub namespaces: BTreeMap<String, NamespaceObj>,
+    pub namespaces: Tracked<String, NamespaceObj>,
     pub nodes: BTreeMap<String, Node>,
-    pub tasks: BTreeMap<u64, Task>,
-    pub hooks: BTreeMap<u64, HookReg>,
+    pub tasks: Tracked<u64, Task>,
+    pub hooks: Tracked<u64, HookReg>,
     pub events: VecDeque<Event>,
-    pub jobs: BTreeMap<(String, String), crate::k8s::Job>,
-    pub deployments: BTreeMap<(String, String), crate::k8s::Deployment>,
+    pub jobs: Tracked<(String, String), crate::k8s::Job>,
+    pub deployments: Tracked<(String, String), crate::k8s::Deployment>,
     /// 单独创建的 ReplicaSet（Deployment 名下的 ReplicaSet 是从 Deployment 推出来的，不在这里）
-    pub replicasets: BTreeMap<(String, String), crate::k8s::Deployment>,
-    pub leases: BTreeMap<(String, String), crate::lease::Lease>,
-    pub netpols: BTreeMap<(String, String), crate::netpol::NetworkPolicy>,
-    pub ingresses: BTreeMap<(String, String), crate::ingress::Ingress>,
+    pub replicasets: Tracked<(String, String), crate::k8s::Deployment>,
+    pub leases: Tracked<(String, String), crate::lease::Lease>,
+    pub netpols: Tracked<(String, String), crate::netpol::NetworkPolicy>,
+    pub ingresses: Tracked<(String, String), crate::ingress::Ingress>,
     /// CustomResourceDefinition（名字 `<plural>.<group>`）和它们的对象（CRD 名 → (命名空间, 名字) → 对象）
-    pub crds: BTreeMap<String, crate::crd::Crd>,
-    pub custom: BTreeMap<String, BTreeMap<(String, String), crate::crd::CustomObj>>,
+    pub crds: Tracked<String, crate::crd::Crd>,
+    pub custom: Tracked<String, BTreeMap<(String, String), crate::crd::CustomObj>>,
     pub next_custom_uid: u64,
     /// StatefulSet / DaemonSet 的模板历史（ControllerRevision）
-    pub revisions: BTreeMap<(String, String, String), Vec<crate::revision::Revision>>,
-    pub quotas: BTreeMap<(String, String), crate::quota::ResourceQuota>,
-    pub limitranges: BTreeMap<(String, String), crate::quota::LimitRange>,
-    pub configmaps: BTreeMap<(String, String), crate::k8s::ConfigMap>,
-    pub secrets: BTreeMap<(String, String), crate::k8s::Secret>,
-    pub services: BTreeMap<(String, String), crate::k8s::Service>,
-    pub daemonsets: BTreeMap<(String, String), crate::workloads::DaemonSet>,
-    pub statefulsets: BTreeMap<(String, String), crate::workloads::StatefulSet>,
-    pub cronjobs: BTreeMap<(String, String), crate::workloads::CronJob>,
+    pub revisions: Tracked<(String, String, String), Vec<crate::revision::Revision>>,
+    pub quotas: Tracked<(String, String), crate::quota::ResourceQuota>,
+    pub limitranges: Tracked<(String, String), crate::quota::LimitRange>,
+    pub configmaps: Tracked<(String, String), crate::k8s::ConfigMap>,
+    pub secrets: Tracked<(String, String), crate::k8s::Secret>,
+    pub services: Tracked<(String, String), crate::k8s::Service>,
+    pub daemonsets: Tracked<(String, String), crate::workloads::DaemonSet>,
+    pub statefulsets: Tracked<(String, String), crate::workloads::StatefulSet>,
+    pub cronjobs: Tracked<(String, String), crate::workloads::CronJob>,
     /// metadata.annotations：(kind, 命名空间, 名字) → 键值（kubectl apply 的 last-applied-configuration 存在这里）
-    pub annotations: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    pub annotations: Tracked<(String, String, String), Vec<(String, String)>>,
     /// metadata.managedFields（server-side apply），键和 annotations 一样：(kind, namespace, name)
-    pub managed: BTreeMap<(String, String, String), Vec<crate::ssa::Entry>>,
-    pub serviceaccounts: BTreeMap<(String, String), crate::serviceaccount::ServiceAccount>,
-    pub storage_classes: BTreeMap<String, crate::storage::StorageClass>,
+    pub managed: Tracked<(String, String, String), Vec<crate::ssa::Entry>>,
+    pub serviceaccounts: Tracked<(String, String), crate::serviceaccount::ServiceAccount>,
+    pub storage_classes: Tracked<String, crate::storage::StorageClass>,
     /// 用户建的 PriorityClass（内置的两个见 `priority::builtins`）
-    pub priority_classes: BTreeMap<String, crate::priority::PriorityClass>,
+    pub priority_classes: Tracked<String, crate::priority::PriorityClass>,
     /// CertificateSigningRequest（见 `certs.rs`），按名字
-    pub csrs: BTreeMap<String, crate::certs::Csr>,
+    pub csrs: Tracked<String, crate::certs::Csr>,
     /// `--client-ca` + `--client-ca-key`：签发客户端证书用的 CA
     pub csr_signer: Option<std::sync::Arc<crate::certs::Signer>>,
     /// 节点经 API 改的部分（标签、污点、cordon），节点重连时带上
-    pub node_users: BTreeMap<String, crate::placement::NodeUser>,
+    pub node_users: Tracked<String, crate::placement::NodeUser>,
     /// PodDisruptionBudget：(命名空间, 名字)
-    pub pdbs: BTreeMap<(String, String), crate::pdb::Pdb>,
-    pub pvs: BTreeMap<String, crate::storage::Pv>,
-    pub pvcs: BTreeMap<(String, String), crate::storage::Pvc>,
+    pub pdbs: Tracked<(String, String), crate::pdb::Pdb>,
+    pub pvs: Tracked<String, crate::storage::Pv>,
+    pub pvcs: Tracked<(String, String), crate::storage::Pvc>,
     pub next_pvc_uid: u64,
     /// emptyDir 卷的内容：(任务 id, 卷名) → 文件
     pub empty_dirs: BTreeMap<(u64, String), BTreeMap<String, Vec<u8>>>,
@@ -472,9 +473,9 @@ pub struct State {
     pub cluster_ca: Option<String>,
     pub next_sa_uid: u64,
     /// Role / ClusterRole（ClusterRole 的命名空间为空）
-    pub roles: BTreeMap<(String, String), crate::auth::Role>,
+    pub roles: Tracked<(String, String), crate::auth::Role>,
     /// RoleBinding / ClusterRoleBinding（ClusterRoleBinding 的命名空间为空）
-    pub bindings: BTreeMap<(String, String), crate::auth::Binding>,
+    pub bindings: Tracked<(String, String), crate::auth::Binding>,
     /// Service 调用：被调用的 Pod id → 调用方
     pub calls: BTreeMap<u64, Call>,
     /// 集群 DNS 的 UDP 端口（`akd --dns`），在 WELCOME 里告诉节点
@@ -898,9 +899,16 @@ impl State {
             n.running = None;
         }
         let deadline = std::time::Instant::now() + RECONNECT_GRACE;
-        for t in self.tasks.values_mut() {
-            if t.phase == Phase::Running && t.node.as_deref() == Some(name) && t.adopt_by.is_none()
-            {
+        let ids: Vec<u64> = self
+            .tasks
+            .values()
+            .filter(|t| {
+                t.phase == Phase::Running && t.node.as_deref() == Some(name) && t.adopt_by.is_none()
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            if let Some(t) = self.tasks.get_mut(&id) {
                 t.adopt_by = Some(deadline);
             }
         }

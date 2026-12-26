@@ -525,7 +525,12 @@ pub fn to_json(c: &Csr) -> String {
 }
 
 pub fn persist_json(s: &crate::state::State) -> String {
-    json::arr(s.csrs.values().map(|c| {
+    json::arr(s.csrs.values().map(elem_json))
+}
+
+/// 一个 CSR 在状态快照里的样子
+pub fn elem_json(c: &Csr) -> String {
+    {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&c.meta))
             .s("request", &c.request)
@@ -557,10 +562,18 @@ pub fn persist_json(s: &crate::state::State) -> String {
             )
             .n("created", c.created)
             .finish()
-    }))
+    }
 }
 
 pub fn restore(s: &mut crate::state::State, j: &Json) -> Result<(), String> {
+    for x in j.get("csrs").and_then(Json::arr).unwrap_or(&[]) {
+        restore_elem(s, x)?;
+    }
+    Ok(())
+}
+
+/// 从快照里的一个对象恢复一个 CSR
+pub fn restore_elem(s: &mut crate::state::State, x: &Json) -> Result<(), String> {
     let strs = |x: Option<&Json>| -> Vec<String> {
         x.and_then(Json::arr)
             .unwrap_or(&[])
@@ -568,7 +581,7 @@ pub fn restore(s: &mut crate::state::State, j: &Json) -> Result<(), String> {
             .filter_map(|v| v.str().map(String::from))
             .collect()
     };
-    for x in j.get("csrs").and_then(Json::arr).unwrap_or(&[]) {
+    {
         let g = |k: &str| x.get(k).and_then(Json::str).unwrap_or("").to_string();
         let c = Csr {
             meta: crate::persist::meta_from_pub(x.get("meta"))?,

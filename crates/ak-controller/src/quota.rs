@@ -660,7 +660,12 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
 }
 
 pub fn quotas_json(s: &State) -> String {
-    json::arr(s.quotas.values().map(|q| {
+    json::arr(s.quotas.values().map(quota_json))
+}
+
+/// 一个 ResourceQuota 在状态快照里的样子
+pub fn quota_json(q: &ResourceQuota) -> String {
+    {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&q.meta))
             .raw("spec", &q.spec_json())
@@ -673,17 +678,22 @@ pub fn quotas_json(s: &State) -> String {
             })
             .n("created", q.created)
             .finish()
-    }))
+    }
 }
 
 pub fn limitranges_json(s: &State) -> String {
-    json::arr(s.limitranges.values().map(|l| {
+    json::arr(s.limitranges.values().map(limitrange_json))
+}
+
+/// 一个 LimitRange 在状态快照里的样子
+pub fn limitrange_json(l: &LimitRange) -> String {
+    {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&l.meta))
             .raw("spec", &l.spec)
             .n("created", l.created)
             .finish()
-    }))
+    }
 }
 
 #[cfg(test)]

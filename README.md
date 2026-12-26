@@ -297,7 +297,7 @@ GitHub Actions runs all of them on every push to `main`. It also boots the kerne
 
 ## Scope
 
-agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group with a fixed set of replicas, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
+agent-kernel implements a large, tested subset of Kubernetes. It is not a drop-in replacement. Workloads are AgentScript, not OCI containers. The control plane is one Raft group; replicas can be added and removed online (one at a time), but a new replica's address is not pushed to nodes and clients, and changes made by controllers are committed every 200 ms rather than before they become visible on the leader. The shell in `exec -it` is built into the control plane, not a POSIX sh: no pipes, variables or job control. docs/DESIGN.md (section 6) keeps an honest list of what is covered and what is not.
 
 **Latest:** the control plane's HA now runs on akv (one key per object, each API write one transaction in the log). Before that: akv, an etcd-style store that answers like etcd 3.6.4 and runs 1.7x to 6.5x faster on the same machine, a real terminal for `kubectl exec -it` with a built-in shell, a cross-host pod network (VXLAN overlay), live interactive `exec`/`attach` and Raft-based consistent storage have landed.
 

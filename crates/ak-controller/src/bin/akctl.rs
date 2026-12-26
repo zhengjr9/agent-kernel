@@ -36,7 +36,13 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
                                       注册 AI Agent Hook（点：boot task.start tool.call task.exit heartbeat）
   hook ls                             列出 Hook
   hook rm <ID>                        卸载 Hook
-  events [--since N] [--follow]       查看事件流";
+  events [--since N] [--follow]       查看事件流
+
+  高可用（管理员）：
+  ha status                           第一个连得上的副本的 Raft 和复制状态
+  ha members                          控制面的成员（投票成员和 learner）
+  ha add <编号> <API地址> [Raft地址]   加一个副本（先是 learner）；打印新副本的启动参数
+  ha remove <编号>                    删掉一个副本（可以是主副本：它退位，剩下的副本选新的主副本）";
 
 static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
@@ -833,6 +839,81 @@ fn main() {
             Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
             Err(e) => die(&e),
         },
+        ["ha", "status"] => match http(&server, "GET", "/ha/status", "") {
+            Ok((200, b)) => print_obj(&b, true),
+            Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+            Err(e) => die(&e),
+        },
+        ["ha", "members"] => {
+            let j = Json::parse(&get("/ha/members")).unwrap_or(Json::Null);
+            let leader = j.get("leader").and_then(Json::u64).unwrap_or(0);
+            println!(
+                "{:<4} {:<22} {:<22} {:<8} MATCHED",
+                "ID", "API", "RAFT", "ROLE"
+            );
+            for m in j.get("members").and_then(Json::arr).unwrap_or(&[]) {
+                let id = m.get("id").and_then(Json::u64).unwrap_or(0);
+                let role = if id == leader {
+                    "leader"
+                } else if m.get("learner").and_then(Json::bool) == Some(true) {
+                    "learner"
+                } else {
+                    "voter"
+                };
+                println!(
+                    "{:<4} {:<22} {:<22} {:<8} {}",
+                    id,
+                    m.get("api").and_then(Json::str).unwrap_or(""),
+                    m.get("raft").and_then(Json::str).unwrap_or(""),
+                    role,
+                    m.get("matched")
+                        .and_then(Json::u64)
+                        .map(|x| x.to_string())
+                        .unwrap_or("-".into())
+                );
+            }
+        }
+        ["ha", "add", id, api, rest @ ..] => {
+            let id: u64 = id
+                .parse()
+                .unwrap_or_else(|_| die("ha add: the id must be a number"));
+            let mut o = json::Obj::new().n("id", id).s("api", api);
+            if let [raft] = rest {
+                o = o.s("raft", raft);
+            }
+            match http(&server, "POST", "/ha/members", &o.finish()) {
+                Ok((201, b)) => {
+                    let j = Json::parse(&b).unwrap_or(Json::Null);
+                    let peers = j.get("peers").and_then(Json::str).unwrap_or("");
+                    let raft = j.at(&["member", "raft"]).and_then(Json::str).unwrap_or("");
+                    println!("replica {id} added as a learner (raft {raft})");
+                    println!("start it with:");
+                    println!(
+                        "  akd --id {id} --join --peers {peers} --api {api} --ha-token … [--data-dir …] [--nodes …]"
+                    );
+                    println!("the leader promotes it to a voting member once it has caught up");
+                }
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["ha", "remove", id] => {
+            let id: u64 = id
+                .parse()
+                .unwrap_or_else(|_| die("ha remove: the id must be a number"));
+            match http(&server, "DELETE", &format!("/ha/members/{id}"), "") {
+                Ok((200, b)) => {
+                    let j = Json::parse(&b).unwrap_or(Json::Null);
+                    if j.get("wasLeader").and_then(Json::bool) == Some(true) {
+                        println!("replica {id} removed (it was the leader and steps down)");
+                    } else {
+                        println!("replica {id} removed");
+                    }
+                }
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
         ["events", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let mut since: u64 = opt(&rest, "--since")

@@ -178,7 +178,12 @@ pub fn admit(s: &State, spec: &mut crate::state::TaskSpec) -> Result<(), String>
 }
 
 pub fn persist_json(s: &State) -> String {
-    json::arr(s.priority_classes.values().map(|c| {
+    json::arr(s.priority_classes.values().map(elem_json))
+}
+
+/// 一个 PriorityClass 在状态快照里的样子
+pub fn elem_json(c: &PriorityClass) -> String {
+    {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&c.meta))
             .n("value", c.value)
@@ -187,11 +192,19 @@ pub fn persist_json(s: &State) -> String {
             .s("description", &c.description)
             .n("created", c.created)
             .finish()
-    }))
+    }
 }
 
 pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
     for x in j.get("priorityclasses").and_then(Json::arr).unwrap_or(&[]) {
+        restore_elem(s, x)?;
+    }
+    Ok(())
+}
+
+/// 从快照里的一个对象恢复一个 PriorityClass
+pub fn restore_elem(s: &mut State, x: &Json) -> Result<(), String> {
+    {
         let meta = crate::persist::meta_from_pub(x.get("meta"))?;
         let c = PriorityClass {
             value: x

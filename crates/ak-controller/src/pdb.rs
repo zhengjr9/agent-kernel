@@ -235,7 +235,12 @@ pub fn violations(s: &State, victims: &[u64]) -> usize {
 }
 
 pub fn persist_json(s: &State) -> String {
-    crate::json::arr(s.pdbs.values().map(|p| {
+    crate::json::arr(s.pdbs.values().map(elem_json))
+}
+
+/// 一个 PodDisruptionBudget 在状态快照里的样子
+pub fn elem_json(p: &Pdb) -> String {
+    {
         Obj::new()
             .raw("meta", &crate::persist::meta_obj_pub(&p.meta))
             .raw("selector", &p.selector.json())
@@ -245,11 +250,19 @@ pub fn persist_json(s: &State) -> String {
             .n("generation", p.generation)
             .s("unhealthy", &p.unhealthy)
             .finish()
-    }))
+    }
 }
 
 pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
     for x in j.get("pdbs").and_then(Json::arr).unwrap_or(&[]) {
+        restore_elem(s, x)?;
+    }
+    Ok(())
+}
+
+/// 从快照里的一个对象恢复一个 PodDisruptionBudget
+pub fn restore_elem(s: &mut State, x: &Json) -> Result<(), String> {
+    {
         let meta = crate::persist::meta_from_pub(x.get("meta"))?;
         let p = Pdb {
             selector: Selector::parse(x.get("selector").unwrap_or(&Json::Obj(vec![])))?,

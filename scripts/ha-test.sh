@@ -2,7 +2,9 @@
 # 控制面高可用测试：3 个 akd 副本用 Raft 选主、复制日志；杀掉主副本后剩下的两个选出新主副本，
 # 节点（2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点）自动连到新主副本，数据都在，
 # 新任务照常调度；确认过的写入在主副本马上被杀掉后还在；落后太多的副本用快照追上；主副本只剩
-# 自己时写入回 503 而且它退位；三个副本全部重启后状态从 Raft 日志恢复；只剩一个副本时没有主副本。
+# 自己时写入回 503 而且它退位；三个副本全部重启后状态从 Raft 日志恢复；只剩一个副本时没有主副本；
+# 在线改成员：一边写一边加第 4 个副本（learner 追上后升为投票成员），删掉一个跟随者，再删掉主副本自己。
+# 所有副本都开着交叉检查（AKD_HA_CHECK=1）：增量复制的结果每次都和整个状态比较，最后要求没有对不上的。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -18,7 +20,7 @@ trap cleanup EXIT
 pass() { printf '  PASS %s\n' "$1"; }
 fail() {
   printf '  FAIL %s\n' "$1"
-  for i in 1 2 3; do echo "--- replica $i"; tail -15 "$D/r$i.log" 2>/dev/null || true; done
+  for i in 1 2 3 4; do echo "--- replica $i"; tail -15 "$D/r$i.log" 2>/dev/null || true; done
   exit 1
 }
 wait_for() {
@@ -37,8 +39,10 @@ TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n' "$TOKEN" > "$D/tokens.csv"
 export AK_TOKEN=$TOKEN
 export AK_HA_TOKEN=ha-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
-API=(x 127.0.0.1:48081 127.0.0.1:48082 127.0.0.1:48083)
-GW=(x 127.0.0.1:47001 127.0.0.1:47002 127.0.0.1:47003)
+export AKD_HA_CHECK=1
+API=(x 127.0.0.1:48081 127.0.0.1:48082 127.0.0.1:48083 127.0.0.1:48084)
+GW=(x 127.0.0.1:47001 127.0.0.1:47002 127.0.0.1:47003 127.0.0.1:47004)
+REPS=(1 2 3)
 PEERS="1=${API[1]},2=${API[2]},3=${API[3]}"
 export AK_SERVER="${API[1]},${API[2]},${API[3]}"
 NODES="${GW[1]},${GW[2]},${GW[3]}"
@@ -52,14 +56,14 @@ start() {
 }
 status() { curl -s "http://${API[$1]}/ha/status" 2>/dev/null || true; }
 leader() {
-  for i in 1 2 3; do
+  for i in "${REPS[@]}"; do
     if status "$i" | grep -q '"role":"leader"'; then echo "$i"; return; fi
   done
   return 1
 }
 count_leaders() {
   local n=0
-  for i in 1 2 3; do status "$i" | grep -q '"role":"leader"' && n=$((n + 1)); done
+  for i in "${REPS[@]}"; do status "$i" | grep -q '"role":"leader"' && n=$((n + 1)); done
   echo $n
 }
 
@@ -190,6 +194,13 @@ done
 wait_for "the serving pod is up before the failover" 3 has "hit 1 on sim-b" proxy "${API[$L]}"
 sleep 1
 
+no_mismatch() { status "$1" | grep -q '"leaderMismatches":0,"followerMismatches":0}'; }
+checked() { status "$1" | grep -oE '"runs":[0-9]+' | cut -d: -f2; }
+ok=1
+for i in 1 2 3; do no_mismatch "$i" && [[ $(checked "$i") -gt 0 ]] || ok=""; done
+[[ -n "$ok" ]] && pass "incremental replication matches the whole state on every replica ($(checked "$L") checks on the leader, $(checked "$F") on follower $F)" \
+  || fail "cross-check: $(for i in 1 2 3; do status "$i"; echo; done)"
+
 echo "== kill the leader"
 # 确认过的写入：回复以后马上杀掉主副本，新主副本上也要有
 AK_SERVER=${API[$L]} $A create configmap acked --from-literal k=committed >/dev/null \
@@ -293,4 +304,78 @@ grep -q "no leader" <<<"$out" && pass "API answers 503 (no leader) instead of ac
 start "$OTHER"
 wait_for "a leader is elected again once a majority is back" 15 leader
 has '"mode":"ha"' $A get configmap settings -o json && pass "data is intact" || fail "data after quorum loss"
+start "$NL"
+all_back() { for i in 1 2 3; do status "$i" | grep -qE '"role":"(leader|follower)"' || return 1; done; }
+wait_for "all three replicas are back" 20 all_back
+
+echo "== add a 4th replica while writes go on"
+( for i in $(seq 1 120); do $A create configmap "live-$i" --from-literal "n=$i" >/dev/null 2>&1 || echo "write $i failed"; done ) > "$D/live.out" 2>&1 &
+WP=$!
+sleep 0.5
+out=$($A ha add 4 "${API[4]}" 2>&1) || fail "ha add: $out"
+grep -q "replica 4 added as a learner" <<<"$out" && pass "akctl ha add puts replica 4 in the cluster as a learner" || fail "ha add: $out"
+PEERS4=$(sed -n 's/.*--peers \([^ ]*\) .*/\1/p' <<<"$out")
+[[ $PEERS4 == *"4=${API[4]}@"* && $PEERS4 == *"1=${API[1]}@"* ]] \
+  && pass "it prints the --peers to start the new replica with ($PEERS4)" || fail "peers hint: $out"
+has '^4 .* learner ' $A ha members && pass "akctl ha members lists it as a learner" || fail "members: $($A ha members 2>&1)"
+mkdir -p "$D/r4"
+# 测试的端口在临时端口范围里，同一台机器上别的程序偶尔会占着一会儿：端口被占时等一下再起
+for _ in $(seq 1 20); do
+  ./target/release/akd --id 4 --join --peers "$PEERS4" --api "${API[4]}" --nodes "${GW[4]}" \
+    --data-dir "$D/r4" --token-file "$D/tokens.csv" 2>>"$D/r4.log" &
+  RPID[4]=$!
+  sleep 1
+  kill -0 "${RPID[4]}" 2>/dev/null && break
+  tail -1 "$D/r4.log" | grep -q "Address already in use" || fail "replica 4 did not start: $(tail -3 "$D/r4.log")"
+done
+REPS+=(4)
+wait_for "the leader promotes replica 4 to a voting member once it has caught up" 40 has '^4 .* (voter|leader) ' $A ha members
+wait "$WP" || true
+[[ ! -s "$D/live.out" ]] && pass "all 120 writes made while replica 4 joined were acknowledged" || fail "writes during the join: $(head -5 "$D/live.out")"
+wait_for "replica 4 applied every write" 30 grep -q '"live-120"' "$D/r4/state.json"
+if grep -q "installed a snapshot" "$D/r4.log"; then
+  pass "replica 4 caught up through the leader's snapshot"
+else
+  pass "replica 4 caught up through the log"
+fi
+status 4 | grep -qE '"role":"(follower|leader)"' && status 4 | grep -q '"replicas":4,' \
+  && pass "replica 4 reports 4 voting replicas" || fail "replica 4 status: $(status 4)"
+has '"n":"120"' env AK_SERVER="${API[4]}" $A get configmap live-120 -o json \
+  && pass "replica 4 serves requests (as a follower it forwards them to the leader)" || fail "replica 4 does not serve"
+AK_SERVER=${API[4]} $A create configmap via-4 --from-literal k=v >/dev/null && has '"k":"v"' $A get configmap via-4 -o json \
+  && pass "a write through replica 4 is committed" || fail "write through replica 4"
+
+echo "== remove a follower"
+NL=$(leader)
+RF=$(for i in 1 2 3 4; do [[ $i != "$NL" ]] && echo "$i"; done | sed -n 1p)
+out=$($A ha remove "$RF" 2>&1) || fail "ha remove $RF: $out"
+grep -q "replica $RF removed" <<<"$out" && pass "akctl ha remove takes follower $RF out" || fail "remove: $out"
+wait_for "the cluster no longer lists replica $RF" 10 bash -c "! $A ha members | grep -q '^$RF '"
+kill "${RPID[$RF]}"; unset "RPID[$RF]"
+REPS=($(for i in "${REPS[@]}"; do [[ $i != "$RF" ]] && echo "$i"; done))
+$A create configmap after-follower --from-literal k=1 >/dev/null && pass "writes are committed by the 3 remaining replicas" || fail "write after removing a follower"
+[[ $($A ha members | grep -cE ' (voter|leader) ') -eq 3 ]] && pass "3 voting members left" || fail "members: $($A ha members)"
+
+echo "== remove the leader"
+NL=$(leader)
+out=$($A ha remove "$NL" 2>&1) || fail "ha remove $NL: $out"
+grep -q "it was the leader and steps down" <<<"$out" && pass "akctl ha remove takes the leader (replica $NL) out" || fail "remove leader: $out"
+wait_for "the removed leader steps down" 10 bash -c "curl -s http://${API[$NL]}/ha/status | grep -q '\"role\":\"removed\"'"
+REPS=($(for i in "${REPS[@]}"; do [[ $i != "$NL" ]] && echo "$i"; done))
+wait_for "the two remaining replicas elect a new leader" 20 leader
+N2=$(leader)
+[[ $N2 != "$NL" ]] && pass "new leader is replica $N2" || fail "leader did not change"
+kill "${RPID[$NL]}"; unset "RPID[$NL]"
+export AK_SERVER=$(for i in "${REPS[@]}"; do echo "${API[$i]}"; done | paste -sd,)
+has '"mode":"ha"' $A get configmap settings -o json && has '"k":"committed"' $A get configmap acked -o json \
+  && has '"n":"150"' $A get configmap bulk-150 -o json && has '"n":"120"' $A get configmap live-120 -o json \
+  && has '"k":"1"' $A get configmap after-follower -o json && has '"k":"v"' $A get configmap via-4 -o json \
+  && pass "data is intact after the membership changes" || fail "data after membership changes: $($A get configmaps 2>&1 | tail -5)"
+$A create configmap after-leader --from-literal k=2 >/dev/null && has '"k":"2"' $A get configmap after-leader -o json \
+  && pass "writes are committed by the 2 remaining replicas" || fail "write after removing the leader"
+[[ $($A ha members | grep -cE ' (voter|leader) ') -eq 2 ]] && pass "2 voting members left" || fail "members: $($A ha members)"
+ok=1
+for i in "${REPS[@]}"; do no_mismatch "$i" && [[ $(checked "$i") -gt 0 ]] || ok=""; done
+[[ -n "$ok" ]] && pass "incremental replication still matches the whole state on the remaining replicas" \
+  || fail "cross-check: $(for i in "${REPS[@]}"; do status "$i"; echo; done)"
 echo "ha test passed"

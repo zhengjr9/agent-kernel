@@ -21,6 +21,8 @@ const HELP: &str = "akd [选项]
   --peers LIST        高可用：所有副本的 API 地址，`1=10.0.0.1:8080,2=10.0.0.2:8080,3=…`（包括自己）；
                       副本之间的 Raft 端口默认是 API 端口加 10000，也可以写成 `1=10.0.0.1:8080@10.0.0.1:2380`
   --ha-token TOKEN    高可用：副本之间互相认证的共享令牌（也可用环境变量 AK_HA_TOKEN）
+  --join              高可用：加入已经在跑的集群（先用 `akctl ha add` 加成员，它会给出这里要用的
+                      --peers：现在的成员加上自己）；先作为 learner 追上日志，追上以后主副本把它升为投票成员
   --dns ADDR          集群 DNS（UDP，比如 0.0.0.0:5353）：Service 名字解析成 ClusterIP，其他名字转发上游
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
   --ingress ADDR      Ingress 入口（HTTP，比如 0.0.0.0:8081）：按 Ingress 规则把请求转给 Service
@@ -53,6 +55,7 @@ fn main() {
     let mut ha_id: Option<u64> = None;
     let mut peers: Option<String> = None;
     let mut ha_token = std::env::var("AK_HA_TOKEN").ok().filter(|t| !t.is_empty());
+    let mut ha_join = false;
     let mut dns: Option<String> = None;
     let mut ingress: Option<String> = None;
     let mut ingress_https: Option<String> = None;
@@ -93,6 +96,7 @@ fn main() {
             }
             "--peers" => peers = Some(val("--peers")),
             "--ha-token" => ha_token = Some(val("--ha-token")),
+            "--join" => ha_join = true,
             "--dns" => dns = Some(val("--dns")),
             "--ingress" => ingress = Some(val("--ingress")),
             "--ingress-https" => ingress_https = Some(val("--ingress-https")),
@@ -188,15 +192,23 @@ fn main() {
         let token = ha_token
             .clone()
             .unwrap_or_else(|| die("--peers needs --ha-token (or AK_HA_TOKEN)"));
-        eprintln!(
-            "[akd] high availability: replica {id} of {} (leader is elected by majority)",
-            peers.len()
-        );
+        if ha_join {
+            eprintln!(
+                "[akd] high availability: replica {id} joins the cluster of {} other replica(s) as a learner",
+                peers.len() - 1
+            );
+        } else {
+            eprintln!(
+                "[akd] high availability: replica {id} of {} (leader is elected by majority)",
+                peers.len()
+            );
+        }
         let h = ha::HaState::new(ha::HaConfig {
             id,
             peers,
             token,
             dir: data_dir.clone(),
+            join: ha_join,
         })
         .unwrap_or_else(|e| die(&e));
         st.lock().unwrap().ha = Some(h);
