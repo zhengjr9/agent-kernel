@@ -173,6 +173,8 @@ pub struct TaskSpec {
     pub affinity: crate::placement::Affinity,
     /// topologySpreadConstraints（见 `topology.rs`）
     pub spread: Vec<crate::topology::Spread>,
+    /// `spec.agent`：预算、要人工批准的工具、检查点、记忆作用域、字符串上限（见 `governance.rs`）
+    pub agent: crate::governance::AgentOpts,
 }
 
 impl TaskSpec {
@@ -287,13 +289,37 @@ pub struct HookReg {
     pub id: u64,
     pub point: String,
     pub owner: String,
+    /// 注册这个 Hook 的用户（认证过的身份；没开认证时是 anonymous）
+    pub user: String,
+    /// 只看这个命名空间（None 是全集群）
+    pub ns: Option<String>,
+    /// 签名用的密钥名（`--hook-keys` 里的），没签名是 None
+    pub signer: Option<String>,
     pub caps: Vec<String>,
     pub src: String,
     /// 每个节点的安装结果：ok 或错误信息
     pub installed: BTreeMap<String, String>,
+    /// 控制面上的点（admission、schedule）：编译好的程序
+    pub prog: Option<ak_vm::Program>,
+}
+
+/// 注册一个 Hook 要的东西
+#[derive(Debug, Clone, Default)]
+pub struct NewHook {
+    pub point: String,
+    pub owner: String,
+    pub user: String,
+    pub ns: Option<String>,
+    pub caps: Vec<String>,
+    pub src: String,
+    pub signer: Option<String>,
 }
 
 impl HookReg {
+    /// 节点上的点才下发给节点
+    pub fn on_nodes(&self) -> bool {
+        !crate::governance::is_cp_point(&self.point)
+    }
     pub fn line(&self) -> String {
         let caps = if self.caps.is_empty() {
             "-".to_string()
@@ -305,6 +331,8 @@ impl HookReg {
             .kv("point", &self.point)
             .kv("owner", &self.owner)
             .kv("caps", &caps)
+            .kv("ns", self.ns.as_deref().unwrap_or("-"))
+            .text("user", &self.user)
             .text("prog", &self.src)
             .finish()
     }
@@ -318,6 +346,10 @@ impl HookReg {
             .n("id", self.id)
             .s("point", &self.point)
             .s("owner", &self.owner)
+            .s("user", &self.user)
+            .opt_s("namespace", self.ns.as_deref())
+            .opt_s("signer", self.signer.as_deref())
+            .b("verified", self.signer.is_some())
             .raw("caps", &json::str_arr(&self.caps))
             .s("program", &self.src)
             .raw("installed", &inst)
@@ -496,6 +528,22 @@ pub struct State {
     pub auth: crate::auth::AuthConfig,
     /// 多副本高可用（`akd --peers` 时）
     pub ha: Option<crate::ha::HaState>,
+    /// Agent 的记忆：作用域 → 内容（见 `memory.rs`）
+    pub memory: Tracked<String, crate::memory::Store>,
+    /// 检查点：Pod（任务 id）→ 最新的检查点（见 `checkpoint.rs`）
+    pub checkpoints: Tracked<u64, crate::checkpoint::Checkpoint>,
+    /// 有副作用的工具调用日志（幂等键）：Pod → 编号 → 调用
+    pub journal: Tracked<u64, crate::checkpoint::Journal>,
+    /// 人工批准请求（见 `governance.rs`）
+    pub approvals: Tracked<u64, crate::governance::Approval>,
+    /// 审计记录
+    pub audit: Tracked<u64, crate::governance::AuditRec>,
+    pub next_approval: u64,
+    pub next_audit: u64,
+    /// `--hook-keys`：校验 Hook 签名的密钥（配置，不持久化）
+    pub hook_keys: Vec<crate::governance::HookKey>,
+    /// `--require-signed-hooks`
+    pub require_signed_hooks: bool,
     pub next_task: u64,
     pub next_hook: u64,
     next_event: u64,
@@ -514,6 +562,15 @@ impl State {
     pub fn copy_counters_from(&mut self, other: &State) {
         self.next_event = self.next_event.max(other.next_event);
         self.next_conn = self.next_conn.max(other.next_conn);
+    }
+
+    /// 回给节点的一行：开了高可用时等这次改动提交（复制给多数副本）以后再发
+    pub fn send_after_commit(&mut self, node: &str, line: String) {
+        if self.ha.is_some() {
+            self.held_runs.push((node.to_string(), line));
+        } else if let Some(n) = self.nodes.get(node) {
+            n.send(line);
+        }
     }
 
     pub fn conn_id(&mut self) -> u64 {
@@ -550,8 +607,10 @@ impl State {
         let Some(t) = self.tasks.remove(&id) else {
             return false;
         };
-        // emptyDir 跟着 Pod 走
+        // emptyDir 跟着 Pod 走，Pod 自己的记忆、检查点也是
         self.empty_dirs.retain(|(task, _), _| *task != id);
+        crate::memory::on_pod_deleted(self, &t.meta.namespace, &t.meta.name);
+        crate::checkpoint::forget(self, id);
         self.stdio.remove(&id);
         // 服务型 Pod：让节点停止监听；正在跑的任务：让节点停下来（下一个 tick 就停，结果不再要）
         if t.phase == Phase::Running {
@@ -582,7 +641,8 @@ impl State {
         // LimitRange 的默认值和范围、ResourceQuota（API 和控制器建的 Pod 都要过这一关）
         let mut spec = spec;
         let admitted = crate::priority::admit(self, &mut spec)
-            .and_then(|()| crate::quota::admit_pod(self, &meta.namespace, &mut spec));
+            .and_then(|()| crate::quota::admit_pod(self, &meta.namespace, &mut spec))
+            .and_then(|()| crate::governance::admit(self, &meta, &spec));
         if let Err(e) = admitted {
             let msg = format!("{}/{}: {e}", meta.namespace, meta.name);
             let owner = meta.owner.clone();
@@ -632,38 +692,79 @@ impl State {
     }
 
     pub fn add_hook(&mut self, point: &str, owner: &str, caps: Vec<String>, src: String) -> u64 {
-        self.next_hook += 1;
-        let id = self.next_hook;
-        let h = HookReg {
-            id,
+        self.add_hook_full(NewHook {
             point: point.into(),
             owner: owner.into(),
+            user: owner.into(),
             caps,
             src,
+            ..NewHook::default()
+        })
+        .expect("node hooks are checked on the nodes")
+    }
+
+    /// 注册 Hook：控制面上的点在这里编译（编译不过就不收），节点上的点下发给所有节点。
+    pub fn add_hook_full(&mut self, n: NewHook) -> Result<u64, String> {
+        let mut h = HookReg {
+            id: self.next_hook + 1,
+            point: n.point,
+            owner: n.owner,
+            user: n.user,
+            ns: n.ns,
+            signer: n.signer,
+            caps: n.caps,
+            src: n.src,
             installed: BTreeMap::new(),
+            prog: None,
         };
-        let line = h.line();
-        for n in self.nodes.values().filter(|n| n.connected) {
-            n.send(line.clone());
+        if !h.on_nodes() {
+            h.prog = Some(crate::governance::compile_cp(&h)?);
+            h.installed.insert("control-plane".into(), "ok".into());
         }
-        self.hooks.insert(id, h);
-        self.event(
-            "control-plane",
-            &format!("hook:{id}"),
-            "hook.add",
-            &format!("hook {id} at {point} by {owner}"),
+        self.next_hook += 1;
+        let id = self.next_hook;
+        if h.on_nodes() {
+            let line = h.line();
+            for n in self.nodes.values().filter(|n| n.connected) {
+                n.send(line.clone());
+            }
+        }
+        let msg = format!(
+            "hook {id} at {} by {} (user {}{}{})",
+            h.point,
+            h.owner,
+            h.user,
+            h.ns.as_ref()
+                .map(|n| format!(", namespace {n}"))
+                .unwrap_or_default(),
+            h.signer
+                .as_ref()
+                .map(|k| format!(", signed by {k}"))
+                .unwrap_or_default()
         );
-        id
+        let (user, point) = (h.user.clone(), h.point.clone());
+        self.hooks.insert(id, h);
+        self.event("control-plane", &format!("hook:{id}"), "hook.add", &msg);
+        crate::governance::audit(self, "hook.add", &user, id, "", "", &point, &msg);
+        Ok(id)
     }
 
     pub fn remove_hook(&mut self, id: u64) -> bool {
-        if self.hooks.remove(&id).is_none() {
+        self.remove_hook_by(id, "")
+    }
+
+    pub fn remove_hook_by(&mut self, id: u64, user: &str) -> bool {
+        let Some(h) = self.hooks.remove(&id) else {
             return false;
+        };
+        if h.on_nodes() {
+            let line = ak_proto::Line::new("UNHOOK").num("id", id).finish();
+            for n in self.nodes.values().filter(|n| n.connected) {
+                n.send(line.clone());
+            }
         }
-        let line = ak_proto::Line::new("UNHOOK").num("id", id).finish();
-        for n in self.nodes.values().filter(|n| n.connected) {
-            n.send(line.clone());
-        }
+        let detail = format!("hook {id} at {} (registered by {})", h.point, h.user);
+        crate::governance::audit(self, "hook.remove", user, id, "", "", &h.point, &detail);
         true
     }
 
@@ -768,6 +869,10 @@ impl State {
         }
         t.adopt_by = None;
         t.phase = if ok { Phase::Succeeded } else { Phase::Failed };
+        // 跑完了：检查点和调用日志都不要了
+        self.checkpoints.remove(&id);
+        self.journal.remove(&id);
+        let t = self.tasks.get_mut(&id).expect("checked above");
         t.output = out;
         t.fuel_used = fuel;
         t.finished = Some(unix_now());

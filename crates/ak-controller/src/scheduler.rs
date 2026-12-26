@@ -108,6 +108,7 @@ pub fn tick(s: &mut State) -> usize {
         s.delete_pod(id);
     }
     s.expire_adoptions();
+    crate::governance::expire(s);
 
     // 优先级高的先调度，同优先级按创建顺序（PriorityClass）
     let mut pending: Vec<(i64, u64)> = s
@@ -143,6 +144,7 @@ pub fn tick(s: &mut State) -> usize {
                     && (!disk || n.disk_mb > 0)
                     && crate::topology::check(s, t, n).is_ok()
                     && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none()
+                    && crate::governance::schedule_check(s, t, &n.name).is_none()
             })
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
@@ -161,6 +163,32 @@ pub fn tick(s: &mut State) -> usize {
             })
             .map(|n| n.name.clone());
         let Some(name) = best else {
+            // schedule Hook 否决了所有放得下的节点
+            let vetoed: Vec<u64> = s
+                .nodes
+                .values()
+                .filter(|n| feasible(n, t) && crate::netsvc::has_free_pod_ip(s, &n.name))
+                .filter_map(|n| crate::governance::schedule_check(s, t, &n.name))
+                .collect();
+            if !vetoed.is_empty() {
+                let hook = vetoed[0];
+                let why = format!(
+                    "Unschedulable: denied by schedule hook #{hook} on {} node(s)",
+                    vetoed.len()
+                );
+                let t = s.tasks.get_mut(&id).unwrap();
+                if t.reason != why {
+                    t.reason = why.clone();
+                    let pod = format!("{}/{}", t.meta.namespace, t.meta.name);
+                    let user = s
+                        .hooks
+                        .get(&hook)
+                        .map(|h| h.user.clone())
+                        .unwrap_or_default();
+                    crate::governance::audit(s, "schedule.deny", &user, hook, &pod, "", "", &why);
+                }
+                continue;
+            }
             // 抢占：只因为更低优先级的 Pod 占着任务槽或端口而放不下时，让出位置
             if let Some(msg) = preempt(s, id, pin.as_deref(), disk) {
                 let t = s.tasks.get_mut(&id).unwrap();
@@ -370,6 +398,9 @@ pub fn tick(s: &mut State) -> usize {
             }
             allow_sent = Some(allow.map(|a| a.join(",")).unwrap_or_else(|| "-".into()));
         }
+        // spec.agent：预算、要批准的工具、字符串上限；开了检查点时带上最新的检查点
+        let line = crate::governance::run_fields(t, line);
+        let line = crate::checkpoint::run_fields(s, t, line);
         let line = line
             .num("run", u64::from(t.attempts + 1))
             .text("prog", &t.spec.src)

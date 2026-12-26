@@ -74,6 +74,7 @@ const POD_SPEC: &[&str] = &[
     "caps",
     "fuel",
     "requireVmx",
+    "agent",
     "env",
     "envFrom",
     "volumeMounts",

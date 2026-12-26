@@ -237,6 +237,7 @@ pub(crate) fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> 
     let mut ctype = String::new();
     let mut ha_token = None;
     let mut headers = Vec::new();
+    let mut chunked = false;
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -253,6 +254,9 @@ pub(crate) fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> 
                 ctype = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("x-ak-ha-token") {
                 ha_token = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                // kubectl create --raw -f 文件这类流式上传用分块编码
+                chunked = v.to_ascii_lowercase().contains("chunked");
             } else if headers.len() < 64 {
                 headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
             }
@@ -275,8 +279,40 @@ pub(crate) fn read_req<S: Read>(stream: &mut S) -> std::io::Result<Option<Req>> 
             ..Default::default()
         }));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
+    let body = if chunked {
+        let mut body = Vec::new();
+        loop {
+            let mut size = String::new();
+            if r.read_line(&mut size)? == 0 {
+                break;
+            }
+            let n = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16)
+                .unwrap_or(0);
+            if n == 0 {
+                // 结尾的空行（不支持尾部头）
+                let mut end = String::new();
+                r.read_line(&mut end)?;
+                break;
+            }
+            if body.len() + n > limit {
+                return Ok(Some(Req {
+                    method: "TOOBIG".into(),
+                    path: target,
+                    ..Default::default()
+                }));
+            }
+            let at = body.len();
+            body.resize(at + n, 0);
+            r.read_exact(&mut body[at..])?;
+            let mut crlf = String::new();
+            r.read_line(&mut crlf)?;
+        }
+        body
+    } else {
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body)?;
+        body
+    };
     let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
     let query = qs
         .split('&')
@@ -622,6 +658,15 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
         .split('/')
         .filter(|x| !x.is_empty())
         .collect();
+    if let Some((resource, ns, verb)) = crate::agent_api::attr(req, &segs) {
+        return Some(crate::auth::Attr {
+            verb: verb.into(),
+            group: "ak.agent".into(),
+            resource: resource.into(),
+            ns,
+            name: segs.get(1).map(|x| x.to_string()),
+        });
+    }
     let (group, resource) = match segs.first() {
         Some(&"tasks") => ("ak.agent", "tasks"),
         Some(&"hooks") => ("ak.agent", "hooks"),
@@ -637,11 +682,15 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
         ("DELETE", _) => "delete",
         _ => "unknown",
     };
+    // 带命名空间的 Hook：RBAC 按那个命名空间检查（命名空间里的 Role 就能授权）
+    let ns = (resource == "hooks")
+        .then(|| req.query.get("ns").filter(|n| !n.is_empty()).cloned())
+        .flatten();
     Some(crate::auth::Attr {
         verb: verb.into(),
         group: group.into(),
         resource: resource.into(),
-        ns: None,
+        ns,
         name: segs.get(1).map(|x| x.to_string()),
     })
 }
@@ -713,6 +762,11 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
     {
         return crate::k8s_api::route(req, st);
     }
+    if req.method != "TOOBIG" {
+        if let Some(r) = crate::agent_api::route(req, st, text) {
+            return r;
+        }
+    }
     match (req.method.as_str(), segs.as_slice()) {
         ("TOOBIG", _) => Resp::err(413, "body too large"),
         ("GET", ["healthz"]) => Resp::text("ok\n".into()),
@@ -761,6 +815,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 mounts: Vec::new(),
                 resources: Default::default(),
                 ports: Vec::new(),
+                agent: match crate::governance::agent_from_query(&req.query) {
+                    Ok(a) => a,
+                    Err(e) => return Resp::err(400, &e),
+                },
                 ..Default::default()
             };
             let r = st.lock().unwrap().try_submit(spec);
@@ -811,34 +869,17 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 Resp::json(200, json::arr(s.hooks.values().map(|h| h.to_json())))
             }
         }
-        ("POST", ["hooks"]) => {
-            let Some(point) = req.query.get("point") else {
-                return Resp::err(400, "missing point");
-            };
-            if !["boot", "task.start", "tool.call", "task.exit", "heartbeat"]
-                .contains(&point.as_str())
-            {
-                return Resp::err(400, "unknown hook point");
-            }
-            if req.body.trim().is_empty() {
-                return Resp::err(400, "empty program");
-            }
-            let owner = req
-                .query
-                .get("owner")
-                .map(String::as_str)
-                .unwrap_or("anonymous");
-            let id =
-                st.lock()
-                    .unwrap()
-                    .add_hook(point, owner, caps_of(&req.query), req.body.clone());
-            Resp::json(201, Obj::new().n("id", id).finish())
-        }
+        ("POST", ["hooks"]) => crate::agent_api::add_hook(req, st),
         ("DELETE", ["hooks", id]) => {
             let Ok(id) = id.parse::<u64>() else {
                 return Resp::err(400, "bad id");
             };
-            if st.lock().unwrap().remove_hook(id) {
+            let user = req
+                .user
+                .as_ref()
+                .map(|u| u.name.clone())
+                .unwrap_or_default();
+            if st.lock().unwrap().remove_hook_by(id, &user) {
                 Resp::json(200, Obj::new().n("removed", id).finish())
             } else {
                 Resp::err(404, "no such hook")
@@ -931,8 +972,8 @@ fn tasks_table(s: &State) -> String {
 
 fn hooks_table(s: &State) -> String {
     let mut o = format!(
-        "{:<4} {:<11} {:<12} {:<10} {}\n",
-        "ID", "POINT", "OWNER", "CAPS", "INSTALLED"
+        "{:<4} {:<15} {:<12} {:<12} {:<10} {:<8} {:<10} {}\n",
+        "ID", "POINT", "OWNER", "USER", "NAMESPACE", "SIGNED", "CAPS", "INSTALLED"
     );
     for h in s.hooks.values() {
         let inst: Vec<String> = h
@@ -942,10 +983,13 @@ fn hooks_table(s: &State) -> String {
             .collect();
         let _ = writeln!(
             o,
-            "{:<4} {:<11} {:<12} {:<10} {}",
+            "{:<4} {:<15} {:<12} {:<12} {:<10} {:<8} {:<10} {}",
             h.id,
             h.point,
             h.owner,
+            h.user,
+            h.ns.as_deref().unwrap_or("*"),
+            h.signer.as_deref().unwrap_or("-"),
             if h.caps.is_empty() {
                 "-".into()
             } else {

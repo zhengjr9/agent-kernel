@@ -16,6 +16,7 @@ version = "0.1.0"
 dependencies = [
  "ak-kv",
  "ak-proto",
+ "ak-vm",
  "ring",
  "rustls",
  "webpki-roots",

@@ -11,13 +11,19 @@
 //! - [`persist`]：状态快照持久化
 //! - [`ha`]：多副本高可用（选主 + 状态复制）
 //! - [`storage`]：存储卷（PVC / PV / StorageClass）
+//! - [`memory`]：Agent 的记忆（按 Pod / 命名空间分作用域，持久化、复制）和对话历史
+//! - [`governance`]：`spec.agent`、人工批准、审计、Hook 签名、控制面上的 Hook 点
+//! - [`checkpoint`]：检查点和幂等键（Pod 重新调度后接着跑）
+pub mod agent_api;
 pub mod api;
 pub mod auth;
 pub mod cel;
 pub mod certs;
+pub mod checkpoint;
 pub mod crd;
 pub mod exec;
 pub mod gateway;
+pub mod governance;
 pub mod ha;
 pub mod inflate;
 pub mod ingress;
@@ -26,6 +32,7 @@ pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
 pub mod llm;
+pub mod memory;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 端到端演示 + 测试：控制面 + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点。
-# 覆盖：注册、调度、Agent 记忆、ask、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
+# 覆盖：注册、调度、Agent 记忆（按 Pod 隔离、共享作用域）、ask、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
 #       require=vmx 放置、节点掉线后任务重排。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -49,8 +49,11 @@ expect "hooks installed on kernels" "kernel-1:ok" "$($A hook ls)"
 echo "== tasks"
 expect "hello runs in kernel" "1 4 9 16 25 36 49 64 81 100" "$($A run examples/hello.ak --node kernel-1 --wait)"
 expect "recursion" "2432902008176640000" "$($A run examples/fact.ak --wait)"
+# 记忆默认按 Pod 隔离：两个 Pod 各数各的；写同一个共享作用域（--kv-scope）时数到一起
 $A run examples/memory.ak --caps kv --node kernel-2 --wait >/dev/null
-expect "agent memory persists on node" "run me 2 time" "$($A run examples/memory.ak --caps kv --node kernel-2 --wait)"
+expect "agent memory is private to each pod" "been run 1 time" "$($A run examples/memory.ak --caps kv --node kernel-2 --wait)"
+$A run examples/memory.ak --caps kv --kv-scope runs --node kernel-2 --wait >/dev/null
+expect "a shared memory scope is kept by the control plane across pods and nodes" "been run 2 time" "$($A run examples/memory.ak --caps kv --kv-scope runs --node kernel-1 --wait)"
 expect "ask goes through control plane" "answer for kernel-1" "$($A run examples/ask.ak --caps ask --node kernel-1 --wait)"
 expect "capability denied" "capability denied" "$(echo '"q" ask .' | $A run - --node kernel-1 --wait)"
 expect "fuel limit" "out of fuel" "$(echo 'begin 0 until' | $A run - --fuel 5000 --node kernel-1 --wait)"

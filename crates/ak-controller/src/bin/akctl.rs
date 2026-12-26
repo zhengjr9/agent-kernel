@@ -31,11 +31,26 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   tasks                               列出任务
   get <任务ID>                        查看任务详情和输出
   run <文件|-> [--fuel N] [--caps a,b] [--require vmx] [--node 名] [--wait]
-                                      提交 AgentScript 任务
-  hook add <点> <文件|-> [--owner 名] [--caps kv,notify]
-                                      注册 AI Agent Hook（点：boot task.start tool.call task.exit heartbeat）
-  hook ls                             列出 Hook
+      [--checkpoint] [--kv-scope 名] [--kv-shared a,b] [--budget ask=3,http=5]
+      [--approve http,api] [--approve-timeout 秒] [--max-string 字节]
+                                      提交 AgentScript 任务（后面几项对应 spec.agent）
+  hook add <点> <文件|-> [--owner 名] [--caps kv,notify] [-n 命名空间]
+      [--sign 密钥名:十六进制 HMAC 密钥 | --sign-ed25519 密钥名:PKCS8 文件]
+                                      注册 AI Agent Hook（节点上的点：boot task.start tool.call tool.result
+                                      model.before model.after task.exit heartbeat memory.pressure；
+                                      控制面上的点：admission schedule）
+  hook ls                             列出 Hook（注册者、命名空间、签名）
   hook rm <ID>                        卸载 Hook
+  hook keygen                         生成 Ed25519 密钥：打印 PKCS#8 私钥（十六进制）和 --hook-keys 里的一行
+  approval ls [--all]                 等人工批准的工具调用（--all 包括决定过的）
+  approval approve|deny <ID> [--note 理由]
+  audit [--since N]                   审计记录：Hook 的拒绝和要批准、批准的决定、预算、Hook 的注册
+  memory ls                           Agent 记忆的作用域
+  memory get <作用域> [键]            一个作用域的内容（作用域是 pod/<ns>/<名> 或 ns/<ns>/<名>）
+  memory history <作用域> <对话> [--last N]
+  memory put <作用域> <键> <值>
+  memory rm <作用域> [键]
+  checkpoints                         开了检查点的 Pod 的最新检查点
   events [--since N] [--follow]       查看事件流
 
   高可用（管理员）：
@@ -805,6 +820,22 @@ fn main() {
                     q.push(format!("{k}={}", enc(&v)));
                 }
             }
+            // spec.agent
+            for (flag, k) in [
+                ("--kv-scope", "kvscope"),
+                ("--kv-shared", "kvshared"),
+                ("--budget", "budget"),
+                ("--approve", "approve"),
+                ("--approve-timeout", "approve_timeout"),
+                ("--max-string", "maxstr"),
+            ] {
+                if let Some(v) = opt(&rest, flag) {
+                    q.push(format!("{k}={}", enc(&v)));
+                }
+            }
+            if rest.iter().any(|a| a == "--checkpoint") {
+                q.push("checkpoint=1".into());
+            }
             let path = format!("/tasks?{}", q.join("&"));
             let (code, body) =
                 http(&server, "POST", &path, &read_src(file)).unwrap_or_else(|e| die(&e));
@@ -818,6 +849,21 @@ fn main() {
                 println!("task {id} submitted");
             }
         }
+        ["hook", "keygen"] => {
+            use ring::signature::KeyPair;
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                .unwrap_or_else(|_| die("key generation failed"));
+            let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+                .unwrap_or_else(|_| die("key generation failed"));
+            println!("# private key (PKCS#8, hex): keep it secret; akctl hook add --sign-ed25519 NAME:FILE");
+            println!("{}", ak_proto::hex_encode(pkcs8.as_ref()));
+            println!("# line for akd --hook-keys (replace NAME):");
+            println!(
+                "NAME ed25519 {}",
+                ak_proto::hex_encode(kp.public_key().as_ref())
+            );
+        }
         ["hook", "add", point, file, rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let mut path = format!("/hooks?point={}", enc(point));
@@ -826,14 +872,160 @@ fn main() {
                     path.push_str(&format!("&{k}={}", enc(&v)));
                 }
             }
-            let (code, body) =
-                http(&server, "POST", &path, &read_src(file)).unwrap_or_else(|e| die(&e));
+            if let Some(n) = &ns {
+                path.push_str(&format!("&ns={}", enc(n)));
+            }
+            let src = read_src(file);
+            let caps: Vec<String> = opt(&rest, "--caps")
+                .map(|c| {
+                    c.split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let owner = opt(&rest, "--owner").unwrap_or_else(|| "anonymous".into());
+            let msg = ak_controller::governance::signed_message(
+                point,
+                ns.as_deref().unwrap_or(""),
+                &owner,
+                &caps,
+                &src,
+            );
+            if let Some(k) = opt(&rest, "--sign") {
+                let (name, secret) = k
+                    .split_once(':')
+                    .unwrap_or_else(|| die("--sign needs NAME:HEX-SECRET"));
+                let secret = ak_proto::hex_decode(secret)
+                    .unwrap_or_else(|| die("--sign: the secret is not hex"));
+                let sig = ak_controller::governance::hmac_sign(&secret, &msg);
+                path.push_str(&format!("&sig={}", enc(&format!("{name}:{sig}"))));
+            }
+            if let Some(k) = opt(&rest, "--sign-ed25519") {
+                let (name, f) = k
+                    .split_once(':')
+                    .unwrap_or_else(|| die("--sign-ed25519 needs NAME:PKCS8-FILE"));
+                let hex = std::fs::read_to_string(f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+                let der = hex
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+                    .and_then(|l| ak_proto::hex_decode(l.trim()))
+                    .unwrap_or_else(|| die(&format!("{f}: no hex PKCS#8 key")));
+                let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&der)
+                    .unwrap_or_else(|_| die(&format!("{f}: not an Ed25519 PKCS#8 key")));
+                let sig = ak_proto::hex_encode(kp.sign(msg.as_bytes()).as_ref());
+                path.push_str(&format!("&sig={}", enc(&format!("{name}:{sig}"))));
+            }
+            let (code, body) = http(&server, "POST", &path, &src).unwrap_or_else(|e| die(&e));
             if code != 201 {
                 die(&format!("HTTP {code}: {body}"));
             }
             println!("hook {} registered at {point}", id_of(&body));
         }
         ["hook", "ls", ..] => print!("{}", get("/hooks?format=text")),
+        ["approval" | "approvals", "ls", rest @ ..] => {
+            let all = rest.contains(&"--all");
+            print!(
+                "{}",
+                get(&format!(
+                    "/approvals?format=text{}",
+                    if all { "" } else { "&status=pending" }
+                ))
+            )
+        }
+        ["approval" | "approvals", "get", id] => print_obj(&get(&format!("/approvals/{id}")), true),
+        ["approval" | "approvals", verb @ ("approve" | "deny"), id, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let note = opt(&rest, "--note").unwrap_or_default();
+            match http(&server, "POST", &format!("/approvals/{id}/{verb}"), &note) {
+                Ok((200, _)) => println!(
+                    "approval {id} {}",
+                    if *verb == "approve" {
+                        "approved"
+                    } else {
+                        "denied"
+                    }
+                ),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["audit", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let since = opt(&rest, "--since").unwrap_or_else(|| "0".into());
+            print!(
+                "{}",
+                get(&format!("/audit?format=text&since={}", enc(&since)))
+            )
+        }
+        ["memory", "ls"] => print!("{}", get("/memory?format=text")),
+        ["memory", "get", scope] => print!(
+            "{}",
+            get(&format!("/memory?format=text&scope={}", enc(scope)))
+        ),
+        ["memory", "get", scope, key] => print!(
+            "{}",
+            get(&format!(
+                "/memory?format=text&scope={}&key={}",
+                enc(scope),
+                enc(key)
+            ))
+        ),
+        ["memory", "history", scope, conv, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let n = opt(&rest, "--last").unwrap_or_else(|| "0".into());
+            print!(
+                "{}",
+                get(&format!(
+                    "/memory?format=text&scope={}&conversation={}&n={}",
+                    enc(scope),
+                    enc(conv),
+                    enc(&n)
+                ))
+            )
+        }
+        ["memory", "put", scope, key, val] => {
+            match http(
+                &server,
+                "PUT",
+                &format!("/memory?scope={}&key={}", enc(scope), enc(key)),
+                val,
+            ) {
+                Ok((200, _)) => println!("{scope} {key} set"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["memory", "rm", scope, rest @ ..] => {
+            let mut path = format!("/memory?scope={}", enc(scope));
+            if let [key] = rest {
+                path.push_str(&format!("&key={}", enc(key)));
+            }
+            match http(&server, "DELETE", &path, "") {
+                Ok((200, _)) => println!("removed"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["checkpoints"] => {
+            let j = Json::parse(&get("/checkpoints")).unwrap_or(Json::Null);
+            println!(
+                "{:<6} {:<4} {:<6} {:<14} {:>8} UNFINISHED",
+                "TASK", "RUN", "SEQ", "NODE", "BYTES"
+            );
+            for c in j.arr().unwrap_or(&[]) {
+                let n = |k: &str| c.get(k).and_then(Json::u64).unwrap_or(0);
+                println!(
+                    "{:<6} {:<4} {:<6} {:<14} {:>8} {}",
+                    n("task"),
+                    n("run"),
+                    n("seq"),
+                    c.get("node").and_then(Json::str).unwrap_or(""),
+                    n("bytes"),
+                    n("unfinishedCalls")
+                );
+            }
+        }
         ["hook", "rm", id] => match http(&server, "DELETE", &format!("/hooks/{id}"), "") {
             Ok((200, _)) => println!("hook {id} removed"),
             Ok((c, b)) => die(&format!("HTTP {c}: {b}")),

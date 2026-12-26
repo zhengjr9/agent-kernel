@@ -700,6 +700,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     let affinity = crate::placement::parse_affinity(spec)?;
     let spread = crate::topology::parse_spread(spec)?;
     Ok(TaskSpec {
+        agent: crate::governance::parse_agent(spec)?,
         tolerations,
         affinity,
         spread,
@@ -830,6 +831,7 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         })
         .raw("env", &env)
         .raw("envFrom", &env_from)
+        .raw("agent", &crate::governance::agent_json(&s.agent))
         .s("restartPolicy", "Never")
         .raw("volumes", &crate::storage::volumes_json(&s.volumes))
         // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
