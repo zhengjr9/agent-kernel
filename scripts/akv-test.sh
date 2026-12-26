@@ -137,7 +137,8 @@ stop 3
 for n in 1 2; do stop $n; start $n --snapshot-count 200; done
 wait_for "two replicas with --snapshot-count 200 elect a leader" 10 has_leader 1 2
 for i in $(seq 1 600); do put $(( (i % 2) + 1 )) "s/$i" "x" >/dev/null; done
-ls "$W/d1/snap/"*.snap >/dev/null 2>&1 && pass "the replicas wrote snapshots and compacted their logs" || fail "no snapshot"
+# 快照文件在后台写：等它落盘
+wait_for "the replicas wrote snapshots and compacted their logs" 10 bash -c "ls '$W/d1/snap/'*.snap >/dev/null 2>&1"
 start 3 --snapshot-count 200
 wait_for "a replica that missed 600 writes catches up through a snapshot" 15 eq 600 "count 3 s/ s"
 grep -q . <(ls "$W/d3/snap/" 2>/dev/null) && pass "the lagging replica installed the leader's snapshot" || fail "no snapshot on 3"
