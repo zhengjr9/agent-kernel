@@ -3,3 +3,4 @@
 *.log
 /podnet.key
 /echo.yaml
+/kernel/user/target

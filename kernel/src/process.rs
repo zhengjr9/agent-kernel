@@ -192,7 +192,7 @@ pub fn init() {
             0xC000_0081,
             (crate::gdt::STAR_USER_BASE as u64) << 48 | (crate::gdt::KCODE as u64) << 32,
         );
-        wrmsr(0xC000_0082, ak_syscall_entry as usize as u64);
+        wrmsr(0xC000_0082, ak_syscall_entry as *const () as u64);
         wrmsr(0xC000_0084, 0x4_0700);
     }
 }

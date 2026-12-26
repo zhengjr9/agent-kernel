@@ -1,4 +1,5 @@
-//! akfs：节点本地磁盘（virtio-blk）上一个极简的文件系统，给 `hostPath` 和 `local` 卷用。
+//! akfs v1：节点本地磁盘（virtio-blk）上一个极简的文件系统。现在节点用 [`crate::akfs2`]（有目录、权限、日志），
+//! 这份代码留着读旧磁盘：v2 挂载时发现 v1 的魔数就用它把文件读出来迁移过去。
 //!
 //! 布局（扇区 512 字节）：
 //! - 扇区 0：超级块，魔数 `AKFS0001`；
@@ -30,6 +31,10 @@ pub trait BlockDev {
     fn sectors(&self) -> u64;
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), String>;
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), String>;
+    /// 把之前的写入刷到持久存储（akfs v2 的日志在提交点前后调用；默认什么都不做）
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

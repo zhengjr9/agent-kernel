@@ -23,11 +23,14 @@ mod pci;
 mod podnet;
 mod process;
 mod pvh;
+mod rng;
 mod rtc;
 mod sandbox;
+mod selftest;
 #[macro_use]
 mod serial;
 mod svm;
+mod syscall;
 mod utimer;
 mod vfs;
 mod virtio_blk;
@@ -35,22 +38,25 @@ mod virtio_net;
 mod vmx;
 
 use ak_agent::{Agent, NodeInfo, Platform};
+use ak_proto::akfs2::{Cred, FsError};
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
-
-/// 节点本地磁盘（virtio-blk 上的 akfs），没有磁盘时是 None。
-static mut DISK: Option<ak_proto::akfs::Fs<virtio_blk::VirtioBlk>> = None;
-
-fn disk() -> Result<&'static mut ak_proto::akfs::Fs<virtio_blk::VirtioBlk>, String> {
-    unsafe { (*core::ptr::addr_of_mut!(DISK)).as_mut() }
-        .ok_or_else(|| String::from("this node has no disk"))
-}
 
 struct KernelPlatform {
     uptime: rtc::Uptime,
     /// 进行中的不阻塞 http 请求
     conns: alloc::vec::Vec<(u32, net::HttpConn)>,
     next_conn: u32,
+    /// 之后的磁盘操作用的身份（agent 按 Pod 的 runAsUser 设置）
+    cred: Cred,
+}
+
+fn disk_err(path: &str, e: FsError) -> String {
+    match e {
+        FsError::Io(m) if m.contains("no disk") => m,
+        e => alloc::format!("{path}: {e}"),
+    }
 }
 
 impl Platform for KernelPlatform {
@@ -141,21 +147,65 @@ impl Platform for KernelPlatform {
             p.unlisten(ip, port);
         }
     }
+    fn fs_cred(&mut self, uid: u32, gid: u32) {
+        self.cred = Cred { uid, gid };
+    }
     fn disk_read(&mut self, path: &str) -> Result<Option<alloc::vec::Vec<u8>>, String> {
-        disk()?.read(path)
+        match vfs::read_file(path, self.cred) {
+            Ok(d) => Ok(Some(d)),
+            Err(FsError::NotFound) => Ok(None),
+            Err(e) => Err(disk_err(path, e)),
+        }
     }
     fn disk_write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        disk()?.write(path, data)
+        vfs::write_file(path, data, self.cred).map_err(|e| disk_err(path, e))
     }
     fn disk_delete(&mut self, path: &str) -> Result<bool, String> {
-        disk()?.delete(path)
+        match vfs::remove(path, self.cred) {
+            Ok(()) => Ok(true),
+            Err(FsError::NotFound) => Ok(false),
+            Err(e) => Err(disk_err(path, e)),
+        }
     }
     fn disk_list(&mut self, prefix: &str) -> Result<alloc::vec::Vec<(String, u64)>, String> {
-        Ok(disk()?
-            .list(prefix)
-            .into_iter()
-            .map(|(n, l)| (n, l as u64))
-            .collect())
+        // 前缀以 / 结尾时就是这个目录下的所有文件（递归）
+        let dir = match prefix.rfind('/') {
+            Some(0) | None => "/",
+            Some(i) => &prefix[..i],
+        };
+        match vfs::walk_files(dir) {
+            Ok(v) => Ok(v
+                .into_iter()
+                .filter(|(n, _)| n.starts_with(prefix))
+                .collect()),
+            Err(FsError::NotFound) | Err(FsError::NotDir) => Ok(Vec::new()),
+            Err(e) => Err(disk_err(prefix, e)),
+        }
+    }
+    fn disk_mkdir(&mut self, path: &str, mode: u32) -> Result<(), String> {
+        vfs::mkdir(path, mode, Cred::ROOT, true).map_err(|e| disk_err(path, e))
+    }
+    fn disk_readdir(&mut self, path: &str) -> Option<Result<Vec<String>, String>> {
+        Some(
+            vfs::readdir(path, self.cred)
+                .map(|v| {
+                    v.into_iter()
+                        .map(|e| {
+                            if e.dir {
+                                alloc::format!("{}/", e.name)
+                            } else {
+                                e.name
+                            }
+                        })
+                        .collect()
+                })
+                .map_err(|e| disk_err(path, e)),
+        )
+    }
+    fn crash_reported(&mut self) {
+        if let Some(r) = vfs::root() {
+            r.crash_reported();
+        }
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         podnet::get()?.accept()
@@ -187,6 +237,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     heap::HEAP.enable_growth();
     process::init();
     utimer::init();
+    rng::init();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot
@@ -303,25 +354,60 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         None => println!("[net]  no network card"),
     }
     let podnet = podnet::init();
-    // 本地磁盘：有 virtio-blk 就挂上 akfs（没有就格式化）
+    // 开机时找到的设备（HELLO 的 dev=，控制面变成节点标签）
+    let mut devices: Vec<String> = Vec::new();
+    if net.is_some() {
+        devices.push("virtio-net".into());
+    }
+    if podnet {
+        devices.push("virtio-net-pod".into());
+    }
+    if utimer::available() {
+        devices.push("lapic-timer".into());
+    }
+    // 本地磁盘：有 virtio-blk 就挂上 akfs v2（空盘格式化，v1 盘迁移，没做完的事务重放）
     let mut disk_mb = 0;
+    let mut crash = None;
     if let Some(b) = virtio_blk::VirtioBlk::probe() {
         let sectors = b.sectors;
-        match ak_proto::akfs::Fs::mount(b) {
-            Ok(fs) => {
-                let (total, used) = fs.usage();
-                let files = fs.list("/").len();
+        let flush = b.flush;
+        match vfs::mount_disk(b) {
+            Ok(info) => {
+                let root = vfs::root().expect("disk just mounted");
+                let (total, used) = root.usage();
+                let (files, dirs) = root.counts();
                 println!(
-                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {} KiB used",
+                    "[disk] virtio-blk {} MiB, akfs: {files} file(s), {dirs} dir(s), {} KiB used (v2, journaled{})",
                     sectors * 512 >> 20,
-                    used >> 10
+                    used >> 10,
+                    if flush { ", flush" } else { "" }
                 );
+                if info.formatted {
+                    println!("[disk] empty disk: formatted as akfs v2");
+                }
+                if let Some(n) = info.migrated {
+                    println!("[disk] migrated {n} file(s) from an akfs v1 disk to v2");
+                }
+                if info.replayed {
+                    println!("[disk] replayed an unfinished journal transaction");
+                }
+                if let Some((ts, text)) = root.crash_record() {
+                    println!(
+                        "[crash] the previous boot crashed (at unix time {ts}); reporting it to the control plane:"
+                    );
+                    for l in text.lines().take(6) {
+                        println!("[crash]   {l}");
+                    }
+                    crash = Some(text);
+                }
                 disk_mb = (total >> 20).max(1);
-                unsafe { *core::ptr::addr_of_mut!(DISK) = Some(fs) };
+                devices.push("virtio-blk".into());
             }
             Err(e) => println!("[disk] virtio-blk: {e}"),
         }
     }
+    vfs::mount_run();
+    println!("[vfs]  mounts: {}", vfs::describe());
     let ip = net
         .as_ref()
         .and_then(|n| n.ip)
@@ -347,6 +433,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             },
         ),
         disk_mb,
+        devices,
+        features: ["usermode", "elf64", "akfs2", "vfs"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
     };
     match &cp {
         Some(eps) => println!(
@@ -362,20 +453,37 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             info.name
         ),
     }
+    println!(
+        "[dev]  {} ({} MiB free)",
+        info.devices.join(", "),
+        free_mem_bytes() >> 20
+    );
+    if let Some(t) = boot.arg("fstest") {
+        selftest::fs_crash_test(
+            t,
+            boot.arg("fsn").and_then(|n| n.parse().ok()).unwrap_or(200),
+        );
+    }
+    if let Some(t) = boot.arg("crashtest") {
+        selftest::crash_test(t);
+    }
     if boot.arg("selftest") == Some("1") {
         if vmtest && l2 != "pass" {
             io::qemu_exit(0x11);
         }
-        selftest();
+        selftest(&boot);
     }
     let mut agent = Agent::new(info);
+    agent.crash = crash;
     if let Some(rt) = runtime {
         agent.isolator = Some(alloc::boxed::Box::new(rt));
     }
+    agent.procs = Some(alloc::boxed::Box::new(syscall::KernelProcs { runs: 0 }));
     let mut plat = KernelPlatform {
         uptime: rtc::Uptime::new(),
         conns: alloc::vec::Vec::new(),
         next_conn: 0,
+        cred: Cred::ROOT,
     };
     match cp {
         Some(eps) if net::get().is_some() => {
@@ -393,8 +501,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
 }
 
-/// 启动自检：在内核里直接跑一段 AgentScript，然后通过 isa-debug-exit 退出 QEMU。
-fn selftest() -> ! {
+/// 启动自检：内存管理、页表、用户态进程和系统调用（selftest.rs），再在内核里直接跑一段 AgentScript，
+/// 然后通过 isa-debug-exit 退出 QEMU（全部通过 0x10，否则 0x11）。
+fn selftest(boot: &pvh::BootInfo) -> ! {
+    let sys_ok = selftest::run_all(boot);
     let src = ": fact dup 1 > if dup 1 - recurse * then ; \"20! = \" emit 20 fact .";
     let e = ak_vm::eval(
         src,
@@ -407,7 +517,7 @@ fn selftest() -> ! {
         "[selftest] {} -> {:?} fuel={}",
         e.out, e.result, e.fuel_used
     );
-    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 ";
+    let ok = e.result.is_ok() && e.out == "20! = 2432902008176640000 " && sys_ok;
     println!("[selftest] {}", if ok { "PASS" } else { "FAIL" });
     io::qemu_exit(if ok { 0x10 } else { 0x11 });
     io::halt_forever()

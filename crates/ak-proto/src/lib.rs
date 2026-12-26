@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub mod akfs;
+pub mod akfs2;
 pub mod dns;
 pub mod policy;
 

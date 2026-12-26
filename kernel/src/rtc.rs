@@ -52,3 +52,49 @@ impl Uptime {
         self.total
     }
 }
+
+/// 开机时 CMOS 里的日期时间换成 unix 秒，之后用毫秒时钟往上加（文件的 mtime、崩溃记录的时间戳用）。
+static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn read_unix() -> u64 {
+    while cmos(0x0a) & 0x80 != 0 {
+        core::hint::spin_loop();
+    }
+    let b = cmos(0x0b);
+    let bcd = |x: u8| {
+        if b & 0x04 == 0 {
+            (x & 0x0f) + (x >> 4) * 10
+        } else {
+            x
+        }
+    };
+    let day = bcd(cmos(0x07)) as u64;
+    let mon = bcd(cmos(0x08)) as u64;
+    let yy = bcd(cmos(0x09)) as u64;
+    let cent = match bcd(cmos(0x32)) as u64 {
+        c @ 19..=21 => c,
+        _ => 20,
+    };
+    let year = cent * 100 + yy;
+    // 公历日期 → 从 1970-01-01 起的天数
+    let (y, m) = if mon <= 2 {
+        (year - 1, mon + 9)
+    } else {
+        (year, mon - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + time_of_day() as u64
+}
+
+pub fn unix_now() -> u64 {
+    let mut b = BOOT_UNIX.load(core::sync::atomic::Ordering::Relaxed);
+    if b == 0 {
+        b = read_unix().saturating_sub(crate::clock::millis() / 1000);
+        BOOT_UNIX.store(b, core::sync::atomic::Ordering::Relaxed);
+    }
+    b + crate::clock::millis() / 1000
+}

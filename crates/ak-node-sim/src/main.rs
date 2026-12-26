@@ -817,6 +817,8 @@ fn main() {
         // 按机器报一个 Pod 网络的名字（`--host-id`，默认取 /etc/machine-id），不同机器上的经控制面转发
         podnet: Some(&*Box::leak(format!("host/{host_id}").into_boxed_str())),
         disk_mb,
+        devices: Vec::new(),
+        features: Vec::new(),
     };
     let mut agent = Agent::new(info);
     loop {
