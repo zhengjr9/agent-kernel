@@ -420,18 +420,29 @@ has "may not be 0 when maxSurge is 0" kubectl patch ds kubectl-ds --type=merge -
   && pass "DaemonSet maxUnavailable is kept; both 0 is refused" || fail "ds strategy: $(kubectl get ds kubectl-ds -o jsonpath='{.spec.updateStrategy}')"
 # maxSurge: 1、maxUnavailable: 0：每个节点先起新 Pod（和旧 Pod 同一个端口，各有各的 IP），新的跑起来再删旧的
 kubectl patch ds kubectl-ds --type=merge -p '{"spec":{"updateStrategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}' >/dev/null
+OLD=$(kubectl get pods -l app=kubectl-ds -o jsonpath='{.items[*].metadata.name}')
+kubectl get pods -l app=kubectl-ds -w --output-watch-events -o custom-columns=E:.type,N:.object.metadata.name,P:.object.status.phase --no-headers > target/ds-surge.watch 2>&1 &
+WPID=$!; sleep 1
 dsy three | kubectl apply -f - >/dev/null
-lo=99; hi=0
-for _ in $(seq 1 150); do
-  c=$(kubectl get pods -l app=kubectl-ds --no-headers 2>/dev/null | grep -c " Running ") || c=0
-  (( c < lo )) && lo=$c; (( c > hi )) && hi=$c
-  [[ $(kubectl get ds kubectl-ds -o jsonpath='{.status.updatedNumberScheduled} {.status.numberAvailable}') == "2 2" && $c -eq 2 ]] && break
-  sleep 0.2
-done
-has "successfully rolled out" kubectl rollout status ds/kubectl-ds --timeout=60s \
-  && [[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == three ]] \
-  && (( lo >= 2 && hi == 3 )) \
-  && pass "DaemonSet maxSurge starts the new serving pod beside the old one and never drops below 2" || fail "ds surge: lo=$lo hi=$hi"
+kubectl rollout status ds/kubectl-ds --timeout=60s >/dev/null 2>&1 || true; sleep 1; kill $WPID 2>/dev/null || true; wait $WPID 2>/dev/null || true
+# 每个旧 Pod 被删之前，都已经有一个新 Pod 跑起来了
+surge_ok=$(python3 - "$OLD" target/ds-surge.watch <<'PY'
+import sys
+old=set(sys.argv[1].split()); ev=[l.split() for l in open(sys.argv[2]) if l.strip()]
+run=0; ok=True; dels=0
+for e in ev:
+    if len(e) < 2: continue
+    kind, name = e[0], e[1]
+    if name not in old and kind == "MODIFIED" and e[-1] == "Running": run += 1
+    if name in old and kind == "DELETED":
+        dels += 1
+        if run < dels: ok = False
+print("yes" if ok and dels == len(old) else "no %s" % ev)
+PY
+)
+[[ "$(for p in $(kubectl get pods -l app=kubectl-ds -o name); do kubectl exec ${p#pod/} -- '"V" env@ emit'; done | sort -u)" == three ]] \
+  && [[ "$surge_ok" == yes ]] \
+  && pass "DaemonSet maxSurge starts each new serving pod beside the old one before deleting it" || fail "ds surge: $surge_ok"
 kubectl delete ds kubectl-ds >/dev/null
 # StatefulSet maxUnavailable: 2 换掉两个 Pod 时不按序号一个个等
 sed 's/podManagementPolicy: Parallel/updateStrategy: {rollingUpdate: {maxUnavailable: 2}}/' <<<"$(stsy a)" | kubectl apply -f - >/dev/null
