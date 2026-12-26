@@ -246,12 +246,34 @@ mod tests {
             ];
             for (ct, body, sid) in answers {
                 let (mut s, _) = l.accept().unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = s.read(&mut buf).unwrap();
+                // 请求头和请求体是分两次写的：读到 Content-Length 那么多为止
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let txt = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = txt.find("\r\n\r\n") {
+                        let len = txt[..i]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                }
                 seen2
                     .lock()
                     .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    .push(String::from_utf8_lossy(&buf).to_string());
                 let resp = if ct.is_empty() {
                     "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_string()
                 } else {
