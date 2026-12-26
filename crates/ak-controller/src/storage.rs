@@ -1162,6 +1162,9 @@ pub fn select_node_for_claims(s: &mut State, id: u64, node: &str) -> Result<(), 
 
 // ------------------------------------------------------------------ 文件操作
 
+/// [`file_op`] 的错误以它结尾：这个路径的卷在节点的本地磁盘上，要在节点上读写（shell 据此改用 AgentScript）。
+pub const ON_NODE: &str = "(the node handles it, not the control plane)";
+
 /// Agent 的 `file@` / `file!` / `files`：按 Pod 的挂载表找到卷，在卷里读写。
 pub fn file_op(
     s: &mut State,
@@ -1249,18 +1252,17 @@ pub fn file_op(
             )
         }
         VolSource::HostPath { path: hp } => Err(format!(
-            "{path}: hostPath {hp} is on the node's local disk (the node handles it, not the control plane)"
+            "{path}: hostPath {hp} is on the node's local disk {ON_NODE}"
         )),
         VolSource::Pvc { claim, .. }
-            if s
-                .pvcs
+            if s.pvcs
                 .get(&(ns.clone(), claim.clone()))
                 .and_then(|c| c.volume.as_ref())
                 .and_then(|v| s.pvs.get(v))
                 .is_some_and(|p| p.local.is_some()) =>
         {
             Err(format!(
-                "{path}: persistentvolumeclaim \"{claim}\" is on a node's local disk (the node handles it, not the control plane)"
+                "{path}: persistentvolumeclaim \"{claim}\" is on a node's local disk {ON_NODE}"
             ))
         }
         VolSource::EmptyDir { .. } | VolSource::Pvc { .. } => {

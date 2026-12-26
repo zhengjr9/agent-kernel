@@ -5,12 +5,14 @@
 //!
 //! - 普通模式（cooked，默认）：这里做行编辑并回显——左右方向键、Home / End、Ctrl-A / Ctrl-E 移光标，
 //!   退格、Delete、Ctrl-U / Ctrl-K / Ctrl-W 删除，上下方向键和 Ctrl-P / Ctrl-N 翻历史，Tab 补全，
-//!   Ctrl-L 清屏，回车把一整行交出去，Ctrl-C 是中断，空行上的 Ctrl-D 是输入结束。中文这样的宽字符按两列算。
-//! - 原始模式（程序调了 `"raw" tty!`）：按键原样交给程序，不回显，Ctrl-C 也只是一个按键。
+//!   Ctrl-L 清屏，回车把一整行交出去，Ctrl-C 是中断，Ctrl-Z 是挂起（交给 shell 的作业控制），
+//!   空行上的 Ctrl-D 是输入结束。中文这样的宽字符按两列算。
+//! - 原始模式（程序调了 `"raw" tty!`）：按键原样交给程序，不回显，Ctrl-C、Ctrl-Z 也只是按键。
 //! - 不回显（`"noecho" tty!`）：照常按行编辑，但不把输入写回终端（输密码）。
 //!
 //! 输出方向：普通模式下 `\n` 写成 `\r\n`；原始模式下原样写（和 termios 的 OPOST 关掉一样）。
 //! 光标所在行在输入之前已经有的内容（程序打的提示符）记在 [`Pty::prompt`] 里，重画这一行时带上它。
+//! 后台作业的输出用 [`Pty::print_above`] 写：先擦掉正在编辑的这一行，写完输出再把提示符和这一行画回来。
 
 /// 按键处理的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub enum Ev {
     Eof,
     /// Ctrl-C
     Intr,
+    /// Ctrl-Z（不回显，也不动正在编辑的行：前台有作业时由 shell 调 [`Pty::cancel_line`]）
+    Susp,
     /// 原始模式下的按键
     Raw(Vec<u8>),
 }
@@ -216,14 +220,10 @@ impl Pty {
                 return Some(Ev::Line(text));
             }
             0x03 => {
-                self.end(out);
-                out.extend_from_slice(b"^C\r\n");
-                self.line.clear();
-                self.cur = 0;
-                self.hpos = None;
-                self.prompt.clear();
+                self.cancel_line("^C", out);
                 return Some(Ev::Intr);
             }
+            0x1a => return Some(Ev::Susp),
             0x04 => {
                 if self.line.is_empty() {
                     return Some(Ev::Eof);
@@ -346,6 +346,45 @@ impl Pty {
             }
         }
         self.cur = to;
+    }
+
+    /// 放弃正在编辑的这一行：光标挪到行尾，写上 `mark`（`^C`、`^Z`）换行，清掉这一行。
+    pub fn cancel_line(&mut self, mark: &str, out: &mut Vec<u8>) {
+        self.end(out);
+        out.extend_from_slice(mark.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        self.line.clear();
+        self.cur = 0;
+        self.hpos = None;
+        self.prompt.clear();
+    }
+
+    /// 在正在编辑的这一行上方插进一段输出（后台作业的输出，应当以换行结尾）：回到行首擦掉这一行，
+    /// 写输出（`\n` 写成 `\r\n`），再把提示符和已经敲的字画回来、光标放回原处。
+    pub fn print_above(&self, text: &str) -> Vec<u8> {
+        let mut o = Vec::new();
+        let editing = !self.raw && (!self.line.is_empty() || !self.prompt.is_empty());
+        if editing {
+            o.extend_from_slice(b"\r\x1b[K");
+        }
+        let mut prev = 0u8;
+        for b in text.bytes() {
+            if b == b'\n' && prev != b'\r' {
+                o.push(b'\r');
+            }
+            o.push(b);
+            prev = b;
+        }
+        if editing {
+            o.extend_from_slice(self.prompt.as_bytes());
+            if !self.noecho {
+                let t: String = self.line.iter().collect();
+                o.extend_from_slice(t.as_bytes());
+                let back: usize = self.line[self.cur..].iter().map(|c| width(*c)).sum();
+                left(&mut o, back);
+            }
+        }
+        o
     }
 
     /// 光标挪到行尾（回车、Ctrl-C 之前）。
@@ -526,6 +565,31 @@ mod tests {
         assert_eq!(ev, vec![Ev::Line("secret".into())]);
         assert!(echo.is_empty());
         assert!(q.history().is_empty());
+    }
+
+    #[test]
+    fn suspend_and_output_above_the_line() {
+        let mut p = Pty::new();
+        p.after_output("pod:/$ ");
+        feed(&mut p, b"abcd\x1b[D\x1b[D");
+        // Ctrl-Z 不回显也不动这一行，由 shell 决定
+        let (ev, echo) = feed(&mut p, b"\x1a");
+        assert_eq!(ev, vec![Ev::Susp]);
+        assert!(echo.is_empty());
+        assert_eq!(p.pending(), "abcd");
+        // 后台输出：擦掉这一行，写输出，再画回提示符和 abcd，光标退回两列
+        let o = String::from_utf8(p.print_above("[1] done\nx\n")).unwrap();
+        assert_eq!(o, "\r\x1b[K[1] done\r\nx\r\npod:/$ abcd\x1b[2D");
+        // 前台有作业时 shell 放弃这一行
+        let mut out = Vec::new();
+        p.cancel_line("^Z", &mut out);
+        assert!(String::from_utf8_lossy(&out).ends_with("^Z\r\n"));
+        assert_eq!(p.pending(), "");
+        // 光标在行首、没有提示符时直接写
+        assert_eq!(p.print_above("y\n"), b"y\r\n");
+        // 原始模式下 Ctrl-Z 是按键
+        p.raw = true;
+        assert_eq!(feed(&mut p, b"\x1a").0, vec![Ev::Raw(vec![0x1a])]);
     }
 
     #[test]
