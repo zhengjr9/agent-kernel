@@ -1368,6 +1368,7 @@ fn storageclass_json(_: &String, c: &crate::storage::StorageClass) -> String {
         .n("created", c.created)
         .s("binding_mode", &c.binding_mode)
         .s("uid", &c.uid)
+        .raw("parameters", &kv_obj(&c.parameters))
         .finish()
 }
 
@@ -1385,6 +1386,7 @@ fn restore_storageclass(s: &mut State, x: &Json) -> Result<(), String> {
             .unwrap_or("Immediate")
             .into(),
         uid: st(x, "uid"),
+        parameters: kv_from(x.get("parameters")),
     };
     s.storage_classes.insert(c.name.clone(), c);
     Ok(())
@@ -1412,6 +1414,10 @@ fn pv_json(_: &String, p: &crate::storage::Pv) -> String {
         .s("uid", &p.uid);
     if let Some((ns, n)) = &p.claim {
         o = o.s("claim_ns", ns).s("claim", n);
+    }
+    // 外部 CSI 驱动的卷（spec.csi）
+    if let Some(c) = &p.csi {
+        o = o.raw("csi", &c.json());
     }
     o.finish()
 }
@@ -1442,6 +1448,7 @@ fn restore_pv(s: &mut State, x: &Json) -> Result<(), String> {
         local: x.get("local").and_then(Json::str).map(String::from),
         node: x.get("node").and_then(Json::str).map(String::from),
         uid: st(x, "uid"),
+        csi: x.get("csi").and_then(crate::csi::CsiSource::parse),
     };
     s.pvs.insert(p.name.clone(), p);
     Ok(())
@@ -1458,6 +1465,11 @@ fn pvc_json(_: &(String, String), c: &crate::storage::Pvc) -> String {
         .n("uid", c.uid)
         .b("deleting", c.deleting)
         .opt_s("selected_node", c.selected_node.as_deref())
+        .raw_items(
+            c.data_source
+                .iter()
+                .map(|d| ("data_source".to_string(), d.json())),
+        )
         .finish()
 }
 
@@ -1476,6 +1488,9 @@ fn restore_pvc(s: &mut State, x: &Json) -> Result<(), String> {
             uid: u(x, "uid"),
             deleting: x.get("deleting").and_then(Json::bool).unwrap_or(false),
             selected_node: x.get("selected_node").and_then(Json::str).map(String::from),
+            data_source: x.get("data_source").and_then(|d| {
+                crate::csi::DataSource::parse(&Json::Obj(vec![("dataSource".into(), d.clone())]))
+            }),
         },
     );
     Ok(())

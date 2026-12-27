@@ -406,6 +406,8 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     let Some(mut req) = read_req(stream)? else {
         return Ok(());
     };
+    // 上一个请求剩下的警告不能带到这个请求的回答里
+    crate::webhook::take_warnings();
     // 高可用：副本自己的状态（成员管理 /ha/members 要认证，走下面的流程）
     if req.path.starts_with("/ha/") && !is_members(&req.path) {
         let (code, body) = crate::ha::handle(
@@ -724,9 +726,11 @@ pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<
         422 => "Unprocessable Entity",
         _ => "Error",
     };
+    // 准入 webhook 和校验给客户端的警告（kubectl 打印成 `Warning: …`）
+    let warnings = crate::webhook::warning_headers(&crate::webhook::take_warnings());
     write!(
         w,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n{}",
         resp.code,
         reason,
         resp.ctype,

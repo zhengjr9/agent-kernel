@@ -343,6 +343,13 @@ pub fn tick(s: &mut State) -> usize {
             t.reason = format!("Unschedulable: {why}");
             continue;
         }
+        // 外部 CSI 驱动的卷：先在这个节点上 attach、NodeStage、NodePublish（csi/ 的后台线程不拿锁调驱动），
+        // 好了才发 RUN
+        if let Err(why) = crate::csi::node_ready(s, id, &name) {
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.reason = why;
+            continue;
+        }
         // 这一次运行的实时输出从头开始
         crate::stdio::reset(s, id);
         let t = &s.tasks[&id];

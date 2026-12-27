@@ -43,6 +43,8 @@ pub struct StorageClass {
     pub binding_mode: String,
     /// metadata.uid（创建时分配，见 `uid.rs`）
     pub uid: String,
+    /// `parameters`：外部 CSI 驱动建卷时传给 CreateVolume（见 `csi/`）
+    pub parameters: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +68,8 @@ pub struct Pv {
     pub node: Option<String>,
     /// metadata.uid（创建时分配，见 `uid.rs`）
     pub uid: String,
+    /// `spec.csi`：外部 CSI 驱动的卷（数据不在控制面里，见 `csi/`）
+    pub csi: Option<crate::csi::CsiSource>,
 }
 
 impl Pv {
@@ -89,6 +93,8 @@ pub struct Pvc {
     pub deleting: bool,
     /// WaitForFirstConsumer：调度器给第一个用它的 Pod 选好的节点（注解 `volume.kubernetes.io/selected-node`）
     pub selected_node: Option<String>,
+    /// `spec.dataSource` / `dataSourceRef`：从快照恢复或者克隆（外部 CSI 驱动，见 `csi/`）
+    pub data_source: Option<crate::csi::DataSource>,
 }
 
 /// Pod 的一个卷。
@@ -240,6 +246,7 @@ pub fn parse_class(name: &str, j: &Json, now: u64) -> Result<StorageClass, Strin
         created: now,
         binding_mode: binding_mode.into(),
         uid: String::new(),
+        parameters: labels_of(j.get("parameters")),
     })
 }
 
@@ -289,6 +296,11 @@ pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
         local,
         node,
         uid: String::new(),
+        // spec.csi 写的是外部驱动时记下来（akd 自己的卷不用）
+        csi: j
+            .at(&["spec", "csi"])
+            .and_then(crate::csi::CsiSource::parse)
+            .filter(|c| c.driver != PROVISIONER),
     })
 }
 
@@ -340,6 +352,7 @@ pub fn parse_pvc(meta: Meta, j: &Json, now: u64, uid: u64) -> Result<Pvc, String
             ])
             .and_then(Json::str)
             .map(String::from),
+        data_source: j.get("spec").and_then(crate::csi::DataSource::parse),
     })
 }
 
@@ -554,6 +567,10 @@ pub fn class_json(c: &StorageClass) -> String {
         .s("reclaimPolicy", &c.reclaim)
         .s("volumeBindingMode", &c.binding_mode)
         .b("allowVolumeExpansion", true)
+        .raw_items(
+            (!c.parameters.is_empty())
+                .then(|| ("parameters".to_string(), labels_json(&c.parameters))),
+        )
         .finish()
 }
 
@@ -569,9 +586,10 @@ pub fn pv_json(p: &Pv) -> String {
         .s("persistentVolumeReclaimPolicy", &p.reclaim)
         .s("storageClassName", &p.class)
         .s("volumeMode", "Filesystem");
-    spec = match &p.local {
-        Some(path) => spec.raw("local", &Obj::new().s("path", path).finish()),
-        None => spec.raw(
+    spec = match (&p.local, &p.csi) {
+        (Some(path), _) => spec.raw("local", &Obj::new().s("path", path).finish()),
+        (None, Some(c)) => spec.raw("csi", &c.json()),
+        (None, None) => spec.raw(
             "csi",
             &Obj::new()
                 .s("driver", PROVISIONER)
@@ -672,6 +690,12 @@ pub fn pvc_json(c: &Pvc, s: &State) -> String {
                 .opt_s("storageClassName", c.class.as_deref())
                 .opt_s("volumeName", c.volume.as_deref())
                 .s("volumeMode", "Filesystem")
+                .raw_items(c.data_source.iter().flat_map(|d| {
+                    [
+                        ("dataSource".to_string(), d.json()),
+                        ("dataSourceRef".to_string(), d.json()),
+                    ]
+                }))
                 .finish(),
         )
         .raw("status", &status.finish())
@@ -785,6 +809,7 @@ pub fn bootstrap(s: &mut State) {
                 created: unix_now(),
                 binding_mode: "Immediate".into(),
                 uid: crate::uid::new(),
+                parameters: vec![],
             },
         );
     }
@@ -803,6 +828,7 @@ pub fn bootstrap(s: &mut State) {
                 created: unix_now(),
                 binding_mode: "WaitForFirstConsumer".into(),
                 uid: crate::uid::new(),
+                parameters: vec![],
             });
     }
 }
@@ -851,7 +877,11 @@ fn waits_for_consumer(s: &State, c: &Pvc) -> bool {
             .as_ref()
             .or(default_class(s).as_ref())
             .and_then(|n| s.storage_classes.get(n))
-            .is_some_and(|sc| sc.binding_mode == "WaitForFirstConsumer")
+            .is_some_and(|sc| {
+                // 外部 CSI 驱动的类按 Immediate 建卷（不支持拓扑，见 csi/）
+                sc.binding_mode == "WaitForFirstConsumer"
+                    && !crate::csi::external_driver(s, &sc.provisioner)
+            })
 }
 
 fn default_class(s: &State) -> Option<String> {
@@ -947,6 +977,7 @@ pub fn reconcile(s: &mut State) {
                     local: local.then(|| format!("/local-path/{name}")),
                     node: if local { c.selected_node.clone() } else { None },
                     uid: crate::uid::new(),
+                    csi: None,
                 };
                 s.pvs.insert(name.clone(), pv);
                 let msg = match (local, &c.selected_node) {
@@ -995,7 +1026,9 @@ fn release(s: &mut State, claim: &(String, String), volume: Option<&str>) {
     if p.claim.as_ref() != Some(claim) {
         return;
     }
-    if p.reclaim == "Delete" {
+    // 外部 CSI 驱动的卷：先变成 Released，DeleteVolume 成功以后由 csi/ 删掉 PV
+    let external = p.csi.is_some();
+    if p.reclaim == "Delete" && !external {
         let pv = s.pvs.remove(v);
         if let Some((Some(path), Some(node))) = pv.map(|p| (p.local, p.node)) {
             disk_cleanup(s, &node, &path);
@@ -1278,6 +1311,23 @@ pub fn file_op(
             Err(format!(
                 "{path}: persistentvolumeclaim \"{claim}\" is on a node's local disk {ON_NODE}"
             ))
+        }
+        // 外部 CSI 驱动的卷：在节点插件 publish 出来的目录里读写
+        VolSource::Pvc { claim, .. }
+            if s.pvcs
+                .get(&(ns.clone(), claim.clone()))
+                .and_then(|c| c.volume.as_ref())
+                .and_then(|v| s.pvs.get(v))
+                .is_some_and(|p| p.csi.is_some()) =>
+        {
+            let pv = s
+                .pvcs
+                .get(&(ns.clone(), claim.clone()))
+                .and_then(|c| c.volume.as_ref())
+                .and_then(|v| s.pvs.get(v))
+                .cloned()
+                .ok_or("persistent volume is gone")?;
+            crate::csi::file_op(s, task, &pv, op, &rel, &path, data)
         }
         VolSource::EmptyDir { .. } | VolSource::Pvc { .. } => {
             let pod_eph_limit = t.spec.resources.eph_lim;

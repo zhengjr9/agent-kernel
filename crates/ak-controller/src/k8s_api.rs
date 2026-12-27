@@ -825,6 +825,19 @@ fn server_side_apply(s: &mut State, req: &Req, kind: Kind, ns: &str, name: &str)
         Ok(m) => m,
         Err(c) => return Resp::json(409, crate::ssa::conflict_status(&c)),
     };
+    let mut merged = merged;
+    if let Err(r) = crate::webhook::at_store(
+        crate::webhook::Attrs::builtin(
+            kind,
+            ns,
+            name,
+            if cur.is_some() { "UPDATE" } else { "CREATE" },
+        ),
+        Some(&mut merged),
+        cur.as_ref(),
+    ) {
+        return r;
+    }
     let (res, code) = match &cur {
         None => (create(s, kind, ns, &merged), 201),
         Some(old) => {
@@ -1309,6 +1322,8 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "node.up" => ("NodeReady", false),
         "node.down" => ("NodeNotReady", true),
         "node.rejected" => ("Rejected", true),
+        // 外部 CSI 驱动（csi/）的失败事件
+        p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
@@ -2795,7 +2810,10 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 }
                 c.request = want;
                 if let Some(pv) = c.volume.clone().and_then(|v| s.pvs.get_mut(&v)) {
-                    pv.capacity = pv.capacity.max(want);
+                    // 外部 CSI 驱动的卷：驱动扩好了（ControllerExpandVolume）才变大，见 csi/
+                    if pv.csi.is_none() {
+                        pv.capacity = pv.capacity.max(want);
+                    }
                 }
             }
         }
@@ -3436,7 +3454,7 @@ fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: 
 }
 
 /// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
-fn resource_list(group_version: &str) -> Option<String> {
+pub(crate) fn resource_list(group_version: &str) -> Option<String> {
     let mut items = Vec::new();
     for k in Kind::ALL {
         if k.api() != group_version {
@@ -3980,6 +3998,10 @@ pub(crate) fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
 }
 
 pub fn route(req: &Req, st: &Shared) -> Resp {
+    // 准入 webhook：有配置时写请求分三遍处理（见 webhook.rs）
+    if let Some(r) = crate::webhook::intercept(req, st) {
+        return r;
+    }
     // dryRun=All：在状态的副本上走同一条路（见 dryrun.rs）
     match crate::dryrun::requested(req) {
         Err(r) => return r,
@@ -4240,6 +4262,18 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     }
                 }
             }
+            let wname = j
+                .at(&["metadata", "name"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            if let Err(r) = crate::webhook::at_store(
+                crate::webhook::Attrs::builtin(t.kind, &ns, &wname, "CREATE"),
+                Some(&mut j),
+                None,
+            ) {
+                return r;
+            }
             match create(&mut s, t.kind, &ns, &j) {
                 Ok(()) => {
                     // CSR 的申请人由服务端按发请求的用户填
@@ -4367,6 +4401,13 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 ));
             }
             sync_env(&old, &mut new);
+            if let Err(r) = crate::webhook::at_store(
+                crate::webhook::Attrs::builtin(t.kind, &ns, name, "UPDATE"),
+                Some(&mut new),
+                Some(&old),
+            ) {
+                return r;
+            }
             match update(&mut s, t.kind, &ns, name, &new) {
                 Ok(()) => {
                     set_annotations(&mut s, t.kind, &ns, &new);
@@ -4667,6 +4708,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             {
                 return r;
             }
+            if let Some(c) = &cur {
+                if let Err(r) = crate::webhook::at_store(
+                    crate::webhook::Attrs::builtin(t.kind, "", name, "DELETE"),
+                    None,
+                    Json::parse(&c.json).ok().as_ref(),
+                ) {
+                    return r;
+                }
+            }
             match delete_namespace(&mut s, name) {
                 Ok(_) => Resp::json(
                     200,
@@ -4687,6 +4737,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 .and_then(|c| delete_preconditions(req, t.kind, name, &c.json))
             {
                 return r;
+            }
+            if let Some(c) = cur.as_ref().filter(|_| t.kind.writable()) {
+                if let Err(r) = crate::webhook::at_store(
+                    crate::webhook::Attrs::builtin(t.kind, &ns, name, "DELETE"),
+                    None,
+                    Json::parse(&c.json).ok().as_ref(),
+                ) {
+                    return r;
+                }
             }
             if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
