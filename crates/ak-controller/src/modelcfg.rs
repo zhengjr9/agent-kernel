@@ -53,6 +53,120 @@ pub struct Config {
     pub log_steps: bool,
     /// 配置从哪来（describe / 记录里给人看的）
     pub source: String,
+    /// `budgets` / `model.ak.dev/budgets`：按命名空间、Pod、模型，累计或按天、按月（UTC）的预算
+    pub budgets: Vec<Budget>,
+}
+
+/// 预算管的是哪个账本
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetScope {
+    Namespace,
+    Pod,
+    /// 这个命名空间里用某个 provider/model 的调用
+    Model,
+}
+
+/// 预算的时间窗口（UTC 的自然日、自然月）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Period {
+    Total,
+    Daily,
+    Monthly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unit {
+    Usd,
+    Tokens,
+    Calls,
+}
+
+/// 一条预算：`namespace/daily/usd=5`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Budget {
+    pub scope: BudgetScope,
+    pub period: Period,
+    pub unit: Unit,
+    pub limit: f64,
+}
+
+impl BudgetScope {
+    pub fn name(self) -> &'static str {
+        match self {
+            BudgetScope::Namespace => "namespace",
+            BudgetScope::Pod => "pod",
+            BudgetScope::Model => "model",
+        }
+    }
+}
+impl Period {
+    pub fn name(self) -> &'static str {
+        match self {
+            Period::Total => "total",
+            Period::Daily => "daily",
+            Period::Monthly => "monthly",
+        }
+    }
+}
+impl Unit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Usd => "usd",
+            Unit::Tokens => "tokens",
+            Unit::Calls => "calls",
+        }
+    }
+}
+
+/// `范围/窗口/单位=上限`，用 `,` `;` 或换行分隔：范围是 namespace（ns）、pod、model，
+/// 窗口是 total、daily（day）、monthly（month），单位是 usd、tokens、calls。
+pub fn parse_budgets(v: &str) -> Result<Vec<Budget>, String> {
+    let mut out = Vec::new();
+    for item in v
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        let bad = || {
+            format!(
+                "bad budget {item:?} (want scope/period/unit=limit, e.g. namespace/daily/usd=5)"
+            )
+        };
+        let (spec, lim) = item.split_once('=').ok_or_else(bad)?;
+        let parts: Vec<&str> = spec.trim().split('/').map(str::trim).collect();
+        let [sc, pe, un] = parts.as_slice() else {
+            return Err(bad());
+        };
+        let scope = match *sc {
+            "namespace" | "ns" => BudgetScope::Namespace,
+            "pod" => BudgetScope::Pod,
+            "model" => BudgetScope::Model,
+            _ => return Err(bad()),
+        };
+        let period = match *pe {
+            "total" => Period::Total,
+            "daily" | "day" => Period::Daily,
+            "monthly" | "month" => Period::Monthly,
+            _ => return Err(bad()),
+        };
+        let unit = match *un {
+            "usd" | "USD" => Unit::Usd,
+            "tokens" => Unit::Tokens,
+            "calls" => Unit::Calls,
+            _ => return Err(bad()),
+        };
+        let limit: f64 = lim.trim().parse().map_err(|_| bad())?;
+        if !(limit >= 0.0 && limit.is_finite()) {
+            return Err(bad());
+        }
+        out.push(Budget {
+            scope,
+            period,
+            unit,
+            limit,
+        });
+    }
+    Ok(out)
 }
 
 impl Default for Config {
@@ -75,6 +189,7 @@ impl Default for Config {
             mcp: Vec::new(),
             log_steps: false,
             source: "default".into(),
+            budgets: Vec::new(),
         }
     }
 }
@@ -231,6 +346,8 @@ pub fn apply_map(
             "budgetTokens" => c.ns_budget_tokens = Some(u64_of(k, v)?),
             "podBudgetUSD" => c.pod_budget_usd = Some(f64_of(k, v)?),
             "podBudgetTokens" => c.pod_budget_tokens = Some(u64_of(k, v)?),
+            // 命名空间的 ConfigMap 的预算加在集群默认的后面（都要满足）
+            "budgets" => c.budgets.extend(parse_budgets(v)?),
             "maxSteps" => c.max_steps = u64_of(k, v)?.clamp(1, 100) as u32,
             "tools" => c.tools = list(v),
             "mcpServers" => c.mcp = parse_mcp(v)?,
@@ -264,6 +381,8 @@ pub fn apply_annotations(c: &mut Config, ann: &[(String, String)]) -> Result<(),
             "budget-usd" => c.pod_budget_usd = min_opt(c.pod_budget_usd, f64_of(k, v)?),
             "budget-tokens" => c.pod_budget_tokens = min_opt(c.pod_budget_tokens, u64_of(k, v)?),
             "log-steps" => c.log_steps = truthy(v),
+            // 注解只能再加预算（每条都要满足，所以只会更紧）
+            "budgets" => c.budgets.extend(parse_budgets(v)?),
             "config" => {}
             other => return Err(format!("unknown annotation {ANN}{other}")),
         }
@@ -280,6 +399,16 @@ pub fn resolve(s: &State, id: u64) -> Result<Config, String> {
         .get(&("Pod".to_string(), ns.clone(), t.meta.name.clone()))
         .cloned()
         .unwrap_or_default();
+    resolve_with(s, &ns, &ann)
+}
+
+/// 一个命名空间的配置（集群默认 + 命名空间的 ConfigMap，没有 Pod 的注解），`GET /budgets/<ns>` 用。
+pub fn resolve_ns(s: &State, ns: &str) -> Result<Config, String> {
+    resolve_with(s, ns, &[])
+}
+
+fn resolve_with(s: &State, ns: &str, ann: &[(String, String)]) -> Result<Config, String> {
+    let ns = ns.to_string();
     let mut c = Config::default();
     if let Ok(cmd) = std::env::var("AK_LLM_CMD") {
         if !cmd.trim().is_empty() {
@@ -323,7 +452,7 @@ pub fn resolve(s: &State, id: u64) -> Result<Config, String> {
             None => {}
         }
     }
-    apply_annotations(&mut c, &ann).map_err(|e| format!("pod annotations: {e}"))?;
+    apply_annotations(&mut c, ann).map_err(|e| format!("pod annotations: {e}"))?;
     if ann.iter().any(|(k, _)| k.starts_with(ANN)) {
         sources.push("pod annotations".into());
     }
@@ -415,5 +544,55 @@ mod tests {
         );
         assert!(apply_map(&s, &mut c, "team", &kv(&[("apiKeyEnv", "HOME")])).is_err());
         assert!(apply_map(&s, &mut c, "team", &kv(&[("apiKeySecret", "nope/k")])).is_err());
+    }
+
+    #[test]
+    fn budgets_parse_and_only_add_up() {
+        let b = parse_budgets(
+            "namespace/daily/usd=5, model/monthly/tokens=2000000;\npod/total/calls=3",
+        )
+        .unwrap();
+        assert_eq!(b.len(), 3);
+        assert_eq!(
+            b[0],
+            Budget {
+                scope: BudgetScope::Namespace,
+                period: Period::Daily,
+                unit: Unit::Usd,
+                limit: 5.0
+            }
+        );
+        assert_eq!(
+            (b[1].scope, b[1].period, b[1].unit),
+            (BudgetScope::Model, Period::Monthly, Unit::Tokens)
+        );
+        assert_eq!(
+            (b[2].scope, b[2].period, b[2].unit),
+            (BudgetScope::Pod, Period::Total, Unit::Calls)
+        );
+        assert_eq!(
+            parse_budgets("ns/day/usd=1").unwrap()[0].period,
+            Period::Daily
+        );
+        for bad in [
+            "namespace/daily=5",
+            "team/daily/usd=1",
+            "pod/weekly/usd=1",
+            "pod/daily/eur=1",
+            "pod/daily/usd=-1",
+            "pod/daily/usd=x",
+        ] {
+            assert!(parse_budgets(bad).is_err(), "{bad}");
+        }
+        // 注解只能再加：集群的一条加上 Pod 的一条，两条都要满足
+        let mut c = Config::default();
+        c.budgets = parse_budgets("namespace/monthly/usd=100").unwrap();
+        apply_annotations(
+            &mut c,
+            &kv(&[("model.ak.dev/budgets", "pod/daily/calls=10")]),
+        )
+        .unwrap();
+        assert_eq!(c.budgets.len(), 2);
+        assert!(apply_annotations(&mut c, &kv(&[("model.ak.dev/budgets", "bogus")])).is_err());
     }
 }

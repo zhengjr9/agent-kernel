@@ -39,6 +39,8 @@ jobs:
         run: ./scripts/kubectl-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
         run: ./scripts/agent-harness-test.sh
+      - name: model harness state survives akd restarts and HA failover (fake model and tool servers)
+        run: ./scripts/harness-persist-test.sh
       - name: download etcd 3.6.4 for etcdctl (sha256 checked)
         run: |
           curl -sSL -o /tmp/etcd.tgz https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz

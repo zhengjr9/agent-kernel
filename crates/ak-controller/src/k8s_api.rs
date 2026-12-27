@@ -2387,6 +2387,8 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
         }
     }
     n += crate::crd::delete_namespace(s, ns);
+    // 模型 harness 的会话、执行记录、账本（Pod 的已经跟着 Pod 删了，这里是命名空间和模型的）
+    crate::hstore::on_namespace_deleted(s, ns);
     s.namespaces.remove(ns);
     crate::netpol::sync_ns_labels(s);
     s.event(

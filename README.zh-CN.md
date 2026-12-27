@@ -330,6 +330,7 @@ data:
   priceInputPerMTok: "3"              # 每百万 token 的美元价，用来算费用
   priceOutputPerMTok: "15"
   budgetUSD: "5"                      # 每个命名空间；podBudgetUSD / podBudgetTokens 是每个 Pod
+  budgets: "namespace/daily/usd=2, model/monthly/tokens=5000000"   # 范围/窗口/单位=上限，按 UTC 的天和月
   contextTokens: "16000"
   contextStrategy: summarize          # 丢掉最早的几轮，或者总结它们
   tools: kv,file,notify               # 模型可以调用的内置工具
@@ -353,12 +354,15 @@ spec:
 
 ```bash
 akctl transcript agent-loop          # 模型调用、工具调用、token、费用、耗时，每次运行一个追踪编号
-akctl usage                          # 每个命名空间和 Pod 的调用次数、token 和费用
+akctl usage                          # 每个命名空间、Pod 和模型的调用次数、token 和费用：累计、当天、当月
+akctl budgets                        # 每条预算：用了多少、还剩多少、什么时候重置、EXHAUSTED
+akctl sessions                       # chat 会话；session <pod> [会话] 看一段，session rm 删掉
+akctl agentruns                      # 进行中的 ask / chat / agent 请求，循环到了第几步
 curl -s 127.0.0.1:8080/metrics       # Prometheus：请求、错误、重试、token、费用、耗时、工具调用
 akctl eval examples/evals/agent.eval # 跑一组 Agent 任务并打分（模拟模型也能跑）
 ```
 
-限制：会话、执行记录、用量和预算都在 `akd` 的内存里，重启后从零开始；调用之前的 token 数是估算的；MCP 只支持 Streamable HTTP；节点上的工具调用一个一个地跑。完整的清单见 docs/DESIGN.md 的“模型与 Agent harness”。`examples/manifests/model-config.yaml` 和 `examples/manifests/agent-loop.yaml` 可以直接 apply。
+会话、执行记录（有 `transcriptMaxSteps` / `transcriptRetentionSeconds` 的上限）、用量账本、预算和限速窗口都是控制面状态的一部分：`--data-dir` 时落盘、高可用时复制，用完的预算在重启和切换主副本以后还是用完的。`akd` 重启或切换主副本时正在跑的 Agent 循环，在节点重发请求以后从最后做完的一步接着做；有副作用的工具调用先提交再发出，绝不做两遍，结果丢了的那次让循环以 `outcome unknown` 的错误结束，程序可以用 `try` 接住。限制：预算按 UTC 的自然日和自然月，不是账单周期；每次模型调用和有副作用的工具调用都要等一次写盘或提交；调用之前的 token 数是估算的；MCP 只支持 Streamable HTTP；节点上的工具调用一个一个地跑。完整的清单见 docs/DESIGN.md 的“模型与 Agent harness”。`examples/manifests/model-config.yaml` 和 `examples/manifests/agent-loop.yaml` 可以直接 apply。
 
 ## 跨宿主机的 Pod
 
@@ -505,6 +509,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/agent-runtime-test.sh` | 43 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
 | `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
+| `scripts/harness-persist-test.sh` | 模型 harness 状态的 45 项检查，中途 `kill -9` 杀掉 `akd`，三副本时杀掉主副本：chat 历史接着用，用量和用完的按天预算还在，Agent 循环接着做完、每个有副作用的工具（一个数调用次数的假接口）只执行一次，做到一半被打断的调用以 `outcome unknown` 结束、不再做，执行记录的上限和保留时间删掉旧的步，删 Pod 和命名空间时清干净，增量复制和整个状态对得上 |
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复，对象的 uid 一直不变 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG），虚拟机有 2 个 CPU，旁边同时跑调度器自检 |
@@ -517,7 +522,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 ## 范围
 
-agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript 或者由节点内核运行的静态 ELF 程序，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 把会话、执行记录和预算只放在 `akd` 的内存里。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
+agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript 或者由节点内核运行的静态 ELF 程序，不是 OCI 容器；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 的状态会持久化，但 Agent 循环只有同一个节点重发请求时才接着做，预算按 UTC 的天和月而不是账单周期。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
 
 **最新进展**：这一轮一起合入了 Agent harness、Agent 运行时、多核内核、内核的内存管理和用户态、多集群联邦。`akd` 自己调 Anthropic Messages API 和 OpenAI 兼容的接口，`agent` 让模型驱动一个工具循环，工具调用回到 Pod 所在的节点上执行。AgentScript 有了浮点、列表、映射、JSON、正则、异常、命名值和标准库；Agent 的记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享；Hook 多了模型、结果、内存压力、准入和调度这些点，有了签名、预算和带审计记录的人工批准；写了 `checkpoint: true` 的 Pod 重新调度后接着跑，不从头来。节点内核变成中断驱动（APIC、IOAPIC、MSI-X）、多核，有抢占式的优先级调度器，一个节点同时跑几个 Pod；它用自己的页表管理虚拟机的全部内存，把静态 ELF 程序作为 ring 3 进程运行（和内核线程一样被时钟中断抢占），开机时找到 virtio-rng、virtio-vsock 和 ACPI，节点磁盘换成带目录、权限和日志的 akfs v2。`akd --federation` 把普通资源分发到多个成员集群并做故障转移，Agent 经双向 TLS 网关调别的集群里的 Service。在这之前，五块一起合入了。akv 有了 etcd v3 的 gRPC 接口，官方 etcdctl 能直接连（52 条输出和 etcd 3.6.4 一样），两边用同一个客户端时是 etcd 的 1.3 到 2.5 倍；控制面高可用只记改动的对象（1000 个 ConfigMap 时一次提交从约 5 ms 降到 0.1 ms 以内），副本能在线增减；跨宿主机的 Pod 流量用共享密钥加密和认证；`exec -it` 的 shell 有了管道、变量和作业控制；快速开始的每条命令都在 CI 里跑。在这之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 

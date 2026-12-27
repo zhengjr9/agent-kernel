@@ -33,6 +33,8 @@ pub mod gateway;
 pub mod governance;
 pub mod ha;
 pub mod harness;
+pub mod harness_api;
+pub mod hstore;
 pub mod inflate;
 pub mod ingress;
 pub mod json;

@@ -630,6 +630,16 @@ pub struct State {
     pub next_hook: u64,
     next_event: u64,
     next_conn: u64,
+    /// 模型 harness 的持久状态（见 `hstore.rs`）：chat 会话
+    pub model_sessions: Tracked<(String, String, String), crate::hstore::Session>,
+    /// 执行记录（按块）
+    pub model_traces: Tracked<(String, String, u64), crate::hstore::Chunk>,
+    /// 用量账本（命名空间、Pod、模型；累计、当天、当月）
+    pub model_usage: Tracked<String, crate::hstore::Ledger>,
+    /// 每个命名空间的限速窗口
+    pub model_rate: Tracked<String, crate::hstore::Window>,
+    /// 进行中的 ask / chat / agent 请求和 Agent 循环的状态：(任务, 动词) → 请求
+    pub model_runs: Tracked<(u64, String), crate::hstore::Run>,
 }
 
 impl State {
@@ -718,6 +728,11 @@ impl State {
             next_hook: self.next_hook,
             next_event: self.next_event,
             next_conn: self.next_conn,
+            model_sessions: self.model_sessions.clone(),
+            model_traces: self.model_traces.clone(),
+            model_usage: self.model_usage.clone(),
+            model_rate: self.model_rate.clone(),
+            model_runs: self.model_runs.clone(),
         }
     }
 
@@ -774,6 +789,7 @@ impl State {
         self.empty_dirs.retain(|(task, _), _| *task != id);
         crate::memory::on_pod_deleted(self, &t.meta);
         crate::checkpoint::forget(self, id);
+        crate::hstore::on_pod_deleted(self, id, &t.meta.namespace, &t.meta.name);
         self.stdio.remove(&id);
         // 服务型 Pod：让节点停止监听；正在跑的任务：让节点停下来（下一个 tick 就停，结果不再要）
         if t.phase == Phase::Running {
