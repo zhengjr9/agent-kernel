@@ -271,6 +271,22 @@ POD='[{operations: ["CREATE"], apiGroups: [""], apiVersions: ["v1"], resources: 
 hook MutatingWebhookConfiguration j-pods pods.fake.example.com /mutate "$POD" >/dev/null || fail "apply pods"
 has "pod/kubectl-hello created" kubectl apply -f examples/kubectl/pod.yaml && pass "a pod goes through a mutating webhook" || fail "pod"
 wait_for "the mutated pod runs on the node" 20 has "^Succeeded mutated$" kubectl get pod kubectl-hello -o jsonpath='{.status.phase} {.metadata.labels.webhook}'
+POD2='[{operations: ["CREATE","UPDATE"], apiGroups: [""], apiVersions: ["v1"], resources: ["pods"]}]'
+hook MutatingWebhookConfiguration j-pods pods.fake.example.com /mutate "$POD2" >/dev/null || fail "apply pods update"
+kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: web}
+spec:
+  containers: [{name: agent, ports: [{containerPort: 8091}]}]
+  program: '"up" emit'
+EOF
+wait_for "a serving pod created through the webhook runs" 20 has "^Running$" kubectl get pod web -o jsonpath='{.status.phase}'
+ok=1; for i in 1 2 3; do kubectl label pod web round=$i --overwrite >/dev/null 2>&1 || ok=0; done
+[[ $ok == 1 ]] && has "^3 mutated$" kubectl get pod web -o jsonpath='{.metadata.labels.round} {.metadata.labels.webhook}' \
+  && [[ $(calls /mutate 'resource == "pods" and operation == "UPDATE" and name == "web"') -ge 3 ]] \
+  && pass "UPDATE of a running pod goes through the webhook (status changes in between are not a conflict)" || fail "pod update: $(kubectl label pod web round=x --overwrite 2>&1)"
+kubectl delete pod web >/dev/null
 SCALE='[{operations: ["UPDATE"], apiGroups: ["apps"], apiVersions: ["v1"], resources: ["deployments/scale"]}]'
 hook MutatingWebhookConfiguration k-scale scale.fake.example.com /scale "$SCALE" >/dev/null || fail "apply scale"
 kubectl apply -f examples/kubectl/deployment.yaml >/dev/null

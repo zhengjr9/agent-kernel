@@ -787,10 +787,20 @@ pub fn at_store(a: Attrs, obj: Option<&mut Json>, old: Option<&Json>) -> Result<
                 with,
                 mismatch,
             } => {
+                // 主资源的写入不看 status（节点和控制器一直在改它，比如 Pod 的状态）：
+                // 比较时去掉，换成改过的对象时留下这一遍的 status
+                let main = a.sub.is_empty();
+                let strip = |j: &Json| {
+                    let mut j = strip_volatile(j);
+                    if main {
+                        j.remove("status");
+                    }
+                    j
+                };
                 match obj {
                     None => {
                         // DELETE：旧对象没变就照常删
-                        if old.map(strip_volatile) != expect.as_ref().map(strip_volatile) {
+                        if old.map(strip) != expect.as_ref().map(strip) {
                             *mismatch = true;
                             return Err(conflict());
                         }
@@ -801,7 +811,7 @@ pub fn at_store(a: Attrs, obj: Option<&mut Json>, old: Option<&Json>) -> Result<
                             .and_then(Json::str)
                             .is_some_and(|g| !g.is_empty());
                         let norm = |j: &Json| {
-                            let mut j = strip_volatile(j);
+                            let mut j = strip(j);
                             if generated {
                                 if let Some(m) = j.get_mut("metadata") {
                                     m.remove("name");
@@ -813,8 +823,16 @@ pub fn at_store(a: Attrs, obj: Option<&mut Json>, old: Option<&Json>) -> Result<
                             *mismatch = true;
                             return Err(conflict());
                         }
-                        if let Some(w) = with.clone() {
+                        if let Some(mut w) = with.clone() {
                             let name = o.at(&["metadata", "name"]).cloned();
+                            if main {
+                                match o.get("status").cloned() {
+                                    Some(st) => w.set("status", st),
+                                    None => {
+                                        w.remove("status");
+                                    }
+                                }
+                            }
                             *o = w;
                             // 生成的名字以这一遍的为准
                             if let (true, Some(n), Some(m)) =

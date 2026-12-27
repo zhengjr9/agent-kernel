@@ -502,7 +502,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/kubectl-test.sh` | 358 项：官方 `kubectl` 经 HTTPS 操作 `akd`，包括什么都不改的服务端 dry run（`--dry-run=server`、`kubectl diff`）和对象的 uid（随机 UUID，重建换新的，重启后不变） |
-| `scripts/webhook-test.sh` | 43 项：官方 `kubectl` 对着一个假的 HTTPS AdmissionReview 服务器：JSONPatch 修改、拒绝的消息和警告、带子资源的规则、命名空间和对象选择器、`matchConditions`、重新调用、服务器停掉时 `failurePolicy` 的 Ignore 和 Fail、超时、`caBundle`、Service 引用、dry run 和 `sideEffects`、Pod、`deployments/scale` 和自定义资源 |
+| `scripts/webhook-test.sh` | 45 项：官方 `kubectl` 对着一个假的 HTTPS AdmissionReview 服务器：JSONPatch 修改、拒绝的消息和警告、带子资源的规则、命名空间和对象选择器、`matchConditions`、重新调用、服务器停掉时 `failurePolicy` 的 Ignore 和 Fail、超时、`caBundle`、Service 引用、dry run 和 `sideEffects`、Pod、`deployments/scale` 和自定义资源 |
 | `scripts/csi-test.sh` | 57 项：对着经 TCP 和 unix 套接字说 gRPC 的假 CSI 驱动：建卷、Pod 读写卷、经 VolumeAttachment 的 attach 和 detach、替节点做 NodeStage 和 NodePublish、在线扩容、快照、恢复和克隆、回收策略、驱动出错时的事件，以及 `akd` 重启 |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/agent-runtime-test.sh` | 43 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
