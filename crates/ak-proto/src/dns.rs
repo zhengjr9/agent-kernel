@@ -41,12 +41,17 @@ fn push_name(out: &mut Vec<u8>, name: &str) -> Result<(), &'static str> {
 
 /// 构造一个 A 记录查询（递归）。
 pub fn query(id: u16, name: &str) -> Result<Vec<u8>, &'static str> {
+    query_type(id, name, TYPE_A)
+}
+
+/// 构造一个指定类型的查询（`TYPE_AAAA` 查 IPv6 地址）。
+pub fn query_type(id: u16, name: &str, ty: u16) -> Result<Vec<u8>, &'static str> {
     let mut q = Vec::with_capacity(32 + name.len());
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00]); // RD
     q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // QD=1
     push_name(&mut q, name)?;
-    q.extend_from_slice(&TYPE_A.to_be_bytes());
+    q.extend_from_slice(&ty.to_be_bytes());
     q.extend_from_slice(&CLASS_IN.to_be_bytes());
     Ok(q)
 }
@@ -142,6 +147,10 @@ pub enum Record {
         port: u16,
         target: String,
     },
+    /// IPv6 地址（AAAA）
+    Aaaa([u8; 16]),
+    /// 挂在别的名字下面的 AAAA 记录（CNAME 链的目标）
+    NamedAaaa(String, [u8; 16]),
 }
 
 /// 给查询构造响应：应答记录都挂在问题里的名字下面，`additional` 是附加的 A 记录（SRV 的目标地址）。
@@ -171,7 +180,7 @@ pub fn response_records(
         r.extend_from_slice(data);
     };
     for a in answers {
-        if let Record::NamedA(owner, _) = a {
+        if let Record::NamedA(owner, _) | Record::NamedAaaa(owner, _) = a {
             push_name(&mut r, owner).ok()?;
         } else {
             r.extend_from_slice(&[0xc0, 12]);
@@ -205,6 +214,10 @@ pub fn response_records(
                 data.extend_from_slice(&port.to_be_bytes());
                 push_name(&mut data, target).ok()?;
                 TYPE_SRV
+            }
+            Record::Aaaa(ip) | Record::NamedAaaa(_, ip) => {
+                data.extend_from_slice(ip);
+                TYPE_AAAA
             }
         };
         rr(&mut r, ty, &data);
@@ -269,6 +282,41 @@ pub fn parse_response(b: &[u8], id: u16) -> Result<Vec<[u8; 4]>, &'static str> {
     }
     if out.is_empty() {
         return Err("no such host");
+    }
+    Ok(out)
+}
+
+/// 解析 AAAA 查询的响应：Ok(IPv6 地址列表)，或 Err(响应码 / 格式错误 / 没有 AAAA 记录)。
+pub fn parse_response6(b: &[u8], id: u16) -> Result<Vec<[u8; 16]>, &'static str> {
+    if b.len() < 12 || u16_at(b, 0) != Some(id) || b[2] & 0x80 == 0 {
+        return Err("bad DNS response");
+    }
+    match b[3] & 0x0f {
+        NOERROR => {}
+        NXDOMAIN => return Err("no such host"),
+        _ => return Err("DNS server failure"),
+    }
+    let qd = u16_at(b, 4).unwrap_or(0);
+    let an = u16_at(b, 6).unwrap_or(0);
+    let mut i = 12;
+    for _ in 0..qd {
+        i = read_name(b, i).ok_or("bad DNS response")?.1 + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        let (_, j) = read_name(b, i).ok_or("bad DNS response")?;
+        let ty = u16_at(b, j).ok_or("bad DNS response")?;
+        let len = u16_at(b, j + 8).ok_or("bad DNS response")? as usize;
+        let data = b.get(j + 10..j + 10 + len).ok_or("bad DNS response")?;
+        if ty == TYPE_AAAA && len == 16 {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(data);
+            out.push(a);
+        }
+        i = j + 10 + len;
+    }
+    if out.is_empty() {
+        return Err("no IPv6 address");
     }
     Ok(out)
 }
@@ -355,6 +403,15 @@ mod tests {
             ["www.example.com"]
         );
         assert_eq!(parse_ipv4("10.96.0.10"), Some([10, 96, 0, 10]));
+        // AAAA：查询带类型 28，回答里只读 AAAA 记录
+        let q6 = query_type(7, "web.default.svc.cluster.local", TYPE_AAAA).unwrap();
+        assert_eq!(parse_query(&q6).unwrap().2, TYPE_AAAA);
+        let v6 = crate::ipv6::parse_ipv6("fd00:10:96::a").unwrap();
+        let r6 = response_records(&q6, NOERROR, &[Record::Aaaa(v6)], &[], 5).unwrap();
+        assert_eq!(parse_response6(&r6, 7).unwrap(), alloc::vec![v6]);
+        assert!(parse_response(&r6, 7).is_err());
+        let empty = response(&q6, NOERROR, &[], 5).unwrap();
+        assert_eq!(parse_response6(&empty, 7), Err("no IPv6 address"));
         assert!(is_service_ip([10, 96, 1, 2]));
     }
 }
