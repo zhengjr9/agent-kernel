@@ -31,6 +31,8 @@ fail() { printf '  FAIL %s\n' "$1"; exit 1; }
 ACCEL=(-accel tcg -cpu max)
 KVM=0
 if [[ -w /dev/kvm ]]; then ACCEL=(-accel kvm -cpu host); KVM=1; fi
+if [[ ${AK_EDGE_REQUIRE_KVM:-0} == 1 && $KVM -eq 0 ]]; then fail "AK_EDGE_REQUIRE_KVM=1 but /dev/kvm is not usable"; fi
+VENDOR=$(grep -m1 -o -E 'GenuineIntel|AuthenticAMD' /proc/cpuinfo || echo unknown)
 
 echo "== build"
 cargo build --release -q
@@ -145,6 +147,17 @@ PY
   mode=$(grep -o "cpu(s), [a-z0-9]* apic" "$log" | head -1 | awk '{print $2}')
   echo "      local APIC mode: $mode"
 done
+# iretq 到非规范地址（不检查直接进）：Intel 在 ring 0 报 #GP（这时 GS 已经是用户的，走 ak_bad_iret 的修复），
+# AMD 在 ring 3 报；TCG 的行为和 AMD 一样。KVM 上按宿主机的厂商检查真实 CPU 的行为
+ring=$(grep -o "faulted in ring [03][a-z ]*" "$OUT/edge-2.log" | head -1)
+if [[ $KVM -eq 1 && $VENDOR == GenuineIntel ]]; then
+  [[ $ring == "faulted in ring 0 at iretq"* ]] && pass "Intel: iretq to a non-canonical rip faults in ring 0 with the user's GS, fixed up as a user fault" || fail "Intel iretq fault: $ring"
+elif [[ $KVM -eq 1 && $VENDOR == AuthenticAMD ]]; then
+  [[ $ring == "faulted in ring 3"* ]] && pass "AMD: iretq to a non-canonical rip faults in ring 3 (an ordinary user fault)" || fail "AMD iretq fault: $ring"
+else
+  skip "iretq to a non-canonical rip in ring 0 on real Intel hardware: TCG faults in ring 3 ($ring); the bad-SS case above covers the ring-0 fixup"
+fi
+echo "      single steps reported on the first instruction of the SYSCALL entry: $(grep -o 'syscall entry ignored: [0-9]*' "$OUT/edge-2.log" | grep -o '[0-9]*$')"
 if [[ $KVM -eq 1 ]]; then
   grep -q "cpu(s), x2apic apic" "$OUT/edge-2.log" && pass "x2APIC path (ICR MSR) for self-NMIs and NMI IPIs" || fail "KVM with -cpu host should use x2APIC: $(grep -o 'cpu(s), [a-z0-9]* apic' "$OUT/edge-2.log")"
   rc=0; edge 2 "$OUT/edge-xapic.log" "node=t edgetest=1 edgesecs=$SECS apic=xapic" || rc=$?
