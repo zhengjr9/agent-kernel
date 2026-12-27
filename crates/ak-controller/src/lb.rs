@@ -447,8 +447,8 @@ fn lookup(s: &State, ip: Ipv4Addr, port: u16, udp: bool) -> Option<(String, Stri
 /// 按分到的地址开关监听，一直跑。
 pub fn serve(st: Shared) {
     let mut open: HashMap<Key, Arc<AtomicBool>> = HashMap::new();
-    // 绑不上的只报一次
-    let mut failed: HashSet<Key> = HashSet::new();
+    // 绑不上的：事件只记一次，10 秒以后再试（地址后来加到了网卡上，或者高可用时占着它的副本退位了）
+    let mut failed: HashMap<Key, std::time::Instant> = HashMap::new();
     loop {
         let want: HashMap<Key, (String, String)> = {
             let s = st.lock().unwrap();
@@ -480,9 +480,13 @@ pub fn serve(st: Shared) {
             }
             keep
         });
-        failed.retain(|k| want.contains_key(k));
+        failed.retain(|k, _| want.contains_key(k));
         for (k, svc) in &want {
-            if open.contains_key(k) || failed.contains(k) {
+            if open.contains_key(k)
+                || failed
+                    .get(k)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            {
                 continue;
             }
             let (ip, port, udp) = *k;
@@ -508,6 +512,11 @@ pub fn serve(st: Shared) {
                         svc.0, svc.1
                     );
                     open.insert(*k, stop);
+                    failed.remove(k);
+                }
+                Err(e) if failed.contains_key(k) => {
+                    failed.insert(*k, std::time::Instant::now());
+                    let _ = e;
                 }
                 Err(e) => {
                     let hint = if e.kind() == std::io::ErrorKind::AddrNotAvailable {
@@ -516,7 +525,7 @@ pub fn serve(st: Shared) {
                         ""
                     };
                     eprintln!("[akd] loadBalancer {label}: {e}{hint}");
-                    failed.insert(*k);
+                    failed.insert(*k, std::time::Instant::now());
                     let mut s = st.lock().unwrap();
                     let obj = Some(crate::state::ObjRef::of(&s, "Service", &svc.0, &svc.1));
                     s.event_for(
