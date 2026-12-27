@@ -51,6 +51,8 @@ fn fits_basic(n: &Node, spec: &TaskSpec) -> bool {
         && !n.mem_pressure
         // 用户态程序（binary）只能落到内核支持 ring 3 进程的节点
         && (spec.binary.is_none() || n.features.iter().any(|f| f == "usermode"))
+        // OCI 镜像只能落到内核有 Linux 系统调用 ABI 的节点（HELLO 的 feat=oci）
+        && (spec.image.is_none() || n.features.iter().any(|f| f == "oci"))
         && (spec.selector.is_empty() || {
             let labels = crate::k8s::node_labels(n);
             spec.selector
@@ -337,6 +339,15 @@ pub fn tick(s: &mut State) -> usize {
             }
             continue;
         };
+        // OCI 镜像：节点选好了、绑定之前先拉好（kubelet 在节点上拉，这里由控制面拉，见 oci.rs）
+        let img_run = match crate::oci::prepare(s, id) {
+            Ok(r) => r,
+            Err(why) => {
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.reason = why;
+                continue;
+            }
+        };
         // WaitForFirstConsumer 的 PVC：节点选好了，在这个节点上建卷并绑定
         if let Err(why) = crate::storage::select_node_for_claims(s, id, &name) {
             let t = s.tasks.get_mut(&id).unwrap();
@@ -357,6 +368,20 @@ pub fn tick(s: &mut State) -> usize {
                     if !e.iter().any(|(x, _)| x == k) {
                         e.insert(0, (k.to_string(), v.clone()));
                     }
+                }
+                // 镜像容器：镜像配置里的环境变量在前（Pod 的同名变量盖过它们），HOSTNAME 是 Pod 名
+                if let Some(r) = &img_run {
+                    let mut pre: Vec<(String, String)> = Vec::new();
+                    for (k, v) in r.env.iter().chain(std::iter::once(&(
+                        "HOSTNAME".to_string(),
+                        t.meta.name.clone(),
+                    ))) {
+                        if !e.iter().any(|(x, _)| x == k) && !pre.iter().any(|(x, _)| x == k) {
+                            pre.push((k.clone(), v.clone()));
+                        }
+                    }
+                    pre.append(&mut e);
+                    e = pre;
                 }
                 e
             }
@@ -392,7 +417,19 @@ pub fn tick(s: &mut State) -> usize {
                 line = line.text("args", &t.spec.args.join("\n"));
             }
         }
-        if let Some((uid, gid)) = t.spec.run_as {
+        // 镜像容器：命令和参数（按 Kubernetes 的规则合好的 argv）、镜像的参数
+        if let Some(r) = &img_run {
+            line = line.text("bin", &r.argv[0]);
+            if r.argv.len() > 1 {
+                line = line.text("args", &r.argv[1..].join("\n"));
+            }
+            line = line.text("img", &r.wire);
+        }
+        if let Some((uid, gid)) = t
+            .spec
+            .run_as
+            .or_else(|| img_run.as_ref().and_then(|r| r.run_as))
+        {
             line = line.num("uid", uid as u64).num("gid", gid as u64);
         }
         if !env.is_empty() {
@@ -657,6 +694,7 @@ pub fn run(st: Shared) {
                 crate::k8s::reconcile(&mut s);
                 crate::k8s_api::observe_watched(&s);
                 tick(&mut s);
+                crate::oci::forget_gone(&s);
                 crate::uid::ensure(&mut s);
                 crate::k8s_api::observe_watched(&s);
             }

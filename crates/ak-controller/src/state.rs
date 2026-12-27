@@ -241,6 +241,8 @@ pub struct TaskSpec {
     pub spread: Vec<crate::topology::Spread>,
     /// `spec.agent`：预算、要人工批准的工具、检查点、记忆作用域、字符串上限（见 `governance.rs`）
     pub agent: crate::governance::AgentOpts,
+    /// OCI 镜像的容器（没写 program / binary 时的 `containers[0].image`，见 `oci.rs`）
+    pub image: Option<crate::oci::PodImage>,
 }
 
 impl TaskSpec {

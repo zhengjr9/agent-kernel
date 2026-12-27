@@ -806,6 +806,22 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 Err(e) => l.text("error", &e).finish(),
             });
         }
+        "IMAGE" => {
+            // 镜像容器的根文件系统归档：节点按摘要分块要（见 oci.rs）
+            let Some(id) = m.get_u64("task") else { return };
+            let r = crate::oci::chunk(
+                s,
+                node,
+                id,
+                m.get("digest").unwrap_or(""),
+                m.get_u64("off").unwrap_or(0),
+            );
+            let l = Line::new("ANSWER").num("task", id);
+            let _ = tx.send(match r {
+                Ok(t) => l.text("text", &t).finish(),
+                Err(e) => l.text("error", &e).finish(),
+            });
+        }
         "EVENT" => {
             let text = m.get_text("text").unwrap_or_default();
             let source = m.get("source").unwrap_or("?").to_string();

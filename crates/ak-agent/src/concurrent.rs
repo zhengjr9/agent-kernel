@@ -42,6 +42,8 @@ pub(crate) struct Job {
     /// Pod 的身份（securityContext.runAsUser / runAsGroup）
     pub uid: u32,
     pub gid: u32,
+    /// OCI 镜像的容器（RUN 的 `img=`）
+    pub img: Option<crate::ImageRun>,
 }
 
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
@@ -327,6 +329,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
             args.clone(),
             &caps_ref,
             &lim,
+            job.img.clone(),
         ),
         (None, _, Some(i)) => {
             rt.unlock();

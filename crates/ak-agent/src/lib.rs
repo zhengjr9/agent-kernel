@@ -240,6 +240,48 @@ pub struct ProcSpec<'a> {
     pub max_out: usize,
     /// 并发模式的运行时（大锁）：用户代码在锁外执行；None 是单线程模式
     pub rt: Option<&'static dyn Runtime>,
+    /// OCI 镜像的容器（RUN 的 `img=`）：这时 `elf` 是空的，程序按 `argv[0]` 在镜像的根文件系统里找，
+    /// 用 Linux 的系统调用 ABI 跑（内核的 linux.rs）
+    pub image: Option<ImageRun>,
+}
+
+/// OCI 镜像容器的运行参数（RUN 的 `img=`，一行一项：`rootfs sha256:…`、`size N`、`image 名字@摘要`、
+/// `cwd /工作目录`、`remote /挂载路径 ro|rw`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageRun {
+    /// 根文件系统归档的摘要：节点按它向控制面要内容（`IMAGE`），收齐后校验
+    pub rootfs: String,
+    pub size: u64,
+    /// 镜像（`名字@sha256:…`，日志用）
+    pub image: String,
+    /// 工作目录（镜像的 WorkingDir，或者 Pod 的 workingDir）
+    pub cwd: String,
+    /// 落在控制面的卷（ConfigMap、Secret、PVC、emptyDir）挂在 Pod 里的路径和是否只读
+    pub remote: Vec<(String, bool)>,
+}
+
+impl ImageRun {
+    pub fn parse(s: &str) -> ImageRun {
+        let mut r = ImageRun {
+            cwd: "/".into(),
+            ..ImageRun::default()
+        };
+        for l in s.lines() {
+            let (k, v) = l.split_once(' ').unwrap_or((l, ""));
+            match k {
+                "rootfs" => r.rootfs = v.into(),
+                "size" => r.size = v.parse().unwrap_or(0),
+                "image" => r.image = v.into(),
+                "cwd" if v.starts_with('/') => r.cwd = v.into(),
+                "remote" => {
+                    let (p, ro) = v.rsplit_once(' ').unwrap_or((v, "rw"));
+                    r.remote.push((p.into(), ro == "ro"));
+                }
+                _ => {}
+            }
+        }
+        r
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -608,6 +650,8 @@ pub struct Agent {
     running: Vec<u64>,
     queued: VecDeque<String>,
     spawner: Option<concurrent::Spawner>,
+    /// 下一个任务是 OCI 镜像的容器（RUN 的 `img=`）
+    task_img: Option<ImageRun>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -726,6 +770,7 @@ impl Agent {
             running: Vec::new(),
             queued: VecDeque::new(),
             spawner: None,
+            task_img: None,
         }
     }
 
@@ -1187,11 +1232,17 @@ impl Agent {
                         .unwrap_or_default();
                     (b, args)
                 });
+                // OCI 镜像的容器：`bin=` 是要执行的命令（在镜像里按 PATH 找），`img=` 是镜像的参数
+                self.task_img = m
+                    .get_text("img")
+                    .filter(|_| self.task_bin.is_some())
+                    .map(|t| ImageRun::parse(&t));
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
                     let port = port as u16;
                     // 用户态程序还不能当服务型 Pod（每个请求跑一次 AgentScript）
                     let binary = self.task_bin.take().is_some();
+                    self.task_img = None;
                     let reply = |st: &str, msg: &str| {
                         Line::new("SERVING")
                             .num("task", id)
@@ -1280,6 +1331,7 @@ impl Agent {
                         bin: self.task_bin.take(),
                         uid: core::mem::take(&mut self.task_uid),
                         gid: core::mem::take(&mut self.task_gid),
+                        img: self.task_img.take(),
                     };
                     self.start_job(job, plat);
                     return;
@@ -1573,6 +1625,7 @@ impl Agent {
         };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
         let bin = self.task_bin.take();
+        let img = self.task_img.take();
         let (uid, gid) = (
             core::mem::take(&mut self.task_uid),
             core::mem::take(&mut self.task_gid),
@@ -1677,6 +1730,7 @@ impl Agent {
                             args,
                             &caps_ref,
                             &lim,
+                            img,
                         ),
                         (None, Some(p)) => match isolator.as_mut() {
                             // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
@@ -1889,13 +1943,18 @@ pub(crate) fn run_binary(
     args: Vec<String>,
     caps: &[&str],
     lim: &Limits,
+    image: Option<ImageRun>,
 ) -> Exec {
     let Some(procs) = procs else {
         return failed("this node cannot run user-mode binaries".into());
     };
-    let elf = match host.load_binary(path) {
-        Ok(b) => b,
-        Err(e) => return failed(format!("{path}: {e}")),
+    // 镜像里的程序由运行时在镜像的根文件系统里找
+    let elf = match &image {
+        Some(_) => Vec::new(),
+        None => match host.load_binary(path) {
+            Ok(b) => b,
+            Err(e) => return failed(format!("{path}: {e}")),
+        },
     };
     let mut argv = vec![path.to_string()];
     argv.extend(args);
@@ -1912,6 +1971,7 @@ pub(crate) fn run_binary(
         gid,
         max_out: lim.max_out,
         rt: host.rt,
+        image,
     };
     procs.run(&spec, host).unwrap_or_else(failed)
 }
@@ -2765,6 +2825,19 @@ impl Host for TaskHost<'_> {
                 .finish(),
         );
         self.sent = out.len();
+    }
+
+    fn image(&mut self, digest: &str, off: u64) -> Result<(u64, Vec<u8>), String> {
+        // 镜像的根文件系统归档在控制面：`IMAGE` 要一块，ANSWER 的文本是 `总长\nbase64`
+        let line = Line::new("IMAGE")
+            .num("task", self.task)
+            .kv("digest", digest)
+            .num("off", off)
+            .finish();
+        let a = self.wait_answer(line)?;
+        let (total, b64) = a.split_once('\n').ok_or("malformed image chunk")?;
+        let total = total.parse().map_err(|_| "malformed image chunk")?;
+        Ok((total, decode_binary(b64.as_bytes())?))
     }
 }
 

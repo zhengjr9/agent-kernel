@@ -1296,6 +1296,8 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "task.requeue" => ("Requeued", true),
         "pod.unschedulable" => ("FailedScheduling", true),
         "pod.config_error" => ("Failed", true),
+        "image.failed" => ("Failed", true),
+        "image.backoff" => ("BackOff", true),
         "task.exit" if e.text.starts_with("agent failed") => ("Failed", true),
         "task.exit" => ("Completed", false),
         "api" => ("APICall", false),

@@ -279,6 +279,64 @@ pub fn zlib_partial(data: &[u8], dict: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.split_off(pre))
 }
 
+/// 解一个完整的 raw DEFLATE 流（gzip 里装的那种，OCI 镜像的层用它）：返回解出的数据和用掉的输入字节数。
+/// 输出超过 `max` 字节时报错（防解压炸弹）。
+pub fn inflate(data: &[u8], max: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut b = Bits {
+        data,
+        pos: 0,
+        bit: 0,
+        cnt: 0,
+    };
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(max));
+    loop {
+        let r: Result<Result<bool, String>, Eof> = (|| {
+            let last = b.need(1)? == 1;
+            let ty = b.need(2)?;
+            let r = match ty {
+                0 => {
+                    b.align();
+                    let mut hdr = [0u8; 4];
+                    for h in hdr.iter_mut() {
+                        *h = *b.data.get(b.pos).ok_or(Eof)?;
+                        b.pos += 1;
+                    }
+                    let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                    if len != !u16::from_le_bytes([hdr[2], hdr[3]]) as usize {
+                        return Ok(Err("stored block length mismatch".into()));
+                    }
+                    let chunk = b.data.get(b.pos..b.pos + len).ok_or(Eof)?;
+                    out.extend_from_slice(chunk);
+                    b.pos += len;
+                    Ok(())
+                }
+                1 => {
+                    let (l, d) = fixed();
+                    codes(&mut b, &mut out, &l, &d)?
+                }
+                2 => match dynamic(&mut b)? {
+                    Ok((l, d)) => codes(&mut b, &mut out, &l, &d)?,
+                    Err(e) => Err(e),
+                },
+                _ => Err("invalid block type".into()),
+            };
+            Ok(r.map(|()| last))
+        })();
+        match r {
+            Err(Eof) => return Err("truncated deflate stream".into()),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(last)) => {
+                if out.len() > max {
+                    return Err(format!("decompressed data is larger than {max} bytes"));
+                }
+                if last {
+                    return Ok((out, b.pos));
+                }
+            }
+        }
+    }
+}
+
 pub fn adler32(d: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for c in d.chunks(5552) {

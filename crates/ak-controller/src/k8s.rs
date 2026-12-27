@@ -611,6 +611,8 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             return Err(format!("spec.binary {b:?} must be an absolute path"));
         }
     }
+    // OCI 镜像：没写 program / binary 时的 containers[0].image
+    let image = crate::oci::parse_pod(spec)?;
     let args: Vec<String> = spec
         .get("args")
         .and_then(Json::arr)
@@ -621,10 +623,10 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     }
     let program = match spec.get("program").and_then(Json::str) {
         Some(p) => p,
-        None if binary.is_some() => "",
+        None if binary.is_some() || image.is_some() => "",
         None => return Err("spec.program is required".into()),
     };
-    if program.trim().is_empty() && binary.is_none() {
+    if program.trim().is_empty() && binary.is_none() && image.is_none() {
         return Err("spec.program is empty".into());
     }
     let caps = spec
@@ -722,6 +724,15 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     if !ports.is_empty() && binary.is_some() {
         return Err("pods with ports (serving pods) cannot run a binary yet".into());
     }
+    if !ports.is_empty() && image.is_some() {
+        return Err(
+            "pods with ports (serving pods) cannot run a container image yet (the kernel's Linux ABI has no sockets)"
+                .into(),
+        );
+    }
+    if image.is_some() && runtime.is_some() {
+        return Err("container images cannot use runtimeClassName yet".into());
+    }
     let priority_class = spec
         .get("priorityClassName")
         .and_then(Json::str)
@@ -774,6 +785,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             .get("automountServiceAccountToken")
             .and_then(Json::bool),
         env: parse_env(spec)?,
+        image,
     })
 }
 
@@ -889,12 +901,24 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw("envFrom", &env_from)
         .raw("agent", &crate::governance::agent_json(&s.agent))
         .s("restartPolicy", "Never")
+        .raw(
+            "imagePullSecrets",
+            &s.image
+                .as_ref()
+                .map(crate::oci::pull_secrets_json)
+                .unwrap_or_else(|| "[]".into()),
+        )
         .raw("volumes", &crate::storage::volumes_json(&s.volumes))
         // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
         .raw(
             "containers",
             &format!(
-                r#"[{{"name":"agent","image":"agentscript","stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                r#"[{{{}"stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                // OCI 镜像的容器：镜像、command、args、workingDir、imagePullPolicy；AgentScript 是一个叫 agent 的“容器”
+                match &s.image {
+                    Some(p) => format!("{},", crate::oci::container_fields(p)),
+                    None => r#""name":"agent","image":"agentscript","#.to_string(),
+                },
                 s.stdin,
                 s.tty,
                 env,
@@ -1235,27 +1259,60 @@ fn container_status(t: &Task) -> String {
                 )
                 .finish()
         }
-        _ => Obj::new()
-            .raw(
-                "waiting",
-                &Obj::new()
-                    .s(
-                        "reason",
-                        if t.reason.is_empty() {
-                            "Pending"
-                        } else {
-                            t.reason.as_str()
-                        },
-                    )
-                    .finish(),
-            )
-            .finish(),
+        _ => {
+            // 镜像容器的等待原因写成 `原因: 说明`（ErrImagePull、ImagePullBackOff、ContainerCreating……），
+            // 和 kubelet 一样分成 reason 和 message
+            let (reason, message) = match t.reason.split_once(": ") {
+                Some((r, m))
+                    if t.spec.image.is_some()
+                        && matches!(
+                            r,
+                            "ErrImagePull"
+                                | "ImagePullBackOff"
+                                | "ErrImageNeverPull"
+                                | "InvalidImageName"
+                                | "ContainerCreating"
+                                | "CreateContainerError"
+                        ) =>
+                {
+                    (r, Some(m))
+                }
+                _ if t.reason.is_empty() => ("Pending", None),
+                _ => (t.reason.as_str(), None),
+            };
+            Obj::new()
+                .raw(
+                    "waiting",
+                    &Obj::new()
+                        .s("reason", reason)
+                        .opt_s("message", message)
+                        .finish(),
+                )
+                .finish()
+        }
+    };
+    let (cname, image, image_id, cid) = match &t.spec.image {
+        Some(p) => {
+            let (img, id) = crate::oci::status_of(t.id).unwrap_or((p.image.clone(), String::new()));
+            let cid = if id.is_empty() {
+                String::new()
+            } else {
+                format!("oci://task-{}", t.id)
+            };
+            (p.name.clone(), img, id, cid)
+        }
+        None => (
+            "agent".to_string(),
+            "agentscript".to_string(),
+            String::new(),
+            format!("agentscript://task-{}", t.id),
+        ),
     };
     json::arr([Obj::new()
-        .s("name", "agent")
-        .s("image", "agentscript")
-        .s("imageID", "")
-        .s("containerID", &format!("agentscript://task-{}", t.id))
+        .s("name", &cname)
+        .s("image", &image)
+        .s("imageID", &image_id)
+        .s("containerID", &cid)
         .raw(
             "ready",
             if t.phase == Phase::Running {

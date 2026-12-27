@@ -48,6 +48,7 @@ pub mod modelcfg;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;
+pub mod oci;
 pub mod openapi;
 pub mod overlay;
 pub mod overlay_crypto;
