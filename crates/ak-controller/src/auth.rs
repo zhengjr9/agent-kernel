@@ -28,7 +28,7 @@ impl User {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
     /// None = 不认证
     pub tokens: Option<Vec<(String, User)>>,

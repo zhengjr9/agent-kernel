@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 // ------------------------------------------------------------------ DaemonSet
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DaemonSet {
     pub meta: Meta,
     pub template: PodTemplate,
@@ -520,7 +520,7 @@ fn reconcile_daemonsets(s: &mut State) {
 
 // ------------------------------------------------------------------ StatefulSet
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StatefulSet {
     pub meta: Meta,
     pub template: PodTemplate,
@@ -1261,7 +1261,7 @@ pub enum Concurrency {
     Replace,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CronJob {
     pub meta: Meta,
     pub schedule_src: String,

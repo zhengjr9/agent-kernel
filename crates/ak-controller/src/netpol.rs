@@ -311,6 +311,10 @@ static NS_LABELS: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 pub fn sync_ns_labels(s: &State) {
+    // dry run 的副本不碰进程里的这份
+    if crate::dryrun::active() {
+        return;
+    }
     let m: BTreeMap<String, Vec<(String, String)>> = s
         .namespaces
         .keys()

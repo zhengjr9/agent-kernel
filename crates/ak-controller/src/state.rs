@@ -66,6 +66,39 @@ pub struct Node {
 }
 
 impl Node {
+    /// 不连节点的拷贝（dryRun 的副本用：往这里发的消息都丢掉）
+    pub fn detached(&self) -> Node {
+        Node {
+            name: self.name.clone(),
+            cpus: self.cpus,
+            mem_mb: self.mem_mb,
+            vmx: self.vmx.clone(),
+            nested: self.nested,
+            virt: self.virt.clone(),
+            l2: self.l2.clone(),
+            ip: self.ip.clone(),
+            caps: self.caps.clone(),
+            version: self.version.clone(),
+            free_mb: self.free_mb,
+            done: self.done,
+            hooks: self.hooks,
+            conn: self.conn,
+            connected: self.connected,
+            last_seen: self.last_seen,
+            running: self.running.clone(),
+            slots: self.slots,
+            tx: None,
+            assigned: self.assigned,
+            joined: self.joined,
+            disk_mb: self.disk_mb,
+            devices: self.devices.clone(),
+            mem_pressure: self.mem_pressure,
+            features: self.features.clone(),
+            podnet: self.podnet.clone(),
+            pod_ip: self.pod_ip.clone(),
+            user: self.user.clone(),
+        }
+    }
     pub fn ready(&self) -> bool {
         self.connected && self.last_seen.elapsed() < NODE_TIMEOUT
     }
@@ -253,7 +286,7 @@ pub struct Meta {
     pub owner: Option<(String, String)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Task {
     pub id: u64,
     pub meta: Meta,
@@ -324,7 +357,7 @@ impl Task {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HookReg {
     pub id: u64,
     pub point: String,
@@ -598,6 +631,87 @@ impl State {
         self.ha
             .as_ref()
             .is_none_or(|h| h.role == crate::ha::Role::Leader)
+    }
+
+    /// dryRun=All 用的副本：存储的对象、计数器、配置都拷一份，连到节点的通道、高可用、进行中的调用都不拷。
+    /// 请求在副本上照常跑（解析、默认值、校验、准入、冲突检查），跑完副本丢掉，真正的状态一点不变。
+    pub fn dry_copy(&self) -> State {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|(k, n)| (k.clone(), n.detached()))
+            .collect();
+        State {
+            crash_reports: self.crash_reports.clone(),
+            namespaces: self.namespaces.clone(),
+            nodes,
+            tasks: self.tasks.clone(),
+            hooks: self.hooks.clone(),
+            events: self.events.clone(),
+            jobs: self.jobs.clone(),
+            deployments: self.deployments.clone(),
+            replicasets: self.replicasets.clone(),
+            leases: self.leases.clone(),
+            netpols: self.netpols.clone(),
+            ingresses: self.ingresses.clone(),
+            crds: self.crds.clone(),
+            custom: self.custom.clone(),
+            next_custom_uid: self.next_custom_uid,
+            revisions: self.revisions.clone(),
+            quotas: self.quotas.clone(),
+            limitranges: self.limitranges.clone(),
+            configmaps: self.configmaps.clone(),
+            secrets: self.secrets.clone(),
+            services: self.services.clone(),
+            daemonsets: self.daemonsets.clone(),
+            statefulsets: self.statefulsets.clone(),
+            cronjobs: self.cronjobs.clone(),
+            annotations: self.annotations.clone(),
+            managed: self.managed.clone(),
+            serviceaccounts: self.serviceaccounts.clone(),
+            storage_classes: self.storage_classes.clone(),
+            priority_classes: self.priority_classes.clone(),
+            csrs: self.csrs.clone(),
+            // 副本里不签证书：dry run 批准 CSR 不该发出能用的证书
+            csr_signer: None,
+            node_users: self.node_users.clone(),
+            pdbs: self.pdbs.clone(),
+            pvs: self.pvs.clone(),
+            pvcs: self.pvcs.clone(),
+            next_pvc_uid: self.next_pvc_uid,
+            // emptyDir 的内容和 API 的回答无关，不拷（可能很大）
+            empty_dirs: BTreeMap::new(),
+            sa_key: self.sa_key.clone(),
+            sa_jwt_key: self.sa_jwt_key.clone(),
+            cluster_ca: self.cluster_ca.clone(),
+            next_sa_uid: self.next_sa_uid,
+            roles: self.roles.clone(),
+            bindings: self.bindings.clone(),
+            calls: BTreeMap::new(),
+            dns_port: self.dns_port,
+            pod_index: self.pod_index.clone(),
+            invokes: BTreeMap::new(),
+            stdio: BTreeMap::new(),
+            next_invoke: self.next_invoke,
+            held_runs: Vec::new(),
+            disk_gc: self.disk_gc.clone(),
+            local_class_added: self.local_class_added,
+            auth: self.auth.clone(),
+            ha: None,
+            memory: self.memory.clone(),
+            checkpoints: self.checkpoints.clone(),
+            journal: self.journal.clone(),
+            approvals: self.approvals.clone(),
+            audit: self.audit.clone(),
+            next_approval: self.next_approval,
+            next_audit: self.next_audit,
+            hook_keys: self.hook_keys.clone(),
+            require_signed_hooks: self.require_signed_hooks,
+            next_task: self.next_task,
+            next_hook: self.next_hook,
+            next_event: self.next_event,
+            next_conn: self.next_conn,
+        }
     }
 
     /// 替换状态时保留只在本进程里有意义的计数器。

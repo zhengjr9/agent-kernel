@@ -96,7 +96,7 @@ fn with<R>(f: impl FnOnce(&mut Tracker) -> R) -> R {
 }
 
 /// 把 JSON 里第一个 `"resourceVersion":"…"` 换成 `rv`。
-fn patch_rv(json: &str, rv: u64) -> String {
+fn patch_rv(json: &str, rv: impl std::fmt::Display) -> String {
     const K: &str = r#""resourceVersion":""#;
     match json.find(K) {
         Some(i) => {
@@ -113,6 +113,9 @@ fn patch_rv(json: &str, rv: u64) -> String {
 /// 一类资源（`key`）的完整快照：分配版本号、记变更，返回版本号换好了的对象。
 /// 进来的 `View.rv` 是内容哈希。
 pub fn observe(key: &str, views: Vec<View>) -> Vec<View> {
+    if crate::dryrun::active() {
+        return peek(key, views);
+    }
     with(|t| {
         let first = !t.kinds.contains_key(key);
         let counter = &mut t.counter;
@@ -194,6 +197,32 @@ pub fn observe(key: &str, views: Vec<View>) -> Vec<View> {
     })
 }
 
+/// dry run 的副本上算出的快照：只读，不分配版本号、不记变更。没变的对象用记下的版本号，
+/// 改了的对象保留现在的版本号（和 Kubernetes 的 dry run 更新一样），新对象的版本号为空。
+fn peek(key: &str, views: Vec<View>) -> Vec<View> {
+    with(|t| {
+        let seen = t.kinds.get(key).map(|(_, s)| s);
+        views
+            .into_iter()
+            .map(|v| {
+                match seen.and_then(|m| m.get(&(v.ns.clone(), v.name.clone()))) {
+                    Some(s) if s.hash == v.rv => s.view.clone(),
+                    Some(s) => View {
+                        json: patch_rv(&v.json, s.rv),
+                        rv: s.rv.to_string(),
+                        ..v
+                    },
+                    None => View {
+                        json: patch_rv(&v.json, ""),
+                        rv: String::new(),
+                        ..v
+                    },
+                }
+            })
+            .collect()
+    })
+}
+
 /// 现在的全局版本号（list 的 resourceVersion）。
 pub fn current() -> u64 {
     with(|t| t.counter)
@@ -244,6 +273,25 @@ mod tests {
             rv: crate::json::fnv(&json).to_string(),
             json,
         }
+    }
+
+    #[test]
+    fn dry_run_snapshots_change_nothing() {
+        let key = "test/rv-dry";
+        let a = observe(key, vec![v("a", "1")]);
+        let rv_a = a[0].rv.clone();
+        let before = current();
+        let out = crate::dryrun::run(&Default::default(), &crate::new_state(), |_, _| {
+            let out = observe(key, vec![v("a", "2"), v("b", "1")]);
+            crate::api::Resp::json(200, format!("{}|{}", out[0].rv, out[1].rv))
+        });
+        // 改了的 a 保留现在的版本号，新的 b 没有版本号
+        assert_eq!(out.body, format!("{rv_a}|"));
+        assert!(since(key, before).unwrap().is_empty());
+        // 之后的真快照照常：a 没变，b 也不存在
+        let again = observe(key, vec![v("a", "1")]);
+        assert_eq!(again[0].rv, rv_a);
+        assert!(since(key, before).unwrap().is_empty());
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl PodTemplate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Job {
     pub meta: Meta,
     pub template: PodTemplate,
@@ -62,7 +62,7 @@ pub struct Job {
     pub completion_time: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Deployment {
     pub meta: Meta,
     pub template: PodTemplate,

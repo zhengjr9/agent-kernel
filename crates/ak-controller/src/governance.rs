@@ -843,6 +843,8 @@ pub fn admit(
     }
     let ev = Value::map_of(&[
         ("point", Value::str("admission")),
+        // dryRun=All 的请求（和 AdmissionReview 的 request.dryRun 一样）：1 表示不会真的建
+        ("dryRun", Value::Int(crate::dryrun::active() as i64)),
         ("namespace", Value::str(&meta.namespace)),
         ("name", Value::str(&meta.name)),
         ("program", Value::str(&spec.src)),

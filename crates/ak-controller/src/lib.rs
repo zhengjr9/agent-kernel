@@ -16,6 +16,7 @@
 //! - [`memory`]：Agent 的记忆（按 Pod / 命名空间分作用域，持久化、复制）和对话历史
 //! - [`governance`]：`spec.agent`、人工批准、审计、Hook 签名、控制面上的 Hook 点
 //! - [`checkpoint`]：检查点和幂等键（Pod 重新调度后接着跑）
+//! - [`dryrun`]：`dryRun=All`（在状态的副本上处理写请求，什么都不改）
 pub mod agent_api;
 pub mod api;
 pub mod auth;
@@ -23,6 +24,7 @@ pub mod cel;
 pub mod certs;
 pub mod checkpoint;
 pub mod crd;
+pub mod dryrun;
 pub mod eval;
 pub mod exec;
 pub mod fed;

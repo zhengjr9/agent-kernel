@@ -169,8 +169,26 @@ const LABEL_SELECTOR: Schema = &[
     ),
 ];
 
+/// metav1.DeleteOptions（DELETE 的请求体、Eviction 的 deleteOptions）
+const DELETE_OPTIONS: Schema = &[
+    (1, "gracePeriodSeconds", F::Int),
+    (
+        2,
+        "preconditions",
+        F::Msg(&[(1, "uid", F::Str), (2, "resourceVersion", F::Str)]),
+    ),
+    (3, "orphanDependents", F::Bool),
+    (4, "propagationPolicy", F::Str),
+    (5, "dryRun", F::RepStr),
+];
+
 fn schema(kind: &str) -> Option<Schema> {
     Some(match kind {
+        "DeleteOptions" => DELETE_OPTIONS,
+        "Eviction" => &[
+            (1, "metadata", F::Msg(META)),
+            (2, "deleteOptions", F::Msg(DELETE_OPTIONS)),
+        ],
         "CertificateSigningRequest" => &[
             (1, "metadata", F::Msg(META)),
             (
@@ -471,6 +489,25 @@ mod tests {
         assert_eq!(
             j.at(&["spec", "expirationSeconds"]).and_then(Json::u64),
             Some(600)
+        );
+
+        // DeleteOptions（kubectl drain 的 DELETE、Eviction）：preconditions 和 dryRun
+        let opts = [ld(2, &ld(1, b"u-1")), ld(4, b"Background"), ld(5, b"All")].concat();
+        let tm = [ld(1, b"v1"), ld(2, b"DeleteOptions")].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &opts)].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            j.at(&["preconditions", "uid"]).and_then(Json::str),
+            Some("u-1")
+        );
+        assert_eq!(j.get("dryRun").map(|d| d.to_string()), Some(r#"["All"]"#.into()));
+        let tm = [ld(1, b"policy/v1"), ld(2, b"Eviction")].concat();
+        let ev = [ld(1, &ld(1, b"p")), ld(2, &opts)].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &ev)].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            j.at(&["deleteOptions", "propagationPolicy"]).and_then(Json::str),
+            Some("Background")
         );
 
         // Secret.data 是 bytes，转成 base64

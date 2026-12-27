@@ -3914,6 +3914,12 @@ pub(crate) fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
 }
 
 pub fn route(req: &Req, st: &Shared) -> Resp {
+    // dryRun=All：在状态的副本上走同一条路（见 dryrun.rs）
+    match crate::dryrun::requested(req) {
+        Err(r) => return r,
+        Ok(true) if !crate::dryrun::active() => return crate::dryrun::run(req, st, route),
+        Ok(_) => {}
+    }
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -3997,10 +4003,14 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         }
     }
     if req.ctype.contains("protobuf") && !req.raw.is_empty() && req.method == "DELETE" {
-        // DELETE 的请求体是 DeleteOptions（kubectl drain 用 protobuf 发）：akd 不看它（没有优雅终止期）
+        // DELETE 的请求体是 DeleteOptions（kubectl drain 用 protobuf 发）：转成 JSON（akd 看其中的
+        // preconditions 和 dryRun；没有优雅终止期），解不出来就当没有请求体
         let mut r = req.clone();
-        r.raw = Vec::new();
-        r.body = String::new();
+        r.body = match crate::pb::to_json(&req.raw) {
+            Some(Ok(j)) => j,
+            _ => String::new(),
+        };
+        r.raw = r.body.clone().into_bytes();
         r.ctype = "application/json".into();
         return route(&r, st);
     }
@@ -4403,10 +4413,14 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 None => None,
             };
             match crate::serviceaccount::issue_jwt(&mut s, &ns, name, secs, &audiences, pod) {
-                Ok((tok, exp)) => Resp::json(
-                    201,
-                    crate::serviceaccount::token_request_json(&ns, name, &tok, exp, &audiences),
-                ),
+                Ok((tok, exp)) => {
+                    // dry run 不发出能用的令牌（检查都做了，回答里 status.token 为空）
+                    let tok = if crate::dryrun::active() { String::new() } else { tok };
+                    Resp::json(
+                        201,
+                        crate::serviceaccount::token_request_json(&ns, name, &tok, exp, &audiences),
+                    )
+                }
                 Err(e) => status_err(404, "NotFound", &e),
             }
         }

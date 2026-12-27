@@ -552,10 +552,13 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let mut resp = route(&req, &st);
-    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") && resp.code < 300 {
+    // dry run 什么都没改：不用通知 watch，也不用复制
+    let dry = crate::dryrun::requested(&req).unwrap_or(false);
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") && resp.code < 300 && !dry
+    {
         crate::k8s_api::observe_watched(&st.lock().unwrap());
     }
-    if !sync_write(&st, &req.method, resp.code) {
+    if !dry && !sync_write(&st, &req.method, resp.code) {
         resp = not_committed();
     }
     write_resp(stream, &resp)
@@ -617,7 +620,8 @@ pub fn call_as(st: &Shared, user: crate::auth::User, mut req: Req) -> (u16, Stri
     req.user = Some(user);
     let method = req.method.clone();
     let r = route(&req, st);
-    if !sync_write(st, &method, r.code) {
+    let dry = crate::dryrun::requested(&req).unwrap_or(false);
+    if !dry && !sync_write(st, &method, r.code) {
         let r = not_committed();
         return (r.code, r.body);
     }
