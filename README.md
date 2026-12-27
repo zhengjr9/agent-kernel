@@ -33,7 +33,7 @@ Today an AI agent sits on top of a tall stack: a VM, a Linux kernel, a container
 | ♻️ **Agents that survive failures** | Memory lives in the control plane, private to each pod or shared within a namespace, and is replicated with HA. With `checkpoint: true` a pod that loses its node resumes on another node from its last tool call, and calls that already happened are not repeated. Per-pod tool budgets and a human-approval step keep agents in check. |
 | ☸️ **Kubernetes-shaped control plane** | `akd` serves Pods, Deployments, Jobs, CronJobs, DaemonSets, StatefulSets, Services, Ingress, CRDs, RBAC, quotas, PDBs and more, with its own scheduler, controllers, watch, server-side apply, and HA replicated through an embedded akv (one key per object, etcd-style Raft). |
 | 🧬 **Nested virtualization** | The kernel is an L1 hypervisor: AMD SVM with nested paging, or Intel VMX with EPT. `runtimeClassName: l2` forks the kernel into an isolated L2 guest for that pod. |
-| 🌐 **Pod network** | One /24 per node and one IP per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS, ClusterIP, NetworkPolicy, Ingress, NodePort and port-forward are built in. |
+| 🌐 **Pod network** | One IPv4 /24 and one IPv6 /64 per node and dual-stack addresses per pod on an L2 network that spans hosts through a VXLAN overlay between per-host switches, encrypted and authenticated with a cluster key. On kernel nodes every pod has its own network namespace: its own source address, ports, loopback and sockets. Serving pods take HTTP, raw TCP, line-by-line TCP and UDP. Cluster DNS (A and AAAA), dual-stack ClusterIP, NetworkPolicy, Ingress, NodePort, LoadBalancer with a built-in address pool, and port-forward are built in. |
 | 💬 **Live, interactive agents** | Output streams while a program runs. `kubectl exec -it POD -- sh` opens a real terminal with a shell: line editing, history, Tab completion, window resize and Ctrl-C. Programs read lines with `stdin@` and single keys with `key@`, switch to raw mode with `tty!` and read the window size with `tty@`. `attach -i` and `logs -f` work live too. |
 | 🌍 **Multi-cluster federation** | `akd --federation` spreads ordinary resources over member clusters with PropagationPolicy and OverridePolicy (divided replicas, region spread, failover and failback), and the Multi-Cluster Services API lets an agent `call` a Service in another cluster by its `clusterset.local` name through mutual-TLS gateways. |
 | 🤖 **A model-side agent harness** | `akd` talks to the Anthropic Messages API and OpenAI-compatible endpoints itself (streaming, retries, rate limits, token and cost accounting, budgets), configured per namespace from a ConfigMap and a Secret. `chat` keeps conversations, and `agent` lets the model drive: its tool calls (builtin tools, words the pod exports, MCP servers) run back on the pod's node under the pod's caps, hooks and NetworkPolicy. Per-pod transcripts, Prometheus `/metrics` and an eval runner come with it. |
@@ -374,6 +374,32 @@ head -c 32 /dev/urandom | base64 > podnet.key     # copy the same file to every 
 
 The key file is re-read every 2 seconds. It may hold two keys, one per line: hosts send with the first and accept both, which lets you rotate keys in three steps without a restart (see "覆盖网络的加密和认证" in docs/DESIGN.md). The key is shared by the whole cluster: there is no per-host identity and no forward secrecy. `scripts/podnet-crypto-test.sh` and `scripts/smoke.sh` run this setup on one machine.
 
+## Pod network namespaces, IPv6 and LoadBalancer
+
+On kernel nodes every pod gets its own network namespace while it runs: its own interface (MAC, IPv4 and IPv6 address, neighbour tables), port space and socket table, bridged to the node's pod NIC. Connections a pod opens on the pod network leave from the pod's own address, so the other side's `REQUEST_PEER` and NetworkPolicy `ipBlock` rules see the pod, not the node. Two pods on one node can both listen on 8080, and `127.0.0.1` / `::1` reach only the pod itself. Traffic to addresses outside the pod network still leaves with the node's address. Simulated nodes keep a simpler model: they bind the pod's address for outgoing connections but share ports and loopback with the host.
+
+The pod network is dual-stack: node *k* also gets `fd00:10:244:k::/64`, and pod `10.244.k.h` also gets `fd00:10:244:k::h`. Services take `ipFamilyPolicy`, `ipFamilies` and `clusterIPs` (IPv6 ClusterIPs come from `fd00:10:96::/112`), cluster DNS answers AAAA and `ip6.arpa`, each address family has its own EndpointSlice, and `http`, `tcp`, `udp` and the `ping` tool (caps `ping`) work over IPv6 across the overlay.
+
+`type: LoadBalancer` is handled by a built-in, MetalLB-like controller. It hands out addresses from `--lb-pool` and the ConfigMap `kube-system/akd-loadbalancer`, honours `loadBalancerIP` and `loadBalancerClass`, writes `status.loadBalancer.ingress`, leaves a Service `<pending>` when the pool is empty and frees the address when the Service goes away. `akd` then listens on each assigned address and forwards TCP and UDP to the endpoints. With `externalTrafficPolicy: Local` the pod sees the client's address and only endpoints on nodes attached from the `akd` host are used. With `Cluster` (the default) the client's address is hidden:
+
+```bash
+./target/release/akd --lb-pool 127.13.0.10-127.13.0.20 &   # 127/8 is on loopback: no root needed
+cat <<'YAML' | akctl apply -f -
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  type: LoadBalancer
+  ipFamilyPolicy: PreferDualStack
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+akctl get svc web                    # EXTERNAL-IP 127.13.0.10; clusterIPs has an IPv4 and an IPv6 address
+curl http://127.13.0.10/
+```
+
+`akd` never changes the host's network configuration. In a real deployment, add the pool's addresses to an interface on the `akd` host, or enable `ip_nonlocal_bind` and route them to it. There is no ARP or BGP announcement. `scripts/netns-test.sh` runs all of this on two QEMU kernel nodes; see "每个 Pod 一个网络命名空间", "IPv6（双栈）" and "LoadBalancer" in docs/DESIGN.md for the limits.
+
 ## Multi-cluster federation
 
 `akd --federation NAME` turns akd into a federation control plane, modelled on Karmada and the Kubernetes Multi-Cluster Services API (KEP-1645). It keeps akd's API, RBAC, watch and persistence but runs no nodes and no workload controllers: you submit ordinary resources there together with a `PropagationPolicy`, and the federation creates, updates and deletes them in the member clusters, reports their status back and moves replicas away from a cluster that fails.
@@ -501,6 +527,7 @@ docs/DESIGN.md             the full design (in Chinese), with covered and not-co
 | `scripts/kernel-test.sh` | 40 checks on the kernel itself: memory sizes, frame allocator and paging, user-mode ELF pods with output and exit codes, a process writing kernel memory killed while the node keeps running, syscalls, virtio-rng, ACPI power-off and reboot, crash dumps and crash records, killing QEMU mid-write then remounting, v1 disk migration, directories and permissions through hostPath, and the vsock link where `/dev/vhost-vsock` exists |
 | `scripts/smoke.sh` | 149 checks: the full Kubernetes API path on QEMU kernel nodes, with auth, RBAC, persistence, restarts, on-disk volumes, L2 pods, the encrypted cross-host pod network, raw TCP, UDP, NodePort and the terminal |
 | `scripts/podnet-crypto-test.sh` | 23 checks on the overlay encryption without QEMU: no plaintext on the wire, replayed and tampered packets dropped, wrong keys shut out, key rotation without losing a frame |
+| `scripts/netns-test.sh` | 49 checks on two QEMU kernel nodes on two "hosts": pods' own network namespaces (their own source address seen by the server and by NetworkPolicy, the same port on one node, private loopback), IPv6 pod-to-pod http, TCP, UDP and ping across the overlay, dual-stack and IPv6-only Services, AAAA and `ip6.arpa`, IPv6 EndpointSlices, IPv6 `ipBlock`, and LoadBalancer allocation, forwarding (TCP and UDP), `Local` and `Cluster`, release and `<pending>` |
 | `scripts/kubectl-test.sh` | 358 checks with the official `kubectl` against `akd` over HTTPS, including server-side dry runs (`--dry-run=server`, `kubectl diff`) that change nothing and object uids (random UUIDs, new on recreate, kept across restarts) |
 | `scripts/quickstart-test.sh` | 36 checks: every command in this README's Quick start, kubectl and akv sections, run verbatim and in order as a reader would (the terminal session too), then each result checked, every process they started stopped; also that the Chinese and Japanese READMEs give the same commands |
 | `scripts/agent-runtime-test.sh` | 43 checks on two simulated nodes: the new AgentScript values and `try`/`catch`, per-pod and shared memory that survives a control-plane restart, signed and namespaced hooks with full arguments, the admission hook, budgets, human approval with akctl and `kubectl create --raw`, timeouts, the audit log, and a pod whose node is killed mid-run resuming from its checkpoint on the other node without repeating a POST |

@@ -4150,6 +4150,44 @@ impl TaskHost<'_> {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// NetworkPolicy 的来源判断：对端是 Pod 地址时按地址（不信发起方写的名字），`net:` 项是 ipBlock，
+    /// 对端不知道或是节点地址时按名字。
+    #[test]
+    fn policy_source_by_peer_address() {
+        let allow: Vec<String> = [
+            "default/api@10.244.1.5@fd00:10:244:1::5",
+            "net:192.0.2.0/24!192.0.2.9/32",
+            "net:[fd00:10:244:3::/64]",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        // 按地址认出 api，名字以地址为准（发起方声称自己是谁不算数）
+        assert_eq!(
+            policy_source(&allow, "default/whoever", "10.244.1.5").as_deref(),
+            Some("default/api")
+        );
+        assert_eq!(
+            policy_source(&allow, "", "fd00:10:244:1::5").as_deref(),
+            Some("default/api")
+        );
+        // 冒名：名字对、地址不对
+        assert!(policy_source(&allow, "default/api", "10.244.1.6").is_none());
+        // IPv6 的 ipBlock：另一个节点的 /64 里的 Pod
+        assert!(policy_source(&allow, "default/x", "fd00:10:244:3::7").is_some());
+        assert!(policy_source(&allow, "default/x", "fd00:10:244:4::7").is_none());
+        // IPv4 的 ipBlock 和例外：集群外的客户端（LoadBalancer 的 Local 保留了它的地址）
+        assert!(policy_source(&allow, "", "192.0.2.1").is_some());
+        assert!(policy_source(&allow, "", "192.0.2.9").is_none());
+        // 对端不知道（经控制面转来）或者是节点地址：按名字
+        assert!(policy_source(&allow, "default/api", "").is_some());
+        assert!(policy_source(&allow, "default/api", "10.244.1.1").is_some());
+        assert!(policy_source(&allow, "default/other", "").is_none());
+        assert!(is_pod_peer("10.244.1.5") && !is_pod_peer("10.244.1.1"));
+        assert!(is_pod_peer("fd00:10:244:1::5") && !is_pod_peer("fd00:10:244:1::1"));
+        assert!(!is_pod_peer("127.0.0.1") && !is_pod_peer(""));
+    }
     use std::collections::VecDeque as Q;
 
     /// 节点链路的另一头：记下发出的消息，顺便扮演控制面回答 KV / BEGIN / APPROVE

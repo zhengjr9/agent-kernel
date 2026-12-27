@@ -850,4 +850,94 @@ mod tests {
             8080
         ));
     }
+
+    /// 每个 Pod 有自己的源地址以后：按名字列出的只有 podSelector 选中的 Pod，ipBlock（IPv4 和 IPv6）
+    /// 下发成 `net:` 项、由节点按连接的源地址判断；双栈的 Pod 按 IPv6 的 ipBlock 选中时也不会因此在
+    /// IPv4 上放行。
+    #[test]
+    fn allow_list_by_address_and_ipblock6() {
+        let mut s = State::default();
+        let pod =
+            |s: &mut State, name: &str, labels: &[(&str, &str)], ip: &str, port: Option<u16>| {
+                let mut m = meta("default", name);
+                m.labels = labels
+                    .iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect();
+                let spec = crate::state::TaskSpec {
+                    ports: port.into_iter().collect(),
+                    ..Default::default()
+                };
+                let id = s.create_pod(m, spec).unwrap();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.pod_ip = Some(ip.into());
+                t.phase = crate::state::Phase::Running;
+                id
+            };
+        let srv = pod(&mut s, "db", &[("app", "db")], "10.244.2.9", Some(8080));
+        pod(&mut s, "api", &[("role", "api")], "10.244.1.5", None);
+        pod(&mut s, "other", &[], "10.244.1.6", None);
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"app":"db"}},
+                "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"api"}}},
+                                    {"ipBlock":{"cidr":"fd00:10:244:1::/64","except":["fd00:10:244:1::7/128"]}},
+                                    {"ipBlock":{"cidr":"192.0.2.0/24"}}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "db".into()),
+            NetworkPolicy::parse(meta("default", "db"), &np, 0).unwrap(),
+        );
+        let list = allow_list(&s, &s.tasks[&srv].clone()).unwrap();
+        // api 按名字（带它的 IPv4 和 IPv6 地址），other 只被 IPv6 的 ipBlock 选中：不按名字列出
+        assert!(
+            list.contains(&"default/api@10.244.1.5@fd00:10:244:1::5".to_string()),
+            "{list:?}"
+        );
+        assert!(
+            !list.iter().any(|e| e.starts_with("default/other")),
+            "{list:?}"
+        );
+        assert!(
+            list.contains(&"net:[fd00:10:244:1::/64!fd00:10:244:1::7/128]".to_string()),
+            "{list:?}"
+        );
+        assert!(list.contains(&"net:192.0.2.0/24".to_string()), "{list:?}");
+        // 出站：IPv6 的 ipBlock 写成方括号的项，Pod 对端带上它的 IPv6 地址
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"role":"api"}},"policyTypes":["Egress"],
+                "egress":[{"to":[{"ipBlock":{"cidr":"2001:db8::/32"}},{"podSelector":{"matchLabels":{"app":"db"}}}],"ports":[{"port":8080}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "api-out".into()),
+            NetworkPolicy::parse(meta("default", "api-out"), &np, 0).unwrap(),
+        );
+        let api = s
+            .tasks
+            .values()
+            .find(|t| t.meta.name == "api")
+            .unwrap()
+            .clone();
+        let eg = egress_list(&s, &api).unwrap().join(",");
+        let v6 = |x: &str| ak_proto::ipv6::parse_ipv6(x).unwrap();
+        assert!(
+            ak_proto::policy::allows6(&eg, &v6("2001:db8::1"), 8080),
+            "{eg}"
+        );
+        assert!(
+            ak_proto::policy::allows6(&eg, &v6("fd00:10:244:2::9"), 8080),
+            "{eg}"
+        );
+        assert!(
+            !ak_proto::policy::allows6(&eg, &v6("fd00:10:244:2::8"), 8080),
+            "{eg}"
+        );
+        assert!(ak_proto::policy::allows(&eg, [10, 244, 2, 9], 8080), "{eg}");
+        assert!(!ak_proto::policy::allows(&eg, [10, 244, 2, 9], 80), "{eg}");
+        // 错误的 IPv6 网段
+        let bad = Json::parse(r#"{"spec":{"podSelector":{},"ingress":[{"from":[{"ipBlock":{"cidr":"fd00::/129"}}]}]}}"#)
+            .unwrap();
+        assert!(NetworkPolicy::parse(meta("default", "bad"), &bad, 0).is_err());
+    }
 }
