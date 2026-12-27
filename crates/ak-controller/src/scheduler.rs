@@ -442,6 +442,14 @@ pub fn tick(s: &mut State) -> usize {
             .num("run", u64::from(t.attempts + 1))
             .text("prog", &t.spec.src)
             .finish();
+        // NetworkPolicy 按对端地址认人：新 Pod 的地址先下发给放行它的服务型 Pod（POLICY 在 RUN 之前发出），
+        // 免得它一开始就发起的连接因为白名单里还没有它的地址被拒绝
+        if own_ip.is_some() && !s.netpols.is_empty() {
+            let old = s.tasks.get(&id).and_then(|t| t.pod_ip.clone());
+            s.tasks.get_mut(&id).unwrap().pod_ip = own_ip.clone();
+            crate::netpol::refresh(s);
+            s.tasks.get_mut(&id).unwrap().pod_ip = old;
+        }
         // 高可用：绑定结果先复制给多数副本再发 RUN（ha::run 里发），主副本这时挂了，新主副本
         // 知道这个 Pod 绑在哪个节点上，节点重新注册时没报告它就重排，不会两处都跑
         let ha = s.ha.is_some();
