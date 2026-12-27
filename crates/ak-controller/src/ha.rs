@@ -1019,6 +1019,11 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
             if let Err(e) = apply_snapshot(&mut s, &text) {
                 eprintln!("[ha] could not apply the committed state: {e}");
             }
+        } else {
+            // 本地的 akv 日志还在从头追（已提交的状态里还只有 `/akha/leader` 这类键）：
+            // 这次没有可以整个装上的状态，内存里还是 state.json 里的（可能是旧主副本没提交的）状态。
+            // 下一次有状态的时候还要整个装一次，不能接着增量应用，否则会在旧状态上叠加。
+            h.follower_fresh = true;
         }
     } else {
         crate::persist::after_update(&s, &touched);
@@ -1752,6 +1757,21 @@ mod tests {
         }
         let status = sts[l].lock().unwrap().ha.as_ref().unwrap().status_json();
         assert!(status.contains(r#""role":"leader""#), "{status}");
+        // 跟随者头一次拿到状态时是整个装上的（不检查）：再提交一次，让它们增量应用
+        sts[l].lock().unwrap().submit(crate::state::TaskSpec {
+            src: "3 .".into(),
+            fuel: 1000,
+            ..Default::default()
+        });
+        assert!(replicate(&sts[l], true));
+        let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+        for (i, s) in sts.iter().enumerate() {
+            if i != l {
+                wait("the follower applies the second transaction", 10, || {
+                    crate::persist::snapshot(&s.lock().unwrap()) == want
+                });
+            }
+        }
         // 交叉检查（测试里总是开着）：增量的结果和整个状态一样
         for st in &sts {
             let h = st.lock().unwrap();
