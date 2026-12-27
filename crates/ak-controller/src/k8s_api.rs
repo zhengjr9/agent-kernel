@@ -1008,17 +1008,22 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                 )
             })
             .collect(),
+        // 每个地址族一个：`<svc>-ak`（IPv4）、`<svc>-ak6`（IPv6，双栈和只要 IPv6 的 Service）
         Kind::EndpointSlice => s
             .services
             .values()
             .filter(|v| in_ns(&v.meta.namespace))
-            .map(|v| {
-                view(
-                    &v.meta.namespace,
-                    &crate::netsvc::endpointslice_name(&v.meta.name),
-                    vec![("kubernetes.io/service-name".into(), v.meta.name.clone())],
-                    crate::netsvc::endpointslice_json(s, v),
-                )
+            .flat_map(|v| {
+                crate::dualstack::slices(v)
+                    .into_iter()
+                    .map(move |(name, f)| {
+                        view(
+                            &v.meta.namespace,
+                            &name,
+                            vec![("kubernetes.io/service-name".into(), v.meta.name.clone())],
+                            crate::dualstack::slice_json(s, v, f),
+                        )
+                    })
             })
             .collect(),
         Kind::Endpoints => s
@@ -1708,15 +1713,13 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 "NAMESPACE", "NAME", "ADDRESSTYPE", "PORTS", "ENDPOINTS", "AGE"
             );
             for v in items {
-                let Some(svc) = v
-                    .name
-                    .strip_suffix("-ak")
-                    .and_then(|n| s.services.get(&(v.ns.clone(), n.to_string())))
+                let Some((svc, fam)) = crate::dualstack::slice_owner(&v.name)
+                    .and_then(|(n, f)| Some((s.services.get(&(v.ns.clone(), n.to_string()))?, f)))
                 else {
                     continue;
                 };
                 let eps = crate::netsvc::endpoints(s, &v.ns, svc);
-                let ips: Vec<String> = eps.iter().map(|e| e.2.clone()).collect();
+                let ips = crate::dualstack::slice_ips(s, svc, fam);
                 let port = eps
                     .first()
                     .map(|e| e.3.to_string())
@@ -1726,7 +1729,7 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     "{:<10} {:<24} {:<12} {:<8} {:<40} {:>5}",
                     v.ns,
                     v.name,
-                    "IPv4",
+                    fam.name(),
                     port,
                     if ips.is_empty() {
                         "<unset>".into()
@@ -2194,8 +2197,16 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
         Kind::Service => {
             let _ = writeln!(
                 o,
-                "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
-                "NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "SELECTOR", "BACKENDS", "AGE"
+                "{:<10} {:<20} {:<12} {:<14} {:<12} {:<14} {:<24} {:<24} {:>5}",
+                "NAMESPACE",
+                "NAME",
+                "TYPE",
+                "CLUSTER-IP",
+                "PORT(S)",
+                "EXTERNAL-IP",
+                "SELECTOR",
+                "BACKENDS",
+                "AGE"
             );
             // ExternalName 的 BACKENDS 列显示目标名字（kubectl 的 EXTERNAL-IP 列）
             for sv in s
@@ -2211,11 +2222,13 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                 let b = service_backends(s, sv);
                 let _ = writeln!(
                     o,
-                    "{:<10} {:<20} {:<10} {:<14} {:<12} {:<24} {:<24} {:>5}",
+                    "{:<10} {:<20} {:<12} {:<14} {:<12} {:<14} {:<24} {:<24} {:>5}",
                     sv.meta.namespace,
                     sv.meta.name,
                     if sv.external_name.is_some() {
                         "ExternalName"
+                    } else if sv.lb.is_some() {
+                        "LoadBalancer"
                     } else if sv.node_port {
                         "NodePort"
                     } else {
@@ -2227,6 +2240,7 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                         sv.cluster_ip.as_deref().unwrap_or("None")
                     },
                     crate::k8s::service_ports_text(&sv.ports),
+                    crate::lb::external_ip_text(sv),
                     if sel.is_empty() {
                         "<none>".to_string()
                     } else {
@@ -2303,9 +2317,11 @@ fn exists(s: &State, kind: Kind, ns: &str, name: &str) -> bool {
         Kind::ResourceQuota => s.quotas.contains_key(&k),
         Kind::LimitRange => s.limitranges.contains_key(&k),
         Kind::Endpoints => s.services.contains_key(&k),
-        Kind::EndpointSlice => name
-            .strip_suffix("-ak")
-            .is_some_and(|n| s.services.contains_key(&(ns.to_string(), n.to_string()))),
+        Kind::EndpointSlice => crate::dualstack::slice_owner(name).is_some_and(|(n, f)| {
+            s.services
+                .get(&(ns.to_string(), n.to_string()))
+                .is_some_and(|v| crate::dualstack::slices(v).iter().any(|x| x.1 == f))
+        }),
         Kind::Lease => {
             s.leases.contains_key(&k)
                 || (ns == crate::lease::NODE_LEASE_NS && s.nodes.contains_key(name))
@@ -2645,7 +2661,8 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
             crate::k8s::assign_node_ports(s, &key, node_port, &mut ports, None)
                 .map_err(|e| fail(422, "Invalid", e))?;
             let want = j.at(&["spec", "clusterIP"]).and_then(Json::str);
-            let cluster_ip = if external_name.is_some() {
+            let lb = crate::lb::parse_spec(j, None).map_err(|e| fail(422, "Invalid", e))?;
+            let (cluster_ip, net) = if external_name.is_some() {
                 if want.is_some_and(|w| !w.is_empty()) {
                     return Err(fail(
                         422,
@@ -2653,15 +2670,18 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                         "spec.clusterIP: Invalid value: may not be set for ExternalName services",
                     ));
                 }
-                None
-            } else if want == Some("None") {
-                None
+                (None, Default::default())
             } else {
-                Some(
-                    crate::k8s::allocate_cluster_ip(s, want)
-                        .map_err(|e| fail(422, "Invalid", e))?,
-                )
+                // 双栈：clusterIP / clusterIPs / ipFamilies / ipFamilyPolicy（dualstack.rs）
+                crate::dualstack::assign_new(s, j).map_err(|e| fail(422, "Invalid", e))?
             };
+            if lb.is_some() && cluster_ip.is_none() {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "spec.clusterIP: Invalid value: \"None\": may not be set to 'None' for LoadBalancer services",
+                ));
+            }
             s.services.insert(
                 key,
                 Service {
@@ -2675,6 +2695,8 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                     seq: 0,
                     calls_ok: 0,
                     calls_failed: 0,
+                    net,
+                    lb,
                 },
             );
         }
@@ -3122,14 +3144,29 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 sv.ports.clone()
             };
             let old = sv.ports.clone();
+            let old_lb = sv.lb.clone();
+            let headless = sv.cluster_ip.is_none();
             let _ = sv;
             crate::k8s::assign_node_ports(s, &key, node_port, &mut ports, Some(&old))
                 .map_err(|e| fail(422, "Invalid", e))?;
+            // 双栈的升级 / 降级、LoadBalancer 的设置（分到的地址留着）
+            let net = crate::dualstack::update(s, &key, j).map_err(|e| fail(422, "Invalid", e))?;
+            let lb =
+                crate::lb::parse_spec(j, old_lb.as_ref()).map_err(|e| fail(422, "Invalid", e))?;
+            if lb.is_some() && headless {
+                return Err(fail(
+                    422,
+                    "Invalid",
+                    "spec.type: Invalid value: \"LoadBalancer\": a headless service cannot be a LoadBalancer service",
+                ));
+            }
             let sv = s.services.get_mut(&key).unwrap();
             sv.ports = ports;
             sv.node_port = node_port;
             sv.selector = selector;
             sv.meta.labels = labels;
+            sv.net = net;
+            sv.lb = lb;
         }
         Kind::Role | Kind::ClusterRole => {
             let rules = crate::auth::parse_rules(j).map_err(e400)?;

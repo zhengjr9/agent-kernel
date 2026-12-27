@@ -31,6 +31,10 @@ const HELP: &str = "akd [选项]
   --ingress ADDR      Ingress 入口（HTTP，比如 0.0.0.0:8081）：按 Ingress 规则把请求转给 Service
   --ingress-https ADDR Ingress 的 HTTPS 入口：按 SNI 用 Ingress spec.tls 里 Secret 的证书
   --node-ports IP     NodePort Service 的节点端口开在这个地址上（比如 0.0.0.0；不写就不开）
+  --lb-pool LIST      type: LoadBalancer 的地址池（`127.13.0.10-127.13.0.20,10.0.0.0/28`，还可以写在 ConfigMap
+                      kube-system/akd-loadbalancer 的 addresses 里，两处合起来用）。akd 在分到的地址上监听
+                      Service 的端口并转给端点，所以地址要在这台机器上（127.0.0.0/8 不用 root；真实部署把地址加到
+                      网卡上或开 ip_nonlocal_bind，akd 自己不改网络配置）
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
@@ -145,6 +149,11 @@ fn main() {
             }
             "--ingress" => ingress = Some(val("--ingress")),
             "--ingress-https" => ingress_https = Some(val("--ingress-https")),
+            "--lb-pool" => {
+                let v = val("--lb-pool");
+                ak_controller::lb::set_flag_pool(&v)
+                    .unwrap_or_else(|e| die(&format!("--lb-pool: {e}")));
+            }
             "--node-ports" => {
                 let v = val("--node-ports");
                 node_ports = Some(
@@ -280,6 +289,11 @@ fn main() {
         ha::boot(&st);
         let st = st.clone();
         thread::spawn(move || ha::run(st));
+    }
+    // LoadBalancer 的 speaker：在分到的外部地址上监听（只有地址池里分出去的地址）
+    if federation.is_none() {
+        let st = st.clone();
+        thread::spawn(move || ak_controller::lb::serve(st));
     }
     if let Some(ip) = node_ports {
         let st = st.clone();

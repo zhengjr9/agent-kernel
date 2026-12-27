@@ -414,15 +414,20 @@ pub fn tick(s: &mut State) -> usize {
         let serving = t.spec.ports.first().copied();
         // 这个 Pod 自己的 IP（节点在 Pod 网络里时）
         let own_ip = crate::netsvc::alloc_pod_ip(s, &name);
+        // 每个 Pod 一个网络命名空间（内核节点）：不管是不是服务型 Pod 都带上它自己的地址，
+        // 它发起的连接用这个源地址；内核二层 Pod 网络上的 Pod 还有 IPv6 地址（双栈）
+        if let Some(ip) = &own_ip {
+            line = line.kv("podip", ip);
+            if let Some(v6) = ak_proto::ipv6::pod6_text(ip) {
+                line = line.kv("podip6", &v6);
+            }
+        }
         let mut allow_sent = None;
         if let Some(port) = serving {
             line = line.num("serve", u64::from(port));
             match t.spec.port_proto(port) {
                 "http" => {}
                 p => line = line.kv("proto", p),
-            }
-            if let Some(ip) = &own_ip {
-                line = line.kv("podip", ip);
             }
             let allow = crate::netpol::allow_list(s, t);
             if let Some(a) = &allow {

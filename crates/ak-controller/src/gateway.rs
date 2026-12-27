@@ -95,6 +95,8 @@ fn handle(stream: TcpStream, st: Shared) {
                     }
                 }
                 register(&mut s, &n, &m, conn, tx.clone());
+                // externalTrafficPolicy: Local 要知道哪些节点在 akd 这台宿主机上（lb.rs）
+                crate::lb::note_node_peer(&n, &peer);
                 if name.as_deref() != Some(&n) {
                     eprintln!("[gateway] node {n} registered from {peer}");
                 }
@@ -565,7 +567,9 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             }
             match m.get("mode") {
                 Some("service") => {
-                    let ip = m.get("ip").unwrap_or("");
+                    // 双栈：IPv6 的 ClusterIP 写成规范形式再找
+                    let ip_norm = crate::dualstack::normalize(m.get("ip").unwrap_or(""));
+                    let ip = ip_norm.as_str();
                     // clusterset 虚拟 IP（ServiceImport，见 mcs.rs）
                     if !s
                         .services
@@ -610,7 +614,12 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                             crate::netsvc::pick_endpoint(s, &ns, &svc)
                         {
                             let net = |n: &str| s.nodes.get(n).and_then(|x| x.podnet.clone());
-                            let direct = net(node).is_some() && net(node) == net(&ep_node);
+                            let same = net(node).is_some() && net(node) == net(&ep_node);
+                            // 发往 IPv6 ClusterIP 的请求直连端点的 IPv6 地址（`[地址]:端口`）；
+                            // 端点没有 IPv6 地址时（模拟节点）经控制面转过去
+                            let direct_to = crate::dualstack::endpoint_text(ip, &ep_ip, ep_port)
+                                .filter(|_| same);
+                            let direct = direct_to.is_some();
                             s.event(
                                 node,
                                 &format!("task:{id}"),
@@ -624,8 +633,8 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                                     }
                                 ),
                             );
-                            if direct {
-                                reply(tx, Ok((0, format!("{ep_ip}:{ep_port}"))));
+                            if let Some(to) = direct_to {
+                                reply(tx, Ok((0, to)));
                                 return Ok(());
                             }
                             let to = crate::state::Invoke::Task {
@@ -776,6 +785,14 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             let name = m.get_text("name").unwrap_or_default();
             let ns = m.get_text("ns").unwrap_or_else(|| "default".into());
             let l = Line::new("ANSWER").num("task", id);
+            if m.get("type") == Some("AAAA") {
+                // 双栈：IPv6 地址（只有 Pod 网卡的节点）
+                let _ = tx.send(match crate::dualstack::resolve6_for_node(s, &name, &ns) {
+                    Ok(a) => l.text("text", &a).finish(),
+                    Err(e) => l.text("error", &e).finish(),
+                });
+                return;
+            }
             let _ = tx.send(match crate::netsvc::resolve_for_node(s, &name, &ns) {
                 Ok(a) => l
                     .text("text", &format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
