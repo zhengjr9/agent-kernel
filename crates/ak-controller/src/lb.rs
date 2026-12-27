@@ -16,7 +16,7 @@
 //! Pod 时按请求起 Pod）。地址要是这台宿主机自己的地址才绑得上：测试用 127.0.0.0/8 里的地址（Linux 上整个
 //! 127/8 都在回环上，不要 root）；真正部署时把池里的地址加到宿主机的网卡上（`ip addr add`，或者用
 //! `net.ipv4.ip_nonlocal_bind=1` 再由路由器 / ARP 把地址引到这台机器），akd 不改宿主机的网络配置。
-//! 绑不上的地址打一行日志、记一条 `LoadBalancerBindFailed` 事件。只有主副本转发。
+//! 绑不上的地址打一行日志、记一条 `LoadBalancerBindFailed` 事件，每 10 秒再试。只有主副本转发。
 //!
 //! **`externalTrafficPolicy`**：`Cluster`（默认）时任何节点上的端点都行，Pod 看不到客户端的地址
 //! （`REQUEST_PEER` 为空，相当于 kube-proxy 的 SNAT），NetworkPolicy 把它当集群外的来源；`Local` 时只用

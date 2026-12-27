@@ -29,7 +29,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 |---|---|
 | 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。割り込み駆動（APIC タイマ、IOAPIC、MSI-X）でマルチコア（SMP）、プリエンプティブな優先度スケジューラを持ち、Pod はそれぞれ自分のカーネルスレッドで動きます。ノードは既定で CPU ごとに 1 つの Pod を同時に動かします。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを隔離された ring 3 プロセスとして動かし、ノードのディスクはジャーナルと権限のあるファイルシステムで管理します。 |
 | 🪝 **AI エージェント向けフック** | カーネル内の `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`、コントロールプレーンの `admission`、`schedule` にロジックを掛けられます。フックはツールの全引数を見て、観察、拒否、人への承認依頼ができ、名前空間に限定したり HMAC / Ed25519 の署名を必須にしたりできます。判定はすべて監査記録に残ります。 |
-| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。整数、浮動小数点、文字列、リストとマップ、JSON、正規表現、`try`/`catch`、名前付きの値、標準ライブラリがあります。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep` など。 |
+| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。整数、浮動小数点、文字列、リストとマップ、JSON、正規表現、`try`/`catch`、名前付きの値、標準ライブラリがあります。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`ping`、`file`、`sleep` など。 |
 | ♻️ **障害に強いエージェント** | 記憶はコントロールプレーンにあり、既定では Pod ごと、名前空間内で共有もでき、高可用で複製されます。`checkpoint: true` の Pod はノードを失っても別のノードで最後のツール呼び出しから再開し、済んだ呼び出しは繰り返しません。Pod ごとのツール予算と人による承認でエージェントを制御します。 |
 | ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、組み込みの akv で複製される高可用性（オブジェクトごとに 1 キー、etcd 流の Raft）も備えます。 |
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
