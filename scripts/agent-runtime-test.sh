@@ -289,7 +289,9 @@ grep -q "step 1 done on sim-a" <<<"$out" && grep -q "step 5 done on sim-b" <<<"$
 stats=$(curl -s "http://127.0.0.1:$WEB/stats")
 [[ "$stats" == '{"/step/1": 1, "/step/2": 1, "/step/3": 1, "/step/4": 1, "/step/5": 1}' ]] \
   && pass "no side-effecting call was repeated after the resume ($stats)" || fail "posts: $stats"
-TID=$($A get pod long-job | grep -oE '"uid":"pod-[0-9]+"' | grep -oE '[0-9]+' | head -1)
+# 任务编号：从原生的 /tasks 列表里按名字找（metadata.uid 是 UUID，不带编号）
+TID=$(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/tasks" \
+  | python3 -c 'import json, sys; print(next(t["id"] for t in json.load(sys.stdin) if t["name"] == "long-job" and t["namespace"] == "default"))')
 has '"attempts":2' curl -s -H "Authorization: Bearer $ADMIN" "http://$API/tasks/$TID" \
   && pass "the pod ran twice (attempts=2)" || fail "attempts"
 grep -q "task .*: start" "$D/sim-b.log" && pass "sim-b's agent started the resumed task" || fail "sim-b log"

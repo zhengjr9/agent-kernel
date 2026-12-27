@@ -39,7 +39,7 @@
 | 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。还有每个 Pod 的执行记录、Prometheus 的 `/metrics` 和评测工具。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 332 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 358 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -501,12 +501,12 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/kernel-test.sh` | 40 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
-| `scripts/kubectl-test.sh` | 332 项：官方 `kubectl` 经 HTTPS 操作 `akd` |
+| `scripts/kubectl-test.sh` | 358 项：官方 `kubectl` 经 HTTPS 操作 `akd`，包括什么都不改的服务端 dry run（`--dry-run=server`、`kubectl diff`）和对象的 uid（随机 UUID，重建换新的，重启后不变） |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
 | `scripts/agent-runtime-test.sh` | 43 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
 | `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
-| `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复 |
+| `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复，对象的 uid 一直不变 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG），虚拟机有 2 个 CPU，旁边同时跑调度器自检 |
 | `scripts/smp-test.sh` | 29 项多核内核节点的检查：1、2、4 个 CPU 和关掉中断时的自检，2 个 CPU 的节点上两个 CPU 密集的 Pod 同时跑，L2 Pod 和忙着的 Pod 一起跑，一个 CPU 上有死循环时服务型 Pod 和第二个 Pod 照样及时响应，高优先级的 Pod 先跑完，`sleep` / `time` / `ms`，APIC 定时器、MSI-X 和 IPI 的计数 |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |

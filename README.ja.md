@@ -39,7 +39,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🤖 **モデル側のエージェント・ハーネス** | `akd` が Anthropic Messages API と OpenAI 互換のエンドポイントに自分でつなぎます（ストリーミング、リトライ、レート制限、トークンと費用の記録、予算）。設定は名前空間ごとの ConfigMap と Secret です。`chat` は会話を保ち、`agent` ではモデルが主導します。モデルのツール呼び出し（組み込みツール、Pod が公開するワード、MCP サーバー）は Pod のノードに戻って実行され、Pod の caps、フック、NetworkPolicy がそのまま効きます。Pod ごとの実行記録、Prometheus の `/metrics`、評価ツールも付いています。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 332 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 358 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -501,12 +501,12 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/kernel-test.sh` | 40 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、ユーザーモード ELF Pod の出力と終了コード、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
-| `scripts/kubectl-test.sh` | 332 項目：公式 `kubectl` が HTTPS で `akd` を操作します |
+| `scripts/kubectl-test.sh` | 358 項目：公式 `kubectl` が HTTPS で `akd` を操作します。何も変更しないサーバー側 dry run（`--dry-run=server`、`kubectl diff`）とオブジェクトの uid（ランダムな UUID、作り直すと新しくなり、再起動しても変わらない）を含みます |
 | `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
 | `scripts/agent-runtime-test.sh` | 43 項目、シミュレートノード 2 台：AgentScript の新しい値と `try`/`catch`、Pod ごとの記憶と共有の記憶（コントロールプレーンの再起動後も残る）、署名付き・名前空間付きで全引数を見るフック、admission フック、予算、akctl と `kubectl create --raw` による人の承認、タイムアウト、監査記録、実行中にノードを止められた Pod がもう一方のノードでチェックポイントから再開し POST を一度も繰り返さないこと |
 | `scripts/agent-harness-test.sh` | モデル側の 62 項目。ローカルの偽の Anthropic、OpenAI 互換、MCP サーバーを相手に（本物の API にはつながない）：鍵は Secret から取りログに出ない、SSE ストリーミングが `logs -f` に流れる、429 とタイムアウトのリトライ、5xx、予算、レート制限、コンテキストの要約、組み込みツール・ワード・MCP ツールを使うエージェントループ（MCP の並列呼び出し）、モデル主導の呼び出しにも caps・フック・NetworkPolicy が効く、HTTPS、実行記録、`/metrics`、`akctl eval` |
 | `scripts/e2e.sh` | フック、ask、カーネルノード上のエージェントループ、権限、燃料、Pod ごとの記憶と共有の記憶、VMX への配置、ノード障害時の再スケジュール |
-| `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元 |
+| `scripts/ha-test.sh` | akv 上の akd 3 レプリカ：書き込み確定直後のリーダー停止、少数派への分断、スナップショットでの追いつき、全台再起動後のログからの復元。その間オブジェクトの uid は変わらない |
 | `scripts/nested-test.sh` | カーネルの下で L2 ゲストを動かします（KVM があれば KVM、なければ TCG）。VM は 2 CPU で、隣でスケジューラの自己テストも動かします |
 | `scripts/smp-test.sh` | マルチ CPU のカーネルノードで 29 項目：1・2・4 CPU と割り込みなしの自己テスト、2 CPU のノードで CPU を食う Pod 2 つが同時に動くこと、忙しい Pod の隣での L2 Pod、1 CPU で無限ループが動いていてもサービス Pod と 2 つ目の Pod がすぐ応えること、高優先度の Pod が先に終わること、`sleep` / `time` / `ms`、APIC タイマ・MSI-X・IPI の回数 |
 | `scripts/akv-test.sh` | 3 レプリカの akv で 61 項目：リーダー停止、全台再起動、壊れた WAL、スナップショットでの追いつき、リース、watch、learner の参加と昇格、リーダーの削除と移譲、公式 `etcdctl` による gRPC、etcd 3.6.4 との応答と etcdctl 出力の比較 |
