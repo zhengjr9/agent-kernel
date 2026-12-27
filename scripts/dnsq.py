@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tiny DNS client for the tests: dnsq.py SERVER:PORT NAME TYPE [tcp]  (TYPE = A, CNAME, SRV, PTR, AAAA).
 Prints one line per answer record: "SRV 0 100 80 target", "PTR name", "A 1.2.3.4", or the rcode."""
-import socket, struct, sys
+import ipaddress, socket, struct, sys
 
 TYPES = {"A": 1, "CNAME": 5, "PTR": 12, "AAAA": 28, "SRV": 33}
 
@@ -54,6 +54,8 @@ def main():
         d = i + 10
         if rt == 1:
             print("A", ".".join(map(str, b[d:d + 4])))
+        elif rt == 28:
+            print("AAAA", ipaddress.IPv6Address(b[d:d + 16]).compressed)
         elif rt == 5:
             print("CNAME", name_at(b, d)[0])
         elif rt == 12:
