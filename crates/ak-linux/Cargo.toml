@@ -1,0 +1,6 @@
+[package]
+name = "ak-linux"
+description = "容器镜像的根文件系统归档、内存文件系统和 Linux 系统调用 ABI 的文件部分（no_std，内核和控制面共用）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

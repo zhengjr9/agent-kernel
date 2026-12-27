@@ -90,6 +90,7 @@ fn run_case(t: &mut Tally, c: &Case) {
         gid: 0,
         max_out: 64 * 1024,
         rt: None,
+        image: None,
     };
     let mut host = TestHost {
         kv: BTreeMap::new(),
@@ -457,6 +458,7 @@ fn run_prog(elf: &[u8], argv: &[&str], fuel: u64) -> i64 {
         gid: 0,
         max_out: 64 * 1024,
         rt: None,
+        image: None,
     };
     let mut host = TestHost {
         kv: BTreeMap::new(),

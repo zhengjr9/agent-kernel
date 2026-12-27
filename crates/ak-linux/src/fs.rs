@@ -1,0 +1,1805 @@
+//! 容器里进程看到的文件系统和文件描述符：Linux 系统调用（`openat`、`read`、`getdents64`……）的文件部分。
+//!
+//! 名字空间是镜像的根文件系统（[`MemFs`]）加上 Pod 的卷（挂在 `mounts` 里的路径上，操作交给
+//! [`Host`]：节点磁盘上的 hostPath / local 卷走内核 VFS，ConfigMap / Secret / PVC 经控制面整文件读写）。
+//! 路径解析跟符号链接（最多 40 次），`..` 不会越过根，卷里没有符号链接。
+//!
+//! 打开的文件（[`OpenFile`]）用引用计数共享：`dup`、`fork` 后几个描述符共用偏移，和 Linux 一样。
+//! 管道是内存里的缓冲区；因为一个 Pod 里同一时刻只有一个进程在跑（`fork` 出来的子进程先跑完，
+//! 见内核的 linux.rs），读一个空管道时不可能等到数据，直接读到结束（0）。
+use crate::errno::*;
+use crate::memfs::{Dev, MemFs, Node, ROOT};
+use alloc::collections::VecDeque;
+use alloc::rc::{Rc, Weak};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+pub const O_ACCMODE: u32 = 3;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_NOCTTY: u32 = 0o400;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+
+/// 一个进程最多打开多少个文件
+pub const MAX_FDS: usize = 1024;
+/// 管道里最多攒多少字节
+pub const PIPE_CAP: usize = 64 << 20;
+
+/// 卷上一个文件或目录的属性
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VStat {
+    pub dir: bool,
+    pub size: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u64,
+    pub ino: u64,
+}
+
+/// 卷的写入方式（`vwrite` 的 flags）
+pub const V_CREATE: u32 = 1;
+pub const V_TRUNC: u32 = 2;
+pub const V_APPEND: u32 = 4;
+
+/// 内核提供的那一侧：卷、标准输入输出、随机数和时间。错误是正的 errno。
+pub trait Host {
+    fn vstat(&mut self, m: usize, rel: &str) -> Result<VStat, i32>;
+    fn vread(&mut self, m: usize, rel: &str, off: u64, len: usize) -> Result<Vec<u8>, i32>;
+    fn vwrite(
+        &mut self,
+        m: usize,
+        rel: &str,
+        off: u64,
+        data: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<usize, i32>;
+    /// 一层目录：(名字, 是不是目录)
+    fn vlist(&mut self, m: usize, rel: &str) -> Result<Vec<(String, bool)>, i32>;
+    fn vmkdir(&mut self, m: usize, rel: &str, mode: u32) -> Result<(), i32>;
+    /// 删文件或空目录
+    fn vremove(&mut self, m: usize, rel: &str) -> Result<(), i32>;
+    fn vchmod(&mut self, m: usize, rel: &str, mode: u32) -> Result<(), i32>;
+    /// 写标准输出（1）/ 标准错误（2）：进 Pod 的日志
+    fn out(&mut self, fd: u8, data: &[u8]) -> Result<usize, i32>;
+    /// 读标准输入：最多 `max` 字节，空的表示输入结束
+    fn stdin(&mut self, max: usize) -> Result<Vec<u8>, i32>;
+    fn random(&mut self, buf: &mut [u8]);
+    /// Unix 秒
+    fn now(&self) -> u64;
+}
+
+/// 一个卷挂在哪里
+#[derive(Debug, Clone)]
+pub struct Mount {
+    /// Pod 里的绝对路径（规整过，不以 `/` 结尾）
+    pub path: String,
+    /// 交给 [`Host`] 的卷编号
+    pub id: usize,
+    pub ro: bool,
+}
+
+/// 路径解析到的位置
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loc {
+    Mem(u32),
+    /// 卷：挂载编号（`mounts` 里的下标）和卷里的相对路径（空串是卷的根）
+    Vol(usize, String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// 不存在时是 None（只可能发生在最后一级）
+    pub loc: Option<Loc>,
+    pub parent: Loc,
+    pub name: String,
+    /// 规整后的绝对路径（没有符号链接）
+    pub abs: String,
+}
+
+/// 文件的属性（stat / statx 的内容）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stat {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: (u32, u32),
+    pub size: u64,
+    pub mtime: u64,
+}
+
+impl Stat {
+    /// `struct stat`（x86_64，144 字节）
+    pub fn to_stat(&self) -> [u8; 144] {
+        let mut b = [0u8; 144];
+        let put = |b: &mut [u8], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+        put(&mut b, 0, &self.dev.to_le_bytes());
+        put(&mut b, 8, &self.ino.to_le_bytes());
+        put(&mut b, 16, &(self.nlink as u64).to_le_bytes());
+        put(&mut b, 24, &self.mode.to_le_bytes());
+        put(&mut b, 28, &self.uid.to_le_bytes());
+        put(&mut b, 32, &self.gid.to_le_bytes());
+        let rdev = ((self.rdev.0 as u64) << 8) | self.rdev.1 as u64;
+        put(&mut b, 40, &rdev.to_le_bytes());
+        put(&mut b, 48, &self.size.to_le_bytes());
+        put(&mut b, 56, &4096u64.to_le_bytes());
+        put(&mut b, 64, &self.size.div_ceil(512).to_le_bytes());
+        for o in [72, 88, 104] {
+            put(&mut b, o, &self.mtime.to_le_bytes());
+        }
+        b
+    }
+
+    /// `struct statx`（256 字节）
+    pub fn to_statx(&self) -> [u8; 256] {
+        let mut b = [0u8; 256];
+        let put = |b: &mut [u8], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+        // STATX_BASIC_STATS
+        put(&mut b, 0, &0x7ffu32.to_le_bytes());
+        put(&mut b, 4, &4096u32.to_le_bytes());
+        put(&mut b, 16, &self.nlink.to_le_bytes());
+        put(&mut b, 20, &self.uid.to_le_bytes());
+        put(&mut b, 24, &self.gid.to_le_bytes());
+        put(&mut b, 28, &(self.mode as u16).to_le_bytes());
+        put(&mut b, 32, &self.ino.to_le_bytes());
+        put(&mut b, 40, &self.size.to_le_bytes());
+        put(&mut b, 48, &self.size.div_ceil(512).to_le_bytes());
+        for o in [64, 80, 96, 112] {
+            put(&mut b, o, &(self.mtime as i64).to_le_bytes());
+        }
+        put(&mut b, 128, &self.rdev.0.to_le_bytes());
+        put(&mut b, 132, &self.rdev.1.to_le_bytes());
+        put(&mut b, 140, &(self.dev as u32).to_le_bytes());
+        b
+    }
+}
+
+/// 管道的缓冲区
+pub struct Pipe {
+    data: VecDeque<u8>,
+    /// 写端还在不在：每个写端的 [`OpenFile`] 拿着一份强引用
+    writers: Weak<()>,
+    readers: Weak<()>,
+}
+
+/// 打开的文件指向什么
+pub enum Obj {
+    Mem(u32),
+    Vol(usize, String),
+    Dev(Dev),
+    PipeR(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
+    PipeW(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
+}
+
+/// 打开的文件（open file description）：几个描述符可以共用一个（dup、fork）。
+pub struct OpenFile {
+    pub obj: Obj,
+    pub off: u64,
+    pub flags: u32,
+    /// 打开时的绝对路径（目录的 openat 相对它解析，fchdir 用它）
+    pub path: String,
+    /// 目录读到一半时的快照（getdents64 分几次读）
+    dir: Option<Vec<(u64, u8, String)>>,
+}
+
+impl OpenFile {
+    fn new(obj: Obj, flags: u32, path: String) -> OpenFile {
+        OpenFile {
+            obj,
+            off: 0,
+            flags,
+            path,
+            dir: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Fd {
+    pub file: Rc<RefCell<OpenFile>>,
+    pub cloexec: bool,
+}
+
+/// 一个进程的文件描述符表和当前目录（fork 时整个复制，打开的文件共享）
+#[derive(Clone)]
+pub struct Files {
+    pub fds: Vec<Option<Fd>>,
+    pub cwd: String,
+    pub umask: u32,
+}
+
+impl Files {
+    /// 0、1、2 是 Pod 的标准输入、标准输出（日志）、标准错误（日志）
+    pub fn stdio() -> Files {
+        let f = |d: Dev, flags, p: &str| {
+            Some(Fd {
+                file: Rc::new(RefCell::new(OpenFile::new(Obj::Dev(d), flags, p.into()))),
+                cloexec: false,
+            })
+        };
+        Files {
+            fds: alloc::vec![
+                f(Dev::Stdin, O_RDONLY, "/dev/stdin"),
+                f(Dev::Stdout, O_WRONLY, "/dev/stdout"),
+                f(Dev::Stderr, O_WRONLY, "/dev/stderr"),
+            ],
+            cwd: "/".into(),
+            umask: 0o022,
+        }
+    }
+
+    pub fn get(&self, fd: i32) -> Result<Rc<RefCell<OpenFile>>, i32> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.fds
+            .get(fd as usize)
+            .and_then(|f| f.as_ref())
+            .map(|f| f.file.clone())
+            .ok_or(EBADF)
+    }
+
+    /// 放到不小于 `min` 的最小空号上
+    pub fn install(
+        &mut self,
+        file: Rc<RefCell<OpenFile>>,
+        cloexec: bool,
+        min: usize,
+    ) -> Result<i32, i32> {
+        let mut i = min;
+        while i < self.fds.len() && self.fds[i].is_some() {
+            i += 1;
+        }
+        if i >= MAX_FDS {
+            return Err(EMFILE);
+        }
+        if i >= self.fds.len() {
+            self.fds.resize(i + 1, None);
+        }
+        self.fds[i] = Some(Fd { file, cloexec });
+        Ok(i as i32)
+    }
+
+    pub fn close(&mut self, fd: i32) -> Result<(), i32> {
+        let slot = self
+            .fds
+            .get_mut(usize::try_from(fd).map_err(|_| EBADF)?)
+            .ok_or(EBADF)?;
+        if slot.take().is_none() {
+            return Err(EBADF);
+        }
+        Ok(())
+    }
+
+    pub fn dup2(&mut self, old: i32, new: i32, cloexec: bool) -> Result<i32, i32> {
+        let f = self.get(old)?;
+        if new < 0 || new as usize >= MAX_FDS {
+            return Err(EBADF);
+        }
+        let n = new as usize;
+        if n >= self.fds.len() {
+            self.fds.resize(n + 1, None);
+        }
+        self.fds[n] = Some(Fd { file: f, cloexec });
+        Ok(new)
+    }
+
+    /// execve：关掉带 FD_CLOEXEC 的
+    pub fn exec(&mut self) {
+        for f in self.fds.iter_mut() {
+            if f.as_ref().is_some_and(|f| f.cloexec) {
+                *f = None;
+            }
+        }
+    }
+}
+
+/// 一个 Pod 的文件系统（根文件系统 + 卷），这个 Pod 的所有进程共用。
+pub struct Fs {
+    pub mem: MemFs,
+    pub mounts: Vec<Mount>,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+fn norm(path: &str) -> String {
+    let mut v: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                v.pop();
+            }
+            c => v.push(c),
+        }
+    }
+    let mut s = String::from("/");
+    s.push_str(&v.join("/"));
+    s
+}
+
+fn join(base: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        base.to_string()
+    } else if base.is_empty() {
+        rel.to_string()
+    } else {
+        alloc::format!("{base}/{rel}")
+    }
+}
+
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+const DT_CHR: u8 = 2;
+
+impl Fs {
+    /// `mounts` 的路径要规整过；挂载点在根文件系统里不存在时补上目录（`ls /` 看得到）。
+    /// 还补上 `/dev`（null、zero、random……）、`/proc`、`/tmp`。
+    pub fn new(mut mem: MemFs, mut mounts: Vec<Mount>, uid: u32, gid: u32) -> Fs {
+        for m in mounts.iter_mut() {
+            m.path = norm(&m.path);
+        }
+        // 最长的挂载路径优先
+        mounts.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        let dev = mem.mkdir_p("dev", 0);
+        for (name, d, mode) in [
+            ("null", Dev::Null, 0o666),
+            ("zero", Dev::Zero, 0o666),
+            ("full", Dev::Full, 0o666),
+            ("random", Dev::Random, 0o444),
+            ("urandom", Dev::Random, 0o444),
+            ("stdin", Dev::Stdin, 0o666),
+            ("stdout", Dev::Stdout, 0o666),
+            ("stderr", Dev::Stderr, 0o666),
+            ("tty", Dev::Stdout, 0o666),
+        ] {
+            if mem.child(dev, name).is_none() {
+                let _ = mem.create(dev, name, Node::Dev(d), mode, 0, 0, 0);
+            }
+        }
+        mem.mkdir_p("proc/self", 0);
+        let tmp = mem.mkdir_p("tmp", 0);
+        if let Some(t) = mem.get_mut(tmp) {
+            t.mode = 0o1777;
+        }
+        for m in &mounts {
+            mem.mkdir_p(m.path.trim_start_matches('/'), 0);
+        }
+        Fs {
+            mem,
+            mounts,
+            uid,
+            gid,
+        }
+    }
+
+    fn mount_at(&self, abs: &str) -> Option<usize> {
+        self.mounts.iter().position(|m| m.path == abs)
+    }
+
+    /// 相对 `base`（绝对路径）解析 `path`，`follow` 决定最后一级是符号链接时跟不跟。
+    pub fn resolve(&self, base: &str, path: &str, follow: bool) -> Result<Resolved, i32> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        if path.len() > 4096 {
+            return Err(ENAMETOOLONG);
+        }
+        let mut todo: VecDeque<String> = VecDeque::new();
+        let start = if path.starts_with('/') {
+            String::from(path)
+        } else {
+            join(base, path)
+        };
+        for c in start.split('/').filter(|c| !c.is_empty()) {
+            todo.push_back(c.to_string());
+        }
+        // (绝对路径的各级, 每级的位置)
+        let mut names: Vec<String> = Vec::new();
+        let mut locs: Vec<Loc> = alloc::vec![Loc::Mem(ROOT)];
+        let mut links = 0;
+        let mut missing = false;
+        while let Some(c) = todo.pop_front() {
+            let last = todo.is_empty();
+            if missing {
+                return Err(ENOENT);
+            }
+            match c.as_str() {
+                "." => {
+                    if last {
+                        // `a/.`：就是 a 本身
+                    }
+                    continue;
+                }
+                ".." => {
+                    if !names.is_empty() {
+                        names.pop();
+                        locs.pop();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let cur = locs.last().unwrap().clone();
+            let mut abs = String::new();
+            for n in &names {
+                abs.push('/');
+                abs.push_str(n);
+            }
+            abs.push('/');
+            abs.push_str(&c);
+            let next = match cur {
+                Loc::Vol(m, rel) => Some(Loc::Vol(m, join(&rel, &c))),
+                Loc::Mem(dir) => {
+                    if let Some(m) = self.mount_at(&abs) {
+                        Some(Loc::Vol(m, String::new()))
+                    } else {
+                        if !self.mem.is_dir(dir) {
+                            return Err(ENOTDIR);
+                        }
+                        match self.mem.child(dir, &c) {
+                            None => None,
+                            Some(ino) => {
+                                if let Some(Node::Link(t)) = self.mem.get(ino).map(|i| &i.node) {
+                                    if !last || follow {
+                                        links += 1;
+                                        if links > 40 {
+                                            return Err(ELOOP);
+                                        }
+                                        if t.starts_with('/') {
+                                            names.clear();
+                                            locs.truncate(1);
+                                        }
+                                        for x in t.split('/').filter(|x| !x.is_empty()).rev() {
+                                            todo.push_front(x.to_string());
+                                        }
+                                        continue;
+                                    }
+                                }
+                                Some(Loc::Mem(ino))
+                            }
+                        }
+                    }
+                }
+            };
+            names.push(c);
+            match next {
+                Some(l) => locs.push(l),
+                None => {
+                    // 不存在：只能是最后一级（中间的报 ENOENT）
+                    missing = true;
+                    locs.push(Loc::Mem(u32::MAX));
+                }
+            }
+        }
+        let mut abs = String::new();
+        for n in &names {
+            abs.push('/');
+            abs.push_str(n);
+        }
+        if abs.is_empty() {
+            abs.push('/');
+        }
+        let name = names.last().cloned().unwrap_or_default();
+        let parent = if locs.len() >= 2 {
+            locs[locs.len() - 2].clone()
+        } else {
+            Loc::Mem(ROOT)
+        };
+        let loc = if missing {
+            None
+        } else {
+            Some(locs.last().unwrap().clone())
+        };
+        Ok(Resolved {
+            loc,
+            parent,
+            name,
+            abs,
+        })
+    }
+
+    /// 卷上的位置存在吗
+    fn vexists(&self, h: &mut dyn Host, m: usize, rel: &str) -> Result<Option<VStat>, i32> {
+        match h.vstat(self.mounts[m].id, rel) {
+            Ok(s) => Ok(Some(s)),
+            Err(ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn stat_loc(&self, h: &mut dyn Host, l: &Loc) -> Result<Stat, i32> {
+        match l {
+            Loc::Mem(ino) => {
+                let i = self.mem.get(*ino).ok_or(ENOENT)?;
+                let rdev = match i.node {
+                    Node::Dev(d) => d.rdev(),
+                    _ => (0, 0),
+                };
+                Ok(Stat {
+                    dev: 1,
+                    ino: *ino as u64 + 1,
+                    mode: i.kind_bits() | i.mode,
+                    nlink: i.nlink.max(1),
+                    uid: i.uid,
+                    gid: i.gid,
+                    rdev,
+                    size: i.size(),
+                    mtime: i.mtime,
+                })
+            }
+            Loc::Vol(m, rel) => {
+                let s = h.vstat(self.mounts[*m].id, rel)?;
+                Ok(Stat {
+                    dev: 2 + *m as u64,
+                    ino: if s.ino != 0 {
+                        s.ino
+                    } else {
+                        // 没有 inode 号的卷（控制面的卷）：按路径算一个
+                        rel.bytes().fold(0xcbf29ce484222325u64, |a, b| {
+                            (a ^ b as u64).wrapping_mul(0x100000001b3)
+                        }) | 1
+                    },
+                    mode: if s.dir { S_IFDIR } else { S_IFREG }
+                        | if s.mode & 0o7777 != 0 {
+                            s.mode & 0o7777
+                        } else if s.dir {
+                            0o755
+                        } else {
+                            0o644
+                        },
+                    nlink: if s.dir { 2 } else { 1 },
+                    uid: s.uid,
+                    gid: s.gid,
+                    rdev: (0, 0),
+                    size: s.size,
+                    mtime: s.mtime,
+                })
+            }
+        }
+    }
+
+    fn base_of(&self, files: &Files, dirfd: i32) -> Result<String, i32> {
+        if dirfd == AT_FDCWD {
+            return Ok(files.cwd.clone());
+        }
+        let f = files.get(dirfd)?;
+        let f = f.borrow();
+        Ok(f.path.clone())
+    }
+
+    /// `openat`
+    pub fn openat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &mut Files,
+        dirfd: i32,
+        path: &str,
+        flags: u32,
+        mode: u32,
+    ) -> Result<i32, i32> {
+        let base = if path.starts_with('/') {
+            String::from("/")
+        } else {
+            self.base_of(files, dirfd)?
+        };
+        let follow = flags & O_NOFOLLOW == 0;
+        let r = self.resolve(&base, path, follow)?;
+        let acc = flags & O_ACCMODE;
+        let writes = acc == O_WRONLY || acc == O_RDWR || flags & O_TRUNC != 0;
+        let now = h.now();
+        let obj = match r.loc.clone() {
+            None => {
+                if flags & O_CREAT == 0 {
+                    return Err(ENOENT);
+                }
+                let mode = mode & !files.umask & 0o7777;
+                match &r.parent {
+                    Loc::Mem(d) => {
+                        if *d == u32::MAX {
+                            return Err(ENOENT);
+                        }
+                        let ino = self.mem.create(
+                            *d,
+                            &r.name,
+                            Node::File(Vec::new()),
+                            mode,
+                            self.uid,
+                            self.gid,
+                            now,
+                        )?;
+                        Obj::Mem(ino)
+                    }
+                    Loc::Vol(m, prel) => {
+                        if self.mounts[*m].ro {
+                            return Err(EROFS);
+                        }
+                        let rel = join(prel, &r.name);
+                        h.vwrite(self.mounts[*m].id, &rel, 0, &[], V_CREATE, mode)?;
+                        Obj::Vol(*m, rel)
+                    }
+                }
+            }
+            Some(l) => {
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return Err(EEXIST);
+                }
+                match l {
+                    Loc::Mem(ino) => {
+                        let i = self.mem.get(ino).ok_or(ENOENT)?;
+                        match &i.node {
+                            Node::Dir(_) => {
+                                if writes {
+                                    return Err(EISDIR);
+                                }
+                                Obj::Mem(ino)
+                            }
+                            Node::Link(_) => {
+                                // O_NOFOLLOW 碰到链接
+                                if flags & O_PATH == 0 {
+                                    return Err(ELOOP);
+                                }
+                                Obj::Mem(ino)
+                            }
+                            Node::Dev(d) => Obj::Dev(*d),
+                            Node::File(_) => {
+                                if flags & O_DIRECTORY != 0 {
+                                    return Err(ENOTDIR);
+                                }
+                                if flags & O_TRUNC != 0 && acc != O_RDONLY {
+                                    self.mem.truncate(ino, 0, now)?;
+                                }
+                                Obj::Mem(ino)
+                            }
+                        }
+                    }
+                    Loc::Vol(m, rel) => {
+                        let st = self.vexists(h, m, &rel)?;
+                        match st {
+                            None => {
+                                if flags & O_CREAT == 0 {
+                                    return Err(ENOENT);
+                                }
+                                if self.mounts[m].ro {
+                                    return Err(EROFS);
+                                }
+                                h.vwrite(
+                                    self.mounts[m].id,
+                                    &rel,
+                                    0,
+                                    &[],
+                                    V_CREATE,
+                                    mode & !files.umask,
+                                )?;
+                            }
+                            Some(s) => {
+                                if s.dir && writes {
+                                    return Err(EISDIR);
+                                }
+                                if !s.dir && flags & O_DIRECTORY != 0 {
+                                    return Err(ENOTDIR);
+                                }
+                                if writes && self.mounts[m].ro {
+                                    return Err(EROFS);
+                                }
+                                if flags & O_TRUNC != 0 && acc != O_RDONLY && !s.dir {
+                                    h.vwrite(self.mounts[m].id, &rel, 0, &[], V_TRUNC, 0o644)?;
+                                }
+                            }
+                        }
+                        Obj::Vol(m, rel)
+                    }
+                }
+            }
+        };
+        if flags & O_DIRECTORY != 0 {
+            if let Obj::Mem(ino) = obj {
+                if !self.mem.is_dir(ino) {
+                    return Err(ENOTDIR);
+                }
+            }
+        }
+        let f = OpenFile::new(
+            obj,
+            flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
+            r.abs,
+        );
+        files.install(Rc::new(RefCell::new(f)), flags & O_CLOEXEC != 0, 0)
+    }
+
+    pub fn pipe(&mut self, files: &mut Files, flags: u32) -> Result<(i32, i32), i32> {
+        let w = Rc::new(());
+        let rr = Rc::new(());
+        let p = Rc::new(RefCell::new(Pipe {
+            data: VecDeque::new(),
+            writers: Rc::downgrade(&w),
+            readers: Rc::downgrade(&rr),
+        }));
+        let fl = flags & O_NONBLOCK;
+        let cloexec = flags & O_CLOEXEC != 0;
+        let r = files.install(
+            Rc::new(RefCell::new(OpenFile::new(
+                Obj::PipeR(p.clone(), rr),
+                O_RDONLY | fl,
+                "pipe:".into(),
+            ))),
+            cloexec,
+            0,
+        )?;
+        match files.install(
+            Rc::new(RefCell::new(OpenFile::new(
+                Obj::PipeW(p, w),
+                O_WRONLY | fl,
+                "pipe:".into(),
+            ))),
+            cloexec,
+            0,
+        ) {
+            Ok(wfd) => Ok((r, wfd)),
+            Err(e) => {
+                let _ = files.close(r);
+                Err(e)
+            }
+        }
+    }
+
+    /// `read` / `pread64`（`at` 是 pread 的偏移，不动文件偏移）
+    pub fn read(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        len: usize,
+        at: Option<u64>,
+    ) -> Result<Vec<u8>, i32> {
+        let f = files.get(fd)?;
+        let mut f = f.borrow_mut();
+        if f.flags & O_ACCMODE == O_WRONLY {
+            return Err(EBADF);
+        }
+        let len = len.min(16 << 20);
+        let off = at.unwrap_or(f.off);
+        let data = match &f.obj {
+            Obj::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
+                Node::File(d) => {
+                    let s = (off as usize).min(d.len());
+                    d[s..(s + len).min(d.len())].to_vec()
+                }
+                Node::Dir(_) => return Err(EISDIR),
+                _ => return Err(EINVAL),
+            },
+            Obj::Vol(m, rel) => {
+                let st = h.vstat(self.mounts[*m].id, rel)?;
+                if st.dir {
+                    return Err(EISDIR);
+                }
+                h.vread(self.mounts[*m].id, rel, off, len)?
+            }
+            Obj::Dev(d) => match d {
+                Dev::Null => Vec::new(),
+                Dev::Zero | Dev::Full => alloc::vec![0; len.min(1 << 20)],
+                Dev::Random => {
+                    let mut b = alloc::vec![0; len.min(1 << 20)];
+                    h.random(&mut b);
+                    b
+                }
+                Dev::Stdin => return h.stdin(len),
+                // 读终端（标准输出、错误）：没有输入
+                Dev::Stdout | Dev::Stderr => Vec::new(),
+            },
+            Obj::PipeR(p, _) => {
+                let mut p = p.borrow_mut();
+                let k = p.data.len().min(len);
+                if k == 0 && p.writers.strong_count() > 0 && f.flags & O_NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                return Ok(p.data.drain(..k).collect());
+            }
+            Obj::PipeW(..) => return Err(EBADF),
+        };
+        if at.is_none() {
+            f.off = off + data.len() as u64;
+        }
+        Ok(data)
+    }
+
+    /// `write` / `pwrite64`
+    pub fn write(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        data: &[u8],
+        at: Option<u64>,
+    ) -> Result<usize, i32> {
+        let f = files.get(fd)?;
+        let mut f = f.borrow_mut();
+        if f.flags & O_ACCMODE == O_RDONLY && !matches!(f.obj, Obj::Dev(Dev::Stdout | Dev::Stderr))
+        {
+            return Err(EBADF);
+        }
+        let now = h.now();
+        let append = f.flags & O_APPEND != 0;
+        let n = match &f.obj {
+            Obj::Mem(ino) => {
+                let ino = *ino;
+                let off = match at {
+                    Some(o) => o,
+                    None if append => self.mem.get(ino).map(|i| i.size()).unwrap_or(0),
+                    None => f.off,
+                };
+                let n = self.mem.write_at(ino, off, data, now)?;
+                if at.is_none() {
+                    f.off = off + n as u64;
+                }
+                return Ok(n);
+            }
+            Obj::Vol(m, rel) => {
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                let (off, flags) = match at {
+                    Some(o) => (o, 0),
+                    None if append => (0, V_APPEND),
+                    None => (f.off, 0),
+                };
+                let n = h.vwrite(self.mounts[*m].id, rel, off, data, flags, 0o644)?;
+                if at.is_none() {
+                    f.off = if append {
+                        h.vstat(self.mounts[*m].id, rel)
+                            .map(|s| s.size)
+                            .unwrap_or(0)
+                    } else {
+                        off + n as u64
+                    };
+                }
+                return Ok(n);
+            }
+            Obj::Dev(d) => match d {
+                Dev::Null | Dev::Zero | Dev::Random => data.len(),
+                Dev::Full => return Err(ENOSPC),
+                Dev::Stdout | Dev::Stdin => h.out(1, data)?,
+                Dev::Stderr => h.out(2, data)?,
+            },
+            Obj::PipeW(p, _) => {
+                let mut p = p.borrow_mut();
+                if p.readers.strong_count() == 0 {
+                    return Err(EPIPE);
+                }
+                if p.data.len() + data.len() > PIPE_CAP {
+                    return Err(EAGAIN);
+                }
+                p.data.extend(data.iter().copied());
+                data.len()
+            }
+            Obj::PipeR(..) => return Err(EBADF),
+        };
+        Ok(n)
+    }
+
+    pub fn lseek(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        off: i64,
+        whence: u32,
+    ) -> Result<u64, i32> {
+        let f = files.get(fd)?;
+        let mut f = f.borrow_mut();
+        let size = match &f.obj {
+            Obj::Mem(ino) => self.mem.get(*ino).map(|i| i.size()).unwrap_or(0),
+            Obj::Vol(m, rel) => h.vstat(self.mounts[*m].id, rel)?.size,
+            Obj::Dev(_) => 0,
+            _ => return Err(ESPIPE),
+        };
+        let new = match whence {
+            0 => off,
+            1 => f.off as i64 + off,
+            2 => size as i64 + off,
+            _ => return Err(EINVAL),
+        };
+        if new < 0 {
+            return Err(EINVAL);
+        }
+        if whence == 0 && off == 0 {
+            // rewinddir
+            f.dir = None;
+        }
+        f.off = new as u64;
+        Ok(new as u64)
+    }
+
+    pub fn fstat(&self, h: &mut dyn Host, files: &Files, fd: i32) -> Result<Stat, i32> {
+        let f = files.get(fd)?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Mem(ino) => self.stat_loc(h, &Loc::Mem(*ino)),
+            Obj::Vol(m, rel) => self.stat_loc(h, &Loc::Vol(*m, rel.clone())),
+            Obj::Dev(d) => Ok(Stat {
+                dev: 3,
+                ino: 100 + *d as u64,
+                // Pod 的标准输入输出像容器运行时给的那样是管道（不是终端）
+                mode: match d {
+                    Dev::Stdin | Dev::Stdout | Dev::Stderr => S_IFIFO | 0o600,
+                    _ => S_IFCHR | 0o666,
+                },
+                nlink: 1,
+                rdev: d.rdev(),
+                ..Stat::default()
+            }),
+            Obj::PipeR(p, _) | Obj::PipeW(p, _) => Ok(Stat {
+                dev: 4,
+                ino: Rc::as_ptr(p) as u64,
+                mode: S_IFIFO | 0o600,
+                nlink: 1,
+                size: p.borrow().data.len() as u64,
+                ..Stat::default()
+            }),
+        }
+    }
+
+    /// `newfstatat` / `statx`：`AT_EMPTY_PATH` 时是 fd 本身
+    pub fn statat(
+        &self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        flags: u32,
+    ) -> Result<Stat, i32> {
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH != 0 {
+                if dirfd == AT_FDCWD {
+                    let r = self.resolve("/", &files.cwd, true)?;
+                    return self.stat_loc(h, r.loc.as_ref().ok_or(ENOENT)?);
+                }
+                return self.fstat(h, files, dirfd);
+            }
+            return Err(ENOENT);
+        }
+        let base = if path.starts_with('/') {
+            String::from("/")
+        } else {
+            self.base_of(files, dirfd)?
+        };
+        let r = self.resolve(&base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        self.stat_loc(h, r.loc.as_ref().ok_or(ENOENT)?)
+    }
+
+    /// 按路径找到一个已经存在的位置
+    pub fn locate(
+        &self,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+    ) -> Result<Resolved, i32> {
+        let base = if path.starts_with('/') {
+            String::from("/")
+        } else {
+            self.base_of(files, dirfd)?
+        };
+        self.resolve(&base, path, follow)
+    }
+
+    /// `getdents64`：返回 `linux_dirent64` 记录，最多 `cap` 字节；读完了返回空
+    pub fn getdents64(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        cap: usize,
+    ) -> Result<Vec<u8>, i32> {
+        let f = files.get(fd)?;
+        let mut f = f.borrow_mut();
+        if f.dir.is_none() {
+            let mut ents: Vec<(u64, u8, String)> = Vec::new();
+            match &f.obj {
+                Obj::Mem(ino) => {
+                    let Some(Node::Dir(m)) = self.mem.get(*ino).map(|i| &i.node) else {
+                        return Err(ENOTDIR);
+                    };
+                    ents.push((*ino as u64 + 1, DT_DIR, ".".into()));
+                    ents.push((*ino as u64 + 1, DT_DIR, "..".into()));
+                    for (name, &c) in m {
+                        let ty = match self.mem.get(c).map(|i| &i.node) {
+                            Some(Node::Dir(_)) => DT_DIR,
+                            Some(Node::Link(_)) => DT_LNK,
+                            Some(Node::Dev(_)) => DT_CHR,
+                            _ => DT_REG,
+                        };
+                        ents.push((c as u64 + 1, ty, name.clone()));
+                    }
+                    // 挂载点在根文件系统里有目录（Fs::new 补的），不用另外列
+                }
+                Obj::Vol(m, rel) => {
+                    let st = h.vstat(self.mounts[*m].id, rel)?;
+                    if !st.dir {
+                        return Err(ENOTDIR);
+                    }
+                    ents.push((1, DT_DIR, ".".into()));
+                    ents.push((1, DT_DIR, "..".into()));
+                    for (i, (name, dir)) in
+                        h.vlist(self.mounts[*m].id, rel)?.into_iter().enumerate()
+                    {
+                        ents.push((i as u64 + 2, if dir { DT_DIR } else { DT_REG }, name));
+                    }
+                }
+                _ => return Err(ENOTDIR),
+            }
+            f.dir = Some(ents);
+            f.off = 0;
+        }
+        let ents = f.dir.as_ref().unwrap();
+        let mut out = Vec::new();
+        let mut i = f.off as usize;
+        while i < ents.len() {
+            let (ino, ty, name) = &ents[i];
+            let reclen = (19 + name.len() + 1).div_ceil(8) * 8;
+            if out.len() + reclen > cap {
+                break;
+            }
+            let start = out.len();
+            out.extend_from_slice(&ino.to_le_bytes());
+            out.extend_from_slice(&((i + 1) as i64).to_le_bytes());
+            out.extend_from_slice(&(reclen as u16).to_le_bytes());
+            out.push(*ty);
+            out.extend_from_slice(name.as_bytes());
+            out.resize(start + reclen, 0);
+            i += 1;
+        }
+        if out.is_empty() && i < ents.len() {
+            return Err(EINVAL);
+        }
+        f.off = i as u64;
+        Ok(out)
+    }
+
+    pub fn chdir(&self, h: &mut dyn Host, files: &mut Files, path: &str) -> Result<(), i32> {
+        let r = self.resolve(&files.cwd, path, true)?;
+        let st = self.stat_loc(h, r.loc.as_ref().ok_or(ENOENT)?)?;
+        if st.mode & S_IFMT != S_IFDIR {
+            return Err(ENOTDIR);
+        }
+        files.cwd = r.abs;
+        Ok(())
+    }
+
+    pub fn fchdir(&self, h: &mut dyn Host, files: &mut Files, fd: i32) -> Result<(), i32> {
+        let st = self.fstat(h, files, fd)?;
+        if st.mode & S_IFMT != S_IFDIR {
+            return Err(ENOTDIR);
+        }
+        let p = files.get(fd)?.borrow().path.clone();
+        files.cwd = p;
+        Ok(())
+    }
+
+    pub fn mkdirat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, dirfd, path.trim_end_matches('/'), false)?;
+        let mode = mode & !files.umask & 0o7777;
+        if let Some(Loc::Vol(m, rel)) = &r.loc {
+            // 卷上的路径解析时不知道在不在，问一下
+            if rel.is_empty() || self.vexists(h, *m, rel)?.is_some() {
+                return Err(EEXIST);
+            }
+            if self.mounts[*m].ro {
+                return Err(EROFS);
+            }
+            return h.vmkdir(self.mounts[*m].id, rel, mode);
+        }
+        if r.loc.is_some() {
+            return Err(EEXIST);
+        }
+        match &r.parent {
+            Loc::Mem(d) => {
+                self.mem.create(
+                    *d,
+                    &r.name,
+                    Node::Dir(Default::default()),
+                    mode,
+                    self.uid,
+                    self.gid,
+                    h.now(),
+                )?;
+                Ok(())
+            }
+            Loc::Vol(m, prel) => {
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vmkdir(self.mounts[*m].id, &join(prel, &r.name), mode)
+            }
+        }
+    }
+
+    pub fn unlinkat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        flags: u32,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, dirfd, path.trim_end_matches('/'), false)?;
+        let l = r.loc.clone().ok_or(ENOENT)?;
+        let st = self.stat_loc(h, &l)?;
+        let is_dir = st.mode & S_IFMT == S_IFDIR;
+        if flags & AT_REMOVEDIR != 0 && !is_dir {
+            return Err(ENOTDIR);
+        }
+        if flags & AT_REMOVEDIR == 0 && is_dir {
+            return Err(EISDIR);
+        }
+        match (&r.parent, &l) {
+            (_, Loc::Vol(m, rel)) => {
+                if rel.is_empty() {
+                    return Err(EBUSY);
+                }
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vremove(self.mounts[*m].id, rel)
+            }
+            (Loc::Mem(d), Loc::Mem(_)) => {
+                // 挂载点不能删
+                if self
+                    .mounts
+                    .iter()
+                    .any(|m| m.path == r.abs || m.path.starts_with(&alloc::format!("{}/", r.abs)))
+                {
+                    return Err(EBUSY);
+                }
+                self.mem.unlink_name(*d, &r.name)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn renameat(
+        &mut self,
+        files: &Files,
+        od: i32,
+        op: &str,
+        nd: i32,
+        np: &str,
+    ) -> Result<(), i32> {
+        let a = self.locate(files, od, op, false)?;
+        let b = self.locate(files, nd, np, false)?;
+        a.loc.as_ref().ok_or(ENOENT)?;
+        match (&a.parent, &b.parent, &a.loc, &b.loc) {
+            (Loc::Mem(sd), Loc::Mem(dd), Some(Loc::Mem(_)), Some(Loc::Mem(_)) | None) => {
+                if *dd == u32::MAX {
+                    return Err(ENOENT);
+                }
+                self.mem.rename(*sd, &a.name, *dd, &b.name)
+            }
+            // 卷上没有 rename（akfs 没有），跨卷也不行
+            _ => Err(EXDEV),
+        }
+    }
+
+    pub fn readlinkat(&self, files: &Files, dirfd: i32, path: &str) -> Result<String, i32> {
+        let r = self.locate(files, dirfd, path, false)?;
+        match r.loc.ok_or(ENOENT)? {
+            Loc::Mem(ino) => match &self.mem.get(ino).ok_or(ENOENT)?.node {
+                Node::Link(t) => Ok(t.clone()),
+                _ => Err(EINVAL),
+            },
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn symlinkat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        target: &str,
+        dirfd: i32,
+        path: &str,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, dirfd, path, false)?;
+        if r.loc.is_some() {
+            return Err(EEXIST);
+        }
+        match r.parent {
+            Loc::Mem(d) => {
+                self.mem.create(
+                    d,
+                    &r.name,
+                    Node::Link(target.into()),
+                    0o777,
+                    self.uid,
+                    self.gid,
+                    h.now(),
+                )?;
+                Ok(())
+            }
+            Loc::Vol(..) => Err(EPERM),
+        }
+    }
+
+    pub fn linkat(
+        &mut self,
+        files: &Files,
+        od: i32,
+        op: &str,
+        nd: i32,
+        np: &str,
+    ) -> Result<(), i32> {
+        let a = self.locate(files, od, op, false)?;
+        let b = self.locate(files, nd, np, false)?;
+        if b.loc.is_some() {
+            return Err(EEXIST);
+        }
+        match (a.loc.ok_or(ENOENT)?, b.parent) {
+            (Loc::Mem(ino), Loc::Mem(d)) => {
+                if self.mem.is_dir(ino) {
+                    return Err(EPERM);
+                }
+                if d == u32::MAX {
+                    return Err(ENOENT);
+                }
+                if self.mem.child(d, &b.name).is_some() {
+                    return Err(EEXIST);
+                }
+                // 硬链接是同一个 inode：直接往目录里加一项
+                self.link(d, &b.name, ino)
+            }
+            _ => Err(EXDEV),
+        }
+    }
+
+    fn link(&mut self, dir: u32, name: &str, ino: u32) -> Result<(), i32> {
+        match self.mem.get_mut(dir).map(|i| &mut i.node) {
+            Some(Node::Dir(m)) => {
+                m.insert(name.into(), ino);
+            }
+            _ => return Err(ENOTDIR),
+        }
+        if let Some(i) = self.mem.get_mut(ino) {
+            i.nlink += 1;
+        }
+        Ok(())
+    }
+
+    pub fn chmodat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, dirfd, path, true)?;
+        self.chmod_loc(h, &r.loc.ok_or(ENOENT)?, mode)
+    }
+
+    pub fn fchmod(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        mode: u32,
+    ) -> Result<(), i32> {
+        let l = match &files.get(fd)?.borrow().obj {
+            Obj::Mem(i) => Loc::Mem(*i),
+            Obj::Vol(m, r) => Loc::Vol(*m, r.clone()),
+            _ => return Ok(()),
+        };
+        self.chmod_loc(h, &l, mode)
+    }
+
+    fn chmod_loc(&mut self, h: &mut dyn Host, l: &Loc, mode: u32) -> Result<(), i32> {
+        match l {
+            Loc::Mem(ino) => {
+                let uid = self.uid;
+                let i = self.mem.get_mut(*ino).ok_or(ENOENT)?;
+                if uid != 0 && i.uid != uid {
+                    return Err(EPERM);
+                }
+                i.mode = mode & 0o7777;
+                Ok(())
+            }
+            Loc::Vol(m, rel) => {
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vchmod(self.mounts[*m].id, rel, mode & 0o7777)
+            }
+        }
+    }
+
+    pub fn chownat(
+        &mut self,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        uid: u32,
+        gid: u32,
+        follow: bool,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, dirfd, path, follow)?;
+        match r.loc.ok_or(ENOENT)? {
+            Loc::Mem(ino) => {
+                if self.uid != 0 {
+                    return Err(EPERM);
+                }
+                let i = self.mem.get_mut(ino).ok_or(ENOENT)?;
+                if uid != u32::MAX {
+                    i.uid = uid;
+                }
+                if gid != u32::MAX {
+                    i.gid = gid;
+                }
+                Ok(())
+            }
+            Loc::Vol(..) => Err(EPERM),
+        }
+    }
+
+    pub fn truncate_fd(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        len: u64,
+    ) -> Result<(), i32> {
+        let f = files.get(fd)?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Mem(ino) => self.mem.truncate(*ino, len, h.now()),
+            Obj::Vol(m, rel) if len == 0 => h
+                .vwrite(self.mounts[*m].id, rel, 0, &[], V_TRUNC, 0o644)
+                .map(|_| ()),
+            Obj::Vol(..) => Err(EOPNOTSUPP),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn truncate_path(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        path: &str,
+        len: u64,
+    ) -> Result<(), i32> {
+        let r = self.locate(files, AT_FDCWD, path, true)?;
+        match r.loc.ok_or(ENOENT)? {
+            Loc::Mem(ino) => self.mem.truncate(ino, len, h.now()),
+            Loc::Vol(m, rel) if len == 0 => h
+                .vwrite(self.mounts[m].id, &rel, 0, &[], V_TRUNC, 0o644)
+                .map(|_| ()),
+            Loc::Vol(..) => Err(EOPNOTSUPP),
+        }
+    }
+
+    /// `faccessat`：存在，要执行（X_OK = 1）时还要有执行位
+    pub fn accessat(
+        &self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), i32> {
+        let st = self.statat(h, files, dirfd, path, 0)?;
+        if mode & 1 != 0 && st.mode & 0o111 == 0 && st.mode & S_IFMT != S_IFDIR {
+            return Err(EACCES);
+        }
+        if mode & 2 != 0 {
+            let r = self.locate(files, dirfd, path, true)?;
+            if let Some(Loc::Vol(m, _)) = r.loc {
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// execve 要的程序：按路径读出整个文件（要有执行位），返回 (绝对路径, 内容)
+    pub fn read_exec(
+        &self,
+        h: &mut dyn Host,
+        files: &Files,
+        path: &str,
+    ) -> Result<(String, Vec<u8>), i32> {
+        let r = self.locate(files, AT_FDCWD, path, true)?;
+        let l = r.loc.clone().ok_or(ENOENT)?;
+        let st = self.stat_loc(h, &l)?;
+        if st.mode & S_IFMT == S_IFDIR {
+            return Err(EACCES);
+        }
+        if st.mode & 0o111 == 0 {
+            return Err(EACCES);
+        }
+        let data = match l {
+            Loc::Mem(ino) => match &self.mem.get(ino).ok_or(ENOENT)?.node {
+                Node::File(d) => d.clone(),
+                _ => return Err(EACCES),
+            },
+            Loc::Vol(m, rel) => {
+                let mut out = Vec::new();
+                loop {
+                    let c = h.vread(self.mounts[m].id, &rel, out.len() as u64, 1 << 20)?;
+                    if c.is_empty() {
+                        break;
+                    }
+                    out.extend_from_slice(&c);
+                    if out.len() > 64 << 20 {
+                        return Err(E2BIG);
+                    }
+                }
+                out
+            }
+        };
+        Ok((r.abs, data))
+    }
+
+    /// 文件描述符的文件内容（mmap 一个文件时用）
+    pub fn file_bytes(
+        &self,
+        h: &mut dyn Host,
+        files: &Files,
+        fd: i32,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        let f = files.get(fd)?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
+                Node::File(d) => {
+                    let s = (off as usize).min(d.len());
+                    Ok(d[s..(s + len).min(d.len())].to_vec())
+                }
+                _ => Err(EACCES),
+            },
+            Obj::Vol(m, rel) => h.vread(self.mounts[*m].id, rel, off, len),
+            Obj::Dev(Dev::Zero) => Ok(Vec::new()),
+            _ => Err(EACCES),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{Entry, Kind, Writer};
+    use alloc::collections::BTreeMap;
+
+    /// 一个卷：内存里的路径 → 内容（目录是 None）
+    #[derive(Default)]
+    struct H {
+        vol: BTreeMap<String, Option<Vec<u8>>>,
+        out: Vec<u8>,
+        input: Vec<u8>,
+    }
+
+    impl Host for H {
+        fn vstat(&mut self, _m: usize, rel: &str) -> Result<VStat, i32> {
+            if rel.is_empty() {
+                return Ok(VStat {
+                    dir: true,
+                    ..VStat::default()
+                });
+            }
+            match self.vol.get(rel) {
+                Some(None) => Ok(VStat {
+                    dir: true,
+                    ..VStat::default()
+                }),
+                Some(Some(d)) => Ok(VStat {
+                    size: d.len() as u64,
+                    ..VStat::default()
+                }),
+                None => Err(ENOENT),
+            }
+        }
+        fn vread(&mut self, _m: usize, rel: &str, off: u64, len: usize) -> Result<Vec<u8>, i32> {
+            let d = self.vol.get(rel).cloned().flatten().ok_or(ENOENT)?;
+            let s = (off as usize).min(d.len());
+            Ok(d[s..(s + len).min(d.len())].to_vec())
+        }
+        fn vwrite(
+            &mut self,
+            _m: usize,
+            rel: &str,
+            off: u64,
+            data: &[u8],
+            flags: u32,
+            _mode: u32,
+        ) -> Result<usize, i32> {
+            let e = self.vol.entry(rel.into()).or_insert(Some(Vec::new()));
+            let d = e.as_mut().ok_or(EISDIR)?;
+            if flags & V_TRUNC != 0 {
+                d.clear();
+            }
+            let off = if flags & V_APPEND != 0 {
+                d.len()
+            } else {
+                off as usize
+            };
+            if d.len() < off + data.len() {
+                d.resize(off + data.len(), 0);
+            }
+            d[off..off + data.len()].copy_from_slice(data);
+            Ok(data.len())
+        }
+        fn vlist(&mut self, _m: usize, rel: &str) -> Result<Vec<(String, bool)>, i32> {
+            let pre = if rel.is_empty() {
+                String::new()
+            } else {
+                alloc::format!("{rel}/")
+            };
+            Ok(self
+                .vol
+                .iter()
+                .filter_map(|(k, v)| {
+                    let r = k.strip_prefix(&pre)?;
+                    (!r.contains('/')).then(|| (r.to_string(), v.is_none()))
+                })
+                .collect())
+        }
+        fn vmkdir(&mut self, _m: usize, rel: &str, _mode: u32) -> Result<(), i32> {
+            self.vol.insert(rel.into(), None);
+            Ok(())
+        }
+        fn vremove(&mut self, _m: usize, rel: &str) -> Result<(), i32> {
+            self.vol.remove(rel).map(|_| ()).ok_or(ENOENT)
+        }
+        fn vchmod(&mut self, _m: usize, _rel: &str, _mode: u32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn out(&mut self, _fd: u8, data: &[u8]) -> Result<usize, i32> {
+            self.out.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn stdin(&mut self, max: usize) -> Result<Vec<u8>, i32> {
+            let k = max.min(self.input.len());
+            Ok(self.input.drain(..k).collect())
+        }
+        fn random(&mut self, buf: &mut [u8]) {
+            buf.fill(7);
+        }
+        fn now(&self) -> u64 {
+            1000
+        }
+    }
+
+    fn image() -> Fs {
+        let mut w = Writer::new();
+        let e = |kind, path, link, data: &'static [u8]| Entry {
+            kind,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 1,
+            path,
+            link,
+            data,
+        };
+        w.push(&e(Kind::File, "bin/box", "", b"\x7fELFbox"));
+        w.push(&e(Kind::Symlink, "bin/sh", "box", b""));
+        w.push(&e(Kind::Symlink, "usr/bin", "/bin", b""));
+        w.push(&e(Kind::Symlink, "loop", "loop", b""));
+        w.push(&e(Kind::File, "etc/motd", "", b"hi\n"));
+        let mem = MemFs::from_archive(&w.finish(), 1 << 20).unwrap();
+        Fs::new(
+            mem,
+            alloc::vec![
+                Mount {
+                    path: "/data/".into(),
+                    id: 7,
+                    ro: false
+                },
+                Mount {
+                    path: "/cfg".into(),
+                    id: 8,
+                    ro: true
+                }
+            ],
+            0,
+            0,
+        )
+    }
+
+    #[test]
+    fn resolve_paths() {
+        let fs = image();
+        let r = fs.resolve("/", "/usr/bin/sh", true).unwrap();
+        assert_eq!(r.abs, "/bin/box");
+        let r = fs.resolve("/bin", "../usr/bin/./sh", false).unwrap();
+        assert_eq!(r.abs, "/bin/sh");
+        assert_eq!(fs.resolve("/", "/loop", true).unwrap_err(), ELOOP);
+        assert_eq!(fs.resolve("/", "/etc/motd/x", true).unwrap_err(), ENOTDIR);
+        assert_eq!(fs.resolve("/", "/nope/x", true).unwrap_err(), ENOENT);
+        let r = fs.resolve("/", "/nope", true).unwrap();
+        assert!(r.loc.is_none());
+        let r = fs.resolve("/", "/data/a/b", true).unwrap();
+        assert_eq!(r.loc, Some(Loc::Vol(0, "a/b".into())));
+        assert_eq!(
+            fs.resolve("/", "/../../etc/motd", true).unwrap().abs,
+            "/etc/motd"
+        );
+    }
+
+    #[test]
+    fn files_and_pipes() {
+        let mut fs = image();
+        let mut h = H::default();
+        let mut f = Files::stdio();
+        let fd = fs
+            .openat(&mut h, &mut f, AT_FDCWD, "/etc/motd", O_RDONLY, 0)
+            .unwrap();
+        assert_eq!(fd, 3);
+        assert_eq!(fs.read(&mut h, &f, fd, 100, None).unwrap(), b"hi\n");
+        assert_eq!(fs.read(&mut h, &f, fd, 100, None).unwrap(), b"");
+        assert_eq!(fs.lseek(&mut h, &f, fd, 1, 0).unwrap(), 1);
+        assert_eq!(fs.read(&mut h, &f, fd, 100, None).unwrap(), b"i\n");
+        // 新文件、追加、dup 共享偏移
+        let w = fs
+            .openat(
+                &mut h,
+                &mut f,
+                AT_FDCWD,
+                "/tmp/x",
+                O_WRONLY | O_CREAT | O_APPEND,
+                0o666,
+            )
+            .unwrap();
+        fs.write(&mut h, &f, w, b"ab", None).unwrap();
+        let w2 = f.dup2(w, 9, false).unwrap();
+        fs.write(&mut h, &f, w2, b"cd", None).unwrap();
+        assert_eq!(
+            fs.statat(&mut h, &f, AT_FDCWD, "/tmp/x", 0).unwrap().size,
+            4
+        );
+        assert_eq!(
+            fs.statat(&mut h, &f, AT_FDCWD, "/tmp/x", 0).unwrap().mode & 0o777,
+            0o644
+        );
+        // 标准输出
+        fs.write(&mut h, &f, 1, b"out", None).unwrap();
+        assert_eq!(h.out, b"out");
+        // 管道：写端都关了以后读到结束
+        let (r, wp) = fs.pipe(&mut f, 0).unwrap();
+        fs.write(&mut h, &f, wp, b"xyz", None).unwrap();
+        let child = f.clone();
+        f.close(wp).unwrap();
+        assert_eq!(fs.read(&mut h, &f, r, 2, None).unwrap(), b"xy");
+        drop(child);
+        assert_eq!(fs.read(&mut h, &f, r, 9, None).unwrap(), b"z");
+        assert_eq!(fs.read(&mut h, &f, r, 9, None).unwrap(), b"");
+        // 读端关了以后写是 EPIPE
+        let (r2, w3) = fs.pipe(&mut f, 0).unwrap();
+        f.close(r2).unwrap();
+        assert_eq!(fs.write(&mut h, &f, w3, b"x", None), Err(EPIPE));
+        // 卷
+        let v = fs
+            .openat(&mut h, &mut f, AT_FDCWD, "/data/f", O_RDWR | O_CREAT, 0o644)
+            .unwrap();
+        fs.write(&mut h, &f, v, b"vol", None).unwrap();
+        assert_eq!(h.vol.get("f").cloned().flatten().unwrap(), b"vol");
+        assert_eq!(
+            fs.openat(
+                &mut h,
+                &mut f,
+                AT_FDCWD,
+                "/cfg/x",
+                O_WRONLY | O_CREAT,
+                0o644
+            ),
+            Err(EROFS)
+        );
+        fs.mkdirat(&mut h, &f, AT_FDCWD, "/data/d", 0o755).unwrap();
+        assert!(h.vol.get("d").unwrap().is_none());
+        assert_eq!(
+            fs.unlinkat(&mut h, &f, AT_FDCWD, "/data", AT_REMOVEDIR),
+            Err(EBUSY)
+        );
+        // 关掉的 fd
+        f.close(fd).unwrap();
+        assert_eq!(fs.read(&mut h, &f, fd, 1, None), Err(EBADF));
+    }
+
+    #[test]
+    fn dirs() {
+        let mut fs = image();
+        let mut h = H::default();
+        let mut f = Files::stdio();
+        fs.mkdirat(&mut h, &f, AT_FDCWD, "/tmp/d", 0o777).unwrap();
+        fs.chdir(&mut h, &mut f, "/tmp/d").unwrap();
+        assert_eq!(f.cwd, "/tmp/d");
+        let x = fs
+            .openat(&mut h, &mut f, AT_FDCWD, "x", O_CREAT | O_WRONLY, 0o600)
+            .unwrap();
+        f.close(x).unwrap();
+        assert!(fs.statat(&mut h, &f, AT_FDCWD, "/tmp/d/x", 0).is_ok());
+        let d = fs
+            .openat(&mut h, &mut f, AT_FDCWD, "/", O_RDONLY | O_DIRECTORY, 0)
+            .unwrap();
+        let mut names = Vec::new();
+        loop {
+            let b = fs.getdents64(&mut h, &f, d, 64).unwrap();
+            if b.is_empty() {
+                break;
+            }
+            let mut p = 0;
+            while p < b.len() {
+                let rl = u16::from_le_bytes([b[p + 16], b[p + 17]]) as usize;
+                let name: Vec<u8> = b[p + 19..p + rl]
+                    .iter()
+                    .copied()
+                    .take_while(|c| *c != 0)
+                    .collect();
+                names.push(String::from_utf8(name).unwrap());
+                p += rl;
+            }
+        }
+        for n in [".", "..", "bin", "data", "cfg", "dev", "etc", "tmp", "usr"] {
+            assert!(names.iter().any(|x| x == n), "{n} in {names:?}");
+        }
+        assert_eq!(
+            fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/d", AT_REMOVEDIR),
+            Err(ENOTEMPTY)
+        );
+        fs.renameat(&f, AT_FDCWD, "x", AT_FDCWD, "/tmp/y").unwrap();
+        fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/d", AT_REMOVEDIR)
+            .unwrap();
+        assert_eq!(fs.readlinkat(&f, AT_FDCWD, "/bin/sh").unwrap(), "box");
+        fs.symlinkat(&mut h, &f, "/etc/motd", AT_FDCWD, "/tmp/l")
+            .unwrap();
+        let (abs, _) = fs.read_exec(&mut h, &f, "/usr/bin/sh").unwrap();
+        assert_eq!(abs, "/bin/box");
+        assert_eq!(fs.read_exec(&mut h, &f, "/etc/motd").map(|_| ()), Ok(()));
+        fs.chmodat(&mut h, &f, AT_FDCWD, "/etc/motd", 0o644)
+            .unwrap();
+        assert_eq!(
+            fs.read_exec(&mut h, &f, "/etc/motd").map(|_| ()),
+            Err(EACCES)
+        );
+        fs.linkat(&f, AT_FDCWD, "/etc/motd", AT_FDCWD, "/tmp/hard")
+            .unwrap();
+        assert_eq!(
+            fs.statat(&mut h, &f, AT_FDCWD, "/etc/motd", 0)
+                .unwrap()
+                .nlink,
+            2
+        );
+        let st = fs
+            .statat(&mut h, &f, AT_FDCWD, "/tmp/l", AT_SYMLINK_NOFOLLOW)
+            .unwrap();
+        assert_eq!(st.mode & S_IFMT, S_IFLNK);
+        assert_eq!(st.to_stat()[48], 9);
+    }
+}

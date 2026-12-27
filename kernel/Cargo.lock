@@ -15,10 +15,15 @@ name = "ak-kernel"
 version = "0.1.0"
 dependencies = [
  "ak-agent",
+ "ak-linux",
  "ak-proto",
  "ak-vm",
  "smoltcp",
 ]
+
+[[package]]
+name = "ak-linux"
+version = "0.1.0"
 
 [[package]]
 name = "ak-proto"

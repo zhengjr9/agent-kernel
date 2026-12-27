@@ -244,6 +244,8 @@ pub struct Process {
     pub cpu_tsc: u64,
     pub uid: u32,
     pub gid: u32,
+    /// 用户态的 FS 基址（Linux 程序用 arch_prctl(ARCH_SET_FS) 设的 TLS 指针；每次进用户态写进 MSR）
+    pub fs_base: u64,
 }
 
 #[derive(Debug)]
@@ -272,6 +274,7 @@ impl Process {
             cpu_tsc: 0,
             uid: 0,
             gid: 0,
+            fs_base: 0,
         };
         // 初始的 x87/SSE 状态：FCW = 0x37F，MXCSR = 0x1F80
         p.fx.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
@@ -330,6 +333,41 @@ impl Process {
         Ok(p)
     }
 
+    /// 空的进程（只有地址空间，没有映射）：Linux 程序的装载在 linux.rs 里做。
+    pub fn blank(mem_limit: u64) -> Option<Process> {
+        let mut p = Process {
+            pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            asp: AddressSpace::new()?,
+            ctx: Box::default(),
+            fx: Box::new(Fx([0; 512])),
+            heap_end: HEAP_BASE,
+            mem_limit: mem_limit.div_ceil(4096),
+            cpu_tsc: 0,
+            uid: 0,
+            gid: 0,
+            fs_base: 0,
+        };
+        p.fx.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+        p.fx.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        Some(p)
+    }
+
+    /// fork：地址空间整个复制一份，寄存器、FPU 状态、FS 基址照抄（CPU 时间从零算）。
+    pub fn fork_copy(&self, mem_limit: u64) -> Option<Process> {
+        Some(Process {
+            pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            asp: self.asp.clone_user()?,
+            ctx: self.ctx.clone(),
+            fx: Box::new(Fx(self.fx.0)),
+            heap_end: self.heap_end,
+            mem_limit: mem_limit.div_ceil(4096),
+            cpu_tsc: 0,
+            uid: self.uid,
+            gid: self.gid,
+            fs_base: self.fs_base,
+        })
+    }
+
     /// 已经用掉的内存（页：映射的页 + 页表）
     pub fn mem_pages(&self) -> u64 {
         self.asp.pages + self.asp.tables
@@ -355,6 +393,8 @@ impl Process {
         if slice_ms > 0 {
             crate::utimer::arm(slice_ms);
         }
+        // IA32_FS_BASE：内核不用 FS，每次都写成这个进程的（别的进程留下的值不会漏过来）
+        unsafe { crate::io::wrmsr(0xC000_0100, self.fs_base) };
         let t0 = crate::clock::rdtsc();
         let code = unsafe { ak_enter_user(&mut *self.ctx) };
         self.cpu_tsc += crate::clock::rdtsc().wrapping_sub(t0);
