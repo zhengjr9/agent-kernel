@@ -147,15 +147,18 @@ PY
   mode=$(grep -o "cpu(s), [a-z0-9]* apic" "$log" | head -1 | awk '{print $2}')
   echo "      local APIC mode: $mode"
 done
-# iretq 到非规范地址（不检查直接进）：Intel 在 ring 0 报 #GP（这时 GS 已经是用户的，走 ak_bad_iret 的修复），
-# AMD 在 ring 3 报；TCG 的行为和 AMD 一样。KVM 上按宿主机的厂商检查真实 CPU 的行为
+# iretq 到非规范地址（不检查直接进）：真机上（CI 的 Intel 和 AMD 的 KVM 机器上都看到过）在 ring 0 报 #GP，
+# 这时 GS 已经是用户的，走 ak_bad_iret 的修复；TCG 在 ring 3 报。KVM 上要求 ring 0 的修复真的走到，
+# AMD 也接受 ring 3（不同代的 CPU 可能不一样）
 ring=$(grep -o "faulted in ring [03][a-z ]*" "$OUT/edge-2.log" | head -1)
-if [[ $KVM -eq 1 && $VENDOR == GenuineIntel ]]; then
-  [[ $ring == "faulted in ring 0 at iretq"* ]] && pass "Intel: iretq to a non-canonical rip faults in ring 0 with the user's GS, fixed up as a user fault" || fail "Intel iretq fault: $ring"
-elif [[ $KVM -eq 1 && $VENDOR == AuthenticAMD ]]; then
-  [[ $ring == "faulted in ring 3"* ]] && pass "AMD: iretq to a non-canonical rip faults in ring 3 (an ordinary user fault)" || fail "AMD iretq fault: $ring"
+if [[ $KVM -eq 1 && $ring == "faulted in ring 0 at iretq"* ]]; then
+  pass "$VENDOR: iretq to a non-canonical rip faults in ring 0 with the user's GS, fixed up as a user fault"
+elif [[ $KVM -eq 1 && $VENDOR == AuthenticAMD && $ring == "faulted in ring 3"* ]]; then
+  pass "AMD: iretq to a non-canonical rip faults in ring 3 (an ordinary user fault)"
+elif [[ $KVM -eq 1 ]]; then
+  fail "$VENDOR iretq fault: $ring"
 else
-  skip "iretq to a non-canonical rip in ring 0 on real Intel hardware: TCG faults in ring 3 ($ring); the bad-SS case above covers the ring-0 fixup"
+  skip "iretq to a non-canonical rip in ring 0 on real hardware: TCG faults in ring 3 ($ring); the bad-SS case above covers the ring-0 fixup"
 fi
 echo "      single steps reported on the first instruction of the SYSCALL entry: $(grep -o 'syscall entry ignored: [0-9]*' "$OUT/edge-2.log" | grep -o '[0-9]*$')"
 if [[ $KVM -eq 1 ]]; then
