@@ -451,3 +451,94 @@ pub fn read_cr3() -> u64 {
 pub fn load_cr3(pa: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) pa, options(nostack)) };
 }
+
+// ------------------------------------------------------------------ Linux 进程要的地址空间操作（linux.rs）
+
+impl AddressSpace {
+    /// 叶子表项的指针（没映射时 None）
+    fn leaf(&self, va: u64) -> Option<*mut u64> {
+        if va % PAGE != 0 || !(USER_BASE..USER_TOP).contains(&va) {
+            return None;
+        }
+        unsafe {
+            let mut t = self.pml4;
+            for level in (1..4).rev() {
+                let e = table(t)[((va >> (12 + 9 * level)) & 511) as usize];
+                if e & P == 0 {
+                    return None;
+                }
+                t = e & ADDR;
+            }
+            let p = &mut table(t)[((va >> 12) & 511) as usize] as *mut u64;
+            (*p & P != 0).then_some(p)
+        }
+    }
+
+    /// 解除一页的映射并释放这一页；没映射时返回 false。调用方保证这个地址空间现在没在用
+    /// （进程在内核里时 CR3 是内核的，下次进用户态装 CR3 会刷掉 TLB）。
+    pub fn unmap(&mut self, va: u64) -> bool {
+        let Some(p) = self.leaf(va) else {
+            return false;
+        };
+        unsafe {
+            let pa = *p & ADDR;
+            *p = 0;
+            mm::free(pa);
+        }
+        self.pages = self.pages.saturating_sub(1);
+        true
+    }
+
+    /// 改一页的权限（W / NX）；没映射时返回 false。
+    pub fn set_flags(&mut self, va: u64, flags: u64) -> bool {
+        let Some(p) = self.leaf(va) else {
+            return false;
+        };
+        unsafe {
+            *p = (*p & (ADDR | P | U)) | (flags & (W | nx()));
+        }
+        true
+    }
+
+    /// fork：复制出一个新的地址空间，每个用户页都复制一份（没有写时复制）。
+    pub fn clone_user(&self) -> Option<AddressSpace> {
+        let mut n = AddressSpace::new()?;
+        unsafe {
+            for i in 1..256 {
+                let e3 = table(self.pml4)[i];
+                if e3 & P == 0 {
+                    continue;
+                }
+                for j in 0..512 {
+                    let e2 = table(e3 & ADDR)[j];
+                    if e2 & P == 0 {
+                        continue;
+                    }
+                    for k in 0..512 {
+                        let e1 = table(e2 & ADDR)[k];
+                        if e1 & P == 0 {
+                            continue;
+                        }
+                        for l in 0..512 {
+                            let e0 = table(e1 & ADDR)[l];
+                            if e0 & P == 0 {
+                                continue;
+                            }
+                            let va = (i as u64) << 39
+                                | (j as u64) << 30
+                                | (k as u64) << 21
+                                | (l as u64) << 12;
+                            let pa = n.map_new(va, e0 & (W | NX)).ok()?;
+                            core::ptr::copy_nonoverlapping(
+                                (e0 & ADDR) as *const u8,
+                                pa as *mut u8,
+                                PAGE as usize,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(n)
+    }
+}

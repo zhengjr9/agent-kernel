@@ -231,3 +231,141 @@ fn relocate(img: &[u8], ph: &[Phdr], base: u64, asp: &mut AddressSpace) -> Resul
     }
     Ok(())
 }
+
+// ------------------------------------------------------------------ Linux 程序（OCI 镜像里的，linux.rs 用）
+
+const PT_PHDR: u32 = 6;
+const PF_R: u32 = 4;
+
+/// 装好的 Linux 程序：入口、程序头的位置（auxv 的 AT_PHDR 等）、段（记成 VMA）、brk 的起点
+pub struct LinuxImage {
+    pub entry: u64,
+    pub phdr: u64,
+    pub phnum: u64,
+    pub phent: u64,
+    pub base: u64,
+    /// (起点, 终点, PROT_* 位)，按页对齐
+    pub segs: alloc::vec::Vec<(u64, u64, u32)>,
+    pub brk: u64,
+}
+
+/// 装 Linux 的静态程序（静态 PIE 或者链接在用户地址范围里的 ET_EXEC）。和 [`load`] 不同，
+/// 这里**不做重定位**：静态 PIE 自己的启动代码（glibc 的 `_dl_relocate_static_pie`、musl 的 rcrt1）会做，
+/// 和 Linux 内核一样。动态链接的程序（有 PT_INTERP）拒绝。
+pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, String> {
+    if img.len() < 64 || &img[..4] != b"\x7fELF" {
+        return Err("not an ELF file".into());
+    }
+    if img[4] != 2 || img[5] != 1 {
+        return Err("not a 64-bit little-endian ELF file".into());
+    }
+    let etype = u16_at(img, 16).unwrap_or(0);
+    let machine = u16_at(img, 18).unwrap_or(0);
+    if machine != 62 {
+        return Err(format!("ELF machine {machine} is not x86_64"));
+    }
+    let base = match etype {
+        2 => 0,
+        3 => LOAD_BASE,
+        t => return Err(format!("ELF type {t} is not an executable")),
+    };
+    let entry = u64_at(img, 24).ok_or("truncated ELF header")?;
+    let phoff = u64_at(img, 32).ok_or("truncated ELF header")?;
+    let phentsize = u16_at(img, 54).unwrap_or(0) as usize;
+    let phnum = u16_at(img, 56).unwrap_or(0) as usize;
+    if phentsize < 56 || phnum == 0 || phnum > 64 {
+        return Err("bad program header table".into());
+    }
+    let mut ph = alloc::vec::Vec::new();
+    for i in 0..phnum {
+        let o = phoff as usize + i * phentsize;
+        let p = Phdr {
+            kind: u32_at(img, o).ok_or("truncated program header")?,
+            flags: u32_at(img, o + 4).ok_or("truncated program header")?,
+            off: u64_at(img, o + 8).ok_or("truncated program header")?,
+            vaddr: u64_at(img, o + 16).ok_or("truncated program header")?,
+            filesz: u64_at(img, o + 32).ok_or("truncated program header")?,
+            memsz: u64_at(img, o + 40).ok_or("truncated program header")?,
+        };
+        if p.kind == PT_INTERP {
+            let end = (p.off + p.filesz).min(img.len() as u64) as usize;
+            let interp = core::str::from_utf8(img.get(p.off as usize..end).unwrap_or(&[]))
+                .unwrap_or("?")
+                .trim_end_matches('\0');
+            return Err(format!(
+                "dynamically linked programs are not supported (needs the loader {interp}); build it statically (static PIE)"
+            ));
+        }
+        ph.push(p);
+    }
+    let mut end = 0;
+    let mut segs = alloc::vec::Vec::new();
+    let mut phdr = 0;
+    for p in &ph {
+        if p.kind == PT_PHDR {
+            phdr = base + p.vaddr;
+        }
+    }
+    for p in ph.iter().filter(|p| p.kind == PT_LOAD) {
+        if p.flags & PF_W != 0 && p.flags & PF_X != 0 {
+            return Err("a segment is both writable and executable (W^X)".into());
+        }
+        let s = base
+            .checked_add(p.vaddr)
+            .ok_or("segment address overflows")?;
+        let e = s.checked_add(p.memsz).ok_or("segment size overflows")?;
+        if p.filesz > p.memsz || p.off.saturating_add(p.filesz) > img.len() as u64 {
+            return Err("segment extends past the end of the file".into());
+        }
+        if s < USER_BASE || e > USER_TOP {
+            return Err(format!(
+                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x}): this kernel keeps the low 512 GiB \
+                 for its identity map, so only position-independent static programs load (gcc -static-pie, musl, Rust *-linux-musl)"
+            ));
+        }
+        if p.memsz > MAX_IMAGE {
+            return Err("program image is too large".into());
+        }
+        let flags =
+            if p.flags & PF_W != 0 { W } else { 0 } | if p.flags & PF_X != 0 { 0 } else { NX };
+        let mut va = s & !4095;
+        while va < e {
+            match asp.map_new(va, flags) {
+                Ok(_) => {}
+                // 两个段共用一页（比如 .text 的尾巴和 .rodata 的头）：权限取并集
+                Err(MapErr::Exists) => {
+                    if let Some((_, f)) = asp.translate(va) {
+                        let w = (f | flags) & W;
+                        let nx = f & flags & NX;
+                        asp.set_flags(va, w | nx);
+                    }
+                }
+                Err(MapErr::NoMemory) => return Err("out of memory loading the program".into()),
+                Err(MapErr::BadAddress) => return Err(format!("bad segment address {va:#x}")),
+            }
+            va += 4096;
+        }
+        poke(asp, s, &img[p.off as usize..(p.off + p.filesz) as usize])?;
+        // 程序头在第一个包含文件偏移 phoff 的段里（没有 PT_PHDR 时）
+        if phdr == 0 && p.off <= phoff && phoff < p.off + p.filesz {
+            phdr = s + (phoff - p.off);
+        }
+        let prot = if p.flags & PF_R != 0 { 1 } else { 0 }
+            | if p.flags & PF_W != 0 { 2 } else { 0 }
+            | if p.flags & PF_X != 0 { 4 } else { 0 };
+        segs.push((s & !4095, e.div_ceil(4096) * 4096, prot));
+        end = end.max(e);
+    }
+    if end == 0 {
+        return Err("no loadable segments".into());
+    }
+    Ok(LinuxImage {
+        entry: base + entry,
+        phdr,
+        phnum: phnum as u64,
+        phent: phentsize as u64,
+        base,
+        segs,
+        brk: end.div_ceil(4096) * 4096,
+    })
+}

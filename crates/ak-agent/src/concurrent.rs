@@ -45,6 +45,8 @@ pub(crate) struct Job {
     /// Pod 自己的地址（RUN 的 `podip=` / `podip6=`）：任务跑的时候有自己的网络命名空间
     pub ip4: Option<String>,
     pub ip6: Option<String>,
+    /// OCI 镜像的容器（RUN 的 `img=`）
+    pub img: Option<crate::ImageRun>,
 }
 
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
@@ -339,6 +341,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
             args.clone(),
             &caps_ref,
             &lim,
+            job.img.clone(),
         ),
         (None, _, Some(i)) => {
             rt.unlock();

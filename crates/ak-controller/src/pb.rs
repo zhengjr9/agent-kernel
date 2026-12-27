@@ -169,6 +169,56 @@ const LABEL_SELECTOR: Schema = &[
     ),
 ];
 
+// ---- 工作负载（`kubectl create deployment|job|cronjob --image` 发 protobuf）：Pod 模板里常见的字段
+const ENV_VAR: Schema = &[(1, "name", F::Str), (2, "value", F::Str)];
+const CONTAINER_PORT: Schema = &[
+    (1, "name", F::Str),
+    (2, "hostPort", F::Int),
+    (3, "containerPort", F::Int),
+    (4, "protocol", F::Str),
+];
+const RESOURCES: Schema = &[(1, "limits", F::MapQty), (2, "requests", F::MapQty)];
+const VOLUME_MOUNT: Schema = &[
+    (1, "name", F::Str),
+    (2, "readOnly", F::Bool),
+    (3, "mountPath", F::Str),
+    (4, "subPath", F::Str),
+];
+const CONTAINER: Schema = &[
+    (1, "name", F::Str),
+    (2, "image", F::Str),
+    (3, "command", F::RepStr),
+    (4, "args", F::RepStr),
+    (5, "workingDir", F::Str),
+    (6, "ports", F::RepMsg(CONTAINER_PORT)),
+    (7, "env", F::RepMsg(ENV_VAR)),
+    (8, "resources", F::Msg(RESOURCES)),
+    (9, "volumeMounts", F::RepMsg(VOLUME_MOUNT)),
+    (14, "imagePullPolicy", F::Str),
+    (16, "stdin", F::Bool),
+    (18, "tty", F::Bool),
+];
+const POD_SPEC: Schema = &[
+    (2, "containers", F::RepMsg(CONTAINER)),
+    (3, "restartPolicy", F::Str),
+    (7, "nodeSelector", F::MapStr),
+    (8, "serviceAccountName", F::Str),
+    (10, "nodeName", F::Str),
+    (15, "imagePullSecrets", F::RepMsg(&[(1, "name", F::Str)])),
+    (21, "automountServiceAccountToken", F::Bool),
+    (24, "priorityClassName", F::Str),
+];
+const POD_TEMPLATE: Schema = &[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(POD_SPEC))];
+const JOB_SPEC: Schema = &[
+    (1, "parallelism", F::Int),
+    (2, "completions", F::Int),
+    (3, "activeDeadlineSeconds", F::Int),
+    (4, "selector", F::Msg(LABEL_SELECTOR)),
+    (6, "template", F::Msg(POD_TEMPLATE)),
+    (7, "backoffLimit", F::Int),
+    (8, "ttlSecondsAfterFinished", F::Int),
+];
+
 /// metav1.DeleteOptions（DELETE 的请求体、Eviction 的 deleteOptions）
 const DELETE_OPTIONS: Schema = &[
     (1, "gracePeriodSeconds", F::Int),
@@ -269,6 +319,44 @@ fn schema(kind: &str) -> Option<Schema> {
             (1, "metadata", F::Msg(META)),
             (2, "spec", F::Msg(INGRESS_SPEC)),
         ],
+        "Deployment" => &[
+            (1, "metadata", F::Msg(META)),
+            (
+                2,
+                "spec",
+                F::Msg(&[
+                    (1, "replicas", F::Int),
+                    (2, "selector", F::Msg(LABEL_SELECTOR)),
+                    (3, "template", F::Msg(POD_TEMPLATE)),
+                    (5, "minReadySeconds", F::Int),
+                    (6, "revisionHistoryLimit", F::Int),
+                    (7, "paused", F::Bool),
+                    (9, "progressDeadlineSeconds", F::Int),
+                ]),
+            ),
+        ],
+        "Job" => &[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(JOB_SPEC))],
+        "CronJob" => &[
+            (1, "metadata", F::Msg(META)),
+            (
+                2,
+                "spec",
+                F::Msg(&[
+                    (1, "schedule", F::Str),
+                    (3, "concurrencyPolicy", F::Str),
+                    (4, "suspend", F::Bool),
+                    (
+                        5,
+                        "jobTemplate",
+                        F::Msg(&[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(JOB_SPEC))]),
+                    ),
+                    (6, "successfulJobsHistoryLimit", F::Int),
+                    (7, "failedJobsHistoryLimit", F::Int),
+                    (8, "timeZone", F::Str),
+                ]),
+            ),
+        ],
+        "Pod" => &[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(POD_SPEC))],
         _ => return None,
     })
 }
@@ -522,8 +610,54 @@ mod tests {
         assert_eq!(j.at(&["data", "k"]).and_then(Json::str), Some("aGk="));
 
         // 不认识的类型
-        let tm = [ld(1, b"apps/v1"), ld(2, b"Deployment")].concat();
+        let tm = [ld(1, b"apps/v1"), ld(2, b"StatefulSet")].concat();
         let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, b"")].concat();
         assert!(to_json(&body).is_none());
+
+        // kubectl create deployment --image：Pod 模板里的容器（镜像、命令、空的 resources）
+        let c = [
+            ld(1, b"box"),
+            ld(2, b"registry.local/box:1"),
+            ld(3, b"sh"),
+            ld(3, b"-c"),
+            ld(3, b"echo hi"),
+            ld(8, b""),
+            ld(14, b"IfNotPresent"),
+        ]
+        .concat();
+        let labels = ld(11, &[ld(1, b"app"), ld(2, b"web")].concat());
+        let tpl = [ld(1, &labels), ld(2, &ld(2, &c))].concat();
+        let spec = [
+            vec![1 << 3, 2],
+            ld(2, &ld(1, &[ld(1, b"app"), ld(2, b"web")].concat())),
+            ld(3, &tpl),
+        ]
+        .concat();
+        let tm = [ld(1, b"apps/v1"), ld(2, b"Deployment")].concat();
+        let body = [
+            b"k8s\0".to_vec(),
+            ld(1, &tm),
+            ld(2, &[ld(1, &ld(1, b"web")), ld(2, &spec)].concat()),
+        ]
+        .concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(j.at(&["spec", "replicas"]).and_then(Json::u64), Some(2));
+        assert_eq!(
+            j.at(&["spec", "selector", "matchLabels", "app"])
+                .and_then(Json::str),
+            Some("web")
+        );
+        let c = &j
+            .at(&["spec", "template", "spec", "containers"])
+            .and_then(Json::arr)
+            .unwrap()[0];
+        assert_eq!(
+            c.get("image").and_then(Json::str),
+            Some("registry.local/box:1")
+        );
+        assert_eq!(
+            c.get("command").map(|x| x.to_string()),
+            Some(r#"["sh","-c","echo hi"]"#.into())
+        );
     }
 }

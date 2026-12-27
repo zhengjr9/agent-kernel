@@ -9,6 +9,8 @@ license = "Apache-2.0"
 ak-proto = { path = "../crates/ak-proto" }
 ak-vm = { path = "../crates/ak-vm" }
 ak-agent = { path = "../crates/ak-agent" }
+# OCI 镜像：根文件系统归档、内存文件系统、Linux 系统调用的文件部分
+ak-linux = { path = "../crates/ak-linux" }
 # TCP/IP 协议栈（no_std）：DHCP 拿地址、控制面链路和 Agent 的 http 工具走 TCP；
 # Pod 网络双栈（proto-ipv6：邻居发现、ICMPv6），ping 工具用 socket-icmp
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }

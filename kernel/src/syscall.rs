@@ -95,6 +95,10 @@ fn errno(e: &FsError) -> i64 {
 impl ProcessRuntime for KernelProcs {
     fn run(&self, spec: &ProcSpec, host: &mut dyn Host) -> Result<Exec, String> {
         self.runs.fetch_add(1, Ordering::Relaxed);
+        // OCI 镜像的容器：Linux 的系统调用 ABI（linux.rs）
+        if let Some(img) = &spec.image {
+            return crate::linux::run(spec, img, host);
+        }
         let envs: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let argv: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
         let envp: Vec<&str> = envs.iter().map(String::as_str).collect();

@@ -66,6 +66,7 @@ fn run_prog(elf: &[u8], argv: &[&str], fuel: u64) -> (i64, String) {
         gid: 0,
         max_out: 16 * 1024,
         rt: Some(&crate::rt::RT),
+        image: None,
     };
     crate::rt::AGENT.lock();
     let r = KernelProcs::new().run(&spec, &mut ak_vm::NoHost);

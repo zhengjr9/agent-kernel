@@ -26,6 +26,7 @@ mod io;
 mod irq;
 mod kstack;
 mod l2;
+mod linux;
 mod mm;
 mod net;
 mod paging;
@@ -593,7 +594,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         ),
         disk_mb,
         devices,
-        features: ["usermode", "elf64", "akfs2", "vfs"]
+        features: ["usermode", "elf64", "akfs2", "vfs", "oci"]
             .iter()
             .map(|s| String::from(*s))
             .collect(),

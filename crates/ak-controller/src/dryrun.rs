@@ -233,7 +233,63 @@ mod tests {
             let r = call(&st, "POST", path, &[], json, body);
             assert_eq!(r.code, 201, "{path}: {}", r.body);
         }
+        // 这一轮加的状态：LoadBalancer 的地址池和分到地址的 Service、镜像容器的 Pod
+        for (path, body) in [
+            (
+                "/api/v1/namespaces/kube-system/configmaps",
+                r#"{"metadata":{"name":"akd-loadbalancer"},"data":{"addresses":"127.13.9.10-127.13.9.11"}}"#,
+            ),
+            (
+                &format!("{ns}/services") as &str,
+                r#"{"metadata":{"name":"lb"},"spec":{"type":"LoadBalancer","selector":{"app":"d"},"ports":[{"port":80}]}}"#,
+            ),
+            (
+                &format!("{ns}/pods"),
+                r#"{"metadata":{"name":"img"},"spec":{"containers":[{"name":"a","image":"localhost:5000/tools/hello:1.0"}]}}"#,
+            ),
+        ] {
+            let r = call(&st, "POST", path, &[], json, body);
+            assert_eq!(r.code, 201, "{path}: {}", r.body);
+        }
         crate::k8s::reconcile(&mut st.lock().unwrap());
+        {
+            // 模型 harness 的持久状态：命名空间 n1 和 Pod default/p 的账本、执行记录、会话；
+            // dry run 删掉命名空间或 Pod 时它们都不能少
+            let mut s = st.lock().unwrap();
+            let u = crate::hstore::Usage {
+                calls: 1,
+                input: 10,
+                output: 5,
+                ..Default::default()
+            };
+            let lim = crate::hstore::limits(&s);
+            for (n, pod) in [("n1", "x"), ("default", "p")] {
+                crate::hstore::charge(&mut s, n, pod, "anthropic", "m", &u);
+                let step = crate::hstore::Step {
+                    seq: 0,
+                    ts: 0,
+                    trace: String::new(),
+                    task: 0,
+                    kind: "ask".into(),
+                    name: String::new(),
+                    detail: String::new(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost: 0.0,
+                    latency_ms: 1,
+                    ok: true,
+                };
+                crate::hstore::record_step(&mut s, n, pod, step, &lim);
+                s.model_sessions.insert(
+                    (n.to_string(), pod.to_string(), "c".to_string()),
+                    crate::hstore::Session::default(),
+                );
+            }
+            assert!(s
+                .services
+                .values()
+                .any(|v| v.lb.as_ref().is_some_and(|l| !l.ingress.is_empty())));
+        }
         let before = {
             let s = st.lock().unwrap();
             (
@@ -454,6 +510,78 @@ mod tests {
                 r#""name":"w""#,
             ),
             (
+                "POST",
+                format!("{ns}/services"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"lb2"},"spec":{"type":"LoadBalancer","selector":{"app":"d"},"ports":[{"port":81}]}}"#,
+                201,
+                r#""type":"LoadBalancer""#,
+            ),
+            (
+                "PATCH",
+                format!("{ns}/services/lb"),
+                &dry,
+                merge,
+                r#"{"spec":{"loadBalancerIP":"127.13.9.11"}}"#,
+                200,
+                r#""loadBalancerIP":"127.13.9.11""#,
+            ),
+            (
+                "DELETE",
+                format!("{ns}/services/lb"),
+                &dry,
+                json,
+                "",
+                200,
+                r#""name":"lb""#,
+            ),
+            (
+                "POST",
+                format!("{ns}/pods"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"img2"},"spec":{"containers":[{"name":"a","image":"localhost:5000/tools/hello:1.0"}]}}"#,
+                201,
+                r#""image":"localhost:5000/tools/hello:1.0""#,
+            ),
+            (
+                "DELETE",
+                format!("{ns}/pods/img"),
+                &dry,
+                json,
+                "",
+                200,
+                r#""name":"img""#,
+            ),
+            (
+                "POST",
+                "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations".into(),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"v"},"webhooks":[{"name":"v.example.com","clientConfig":{"url":"https://127.0.0.1:1/v"},"rules":[{"operations":["CREATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["configmaps"]}],"sideEffects":"None","admissionReviewVersions":["v1"]}]}"#,
+                201,
+                r#""name":"v""#,
+            ),
+            (
+                "POST",
+                "/apis/storage.k8s.io/v1/csidrivers".into(),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"fake.csi.example.com"},"spec":{"attachRequired":true}}"#,
+                201,
+                r#""name":"fake.csi.example.com""#,
+            ),
+            (
+                "POST",
+                "/apis/snapshot.storage.k8s.io/v1/namespaces/default/volumesnapshots".into(),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"s"},"spec":{"source":{"persistentVolumeClaimName":"data"}}}"#,
+                201,
+                r#""name":"s""#,
+            ),
+            (
                 "DELETE",
                 "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.com"
                     .into(),
@@ -490,7 +618,11 @@ mod tests {
         // 真写照常
         let r = call(&st, "DELETE", &format!("{cm}/c"), &[], json, "");
         assert_eq!(r.code, 200, "{}", r.body);
-        assert!(st.lock().unwrap().configmaps.is_empty());
+        assert!(!st
+            .lock()
+            .unwrap()
+            .configmaps
+            .contains_key(&("default".to_string(), "c".to_string())));
     }
 
     #[test]

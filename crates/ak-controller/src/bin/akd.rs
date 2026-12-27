@@ -35,11 +35,14 @@ const HELP: &str = "akd [选项]
                       kube-system/akd-loadbalancer 的 addresses 里，两处合起来用）。akd 在分到的地址上监听
                       Service 的端口并转给端点，所以地址要在这台机器上（127.0.0.0/8 不用 root；真实部署把地址加到
                       网卡上或开 ip_nonlocal_bind，akd 自己不改网络配置）
-  --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
+  --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM；拉镜像时也信任它们）
   --csi-driver NAME=ENDPOINT  外部 CSI 驱动（可写多次）：ENDPOINT 是 unix:///路径.sock 或 tcp://主机:端口，
                       StorageClass 的 provisioner 写 NAME 时由它建卷（也可以用 CSIDriver 对象的注解
                       csi.ak.agent/endpoint 注册）
   --csi-dir DIR       CSI 卷在节点一侧 stage / publish 的目录（默认 --data-dir 下的 csi/，没有时在临时目录里）
+  --image-cache DIR   OCI 镜像的缓存（按摘要存的清单、配置、层和叠好的根文件系统；默认 --data-dir 下的 images/，
+                      没有 --data-dir 时在临时目录）
+  --insecure-registry HOST[:PORT] 这个镜像仓库用明文 HTTP（可以写几次或用逗号分开；localhost / 127.* 本来就是）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
   --pod-net-overlay ADDR 跨宿主机：这台机器的交换机的覆盖端口（UDP，比如 0.0.0.0:4789），
@@ -93,6 +96,8 @@ fn main() {
     let mut federation: Option<String> = None;
     let mut fed_gateway: Option<String> = None;
     let mut hook_keys = Vec::new();
+    let mut image_cache: Option<PathBuf> = None;
+    let mut insecure_registries: Vec<String> = Vec::new();
     let mut require_signed = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -201,6 +206,13 @@ fn main() {
                 ak_controller::csi::add_flag_driver(&v).unwrap_or_else(|e| die(&e));
             }
             "--csi-dir" => csi_dir = Some(PathBuf::from(val("--csi-dir"))),
+            "--image-cache" => image_cache = Some(val("--image-cache").into()),
+            "--insecure-registry" => insecure_registries.extend(
+                val("--insecure-registry")
+                    .split(',')
+                    .filter(|r| !r.is_empty())
+                    .map(String::from),
+            ),
             "--egress-ca" => {
                 let f = PathBuf::from(val("--egress-ca"));
                 let n = netsvc::add_egress_ca(&f).unwrap_or_else(|e| die(&e));
@@ -237,6 +249,11 @@ fn main() {
         }
         s.auth.node_token = node_token;
     }
+    // OCI 镜像的缓存：默认放在 --data-dir 下面
+    ak_controller::oci::configure(
+        image_cache.or_else(|| data_dir.as_ref().map(|d| d.join("images"))),
+        insecure_registries,
+    );
     if let Some(dir) = &data_dir {
         std::fs::create_dir_all(dir)
             .unwrap_or_else(|e| die(&format!("create {}: {e}", dir.display())));

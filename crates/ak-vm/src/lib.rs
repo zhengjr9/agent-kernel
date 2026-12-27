@@ -269,6 +269,10 @@ pub trait Host {
     /// 一个检查点：完整的虚拟机状态（栈、命名值、循环、异常处理、程序计数器、输出、燃料），
     /// 交给 [`resume`] 就能从这里接着跑。
     fn checkpoint(&mut self, _state: String) {}
+    /// OCI 镜像的根文件系统归档（按摘要）从 `off` 开始的一块：返回 (总长, 这一块)。只有节点 agent 的任务宿主实现
+    fn image(&mut self, _digest: &str, _off: u64) -> Result<(u64, Vec<u8>), String> {
+        Err("this host cannot fetch container images".into())
+    }
 }
 
 pub const TICK_EVERY: u64 = 4096;

@@ -7,6 +7,7 @@ members = [
     "crates/ak-controller",
     "crates/ak-node-sim",
     "crates/ak-kv",
+    "crates/ak-linux",
 ]
 # kernel/ 是独立的 no_std 包（目标 x86_64-unknown-none），不放进 workspace
 exclude = ["kernel"]

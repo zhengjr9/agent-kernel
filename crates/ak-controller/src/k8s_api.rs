@@ -1314,6 +1314,8 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "task.requeue" => ("Requeued", true),
         "pod.unschedulable" => ("FailedScheduling", true),
         "pod.config_error" => ("Failed", true),
+        "image.failed" => ("Failed", true),
+        "image.backoff" => ("BackOff", true),
         "task.exit" if e.text.starts_with("agent failed") => ("Failed", true),
         "task.exit" => ("Completed", false),
         "api" => ("APICall", false),
@@ -4178,16 +4180,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             ),
             None if matches!(
                 crate::pb::kind_of(&req.raw).as_deref(),
-                Some("Deployment" | "Job" | "CronJob" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Pod")
+                Some("DaemonSet" | "StatefulSet" | "ReplicaSet")
             ) => status_err(
-                422,
-                "Invalid",
-                "this object came from a container image (kubectl create/run --image); agent-kernel workloads are AgentScript programs, so write a manifest with spec.program and use kubectl apply -f",
+                415,
+                "UnsupportedMediaType",
+                "protobuf request bodies for this workload kind are not decoded; write a manifest and use kubectl apply -f (Deployment, Job, CronJob and Pod are decoded, so kubectl create deployment|job|cronjob --image work)",
             ),
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest and RBAC objects; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -4377,7 +4379,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
         }
         ("GET", Some(name), Some("log")) if t.kind == Kind::Pod => match s.find_pod(&ns, name) {
-            Some(id) => Resp::text(s.tasks[&id].output.clone()),
+            Some(id) => {
+                let t = &s.tasks[&id];
+                // 镜像容器还在跑：到现在为止的输出（节点实时送上来的）
+                match crate::stdio::live(&s, id) {
+                    Some(l) if t.phase == crate::state::Phase::Running && t.spec.image.is_some() => {
+                        Resp::text(l.to_string())
+                    }
+                    _ => Resp::text(t.output.clone()),
+                }
+            }
             None => not_found(t.kind, name),
         },
         ("PATCH", Some(name), None) if req.ctype.contains("apply-patch") => {

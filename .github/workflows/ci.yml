@@ -37,6 +37,8 @@ jobs:
         run: ./scripts/smp-test.sh
       - name: kubectl compatibility (official kubectl against akd)
         run: ./scripts/kubectl-test.sh
+      - name: OCI container images (test registry, static PIE programs, Linux syscall ABI on a QEMU kernel node)
+        run: ./scripts/oci-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
         run: ./scripts/agent-harness-test.sh
       - name: model harness state survives akd restarts and HA failover (fake model and tool servers)
@@ -88,6 +90,7 @@ jobs:
             target/webhook-test/*.log
             target/csi-test/*.log
             target/netns-test/
+            target/oci-test/*.log
 
   kernel:
     # 内核本身：内存管理、ring 3 进程和系统调用、设备（virtio-rng / ACPI / vsock）、akfs v2 断电测试、崩溃记录

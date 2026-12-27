@@ -15,6 +15,7 @@ name = "ak-controller"
 version = "0.1.0"
 dependencies = [
  "ak-kv",
+ "ak-linux",
  "ak-proto",
  "ak-vm",
  "ring",
@@ -24,6 +25,10 @@ dependencies = [
 
 [[package]]
 name = "ak-kv"
+version = "0.1.0"
+
+[[package]]
+name = "ak-linux"
 version = "0.1.0"
 
 [[package]]
