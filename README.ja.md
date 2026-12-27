@@ -27,7 +27,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 
 | | |
 |---|---|
-| 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。割り込み駆動（APIC タイマ、IOAPIC、MSI-X）でマルチコア（SMP）、プリエンプティブな優先度スケジューラを持ち、Pod はそれぞれ自分のカーネルスレッドで動きます。ノードは既定で CPU ごとに 1 つの Pod を同時に動かします。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを隔離された ring 3 プロセスとして動かし、ノードのディスクはジャーナルと権限のあるファイルシステムで管理します。 |
+| 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。割り込み駆動（APIC タイマ、IOAPIC、MSI-X）でマルチコア（SMP）、プリエンプティブな優先度スケジューラを持ち、Pod はそれぞれ自分のカーネルスレッドで動きます。ノードは既定で CPU ごとに 1 つの Pod を同時に動かします。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを隔離された ring 3 プロセスとして動かし、OCI イメージの静的 Linux プログラムを Linux システムコール層の上で動かし、ノードのディスクはジャーナルと権限のあるファイルシステムで管理します。 |
 | 🪝 **AI エージェント向けフック** | カーネル内の `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`、コントロールプレーンの `admission`、`schedule` にロジックを掛けられます。フックはツールの全引数を見て、観察、拒否、人への承認依頼ができ、名前空間に限定したり HMAC / Ed25519 の署名を必須にしたりできます。判定はすべて監査記録に残ります。 |
 | 📜 **AgentScript サンドボックス** | 小さな Forth 方言。整数、浮動小数点、文字列、リストとマップ、JSON、正規表現、`try`/`catch`、名前付きの値、標準ライブラリがあります。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep` など。 |
 | ♻️ **障害に強いエージェント** | 記憶はコントロールプレーンにあり、既定では Pod ごと、名前空間内で共有もでき、高可用で複製されます。`checkpoint: true` の Pod はノードを失っても別のノードで最後のツール呼び出しから再開し、済んだ呼び出しは繰り返しません。Pod ごとのツール予算と人による承認でエージェントを制御します。 |
@@ -473,7 +473,33 @@ spec:
 - 起動時に見つかったデバイスはノードのラベル（`ak.agent/dev.virtio-rng`、`ak.agent/dev.acpi` など）になり、`ak.agent/feat.usermode` も付きます。`akctl node poweroff ノード`（または `reboot`）は ACPI で VM を落とします。`run-node.sh` で `AK_LINK=vsock` にするとコントロールプレーンへのリンクが virtio-vsock になり（ホストで `scripts/vsock-bridge.py` を動かします）、`AK_MEM` で VM のメモリを指定できます。
 - カーネルの panic や例外ではレジスタとバックトレースを表示し、クラッシュ記録をノードのディスクに書き、次の起動時にノードのイベントとして報告します（`akctl node crash ノード` で確認できます）。
 
-制限：1 タスクに 1 プロセス、fork/exec/スレッド/シグナルはなく、システムコール番号はカーネル独自のものです（Linux 互換ではありません）。プロセスはそれぞれ Pod のカーネルスレッドで、ノードエージェントの大きなロックの外で動き、ほかのスレッドと同じようにプリエンプトされます。`/dev/vhost-vsock` のないマシンでは vsock リンクは動かしていません。詳しくは docs/DESIGN.md の「内存管理」「用户态进程和系统调用」「设备」「文件系统」「崩溃处理」を参照してください。
+制限：1 タスクに 1 プロセス、fork/exec/スレッド/シグナルはなく、システムコール番号はカーネル独自のものです（Linux 互換ではありません。OCI イメージのコンテナは次の節のとおり Linux のシステムコール番号を使います）。プロセスはそれぞれ Pod のカーネルスレッドで、ノードエージェントの大きなロックの外で動き、ほかのスレッドと同じようにプリエンプトされます。`/dev/vhost-vsock` のないマシンでは vsock リンクは動かしていません。詳しくは docs/DESIGN.md の「内存管理」「用户态进程和系统调用」「设备」「文件系统」「崩溃处理」を参照してください。
+
+## OCI コンテナイメージ
+
+Pod に普通の `containers: [{image, command, args, env, workingDir}]` を書くと（`program` も `binary` も書かない場合）、カーネルノードがそのイメージのプログラムを動かします：
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata: {name: hello-image}
+spec:
+  restartPolicy: Never
+  imagePullSecrets: [{name: regcred}]       # kubectl create secret docker-registry regcred …
+  containers:
+  - name: app
+    image: 127.0.0.1:5000/tools/hello:1.0
+    args: ["from-a-pod"]
+    env: [{name: GREETING, value: hi}]
+```
+
+- イメージは `akd` が pull します（HTTPS で外に出られるのは akd で、カーネルには TLS がありません）。Docker Registry v2 / OCI distribution で、イメージインデックスや manifest list から linux/amd64 を選び、マニフェスト、設定、レイヤー（gzip か非圧縮の tar）を取ります。Bearer トークンと Basic 認証には `imagePullSecrets`（`kubernetes.io/dockerconfigjson`）の資格情報を使います。blob はどれも sha256 を検証し、ダイジェストごとに `--image-cache`（既定は `--data-dir`/images）にキャッシュします。レイヤーは whiteout と opaque ディレクトリを処理しながら重ね、1 つのルートファイルシステムのアーカイブにします。`localhost`、`127.*` と `--insecure-registry` のレジストリは平文の HTTP です。
+- `imagePullPolicy`（Always、IfNotPresent、Never）の既定値は Kubernetes と同じです。pull に失敗すると `ErrImagePull`、続いて `ImagePullBackOff`（5 秒から倍々で最大 2 分）になり、`Pulling`、`Pulled`、`Failed`、`BackOff` のイベントが出ます。`containerStatuses[].imageID` は解決した `名前@sha256:…` です。
+- ノードはコントロールプレーンとのリンクでアーカイブを分割して取り、sha256 を検証してメモリにキャッシュし（96 MiB）、Pod ごとにメモリ上のルートファイルシステムへ展開します。Pod のボリュームはその上にマウントされます：hostPath と local はノードのディスク、ConfigMap、Secret、PVC、emptyDir はコントロールプレーン経由です。
+- プログラムは Linux x86_64 のシステムコール層の上で動きます。静的 PIE（gcc `-static-pie`、musl、`+crt-static` の Rust）には Linux の初期スタックと auxv が渡され、`arch_prctl` による TLS、`mmap`/`brk`/`mprotect`、ファイルとディレクトリ、パイプと `dup2`、`fork`/`vfork` + `execve` + `wait4`、時計、`nanosleep`、`getrandom`、`uname`、ID 関係の呼び出しが使えます。Entrypoint、Cmd、Env、WorkingDir は Kubernetes と同じ規則で Pod の指定に上書きされます。標準出力と標準エラーは Pod のログ（動いている間も見えます）、終了コードは `exitCode` になり、`restartPolicy`（既定は Always、OnFailure、Never）に従って CrashLoopBackOff でコンテナを再起動し、`restartCount` と `lastState` を報告します。
+- `kubectl run --image`、`kubectl create deployment|job|cronjob --image` が使えます。カーネルノードには `ak.agent/feat.oci` ラベルが付き、スケジューラはイメージの Pod をそこにだけ置きます（シミュレートノードにはありません）。
+
+制限：スレッドはありません（`CLONE_THREAD` 付きの `clone` は EAGAIN を返すので、Go のプログラムや 2 つめのスレッドを作るプログラムは動きません）。シグナルハンドラ、ソケット、動的リンク、vDSO もありません。読み込めるのは位置独立の静的プログラムだけで、従来の 0x400000 にリンクされたプログラム（多くの `busybox`、Go のバイナリ）は理由を示して拒否します。下位 512 GiB がカーネルの恒等マッピングだからです。fork した子プロセスが終わるまで親は先に進まないので、パイプラインの各段は順に実行されます。イメージはコントロールプレーンとのリンクでノードへ送られ（TCG ではシリアルリンクで約 100 KB/s）、丸ごとメモリに置かれ、最大 512 MiB です。サービス型 Pod（ポートあり）はまだイメージを使えません。詳しくは docs/DESIGN.md の「OCI 容器镜像」を参照してください。
 
 ## リポジトリ構成
 
@@ -481,6 +507,7 @@ spec:
 kernel/                    ベアメタルカーネル（no_std）：ブート、メモリとページング、プロセスとシステムコール、VFS、ドライバ、smoltcp、L1 ハイパーバイザ
 kernel/user/               ユーザーモード ELF Pod 用の no_std ランタイムとテストプログラム
 crates/ak-agent            内蔵ノードエージェント（＝kubelet）と AI フックバス（no_std）
+crates/ak-linux            OCI イメージのルートファイルシステムのアーカイブ、メモリ上のファイルシステム、Linux システムコールのファイル部分（no_std、カーネルと akd で共有）
 crates/ak-vm               AgentScript のコンパイラとサンドボックスインタプリタ（no_std）
 crates/ak-proto            ノードとコントロールプレーンの行プロトコル、DNS コーデック、akfs v2 ファイルシステム（no_std）とホスト用ツール akfs
 crates/ak-controller       akd と akctl：API サーバ、スケジューラ、コントローラ、ゲートウェイ、DNS、Ingress、
@@ -502,6 +529,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/kubectl-test.sh` | 358 項目：公式 `kubectl` が HTTPS で `akd` を操作します。何も変更しないサーバー側 dry run（`--dry-run=server`、`kubectl diff`）とオブジェクトの uid（ランダムな UUID、作り直すと新しくなり、再起動しても変わらない）を含みます |
+| `scripts/oci-test.sh` | 63 項目で OCI イメージを確認（公式 `kubectl` と QEMU のカーネルノード）：Python 標準ライブラリだけのレジストリで、マルチアーキテクチャのインデックス、Docker の manifest list、whiteout のあるレイヤー、Bearer 認証。イメージはテスト内でコンパイルした静的 PIE の C と Rust のプログラムから作ります。pull、imageID、イベント、command/args/env/workingDir の上書き、ログ、終了コード、パイプと fork/execve/wait4 を使う小さなシェル、ConfigMap/Secret/emptyDir/hostPath のボリューム、imagePullSecrets、誤った資格情報、ダイジェストの不一致、存在しないタグ、pull ポリシーとキャッシュ、OnFailure/Always の再起動、`kubectl run/create job/create deployment --image`、スケジューラの `feat.oci` 制約、静的な busybox があればそれも |
 | `scripts/quickstart-test.sh` | 36 項目：この README のクイックスタート、kubectl、akv の各節のコマンドを読者と同じように順にそのまま実行し（端末セッションも）、結果を一つずつ確かめ、起動したプロセスをすべて止めます。中国語版・日本語版の README のコマンドが英語版と同じことも確かめます |
 | `scripts/agent-runtime-test.sh` | 43 項目、シミュレートノード 2 台：AgentScript の新しい値と `try`/`catch`、Pod ごとの記憶と共有の記憶（コントロールプレーンの再起動後も残る）、署名付き・名前空間付きで全引数を見るフック、admission フック、予算、akctl と `kubectl create --raw` による人の承認、タイムアウト、監査記録、実行中にノードを止められた Pod がもう一方のノードでチェックポイントから再開し POST を一度も繰り返さないこと |
 | `scripts/agent-harness-test.sh` | モデル側の 62 項目。ローカルの偽の Anthropic、OpenAI 互換、MCP サーバーを相手に（本物の API にはつながない）：鍵は Secret から取りログに出ない、SSE ストリーミングが `logs -f` に流れる、429 とタイムアウトのリトライ、5xx、予算、レート制限、コンテキストの要約、組み込みツール・ワード・MCP ツールを使うエージェントループ（MCP の並列呼び出し）、モデル主導の呼び出しにも caps・フック・NetworkPolicy が効く、HTTPS、実行記録、`/metrics`、`akctl eval` |
@@ -517,7 +545,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 
 ## 対応範囲
 
-agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは OCI コンテナではなく、AgentScript か、ノードのカーネルが動かす静的 ELF プログラムです。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。マルチクラスタフェデレーションは高可用でない 1 つのコントロールプレーンからのプッシュ型で、クラスタをまたぐ通信はゲートウェイ経由の `call` と `http` だけです。モデル側のハーネスは会話、実行記録、予算を `akd` のメモリにだけ持ちます。チェックポイントは L2 サンドボックスの Pod とサービス型 Pod には効きません。AgentScript にはまだ無名の語がないので、高階の `map` / `filter` はありません。ノード上の複数の Pod のプログラムは並列に動きますが、ツール呼び出し、ネットワークスタック、エージェントの状態は 1 つの大きなロックを共有し、サービス Pod のリクエストはノードのディスパッチスレッドで 1 つずつ処理され、L2 Pod は一度に 1 つ、ブートプロセッサでだけ動きます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 3〜6 節に正直に書いてあります。
+agent-kernel は Kubernetes の大きな、テスト済みのサブセットを実装していますが、そのまま置き換えられるものではありません。ワークロードは AgentScript、ノードのカーネルが動かす静的 ELF プログラム、または OCI イメージ（中の静的 PIE プログラムがカーネルの Linux システムコール層の上で動きます。スレッド、ソケット、動的リンクはありません）です。コントロールプレーンの高可用は Raft グループが 1 つです。レプリカはオンラインで追加・削除できます（1 つずつ）が、新しいレプリカのアドレスはノードやクライアントに自動では伝わりません。コントローラによる変更は 200 ms ごとにコミットされ、リーダー上ではコミット前から見えます。`exec -it` のシェルはコントロールプレーンに組み込まれたもので、POSIX sh ではありません。パイプ、`;` `&&` `||`、変数、組み込みコマンドのリダイレクト、ジョブ制御（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z）はありますが、グロブ、サブシェル、コマンド置換、関数、`if` / `for` / `while` はなく、パイプラインの各段は並行ではなく順番に実行されます。マルチクラスタフェデレーションは高可用でない 1 つのコントロールプレーンからのプッシュ型で、クラスタをまたぐ通信はゲートウェイ経由の `call` と `http` だけです。モデル側のハーネスは会話、実行記録、予算を `akd` のメモリにだけ持ちます。チェックポイントは L2 サンドボックスの Pod とサービス型 Pod には効きません。AgentScript にはまだ無名の語がないので、高階の `map` / `filter` はありません。ノード上の複数の Pod のプログラムは並列に動きますが、ツール呼び出し、ネットワークスタック、エージェントの状態は 1 つの大きなロックを共有し、サービス Pod のリクエストはノードのディスパッチスレッドで 1 つずつ処理され、L2 Pod は一度に 1 つ、ブートプロセッサでだけ動きます。何が対応済みで何が未対応かは、docs/DESIGN.md の第 3〜6 節に正直に書いてあります。
 
 **最新**：今回はエージェント・ハーネス、エージェントのランタイム、マルチコアのカーネル、カーネルのメモリ管理とユーザーモード、マルチクラスタフェデレーションが一緒に入りました。`akd` が Anthropic Messages API と OpenAI 互換のサーバーを自分で呼び、`agent` ではモデルが主導するツールループのツール呼び出しが Pod のノードに戻って実行されます。AgentScript に浮動小数点、リスト、マップ、JSON、正規表現、例外、名前付きの値、標準ライブラリが入り、エージェントの記憶はコントロールプレーンにあって既定で Pod ごと、名前空間内で共有もできます。フックにはモデル、結果、メモリ逼迫、受付、スケジューリングの点、署名、予算、監査記録付きの人による承認が加わり、`checkpoint: true` の Pod は再スケジュール後も最初からではなく続きから動きます。ノードのカーネルは割り込み駆動（APIC、IOAPIC、MSI-X）のマルチコアになり、プリエンプティブな優先度スケジューラで 1 つのノードが複数の Pod を同時に動かします。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを ring 3 プロセスとして動かし（カーネルスレッドと同じタイマ割り込みでプリエンプトされます）、起動時に virtio-rng、virtio-vsock、ACPI を見つけ、ノードのディスクはディレクトリ、権限、ジャーナルのある akfs v2 になりました。`akd --federation` は普通のリソースをメンバークラスタに配ってフェイルオーバーし、エージェントは相互 TLS のゲートウェイを通して別クラスタの Service を呼べます。その前に、5 つの機能が同時に入りました。akv が etcd v3 の gRPC API を話すようになり、公式の etcdctl がそのまま使えます（52 個の出力が etcd 3.6.4 と同一）。同じクライアントで比べると etcd の 1.3〜2.5 倍です。コントロールプレーンの高可用は変更されたオブジェクトだけを記録し（ConfigMap 1000 個で 1 回のコミットが約 5 ms から 0.1 ms 未満に）、レプリカをオンラインで追加・削除できます。ホストをまたぐ Pod 通信は共有鍵で暗号化・認証されます。`exec -it` のシェルにパイプ、変数、ジョブ制御が入りました。クイックスタートのコマンドはすべて CI で実行されます。その前に、コントロールプレーンの高可用の akv への移行、`kubectl exec -it` の本物の端末、ホストをまたぐ Pod ネットワーク（VXLAN オーバーレイ）、対話型の `exec`/`attach`、Raft による強い整合性のストレージが入りました。
 
