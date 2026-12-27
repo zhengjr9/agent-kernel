@@ -32,6 +32,10 @@ const HELP: &str = "akd [选项]
   --ingress-https ADDR Ingress 的 HTTPS 入口：按 SNI 用 Ingress spec.tls 里 Secret 的证书
   --node-ports IP     NodePort Service 的节点端口开在这个地址上（比如 0.0.0.0；不写就不开）
   --egress-ca FILE    Agent 的 https:// 请求除了 Mozilla 根证书外再信任这些 CA（PEM）
+  --csi-driver NAME=ENDPOINT  外部 CSI 驱动（可写多次）：ENDPOINT 是 unix:///路径.sock 或 tcp://主机:端口，
+                      StorageClass 的 provisioner 写 NAME 时由它建卷（也可以用 CSIDriver 对象的注解
+                      csi.ak.agent/endpoint 注册）
+  --csi-dir DIR       CSI 卷在节点一侧 stage / publish 的目录（默认 --data-dir 下的 csi/，没有时在临时目录里）
   --pod-net ADDR      Pod 网络的二层交换机（UDP，比如 127.0.0.1:47100）：内核节点的第二块网卡接到这里
                       （scripts/run-node.sh 设 AK_PODNET=ADDR），节点之间在 10.244.0.0/16 里直连
   --pod-net-overlay ADDR 跨宿主机：这台机器的交换机的覆盖端口（UDP，比如 0.0.0.0:4789），
@@ -57,6 +61,7 @@ fn main() {
     let mut nodes = String::from("127.0.0.1:7000");
     let mut api_addr = String::from("127.0.0.1:8080");
     let mut data_dir: Option<PathBuf> = None;
+    let mut csi_dir: Option<PathBuf> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut https: Option<String> = None;
     let mut tls_cert: Option<PathBuf> = None;
@@ -182,6 +187,11 @@ fn main() {
                         .unwrap_or_else(|_| die("--dns-upstream needs IP[:port]")),
                 );
             }
+            "--csi-driver" => {
+                let v = val("--csi-driver");
+                ak_controller::csi::add_flag_driver(&v).unwrap_or_else(|e| die(&e));
+            }
+            "--csi-dir" => csi_dir = Some(PathBuf::from(val("--csi-dir"))),
             "--egress-ca" => {
                 let f = PathBuf::from(val("--egress-ca"));
                 let n = netsvc::add_egress_ca(&f).unwrap_or_else(|e| die(&e));
@@ -390,10 +400,21 @@ fn main() {
             let st = st.clone();
             thread::spawn(move || gateway::serve(gw, st));
         }
-        let st2 = st.clone();
-        thread::spawn(move || scheduler::run(st2));
+        {
+            let st = st.clone();
+            thread::spawn(move || scheduler::run(st));
+        }
         // 模型 harness 的持久状态：过期的会话、执行记录和结束了的请求定期清掉
         ak_controller::hstore::start_gc(st.clone());
+        // 外部 CSI 驱动：建卷、attach、替节点 stage / publish、扩容、快照（见 csi/）
+        if let Some(d) = csi_dir
+            .clone()
+            .or_else(|| data_dir.as_ref().map(|d| d.join("csi")))
+        {
+            ak_controller::csi::set_dir(d);
+        }
+        let st = st.clone();
+        thread::spawn(move || ak_controller::csi::run(st));
     }
     if let Some(dir) = data_dir {
         let st = st.clone();

@@ -107,6 +107,15 @@ fn builtin_group(g: &str) -> bool {
 
 impl Crd {
     pub fn parse(j: &Json, uid: String, created: u64) -> Result<Crd, String> {
+        Crd::parse_inner(j, uid, created, false)
+    }
+
+    /// 内置的扩展资源（`extres.rs`）：组是内置的组，不走用户 CRD 的组名检查。
+    pub(crate) fn parse_builtin(j: &Json, uid: String, created: u64) -> Result<Crd, String> {
+        Crd::parse_inner(j, uid, created, true)
+    }
+
+    fn parse_inner(j: &Json, uid: String, created: u64, builtin: bool) -> Result<Crd, String> {
         let name = j
             .at(&["metadata", "name"])
             .and_then(Json::str)
@@ -130,7 +139,7 @@ impl Crd {
                 "spec.group: Invalid value: {group:?}: should be a domain with at least one dot"
             ));
         }
-        if builtin_group(&group) {
+        if builtin_group(&group) && !builtin {
             return Err(format!(
                 "spec.group: Invalid value: {group:?}: is a built-in API group"
             ));
@@ -377,7 +386,13 @@ pub fn parse_path(path: &str) -> Option<Target> {
 }
 
 fn find<'a>(s: &'a State, group: &str, plural: &str) -> Option<&'a Crd> {
-    s.crds.get(&format!("{plural}.{group}"))
+    let name = format!("{plural}.{group}");
+    s.crds.get(&name).or_else(|| crate::extres::find(&name))
+}
+
+/// 按名字找 CRD，包括内置的扩展资源（`extres.rs`）。
+pub fn by_name<'a>(s: &'a State, name: &str) -> Option<&'a Crd> {
+    s.crds.get(name).or_else(|| crate::extres::find(name))
 }
 
 // ------------------------------------------------------------------ schema
@@ -1134,7 +1149,7 @@ pub fn observe_key(s: &State, key: &str) {
     let Some((name, version)) = key.strip_prefix("cr:").and_then(|k| k.rsplit_once('/')) else {
         return;
     };
-    if let Some(crd) = s.crds.get(name) {
+    if let Some(crd) = by_name(s, name) {
         views(s, crd, version, None);
     }
 }
@@ -1389,7 +1404,39 @@ fn admit(
             return Err(invalid(&what, &name, &errs));
         }
     }
+    // 内置的扩展资源（webhook 配置、CSI、快照）：默认值和 Kubernetes 的字段校验
+    if crate::extres::is_builtin(&crd.name) {
+        match crate::extres::check(&crd.name, &mut j, old) {
+            Ok(warns) => warns.iter().for_each(|w| crate::webhook::warn(w)),
+            Err(errs) => return Err(invalid(&what, &name, &errs)),
+        }
+    }
     Ok((name, j))
+}
+
+/// 准入 webhook（`webhook.rs`）：对象要存的那一刻；webhook 改了对象时按 schema 重新校验一遍。
+#[allow(clippy::too_many_arguments)]
+fn hooked(
+    crd: &Crd,
+    version: &str,
+    ns: Option<&str>,
+    sub: Option<&str>,
+    op: &'static str,
+    name: &str,
+    j: Json,
+    old_view: Option<&Json>,
+    old_obj: Option<&Json>,
+) -> Result<Json, Resp> {
+    let mut changed = j.clone();
+    crate::webhook::at_store(
+        crate::webhook::Attrs::custom(crd, version, sub, ns.unwrap_or(""), name, op),
+        Some(&mut changed),
+        old_view,
+    )?;
+    if changed == j {
+        return Ok(j);
+    }
+    admit(crd, version, ns, changed, false, old_obj).map(|(_, j)| j)
 }
 
 /// 主资源和 status 以外的部分（变了 generation 才加一）。
@@ -1407,9 +1454,13 @@ fn spec_part(j: &Json) -> Json {
     }
 }
 
-fn patch(base: &mut Json, req: &Req, body: &Json) -> Result<(), Resp> {
+fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
     if req.ctype.contains("json-patch") {
         crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
+    } else if req.ctype.contains("strategic-merge-patch") && crate::extres::is_builtin(&crd.name) {
+        // 内置的扩展资源在 kubectl 看来是内置类型，`kubectl apply` 发 strategic merge patch
+        // （webhooks 按 name 合并，见 smp.rs）
+        crate::smp::apply(base, body).map_err(|e| status_err(422, "Invalid", &e))
     } else if req.ctype.contains("strategic-merge-patch") {
         Err(status_err(
             415,
@@ -1553,7 +1604,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             let mut cur = Json::parse(&scale_json(&o.obj, &ns, name, &spec_p, &status_p))
                 .unwrap_or(Json::Null);
             if req.method == "PATCH" {
-                if let Err(r) = patch(&mut cur, req, &body) {
+                if let Err(r) = patch(&mut cur, req, &body, crd) {
                     return r;
                 }
             } else {
@@ -1589,9 +1640,22 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let (name, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None)
-            {
+            let (name, j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None) {
                 Ok(x) => x,
+                Err(r) => return r,
+            };
+            let mut j = match hooked(
+                crd,
+                version,
+                t.ns.as_deref(),
+                None,
+                "CREATE",
+                &name,
+                j,
+                None,
+                None,
+            ) {
+                Ok(j) => j,
                 Err(r) => return r,
             };
             if status_sub {
@@ -1684,9 +1748,22 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     unix_now(),
                 )
                 .unwrap_or(body);
-                let (_, mut j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None)
-                {
+                let (_, j) = match admit(crd, version, t.ns.as_deref(), body, strict(req), None) {
                     Ok(x) => x,
+                    Err(r) => return r,
+                };
+                let mut j = match hooked(
+                    crd,
+                    version,
+                    t.ns.as_deref(),
+                    None,
+                    "CREATE",
+                    name,
+                    j,
+                    None,
+                    None,
+                ) {
+                    Ok(j) => j,
                     Err(r) => return r,
                 };
                 if status_sub {
@@ -1745,7 +1822,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 }
             } else if req.method == "PATCH" {
                 let mut base = old_json.clone();
-                if let Err(r) = patch(&mut base, req, &body) {
+                if let Err(r) = patch(&mut base, req, &body, crd) {
                     return r;
                 }
                 base
@@ -1807,6 +1884,20 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Ok(x) => x,
                 Err(r) => return r,
             };
+            let j = match hooked(
+                crd,
+                version,
+                t.ns.as_deref(),
+                sub,
+                "UPDATE",
+                name,
+                j,
+                Some(&old_json),
+                Some(&cur.obj),
+            ) {
+                Ok(j) => j,
+                Err(r) => return r,
+            };
             let generation = if spec_part(&j) != spec_part(&cur.obj) {
                 cur.generation + 1
             } else {
@@ -1836,6 +1927,15 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 .and_then(|cur| crate::k8s_api::preconditions_check(req, &cur.json))
             {
                 return status_err(409, "Conflict", &format!("Operation cannot be fulfilled on {res} \"{name}\": Precondition failed: {what} in precondition: {want}, {what} in object meta: {have}"));
+            }
+            if let Some(cur) = one(&s, crd, version, &key.0, name) {
+                if let Err(r) = crate::webhook::at_store(
+                    crate::webhook::Attrs::custom(crd, version, None, &key.0, name, "DELETE"),
+                    None,
+                    Json::parse(&cur.json).ok().as_ref(),
+                ) {
+                    return r;
+                }
             }
             match s.custom.get_mut(&crd.name).and_then(|m| m.remove(&key)) {
                 Some(o) => {
@@ -2106,7 +2206,7 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         || {
             let s = st.lock().unwrap();
             // CRD 被删掉了：对象都没了（watch 看到 DELETED）
-            match s.crds.get(&crd.name) {
+            match by_name(&s, &crd.name) {
                 Some(c) => views(&s, c, &version, ns.as_deref()),
                 None => vec![],
             }
@@ -2168,7 +2268,8 @@ pub fn resource_list(s: &State, gv: &str) -> Option<String> {
         ));
     } else {
         let (g, v) = gv.split_once('/')?;
-        for c in s.crds.values().filter(|c| c.group == g) {
+        let builtin = crate::extres::all().iter().filter(|c| c.group == g);
+        for c in s.crds.values().filter(|c| c.group == g).chain(builtin) {
             let Some(ver) = c.version(v) else { continue };
             items.push(resource_entry(
                 &c.plural,
@@ -2205,6 +2306,15 @@ pub fn resource_list(s: &State, gv: &str) -> Option<String> {
         if items.is_empty() {
             return None;
         }
+        // 内置组版本里加了扩展资源（storage.k8s.io/v1 的 CSIDriver 等）：合上原来的资源
+        if crate::extres::builtin_gv(gv) {
+            if let Some(Json::Arr(more)) = crate::k8s_api::resource_list(gv)
+                .and_then(|l| Json::parse(&l).ok())
+                .and_then(|l| l.get("resources").cloned())
+            {
+                items.extend(more.iter().map(|r| r.to_string()));
+            }
+        }
     }
     Some(
         Obj::new()
@@ -2220,7 +2330,10 @@ pub fn resource_list(s: &State, gv: &str) -> Option<String> {
 pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     out.insert(GROUP.into(), vec!["v1".into()]);
-    for c in s.crds.values() {
+    let builtin = crate::extres::all()
+        .iter()
+        .filter(|c| !crate::extres::builtin_gv(&format!("{}/v1", c.group)));
+    for c in s.crds.values().chain(builtin) {
         let e = out.entry(c.group.clone()).or_default();
         for v in c.versions.iter().filter(|v| v.served) {
             if !e.contains(&v.name) {
@@ -2256,7 +2369,32 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         return Some(idx.to_string());
     }
     let gv = p.strip_prefix("/openapi/v3/apis/")?;
-    doc(s, gv)
+    let custom = doc(s, gv)?;
+    // 内置组版本：合上内置资源的文档
+    if crate::extres::builtin_gv(gv) {
+        if let (Ok(mut a), Some(Ok(b))) = (
+            Json::parse(&custom),
+            crate::openapi::serve(p).map(|d| Json::parse(&d)),
+        ) {
+            for key in [&["paths"][..], &["components", "schemas"][..]] {
+                let extra: Vec<(String, Json)> =
+                    b.at(key).and_then(Json::obj).unwrap_or_default().to_vec();
+                let mut cur = &mut a;
+                for k in key {
+                    cur = cur.get_mut(k).expect("doc layout");
+                }
+                if let Json::Obj(m) = cur {
+                    for (k, v) in extra {
+                        if !m.iter().any(|(x, _)| *x == k) {
+                            m.push((k, v));
+                        }
+                    }
+                }
+            }
+            return Some(a.to_string());
+        }
+    }
+    Some(custom)
 }
 
 fn doc(s: &State, gv: &str) -> Option<String> {
@@ -2274,7 +2412,12 @@ fn doc(s: &State, gv: &str) -> Option<String> {
     let crds: Vec<&Crd> = if g == GROUP && v == "v1" {
         vec![]
     } else {
-        s.crds.values().filter(|c| c.group == g).collect()
+        let builtin = crate::extres::all().iter().filter(|c| c.group == g);
+        s.crds
+            .values()
+            .filter(|c| c.group == g)
+            .chain(builtin)
+            .collect()
     };
     if g == GROUP && v == "v1" {
         any = true;

@@ -1012,6 +1012,10 @@ fn reconcile_statefulsets(s: &mut State) {
                         };
                         if let Ok(p) =
                             crate::storage::parse_pvc(pmeta, &c, crate::state::unix_now(), uid)
+                                .and_then(|p| {
+                                    crate::storage::size_ok(s, p.request, p.class.as_deref())
+                                        .map(|_| p)
+                                })
                         {
                             s.pvcs.insert(ckey, p);
                         }

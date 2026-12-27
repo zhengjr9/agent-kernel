@@ -24,7 +24,10 @@ pub(crate) fn merge_key(field: &str, sample: &[Json]) -> Option<&'static str> {
         | "env"
         | "volumes"
         | "imagePullSecrets"
-        | "volumeClaimTemplates" => "name",
+        | "volumeClaimTemplates"
+        // admissionregistration.k8s.io 的 webhooks、CSINode 的 drivers
+        | "webhooks"
+        | "drivers" => "name",
         "volumeMounts" | "volumeDevices" => {
             if field == "volumeDevices" {
                 "devicePath"

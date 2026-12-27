@@ -825,6 +825,19 @@ fn server_side_apply(s: &mut State, req: &Req, kind: Kind, ns: &str, name: &str)
         Ok(m) => m,
         Err(c) => return Resp::json(409, crate::ssa::conflict_status(&c)),
     };
+    let mut merged = merged;
+    if let Err(r) = crate::webhook::at_store(
+        crate::webhook::Attrs::builtin(
+            kind,
+            ns,
+            name,
+            if cur.is_some() { "UPDATE" } else { "CREATE" },
+        ),
+        Some(&mut merged),
+        cur.as_ref(),
+    ) {
+        return r;
+    }
     let (res, code) = match &cur {
         None => (create(s, kind, ns, &merged), 201),
         Some(old) => {
@@ -1309,6 +1322,8 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "node.up" => ("NodeReady", false),
         "node.down" => ("NodeNotReady", true),
         "node.rejected" => ("Rejected", true),
+        // 外部 CSI 驱动（csi/）的失败事件
+        p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
@@ -2462,6 +2477,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
             s.next_pvc_uid += 1;
             let uid = s.next_pvc_uid;
             let c = crate::storage::parse_pvc(meta, j, now, uid).map_err(e400)?;
+            crate::storage::size_ok(s, c.request, c.class.as_deref()).map_err(e400)?;
             s.pvcs.insert(key, c);
             crate::storage::reconcile(s);
         }
@@ -2774,6 +2790,9 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
     let e400 = |e: String| fail(400, "BadRequest", e);
     match kind {
         Kind::PersistentVolumeClaim => {
+            // 外部 CSI 驱动的存储类没有控制面的大小上限
+            let class = s.pvcs.get(&key).and_then(|c| c.class.clone());
+            let unlimited = crate::storage::size_ok(s, u64::MAX, class.as_deref()).is_ok();
             let c = s
                 .pvcs
                 .get_mut(&key)
@@ -2788,7 +2807,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 if want < c.request {
                     return Err(fail(422, "Invalid", "spec.resources.requests.storage: field can not be less than previous value"));
                 }
-                if want > crate::storage::MAX_VOLUME_BYTES {
+                if !unlimited && want > crate::storage::MAX_VOLUME_BYTES {
                     return Err(fail(
                         422,
                         "Invalid",
@@ -2797,7 +2816,10 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 }
                 c.request = want;
                 if let Some(pv) = c.volume.clone().and_then(|v| s.pvs.get_mut(&v)) {
-                    pv.capacity = pv.capacity.max(want);
+                    // 外部 CSI 驱动的卷：驱动扩好了（ControllerExpandVolume）才变大，见 csi/
+                    if pv.csi.is_none() {
+                        pv.capacity = pv.capacity.max(want);
+                    }
                 }
             }
         }
@@ -3437,8 +3459,22 @@ fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: 
         .finish()
 }
 
+/// scale 子资源的对象（autoscaling/v1 的 Scale）
+fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
+    Obj::new()
+        .s("apiVersion", "autoscaling/v1")
+        .s("kind", "Scale")
+        .raw(
+            "metadata",
+            &Obj::new().s("name", name).s("namespace", ns).finish(),
+        )
+        .raw("spec", &Obj::new().n("replicas", replicas).finish())
+        .raw("status", &Obj::new().n("replicas", active).finish())
+        .finish()
+}
+
 /// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
-fn resource_list(group_version: &str) -> Option<String> {
+pub(crate) fn resource_list(group_version: &str) -> Option<String> {
     let mut items = Vec::new();
     for k in Kind::ALL {
         if k.api() != group_version {
@@ -3982,6 +4018,10 @@ pub(crate) fn json_patch(doc: &mut Json, ops: &Json) -> Result<(), String> {
 }
 
 pub fn route(req: &Req, st: &Shared) -> Resp {
+    // 准入 webhook：有配置时写请求分三遍处理（见 webhook.rs）
+    if let Some(r) = crate::webhook::intercept(req, st) {
+        return r;
+    }
     // dryRun=All：在状态的副本上走同一条路（见 dryrun.rs）
     match crate::dryrun::requested(req) {
         Err(r) => return r,
@@ -4242,6 +4282,18 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     }
                 }
             }
+            let wname = j
+                .at(&["metadata", "name"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            if let Err(r) = crate::webhook::at_store(
+                crate::webhook::Attrs::builtin(t.kind, &ns, &wname, "CREATE"),
+                Some(&mut j),
+                None,
+            ) {
+                return r;
+            }
             match create(&mut s, t.kind, &ns, &j) {
                 Ok(()) => {
                     // CSR 的申请人由服务端按发请求的用户填
@@ -4369,6 +4421,13 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 ));
             }
             sync_env(&old, &mut new);
+            if let Err(r) = crate::webhook::at_store(
+                crate::webhook::Attrs::builtin(t.kind, &ns, name, "UPDATE"),
+                Some(&mut new),
+                Some(&old),
+            ) {
+                return r;
+            }
             match update(&mut s, t.kind, &ns, name, &new) {
                 Ok(()) => {
                     set_annotations(&mut s, t.kind, &ns, &new);
@@ -4562,9 +4621,35 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     Ok(j) => j,
                     Err(e) => return bad(&e),
                 };
-                let Some(r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
+                let Some(mut r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
                     return bad("spec.replicas is required");
                 };
+                // 准入 webhook 的 `deployments/scale` 这类规则：对象是 autoscaling/v1 的 Scale
+                let cur_replicas = if t.kind != Kind::StatefulSet {
+                    crate::k8s::sets(&s, t.kind.name())
+                        .get(&key)
+                        .map(|d| (d.replicas, d.active))
+                } else {
+                    s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
+                };
+                if let Some((old_r, active)) = cur_replicas {
+                    let scale_obj = |n: u64| {
+                        Json::parse(&scale_json(name, &ns, n, active)).unwrap_or(Json::Null)
+                    };
+                    let old = scale_obj(old_r);
+                    let mut new = scale_obj(r);
+                    if let Err(e) = crate::webhook::at_store(
+                        crate::webhook::Attrs::scale(t.kind, &ns, name),
+                        Some(&mut new),
+                        Some(&old),
+                    ) {
+                        return e;
+                    }
+                    match new.at(&["spec", "replicas"]).and_then(Json::u64) {
+                        Some(n) => r = n,
+                        None => return bad("spec.replicas is required"),
+                    }
+                }
                 let found = if t.kind != Kind::StatefulSet {
                     crate::k8s::sets_mut(&mut s, t.kind.name())
                         .get_mut(&key)
@@ -4605,19 +4690,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
             };
             match cur {
-                Some((replicas, active)) => Resp::json(
-                    200,
-                    Obj::new()
-                        .s("apiVersion", "autoscaling/v1")
-                        .s("kind", "Scale")
-                        .raw(
-                            "metadata",
-                            &Obj::new().s("name", name).s("namespace", &ns).finish(),
-                        )
-                        .raw("spec", &Obj::new().n("replicas", replicas).finish())
-                        .raw("status", &Obj::new().n("replicas", active).finish())
-                        .finish(),
-                ),
+                Some((replicas, active)) => {
+                    Resp::json(200, scale_json(name, &ns, replicas, active))
+                }
                 None => not_found(t.kind, name),
             }
         }
@@ -4669,6 +4744,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             {
                 return r;
             }
+            if let Some(c) = &cur {
+                if let Err(r) = crate::webhook::at_store(
+                    crate::webhook::Attrs::builtin(t.kind, "", name, "DELETE"),
+                    None,
+                    Json::parse(&c.json).ok().as_ref(),
+                ) {
+                    return r;
+                }
+            }
             match delete_namespace(&mut s, name) {
                 Ok(_) => Resp::json(
                     200,
@@ -4689,6 +4773,15 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 .and_then(|c| delete_preconditions(req, t.kind, name, &c.json))
             {
                 return r;
+            }
+            if let Some(c) = cur.as_ref().filter(|_| t.kind.writable()) {
+                if let Err(r) = crate::webhook::at_store(
+                    crate::webhook::Attrs::builtin(t.kind, &ns, name, "DELETE"),
+                    None,
+                    Json::parse(&c.json).ok().as_ref(),
+                ) {
+                    return r;
+                }
             }
             if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
