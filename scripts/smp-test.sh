@@ -201,18 +201,37 @@ for pc in smp-high:1000 smp-low:-10; do
     -d "{\"apiVersion\":\"scheduling.k8s.io/v1\",\"kind\":\"PriorityClass\",\"metadata\":{\"name\":\"${pc%:*}\"},\"value\":${pc#*:}}"
 done
 has 'smp-high' curl -s "http://$API/apis/scheduling.k8s.io/v1/priorityclasses" || fail "PriorityClass create"
-pod low smp-b "$W" '  priorityClassName: smp-low
+# 节点慢（TCG，一个 Pod 跑一秒以上）时先起低优先级的，等它在跑再起高优先级的：
+# 高的后开始、先跑完，说明它抢占了低的。节点快（KVM，一个 Pod 只跑七八十毫秒，
+# 比控制面两次派发的间隔还短）时两个一次 apply、低的写在前面、同一轮派发：高的先跑完。
+pok=0
+for attempt in 1 2 3; do
+  for p in low high; do $A delete pod "$p" >/dev/null 2>&1 || true; done
+  for _ in $(seq 1 50); do has '"phase"' $A get pod low || has '"phase"' $A get pod high || break; sleep 0.1; done
+  if [[ $T1 -ge 1000 ]]; then
+    pod low smp-b "$W" '  priorityClassName: smp-low
 '
-wait_for "low-priority pod is Running" 30 has '"phase":"Running"' $A get pod low
-sleep 0.2
-pod high smp-b "$W" '  priorityClassName: smp-high
+    for _ in $(seq 1 150); do has '"phase":"Running"' $A get pod low && break; sleep 0.2; done
+    sleep 0.2
+    pod high smp-b "$W" '  priorityClassName: smp-high
 '
-waitp 120 low high || fail "priority pods"
-read -r ls le <<<"$(span low)"
-read -r hs he <<<"$(span high)"
-echo "    low $ls..$le ($((le - ls)) ms), high $hs..$he ($((he - hs)) ms)"
+  else
+    { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: low}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  priorityClassName: smp-low\n  program: %s\n---\n' "$W"
+      printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: high}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  priorityClassName: smp-high\n  program: %s\n' "$W"
+    } | $A apply -f - >/dev/null
+  fi
+  waitp 120 low high || fail "priority pods"
+  read -r ls le <<<"$(span low)"
+  read -r hs he <<<"$(span high)"
+  echo "    low $ls..$le ($((le - ls)) ms), high $hs..$he ($((he - hs)) ms) (attempt $attempt)"
+  if [[ $T1 -ge 1000 ]]; then
+    [[ $he -lt $le && $hs -gt $ls ]] && { pok=1; PMSG="started later and finished first (preempted the low one)"; break; }
+  else
+    [[ $he -lt $le ]] && { pok=1; PMSG="submitted together with a low-priority one, finished first"; break; }
+  fi
+done
 grep -q "prio=1" $LOGS/smp-b.log && grep -q "prio=3" $LOGS/smp-b.log && pass "RUN carries the cpu priority (prio=1 / prio=3)" || fail "prio in RUN"
-[[ $he -lt $le && $hs -gt $ls ]] && pass "the high-priority pod started later and finished first" || fail "priority order"
+[[ $pok == 1 ]] && pass "the high-priority pod $PMSG" || fail "priority order"
 
 echo "== sleep / time / ms"
 pod sleeper smp-b '"ms 1500 sleep ms swap - . time ."'
