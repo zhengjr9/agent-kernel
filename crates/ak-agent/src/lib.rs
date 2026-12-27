@@ -159,6 +159,24 @@ pub trait Platform {
     }
     /// 给入站请求回响应并关掉连接（[`Proto::Line`] 的连接写完不关，等下一行）。
     fn respond(&mut self, _conn: u32, _code: u16, _body: &str) {}
+    /// Pod 的网络命名空间：地址是 `ip4`（和 `ip6`，空表示没有 IPv6）的 Pod 在这个节点上开始了
+    /// （任务开始、服务型 Pod 开始监听之前调）。平台给它一份自己的协议栈状态（地址、端口空间、
+    /// 连接表），没有这种能力的平台什么也不做。成对调用，平台按次数计数。
+    fn netns_up(&mut self, _ip4: &str, _ip6: &str) {}
+    /// 这个 Pod 不用它的网络命名空间了（任务结束、服务型 Pod 停止服务）。
+    fn netns_down(&mut self, _ip4: &str) {}
+    /// 接下来发起的连接（`http` / `http_begin`、UDP、ping）属于哪个 Pod（它的 IPv4 地址）：
+    /// 发往 Pod 网络的流量用这个 Pod 自己的地址作源地址；None 回到节点自己的协议栈。
+    fn netns_use(&mut self, _ip4: Option<&str>) {}
+    /// 查一个完整域名的 AAAA 记录。
+    fn resolve6(&mut self, _name: &str) -> Result<[u8; 16], String> {
+        Err("this node cannot resolve IPv6 addresses".into())
+    }
+    /// 平台给每个 Pod 隔离回环：Pod 发往 127.0.0.0/8、`::1` 的流量只到它自己（内核节点）。
+    /// 模拟节点和宿主机共用回环，返回 false。
+    fn pod_loopback(&self) -> bool {
+        false
+    }
 }
 
 /// 把一个 Agent 任务放进隔离环境（内核里是 L2 guest）执行。
@@ -324,6 +342,9 @@ pub struct Incoming {
     pub body: String,
     /// 发起方节点上的 agent 写的 `X-AK-Source`（`命名空间/Pod 名`），NetworkPolicy 按它判断
     pub source: String,
+    /// 连接的对端地址（IPv4 或 IPv6 文本，不带端口）；空表示不知道（比如经控制面转来的请求）。
+    /// 每个 Pod 有自己的网络命名空间时，这就是发起方 Pod 的 IP，NetworkPolicy 优先按它判断
+    pub peer: String,
 }
 
 /// 服务型 Pod 的端口按什么收请求。
@@ -394,6 +415,8 @@ struct Server {
     egress: Option<String>,
     /// 落在节点磁盘上的挂载
     local: Vec<LocalMount>,
+    /// 这个 Pod 的 IPv6 地址（RUN 的 `podip6=`；空表示单栈）
+    ip6: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,7 +492,9 @@ pub enum Decision {
 /// Hook 可用的权限：不允许在 Hook 里再 `ask`，避免拦截路径上出现阻塞的网络往返。
 pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
-pub const TASK_CAPS: &[&str] = &["kv", "ask", "notify", "call", "api", "http", "tcp", "udp"];
+pub const TASK_CAPS: &[&str] = &[
+    "kv", "ask", "notify", "call", "api", "http", "tcp", "udp", "ping",
+];
 
 const HOOK_LIMITS: Limits = Limits {
     fuel: 20_000,
@@ -608,6 +633,10 @@ pub struct Agent {
     running: Vec<u64>,
     queued: VecDeque<String>,
     spawner: Option<concurrent::Spawner>,
+    /// 下一个任务（或这次请求的服务型 Pod）自己的地址（RUN 的 `podip=` / `podip6=`）：
+    /// 它的网络命名空间，发起的连接用这个源地址
+    task_ip4: Option<String>,
+    task_ip6: Option<String>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -726,6 +755,8 @@ impl Agent {
             running: Vec::new(),
             queued: VecDeque::new(),
             spawner: None,
+            task_ip4: None,
+            task_ip6: None,
         }
     }
 
@@ -765,6 +796,10 @@ impl Agent {
                         !matches!(**c, "http" | "tcp" | "udp")
                             || self.info.ip.is_some()
                             || self.info.podnet.is_some()
+                    })
+                    // ping 要真的 ICMP：只有接在二层 Pod 网络上的内核节点有
+                    .filter(|c| {
+                        **c != "ping" || self.info.podnet.is_some_and(|p| p.starts_with("l2"))
                     })
                     .copied()
                     .collect::<Vec<_>>()
@@ -958,6 +993,7 @@ impl Agent {
                     path: String::new(),
                     body: line,
                     source: req.source.clone(),
+                    peer: req.peer.clone(),
                 };
                 let (c, o) = self.run_request(i, &one, link, plat);
                 out.push_str(&o);
@@ -969,27 +1005,42 @@ impl Agent {
             return (code, out);
         }
         let s = &self.servers[i];
+        // NetworkPolicy：对端是 Pod 网络上的 Pod 地址时按地址判断（Pod 有自己的网络命名空间，
+        // 源地址就是它自己），否则按发起方 agent 写的来源名字
+        let mut source = req.source.clone();
         if let Some(allow) = &s.allow {
-            if !allow.iter().any(|a| *a == req.source) {
-                let id = s.id;
-                link.write_str(
-                    &Line::new("SERVED")
-                        .num("task", id)
-                        .kv("status", "denied")
-                        .text("source", &req.source)
-                        .finish(),
-                );
-                return (403, "denied by NetworkPolicy\n".into());
+            match policy_source(allow, &req.source, &req.peer) {
+                Some(verified) => source = verified,
+                None => {
+                    let id = s.id;
+                    let who = if req.peer.is_empty() {
+                        req.source.clone()
+                    } else {
+                        format!("{} ({})", req.source, req.peer)
+                    };
+                    link.write_str(
+                        &Line::new("SERVED")
+                            .num("task", id)
+                            .kv("status", "denied")
+                            .text("source", &who)
+                            .finish(),
+                    );
+                    return (403, "denied by NetworkPolicy\n".into());
+                }
             }
         }
         let (id, fuel, mem, caps, src) = (s.id, s.fuel, s.mem, s.caps.clone(), s.src.clone());
         self.task_egress = s.egress.clone();
         self.task_local = s.local.clone();
+        // 处理请求的程序在这个 Pod 自己的网络命名空间里发起连接
+        self.task_ip4 = Some(s.ip.clone()).filter(|x| !x.is_empty());
+        self.task_ip6 = Some(s.ip6.clone()).filter(|x| !x.is_empty());
         let mut env = s.env.clone();
         env.insert("REQUEST".into(), req.body.clone());
         env.insert("REQUEST_METHOD".into(), req.method.clone());
         env.insert("REQUEST_PATH".into(), req.path.clone());
-        env.insert("REQUEST_SOURCE".into(), req.source.clone());
+        env.insert("REQUEST_SOURCE".into(), source);
+        env.insert("REQUEST_PEER".into(), req.peer.clone());
         if req.conn != 0 {
             env.insert("REQUEST_CONN".into(), format!("{}", req.conn));
         }
@@ -1145,6 +1196,9 @@ impl Agent {
                     .map(|l| parse_local_mounts(&l))
                     .unwrap_or_default();
                 self.task_egress = m.get_text("egress");
+                // 这个 Pod 自己的地址（每个 Pod 一个网络命名空间）
+                self.task_ip4 = m.get("podip").filter(|x| !x.is_empty()).map(String::from);
+                self.task_ip6 = m.get("podip6").filter(|x| !x.is_empty()).map(String::from);
                 self.task_stream = m.get("stream") == Some("1");
                 self.task_opts = TaskOpts {
                     ckpt: m.get("ckpt") == Some("1"),
@@ -1192,6 +1246,9 @@ impl Agent {
                     let port = port as u16;
                     // 用户态程序还不能当服务型 Pod（每个请求跑一次 AgentScript）
                     let binary = self.task_bin.take().is_some();
+                    // 服务型 Pod 的地址记在 Server 里，不留给下一个任务
+                    let ip6 = self.task_ip6.take().unwrap_or_default();
+                    self.task_ip4 = None;
                     let reply = |st: &str, msg: &str| {
                         Line::new("SERVING")
                             .num("task", id)
@@ -1214,6 +1271,7 @@ impl Agent {
                     {
                         let old = self.servers.remove(i);
                         plat.unlisten(&old.ip, old.port);
+                        plat.netns_down(&old.ip);
                         plat.console(&format!(
                             "[agent] pod task {}: replaced by task {id} on port {port}\n",
                             old.id
@@ -1231,7 +1289,13 @@ impl Agent {
                         ));
                         return;
                     }
-                    match plat.listen(&ip, port, proto) {
+                    // 先给这个 Pod 建好网络命名空间（它自己的地址、端口空间和连接表），再在里面监听
+                    plat.netns_up(&ip, &ip6);
+                    let listened = plat.listen(&ip, port, proto);
+                    if listened.is_err() {
+                        plat.netns_down(&ip);
+                    }
+                    match listened {
                         Ok(()) => {
                             plat.console(&format!(
                                 "[agent] pod task {id}: serving {} on {ip}:{port}\n",
@@ -1255,6 +1319,7 @@ impl Agent {
                                 }),
                                 egress: self.task_egress.take(),
                                 local: core::mem::take(&mut self.task_local),
+                                ip6,
                             });
                             link.write_str(&reply("ok", ""));
                         }
@@ -1280,6 +1345,8 @@ impl Agent {
                         bin: self.task_bin.take(),
                         uid: core::mem::take(&mut self.task_uid),
                         gid: core::mem::take(&mut self.task_gid),
+                        ip4: self.task_ip4.take(),
+                        ip6: self.task_ip6.take(),
                     };
                     self.start_job(job, plat);
                     return;
@@ -1302,6 +1369,7 @@ impl Agent {
                             path: m.get_text("path").unwrap_or_else(|| "/".into()),
                             body: m.get_text("body").unwrap_or_default(),
                             source: m.get_text("source").unwrap_or_default(),
+                            peer: m.get("peer").unwrap_or("").into(),
                         };
                         self.run_request(i, &req, link, plat)
                     }
@@ -1354,6 +1422,7 @@ impl Agent {
                 if let Some(i) = self.servers.iter().position(|s| s.id == id) {
                     let s = self.servers.remove(i);
                     plat.unlisten(&s.ip, s.port);
+                    plat.netns_down(&s.ip);
                     plat.console(&format!(
                         "[agent] pod task {id}: stopped serving port {}\n",
                         s.port
@@ -1538,7 +1607,15 @@ impl Agent {
         ));
         let mem = core::mem::take(&mut self.task_mem);
         let binary = self.task_bin.is_some();
+        // Pod 的网络命名空间：跑的时候在，跑完就拆
+        let ns = self.task_ip4.clone();
+        if let Some(ip) = &ns {
+            plat.netns_up(ip, self.task_ip6.as_deref().unwrap_or(""));
+        }
         let exec = self.exec_program(id, fuel, mem, caps, env, iso, src, link, plat);
+        if let Some(ip) = &ns {
+            plat.netns_down(ip);
+        }
         if binary {
             self.last_exit = Some(exit_code(&exec));
         }
@@ -1573,6 +1650,8 @@ impl Agent {
         };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
         let bin = self.task_bin.take();
+        let own4 = self.task_ip4.take();
+        let own6 = self.task_ip6.take();
         let (uid, gid) = (
             core::mem::take(&mut self.task_uid),
             core::mem::take(&mut self.task_gid),
@@ -1668,6 +1747,8 @@ impl Agent {
                         accept: true,
                         uid,
                         gid,
+                        own4: own4.as_deref(),
+                        own6: own6.as_deref(),
                     };
                     match (bin, p) {
                         (Some((path, args)), _) => run_binary(
@@ -1801,6 +1882,64 @@ pub fn definitions_only(src: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// 对端地址是不是 Pod 网络上某个 Pod 自己的地址（不是节点地址 `.1` / `::1`）。
+pub fn is_pod_peer(peer: &str) -> bool {
+    match ak_proto::ipv6::IpAddr::parse(peer) {
+        Some(ak_proto::ipv6::IpAddr::V4(a)) => ak_proto::dns::is_pod_ip(a) && a[3] != 1,
+        Some(ak_proto::ipv6::IpAddr::V6(a)) => {
+            ak_proto::ipv6::is_pod_ip6(&a) && !(a[8..15].iter().all(|b| *b == 0) && a[15] == 1)
+        }
+        None => false,
+    }
+}
+
+/// NetworkPolicy 的来源白名单（RUN / POLICY 的 `allow=`，逗号分隔），每项是：
+/// - `命名空间/Pod 名`，后面可以跟 `@地址`（这个 Pod 的 IPv4、IPv6 地址，可以有几个）；
+/// - `net:网段[!例外…]`（ipBlock；IPv6 的写在方括号里：`net:[fd00::/8]`）。
+///
+/// 对端是 Pod 网络上的 Pod 地址时按地址查：每个 Pod 有自己的网络命名空间，源地址就是发起方 Pod 自己的，
+/// 比发起方 agent 写的 `X-AK-Source` / `AK-SOURCE` 可靠；对端地址不知道或是节点地址（经控制面转来的请求、
+/// 没有网络命名空间的节点）时按名字查。放行时返回核实过的来源（按地址查到的是那个 Pod 的名字），拒绝时返回 None。
+pub fn policy_source(allow: &[String], source: &str, peer: &str) -> Option<String> {
+    let peer_ip = ak_proto::ipv6::IpAddr::parse(peer);
+    let in_net = |e: &str| {
+        let Some(body) = e.strip_prefix("net:") else {
+            return false;
+        };
+        match &peer_ip {
+            Some(ak_proto::ipv6::IpAddr::V4(a)) => {
+                ak_proto::policy::entry_allows(&format!("{body}:*"), u32::from_be_bytes(*a), 0)
+            }
+            Some(ak_proto::ipv6::IpAddr::V6(a)) => {
+                ak_proto::policy::entry_allows6(&format!("{body}:*"), a, 0)
+            }
+            None => false,
+        }
+    };
+    if is_pod_peer(peer) {
+        let ip = peer_ip?;
+        for e in allow {
+            if e.starts_with("net:") {
+                continue;
+            }
+            let mut parts = e.split('@');
+            let name = parts.next().unwrap_or("");
+            if parts.any(|a| ak_proto::ipv6::IpAddr::parse(a) == Some(ip)) {
+                return Some(name.to_string());
+            }
+        }
+        // ipBlock 也可以选中 Pod 的地址（k8s 里一般不这么用，但语义上是允许的）
+        return allow
+            .iter()
+            .any(|e| in_net(e))
+            .then(|| String::from(source));
+    }
+    let ok = allow
+        .iter()
+        .any(|e| (!e.starts_with("net:") && e.split('@').next() == Some(source)) || in_net(e));
+    ok.then(|| String::from(source))
 }
 
 fn raw_source(req: &mut Incoming) {
@@ -2228,6 +2367,10 @@ struct TaskHost<'a> {
     /// Pod 的身份（securityContext.runAsUser / runAsGroup）：节点磁盘上的文件按它检查权限
     uid: u32,
     gid: u32,
+    /// 这个 Pod 自己的地址（它的网络命名空间）：发起的连接用它作源地址，回环只到它自己。
+    /// None 是没有自己地址的 Pod（节点不在 Pod 网络里），用节点的协议栈
+    own4: Option<&'a str>,
+    own6: Option<&'a str>,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -2626,6 +2769,10 @@ impl TaskHost<'_> {
                 self.tcp(&get(0), &get(1), t == Tool::Udp)
                     .map(|r| Some(Value::Str(r)))
             }
+            Tool::Ping => {
+                let host = args.first().map(|a| a.to_string()).unwrap_or_default();
+                self.ping(&host).map(|ms| Some(Value::Int(ms)))
+            }
             Tool::Api => {
                 // 参数按压栈顺序：方法、路径、请求体；控制面以 Pod 的 ServiceAccount 身份执行
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
@@ -2803,12 +2950,20 @@ impl TaskHost<'_> {
             return Err(format!("unsupported URL scheme {scheme}"));
         }
         let hostport = rest.split('/').next().unwrap_or("");
-        let host = match hostport.rsplit_once(':') {
-            Some((h, _)) => h,
-            None => hostport,
-        };
+        let (host, port_text) =
+            ak_proto::ipv6::split_host_port(hostport).unwrap_or((hostport, None));
         let literal = ak_proto::dns::parse_ipv4(host);
-        let ip = self.resolve_host(host)?;
+        let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+        let port: u16 = port_text.and_then(|p| p.parse().ok()).unwrap_or(80);
+        let ip = match self.resolve_addr(host)? {
+            ak_proto::ipv6::IpAddr::V4(a) => a,
+            // IPv6：Service 的 IPv6 ClusterIP、Pod 的 IPv6 地址
+            ak_proto::ipv6::IpAddr::V6(a) => return self.http6(method, a, port, path, body),
+        };
+        if self.own_loopback(&ak_proto::ipv6::IpAddr::V4(ip)) {
+            // Pod 自己的回环：只到这个 Pod 自己的端口
+            return self.loopback_call(port, method, path, body);
+        }
         let source = self.source();
         if ak_proto::dns::is_service_ip(ip) {
             // 发往 ClusterIP 的请求由控制面按 NetworkPolicy 检查
@@ -2895,6 +3050,273 @@ impl TaskHost<'_> {
         found.ok_or(last)
     }
 
+    /// 主机名 → 地址（IPv4 或 IPv6）：字面量直接用（IPv6 可以带方括号）；域名先查 A 记录，
+    /// 没有 A 记录时查 AAAA（只有 IPv6 地址的 Service：`ipFamilies: [IPv6]`）。
+    fn resolve_addr(&mut self, host: &str) -> Result<ak_proto::ipv6::IpAddr, String> {
+        use ak_proto::ipv6::IpAddr;
+        if let Some(a) = IpAddr::parse(host) {
+            return Ok(a);
+        }
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(IpAddr::V4([127, 0, 0, 1]));
+        }
+        let e4 = match self.resolve_host(host) {
+            Ok(a) => return Ok(IpAddr::V4(a)),
+            Err(e) => e,
+        };
+        if e4 == CANCELLED {
+            return Err(e4);
+        }
+        self.resolve_host6(host).map(IpAddr::V6).map_err(|_| e4)
+    }
+
+    /// AAAA：和 [`TaskHost::resolve_host`] 一样按 search 规则补全。
+    fn resolve_host6(&mut self, host: &str) -> Result<[u8; 16], String> {
+        let ns = self
+            .env
+            .get("POD_NAMESPACE")
+            .cloned()
+            .unwrap_or_else(|| "default".into());
+        if !self.node_ip && self.pod_ip.is_some() {
+            let a = self.wait_answer(
+                Line::new("RESOLVE")
+                    .num("task", self.task)
+                    .text("name", host)
+                    .text("ns", &ns)
+                    .kv("type", "AAAA")
+                    .finish(),
+            )?;
+            return ak_proto::ipv6::parse_ipv6(a.trim())
+                .ok_or_else(|| format!("{host}: no IPv6 address"));
+        }
+        let mut last = format!("{host}: no IPv6 address");
+        for name in ak_proto::dns::candidates(host, &ns) {
+            match self.plat.resolve6(&name) {
+                Ok(ip) => return Ok(ip),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// 内核节点上有自己网络命名空间的 Pod 发往回环地址：只到它自己。
+    fn own_loopback(&self, a: &ak_proto::ipv6::IpAddr) -> bool {
+        self.own4.is_some() && self.plat.pod_loopback() && ak_proto::ipv6::is_loopback(a)
+    }
+
+    /// Pod 自己的回环（127.0.0.1 / ::1 / localhost）：这个 Pod 自己在这个端口上服务就就地跑，
+    /// 否则和 Linux 一样马上 connection refused（不会到节点或者同一个节点上别的 Pod）。
+    fn loopback_call(
+        &mut self,
+        port: u16,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<(u16, String), String> {
+        let own = self.own4.and_then(ak_proto::dns::parse_ipv4);
+        let source = self.source();
+        if let Some(a) = own {
+            if let Some(r) = self.local_call(a, port, method, path, body, &source) {
+                return r.map_err(|_| format!("connection to 127.0.0.1:{port} refused"));
+            }
+        }
+        Err(format!("connection to 127.0.0.1:{port} refused"))
+    }
+
+    /// 节点在内核的二层 Pod 网络（10.244.0.0/16、fd00:10:244::/56）上。
+    fn on_l2_podnet(&self) -> bool {
+        self.pod_ip
+            .and_then(ak_proto::dns::parse_ipv4)
+            .is_some_and(|o| o[0] == 10 && o[1] == 244)
+    }
+
+    /// 出站白名单（IPv4 和 IPv6）。
+    fn check_egress_addr(&self, ip: &ak_proto::ipv6::IpAddr, port: u16) -> Result<(), String> {
+        match (self.egress, ip) {
+            (_, ak_proto::ipv6::IpAddr::V4(a)) => self.check_egress(*a, port),
+            (Some(list), a) if !ak_proto::policy::allows_addr(list, a, port) => Err(format!(
+                "connection to {}:{port} denied by NetworkPolicy",
+                a.host()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// IPv6 目标的 `http`：
+    /// - Service 的 IPv6 ClusterIP（fd00:10:96::/112）：交给控制面选端点（同一个 Pod 网络上直连端点的
+    ///   IPv6 地址，否则控制面转过去）；
+    /// - 本节点 Pod 的 IPv6 地址：就地跑；别的 Pod 的 IPv6 地址：经 Pod 网络直连（源地址是这个 Pod 的 IPv6 地址）；
+    /// - 其他 IPv6 地址：节点没有 IPv6 的上联，连不过去。
+    fn http6(
+        &mut self,
+        method: &str,
+        a: [u8; 16],
+        port: u16,
+        path: &str,
+        body: &str,
+    ) -> Result<(u16, String), String> {
+        use ak_proto::ipv6::{fmt_ipv6, is_pod_ip6, is_service_ip6, IpAddr};
+        let addr = IpAddr::V6(a);
+        if self.own_loopback(&addr) {
+            return self.loopback_call(port, method, path, body);
+        }
+        let source = self.source();
+        let url = format!("http://[{}]:{port}{path}", fmt_ipv6(&a));
+        if is_service_ip6(&a) {
+            let (code, b) =
+                self.http_via_cp_ip("service", method, &url, body, Some(fmt_ipv6(&a)))?;
+            if code != 0 {
+                return Ok((code, b));
+            }
+            // 控制面选好的端点（`[地址]:端口`，端点没有 IPv6 地址时是 IPv4 的）
+            let (h, p) = ak_proto::ipv6::split_host_port(b.trim()).ok_or("malformed endpoint")?;
+            let ep = IpAddr::parse(h).ok_or("malformed endpoint")?;
+            let p: u16 = p.and_then(|p| p.parse().ok()).unwrap_or(80);
+            self.check_egress_addr(&ep, p)?;
+            if let Some(r) = self.local_call_addr(&ep, p, method, path, body, &source) {
+                return r;
+            }
+            let target = format!("http://{}:{p}{path}", ep.host());
+            let v4 = match ep {
+                IpAddr::V4(x) => Some(x),
+                IpAddr::V6(_) => None,
+            };
+            return self.net_http(method, &target, body, v4, &source);
+        }
+        self.check_egress_addr(&addr, port)?;
+        if let Some(r) = self.local_call_addr(&addr, port, method, path, body, &source) {
+            return r;
+        }
+        if is_pod_ip6(&a) && !self.on_l2_podnet() {
+            return self.http_via_cp_ip("pod", method, &url, body, Some(fmt_ipv6(&a)));
+        }
+        let r = self.net_http(method, &url, body, None, &source);
+        match r {
+            Err(e) if is_pod_ip6(&a) && e != CANCELLED => self
+                .http_via_cp_ip("pod", method, &url, body, Some(fmt_ipv6(&a)))
+                .map_err(|e2| format!("{e}; via the control plane: {e2}")),
+            r => r,
+        }
+    }
+
+    /// [`TaskHost::local_call`]，IPv6 的 Pod 地址按它对应的 IPv4 地址找本节点的服务型 Pod。
+    fn local_call_addr(
+        &mut self,
+        ip: &ak_proto::ipv6::IpAddr,
+        port: u16,
+        method: &str,
+        path: &str,
+        body: &str,
+        source: &str,
+    ) -> Option<Result<(u16, String), String>> {
+        let v4 = match ip {
+            ak_proto::ipv6::IpAddr::V4(a) => *a,
+            ak_proto::ipv6::IpAddr::V6(a) => ak_proto::ipv6::v4_of_pod6(a)?,
+        };
+        self.local_call(v4, port, method, path, body, source)
+    }
+
+    /// `tcp` / `udp` 工具发往 IPv6 地址：路由和 [`TaskHost::http6`] 一样。
+    fn tcp6(&mut self, a: [u8; 16], port: u16, data: &str, udp: bool) -> Result<String, String> {
+        use ak_proto::ipv6::{fmt_ipv6, is_pod_ip6, is_service_ip6, IpAddr};
+        let (scheme, method) = if udp { ("udp", "UDP") } else { ("tcp", "TCP") };
+        let addr_text = format!("[{}]:{port}", fmt_ipv6(&a));
+        let via_cp = |code: u16, body: String| match code {
+            200 => Ok(body),
+            403 => Err(format!("connection to {addr_text} denied by NetworkPolicy")),
+            _ => Err(format!("{}", body.trim_end())),
+        };
+        let source = self.source();
+        let mut target = IpAddr::V6(a);
+        let mut port = port;
+        if self.own_loopback(&target) {
+            return self
+                .loopback_call(port, method, "", data)
+                .and_then(|(c, b)| via_cp(c, b));
+        }
+        if is_service_ip6(&a) {
+            let url = format!("{scheme}://[{}]:{port}", fmt_ipv6(&a));
+            let (code, body) =
+                self.http_via_cp_ip("service", method, &url, data, Some(fmt_ipv6(&a)))?;
+            if code != 0 {
+                return via_cp(code, body);
+            }
+            let (h, p) =
+                ak_proto::ipv6::split_host_port(body.trim()).ok_or("malformed endpoint")?;
+            target = IpAddr::parse(h).ok_or("malformed endpoint")?;
+            port = p.and_then(|p| p.parse().ok()).ok_or("malformed endpoint")?;
+        }
+        self.check_egress_addr(&target, port)?;
+        if let Some(r) = self.local_call_addr(&target, port, method, "", data, &source) {
+            let (code, body) = r?;
+            return via_cp(code, body);
+        }
+        let url = format!("{scheme}://{}:{port}", target.host());
+        let pod = match target {
+            IpAddr::V4(x) => ak_proto::dns::is_pod_ip(x),
+            IpAddr::V6(x) => is_pod_ip6(&x),
+        };
+        let ip_text = target.text();
+        if pod && target.is_v6() && !self.on_l2_podnet() {
+            let (code, body) = self.http_via_cp_ip("pod", method, &url, data, Some(ip_text))?;
+            return via_cp(code, body);
+        }
+        let payload = if pod {
+            format!("{RAW_SOURCE}{source}\n{data}")
+        } else {
+            data.to_string()
+        };
+        let v4 = match target {
+            IpAddr::V4(x) => Some(x),
+            IpAddr::V6(_) => None,
+        };
+        match self.net_http(method, &url, &payload, v4, &source) {
+            Ok((_, body)) => Ok(body),
+            Err(e) if pod && e != CANCELLED => {
+                let (code, body) = self
+                    .http_via_cp_ip("pod", method, &url, data, Some(ip_text))
+                    .map_err(|e2| format!("{e}; via the control plane: {e2}"))?;
+                via_cp(code, body)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `ping` 工具：ICMP / ICMPv6 回显，返回往返的毫秒数。Pod 网络上的地址从 Pod 自己的网络命名空间发出；
+    /// Service 的 ClusterIP 是虚拟的、不回 ping（和 kube-proxy 一样）；Pod 自己的回环马上回答。
+    fn ping(&mut self, host: &str) -> Result<i64, String> {
+        use ak_proto::ipv6::IpAddr;
+        let addr = self.resolve_addr(host)?;
+        // 回环和这个 Pod 自己的地址：自己回答
+        let own = [self.own4, self.own6]
+            .iter()
+            .flatten()
+            .any(|o| IpAddr::parse(o) == Some(addr));
+        if own || self.own_loopback(&addr) {
+            return Ok(0);
+        }
+        let svc = match addr {
+            IpAddr::V4(a) => ak_proto::dns::is_service_ip(a),
+            IpAddr::V6(a) => ak_proto::ipv6::is_service_ip6(&a),
+        };
+        if svc {
+            return Err(format!(
+                "{}: a Service IP is virtual and does not answer ping",
+                addr.text()
+            ));
+        }
+        let v4 = match addr {
+            IpAddr::V4(x) => Some(x),
+            IpAddr::V6(_) => None,
+        };
+        let source = self.source();
+        let url = format!("icmp://{}", addr.host());
+        let (_, rtt) = self.net_http("PING", &url, "", v4, &source)?;
+        rtt.trim()
+            .parse::<i64>()
+            .map_err(|_| format!("ping {}: malformed reply", addr.text()))
+    }
+
     /// 这个 Pod 是谁（`命名空间/Pod 名`），NetworkPolicy 按它判断来源。
     fn source(&self) -> String {
         format!(
@@ -2929,7 +3351,21 @@ impl TaskHost<'_> {
             .ok()
             .filter(|p| *p > 0)
             .ok_or_else(|| format!("bad port in {addr:?}"))?;
-        let ip = self.resolve_host(host)?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip = match self.resolve_addr(host)? {
+            ak_proto::ipv6::IpAddr::V4(a) => a,
+            ak_proto::ipv6::IpAddr::V6(a) => return self.tcp6(a, port, data, udp),
+        };
+        if self.own_loopback(&ak_proto::ipv6::IpAddr::V4(ip)) {
+            let (code, body) = self.loopback_call(port, method, "", data)?;
+            return match code {
+                200 => Ok(body),
+                _ => Err(format!("{}", body.trim_end())),
+            };
+        }
         let source = self.source();
         let text = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
         let via_cp = |code: u16, body: String| match code {
@@ -3009,7 +3445,9 @@ impl TaskHost<'_> {
         if self.depth >= 4 {
             return Some(Err("too many nested pod-to-pod calls on this node".into()));
         }
-        let (code, out) = self.serve_local(idx, method, path, body, source);
+        // 同一个节点上就地跑：对端地址就是调用方 Pod 自己的地址（和走网络时一样）
+        let peer = self.own4.unwrap_or("").to_string();
+        let (code, out) = self.serve_local(idx, method, path, body, source, &peer);
         Some(Ok((code, out)))
     }
 
@@ -3117,6 +3555,7 @@ impl TaskHost<'_> {
                                 &m.get_text("path").unwrap_or_else(|| "/".into()),
                                 &m.get_text("body").unwrap_or_default(),
                                 &m.get_text("source").unwrap_or_default(),
+                                m.get("peer").unwrap_or(""),
                             );
                             self.link.write_str(
                                 &Line::new("INVOKED")
@@ -3138,9 +3577,14 @@ impl TaskHost<'_> {
             if let Some(mut req) = self.plat.accept() {
                 raw_source(&mut req);
                 let (code, out) = match find_server(self.local, &req.ip, req.port) {
-                    Some(idx) => {
-                        self.serve_local(idx, &req.method, &req.path, &req.body, &req.source)
-                    }
+                    Some(idx) => self.serve_local(
+                        idx,
+                        &req.method,
+                        &req.path,
+                        &req.body,
+                        &req.source,
+                        &req.peer,
+                    ),
                     None => (404, "no pod is serving this port\n".into()),
                 };
                 self.plat.respond(req.conn, code, &out);
@@ -3157,10 +3601,16 @@ impl TaskHost<'_> {
         ip: Option<[u8; 4]>,
         source: &str,
     ) -> Result<(u16, String), String> {
+        // 连接从这个 Pod 自己的网络命名空间发出（源地址是 Pod 的地址）；建好连接就切回节点的
+        self.plat.netns_use(self.own4);
         if !self.plat.http_async() {
-            return self.plat.http(method, url, body, ip, source);
+            let r = self.plat.http(method, url, body, ip, source);
+            self.plat.netns_use(None);
+            return r;
         }
-        let h = self.plat.http_begin(method, url, body, ip, source)?;
+        let h = self.plat.http_begin(method, url, body, ip, source);
+        self.plat.netns_use(None);
+        let h = h?;
         loop {
             if let Some(r) = self.plat.http_poll(h) {
                 return r;
@@ -3191,12 +3641,13 @@ impl TaskHost<'_> {
         path: &str,
         body: &str,
         source: &str,
+        peer: &str,
     ) -> (u16, String) {
         if self.local[idx].proto == Proto::Line && method == "TCP" {
             let mut code = 200;
             let mut out = String::new();
             for line in split_lines(body) {
-                let (c, o) = self.serve_local(idx, "LINE", "", &line, source);
+                let (c, o) = self.serve_local(idx, "LINE", "", &line, source, peer);
                 out.push_str(&o);
                 if c != 200 {
                     code = c;
@@ -3206,16 +3657,25 @@ impl TaskHost<'_> {
             return (code, out);
         }
         let srv = &self.local[idx];
+        let mut verified = source.to_string();
         if let Some(allow) = &srv.allow {
-            if !allow.iter().any(|a| a == source) {
-                self.link.write_str(
-                    &Line::new("SERVED")
-                        .num("task", srv.id)
-                        .kv("status", "denied")
-                        .text("source", source)
-                        .finish(),
-                );
-                return (403, "denied by NetworkPolicy\n".into());
+            match policy_source(allow, source, peer) {
+                Some(v) => verified = v,
+                None => {
+                    let who = if peer.is_empty() {
+                        source.to_string()
+                    } else {
+                        format!("{source} ({peer})")
+                    };
+                    self.link.write_str(
+                        &Line::new("SERVED")
+                            .num("task", srv.id)
+                            .kv("status", "denied")
+                            .text("source", &who)
+                            .finish(),
+                    );
+                    return (403, "denied by NetworkPolicy\n".into());
+                }
             }
         }
         let caps: Vec<&str> = srv.caps.iter().map(String::as_str).collect();
@@ -3223,7 +3683,8 @@ impl TaskHost<'_> {
         env.insert("REQUEST".into(), body.into());
         env.insert("REQUEST_METHOD".into(), method.into());
         env.insert("REQUEST_PATH".into(), path.into());
-        env.insert("REQUEST_SOURCE".into(), source.into());
+        env.insert("REQUEST_SOURCE".into(), verified);
+        env.insert("REQUEST_PEER".into(), peer.into());
         let exec = match ak_vm::compile(&srv.src, &caps) {
             Err(e) => failed(format!("compile: {e}")),
             Ok(p) => {
@@ -3262,6 +3723,8 @@ impl TaskHost<'_> {
                     accept: self.accept,
                     uid: 0,
                     gid: 0,
+                    own4: Some(srv.ip.as_str()).filter(|x| !x.is_empty()),
+                    own6: Some(srv.ip6.as_str()).filter(|x| !x.is_empty()),
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -3418,6 +3881,19 @@ impl TaskHost<'_> {
         body: &str,
         ip: Option<[u8; 4]>,
     ) -> Result<(u16, String), String> {
+        let ip = ip.map(|a| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]));
+        self.http_via_cp_ip(mode, method, url, body, ip)
+    }
+
+    /// 同上，地址是文本（IPv6 的 ClusterIP、Pod 地址）。
+    fn http_via_cp_ip(
+        &mut self,
+        mode: &str,
+        method: &str,
+        url: &str,
+        body: &str,
+        ip: Option<String>,
+    ) -> Result<(u16, String), String> {
         let mut line = Line::new("HTTP")
             .num("task", self.task)
             .kv("mode", mode)
@@ -3425,7 +3901,7 @@ impl TaskHost<'_> {
             .text("url", url)
             .text("body", body);
         if let Some(a) = ip {
-            line = line.kv("ip", &format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]));
+            line = line.kv("ip", &a);
         }
         // 回答是 "状态码\n响应体"
         let a = self.wait_answer(line.finish())?;
@@ -4196,6 +4672,7 @@ mod tests {
             path: "/".into(),
             body: String::new(),
             source: src.into(),
+            peer: String::new(),
         };
         w.incoming.push_back(req(7, "default/good"));
         w.incoming.push_back(req(8, "default/bad"));
@@ -4535,6 +5012,7 @@ mod tests {
             path: String::new(),
             body: body.into(),
             source: String::new(),
+            peer: String::new(),
         };
         // 别的节点上的 agent 先发一行 AK-SOURCE；没有这一行的（集群外的客户端）按策略拒绝
         w.incoming
@@ -5074,6 +5552,7 @@ mod tests {
             allow: None,
             egress: None,
             local: Vec::new(),
+            ip6: String::new(),
         });
         p.store.insert("n".into(), "42".into());
         p.feed(
