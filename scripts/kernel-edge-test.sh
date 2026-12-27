@@ -60,7 +60,10 @@ def drain():
     return buf
 drain()
 s.sendall(sys.argv[2].encode() + b"\n")
-print(drain().decode(errors="replace").replace("(qemu) ", "").strip())
+import re
+out = drain().decode(errors="replace")
+out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out).replace("(qemu) ", "")
+print("\n".join(l for l in out.splitlines() if l.strip() and sys.argv[2] not in l))
 PY
 }
 
@@ -93,20 +96,47 @@ for n in 1 2 4; do
     # 单 CPU：自己发给自己的 NMI 总在内核态，经监视器的 nmi 命令（LINT1）从外面送 NMI 才能打进用户态
     sock=$OUT/mon-$n.sock
     rm -f "$sock"
+    # 先清空日志：否则下面等提示时可能看到上一次的输出，在内核装好 IDT 之前就开始送 NMI（三重错误）
+    : >"$log"
     set +e
     timeout 900 qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp 1 -m 256M -display none -no-reboot \
       -serial file:"$log" -monitor unix:"$sock",server,nowait -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-      -kernel "$KERNEL" -append "node=t edgetest=1 edgesecs=$SECS extnmi=1" &
+      -kernel "$KERNEL" -append "node=t edgetest=1 edgesecs=$SECS extnmi=1" 2>"$log.qemu" &
     QP=$!
     set -e
     PIDS+=($QP)
     : >"$log.mon"
     for _ in $(seq 1 3000); do grep -q "NMI storm for" "$log" 2>/dev/null && break; kill -0 $QP 2>/dev/null || break; sleep 0.1; done
-    while kill -0 $QP 2>/dev/null && ! grep -q "storm ran" "$log"; do
-      mon "$sock" nmi >>"$log.mon" 2>&1 || true
-      sleep 0.05
-    done
+    # 一个连接一直发 nmi（每 2 毫秒一次），直到风暴结束
+    python3 - "$sock" "$log" >"$log.mon" 2>&1 <<'PY' || true
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.setblocking(False)
+sent = 0
+while True:
+    try:
+        if b"storm ran" in open(sys.argv[2], "rb").read():
+            break
+    except OSError:
+        pass
+    try:
+        for _ in range(25):
+            s.sendall(b"nmi\n")
+            sent += 1
+            try:
+                while s.recv(65536):
+                    pass
+            except BlockingIOError:
+                pass
+            time.sleep(0.002)
+    except OSError:
+        break  # QEMU 已经退出
+print(f"sent {sent} nmi commands")
+PY
+    echo "      $(tail -1 "$log.mon") through the monitor"
     rc=0; wait $QP || rc=$?
+    [[ -s "$log.qemu" ]] && sed 's/^/      qemu: /' "$log.qemu"
     check_edge "$log" $rc "1 cpu, external NMIs through the QEMU monitor (LINT1)"
   else
     rc=0; edge $n "$log" "node=t edgetest=1 edgesecs=$SECS" || rc=$?
@@ -130,11 +160,16 @@ truncate -s 0 "$IMG" && truncate -s 32M "$IMG"
 log=$OUT/mce.log
 sock=$OUT/mon-mce.sock
 rm -f "$sock"
+: >"$log"
+# QEMU 只给 Intel family 6 model >= 14 的 CPU 模型做 MCA 广播（mce -b）：TCG 下把 max 的厂商和型号改成
+# Intel 的（只影响这一次 QEMU），KVM 下 -cpu host 是什么就是什么（AMD 的跑不了广播，记为 SKIP）
+MACCEL=("${ACCEL[@]}")
+[[ $KVM -eq 0 ]] && MACCEL=(-accel tcg -cpu max,vendor=GenuineIntel,family=6,model=85,stepping=4)
 set +e
-timeout 600 qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp 2 -m 256M -display none -no-reboot \
+timeout 600 qemu-system-x86_64 -machine q35 "${MACCEL[@]}" -smp 2 -m 256M -display none -no-reboot \
   -serial file:"$log" -monitor unix:"$sock",server,nowait -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -kernel "$KERNEL" -append "node=t edgetest=mce" \
-  -drive file="$IMG",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on &
+  -drive file="$IMG",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on 2>"$log.qemu" &
 QP=$!
 set -e
 PIDS+=($QP)
@@ -143,12 +178,25 @@ waitlog() { for _ in $(seq 1 $(($2 * 10))); do grep -q "$1" "$log" 2>/dev/null &
 MCI_USER=0xb400000000000000
 waitlog "spinning on cpu1 in user mode; inject now" 300 || { cat "$log"; fail "mce: the user process did not start"; }
 sleep 1
-mon "$sock" "mce 1 1 $MCI_USER 0x3 0x12345000 0" >"$log.mon" 2>&1 || true
+# -b：像 Intel 那样广播，别的 CPU 收到一份没有打开报告（EN）的银行
+mon "$sock" "mce -b 1 1 $MCI_USER 0x3 0x12345000 0" >"$log.mon" 2>&1 || true
+BCAST=1
+if grep -q "does not support MCA broadcast" "$log.mon"; then
+  BCAST=0
+  mon "$sock" "mce 1 1 $MCI_USER 0x3 0x12345000 0" >>"$log.mon" 2>&1 || true
+fi
 waitlog "\[edgetest\] mce: " 60 && grep -q "user process killed by the machine check" "$log" \
   && pass "#MC in user mode: $(grep -o 'process [0-9]* killed: machine check[^)]*)' "$log" | head -1), exit 135, kernel keeps running" \
   || { cat "$log" "$log.mon"; fail "mce from user mode"; }
 waitlog "all cpus idle in the kernel; inject now" 120 && grep -q "all cpus still answer NMIs: true" "$log" \
   && pass "after the user-mode #MC every cpu still answers NMIs" || { tail -20 "$log"; fail "cpus after mce"; }
+if [[ $BCAST -eq 1 ]]; then
+  ign=$(grep -o "without an enabled bank, ignored: [0-9]*" "$log" | grep -o "[0-9]*$")
+  [[ ${ign:-0} -ge 1 ]] && pass "broadcast #MC (mce -b): the other cpu sees no enabled bank, ignores it and keeps running ($ign)" \
+    || { tail -20 "$log"; fail "broadcast mce on the other cpu"; }
+else
+  skip "broadcast #MC: QEMU does not broadcast machine checks on this cpu model (only Intel family 6 model >= 14)"
+fi
 sleep 1
 mon "$sock" "mce 1 2 $MCI_USER 0x3 0x6789000 0" >>"$log.mon" 2>&1 || true
 rc=0; wait $QP || rc=$?

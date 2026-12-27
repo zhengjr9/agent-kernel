@@ -17,8 +17,8 @@
 //!      （包括打断用户态的），GS 基址从没错过、进出用户态后每 CPU 数据一致、中断从没打断 IST 栈，
 //!      多 CPU 时进程换过 CPU。
 //! - `edgetest=mce`：机器检查（QEMU 监视器的 `mce` 命令注入）：先在第二个 CPU 上让用户程序一直跑在
-//!   用户态，注入后进程被杀、内核照常；然后 CPU 都空闲在内核里，再注入一次：内核态的机器检查停机、
-//!   写崩溃记录。
+//!   用户态，注入后进程被杀、内核照常（脚本用 `mce -b` 广播时，别的 CPU 收到的那份没有打开报告的银行，
+//!   忽略、接着跑）；然后 CPU 都空闲在内核里，再注入一次：内核态的机器检查停机、写崩溃记录。
 use crate::process::{Process, Trap};
 use crate::syscall::KernelProcs;
 use ak_agent::{ProcSpec, ProcessRuntime};
@@ -353,7 +353,12 @@ fn stress(t: &mut Tally, secs: u64, ext: bool) {
                 }
                 s2.sent.fetch_add(33, Ordering::Relaxed);
                 i += 1;
-                crate::sched::yield_now();
+                if n == 1 {
+                    // 单 CPU：给用户程序留出时间，外部 NMI 才有机会打在用户态
+                    crate::sched::sleep_ms(1);
+                } else {
+                    crate::sched::yield_now();
+                }
             }
             s2.workers.fetch_sub(1, Ordering::AcqRel);
         });
@@ -561,6 +566,11 @@ fn mce_test() -> ! {
     crate::println!(
         "[edgetest] mce: all cpus still answer NMIs: {}",
         alive.iter().all(|x| *x)
+    );
+    // 注入时带了 -b（广播）的话，别的 CPU 上的那份没有打开报告的银行，忽略掉、接着跑
+    crate::println!(
+        "[edgetest] mce: machine checks on other cpus without an enabled bank, ignored: {}",
+        crate::entry::MCE_IGNORED.load(Ordering::Relaxed)
     );
     crate::println!("[edgetest] mce: all cpus idle in the kernel; inject now");
     loop {

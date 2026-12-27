@@ -368,6 +368,14 @@ pub static ENTRY_DB: AtomicU64 = AtomicU64::new(0);
 pub static KERNEL_BP: AtomicU64 = AtomicU64::new(0);
 /// 用户态的机器检查（进程被杀）
 pub static MCE_USER: AtomicU64 = AtomicU64::new(0);
+/// 不是这个 CPU 的机器检查（广播来的：没有打开报告的有效银行），接着跑
+pub static MCE_IGNORED: AtomicU64 = AtomicU64::new(0);
+/// 有 VAL 没有 EN 的银行（清掉、不算）
+pub static MCE_NOT_ENABLED: AtomicU64 = AtomicU64::new(0);
+static LAST_MCE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `user_trap` 的返回码：用户态被打断但进程没出错（不是这个 CPU 的机器检查），进程接着跑
+/// （32 以上、又不是系统调用的码都按“被中断打断”处理，见 process.rs）
+pub const RESUME_CODE: u64 = 0x200;
 
 /// 打开额外的一致性检查（edgetest 用；平时关着，省掉每次进出用户态的 rdmsr）
 pub static CHECKS: AtomicBool = AtomicBool::new(false);
@@ -534,8 +542,10 @@ impl Mce {
     }
 }
 
-/// 读出第一个有效（VAL）的 MCA 银行，清掉所有有效银行的状态和 MCG_STATUS（不清 MCIP 的话
-/// 下一次机器检查会直接关机）。
+/// 读出第一个有效（VAL）且打开了报告（EN）的 MCA 银行，清掉所有有效银行的状态和 MCG_STATUS
+/// （不清 MCIP 的话下一次机器检查会直接关机）。有 VAL 没有 EN 的银行不算（Linux 也不管它们：
+/// Intel 把一个 CPU 上的机器检查广播给所有 CPU 时，别的 CPU 上就是这样的银行，或者干脆没有有效银行）。
+/// 找到的那个另外记一份（[`last_mce`]），崩溃转储用：银行在这里已经清了。
 pub fn mce_take() -> Mce {
     let mut m = Mce::default();
     unsafe {
@@ -547,6 +557,11 @@ pub fn mce_take() -> Mce {
         for i in 0..mc_banks() {
             let st = crate::io::rdmsr(0x401 + 4 * i);
             if st & (1 << 63) == 0 {
+                continue;
+            }
+            if st & (1 << 60) == 0 {
+                MCE_NOT_ENABLED.fetch_add(1, Ordering::Relaxed);
+                crate::io::wrmsr(0x401 + 4 * i, 0);
                 continue;
             }
             if !found {
@@ -562,7 +577,28 @@ pub fn mce_take() -> Mce {
         }
         crate::io::wrmsr(MCG_STATUS, 0);
     }
+    if m.status != 0 {
+        LAST_MCE[0].store(m.bank as u64, Ordering::Relaxed);
+        LAST_MCE[1].store(m.status, Ordering::Relaxed);
+        LAST_MCE[2].store(m.addr, Ordering::Relaxed);
+        LAST_MCE[3].store(m.mcg_status, Ordering::Relaxed);
+    }
     m
+}
+
+/// 最近一次 [`mce_take`] 找到的机器检查（崩溃转储用；处理器现场坏了的用户态机器检查先读走了银行）
+pub fn last_mce() -> Mce {
+    Mce {
+        bank: LAST_MCE[0].load(Ordering::Relaxed) as u32,
+        status: LAST_MCE[1].load(Ordering::Relaxed),
+        addr: LAST_MCE[2].load(Ordering::Relaxed),
+        mcg_status: LAST_MCE[3].load(Ordering::Relaxed),
+    }
+}
+
+/// 这次机器检查不是这个 CPU 的（没有打开报告的有效银行）、而且能从被打断的地方接着跑（MCG_STATUS.RIPV）
+fn mce_not_ours(m: &Mce) -> bool {
+    m.status == 0 && m.mcg_status & 1 != 0
 }
 
 /// 地址是不是规范的（第 47 位往上全是它的符号扩展）
@@ -644,6 +680,11 @@ extern "C" fn ak_kernel_trap(f: &mut Frame) {
             ENTRY_DB.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // 机器检查不是这个 CPU 的（广播来的）、能接着跑：忽略
+        18 if mce_not_ours(&mce_take()) => {
+            MCE_IGNORED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         _ => {}
     }
     crate::crash::exception(f)
@@ -665,13 +706,18 @@ extern "C" fn ak_bad_iret(f: &mut Frame) -> ! {
     crate::process::user_trap(f)
 }
 
-/// 用户态陷入时按向量补充现场（process.rs 的 `user_trap` 调）：#MC 读出银行状态放进错误码和 cr2，
-/// 处理器现场坏了的话整个内核停机；#DB 清 DR6。
-pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) {
+/// 用户态陷入时按向量补充现场（process.rs 的 `user_trap` 调），返回给进程运行时的码（平时就是向量号）：
+/// #MC 读出银行状态放进错误码和 cr2，处理器现场坏了的话整个内核停机，不是这个 CPU 的（广播）
+/// 就当成被中断打断、进程接着跑；#DB 清 DR6。
+pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) -> u64 {
     match f.vector {
         18 => {
             let m = mce_take();
-            if m.fatal() {
+            if mce_not_ours(&m) {
+                MCE_IGNORED.fetch_add(1, Ordering::Relaxed);
+                return RESUME_CODE;
+            }
+            if m.fatal() || m.mcg_status & 1 == 0 && m.status == 0 {
                 crate::crash::exception(f);
             }
             MCE_USER.fetch_add(1, Ordering::Relaxed);
@@ -683,6 +729,7 @@ pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) {
         },
         _ => {}
     }
+    f.vector
 }
 
 /// 崩溃时让其余 CPU 停下（NMI 不受关中断影响），免得它们继续往控制台和磁盘写。
@@ -764,7 +811,7 @@ pub fn summary() -> alloc::string::String {
         })
         .collect();
     alloc::format!(
-        "nmis(total/user/in swapgs window) {} nested {} redirected {} repeats {} ist_gs_fixed {} gs_bad {} percpu_bad {} irq_on_ist {} bad_irets {} entry_db {} kernel_bp {} mce_user {}",
+        "nmis(total/user/in swapgs window) {} nested {} redirected {} repeats {} ist_gs_fixed {} gs_bad {} percpu_bad {} irq_on_ist {} bad_irets {} entry_db {} kernel_bp {} mce_user {} mce_ignored {}",
         per.join(" "),
         AK_NMI_NESTED.load(Ordering::Relaxed),
         AK_NMI_REDIRECTS.load(Ordering::Relaxed),
@@ -777,5 +824,6 @@ pub fn summary() -> alloc::string::String {
         ENTRY_DB.load(Ordering::Relaxed),
         KERNEL_BP.load(Ordering::Relaxed),
         MCE_USER.load(Ordering::Relaxed),
+        MCE_IGNORED.load(Ordering::Relaxed),
     )
 }

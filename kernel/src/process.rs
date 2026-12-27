@@ -198,9 +198,9 @@ pub fn user_trap(f: &crate::idt::Frame) -> ! {
         } else {
             0
         };
-        // #MC：银行状态和地址放进错误码和 cr2；#DB：清 DR6
-        crate::entry::user_trap_fixup(f, &mut c.error, &mut c.cr2);
-        ak_return_to_kernel(f.vector)
+        // #MC：银行状态和地址放进错误码和 cr2（不是这个 CPU 的机器检查：进程接着跑）；#DB：清 DR6
+        let code = crate::entry::user_trap_fixup(f, &mut c.error, &mut c.cr2);
+        ak_return_to_kernel(code)
     }
 }
 

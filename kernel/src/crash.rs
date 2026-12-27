@@ -123,7 +123,11 @@ pub fn exception(f: &Frame) -> ! {
         }
     }
     if f.vector == 18 {
-        let m = crate::entry::mce_take();
+        // 用户态来的（处理器现场坏了）在 entry.rs 里已经读走了银行，用记下的那份
+        let mut m = crate::entry::mce_take();
+        if m.status == 0 {
+            m = crate::entry::last_mce();
+        }
         out!(
             "    machine check: bank {} status={:#x} addr={:#x} mcg_status={:#x}{}\n",
             m.bank,
