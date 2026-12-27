@@ -259,9 +259,12 @@ pub fn tick(s: &mut State) -> usize {
             }
             // 没有一个就绪节点满足 nodeSelector / caps / runtimeClass 这些约束
             if !ready.is_empty()
-                && !ready
-                    .iter()
-                    .any(|n| fits(n, &t.spec) && crate::topology::check(s, t, n).is_ok())
+                && !ready.iter().any(|n| {
+                    fits(n, &t.spec)
+                        && crate::topology::check(s, t, n).is_ok()
+                        // nodeName / kubernetes.io/hostname 指定的节点
+                        && t.spec.node.as_ref().is_none_or(|w| *w == n.name)
+                })
             {
                 let total = s.nodes.len();
                 // 和 kube-scheduler 一样按原因分组计数
@@ -273,7 +276,8 @@ pub fn tick(s: &mut State) -> usize {
                         .selector
                         .iter()
                         .all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && lv == v))
-                        && crate::placement::required_ok(&t.spec.affinity, &n.name, &labels);
+                        && crate::placement::required_ok(&t.spec.affinity, &n.name, &labels)
+                        && t.spec.node.as_ref().is_none_or(|w| *w == n.name);
                     let r = if !sel_ok {
                         "didn't match Pod's node affinity/selector".to_string()
                     } else if let Some(tn) = untolerated(n, &t.spec) {
