@@ -450,7 +450,7 @@ printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadat
 覆盖了：带健康和容量的集群注册、内置资源、自定义资源、RBAC、NetworkPolicy 和 AI Agent Hook 的分发，按名字、标签和 region/zone 分布选集群，副本复制或划分（静态权重、可用容量、聚合），按集群覆盖（程序、镜像、env、标签、JSON Pointer），状态汇总，冲突处理，带优雅驱逐的故障转移（恢复后搬回来或者不搬），ServiceExport/ServiceImport 和集群 DNS，跨集群的 `call` 和 `http`，对其他集群来的调用方做 NetworkPolicy 检查，干净的退出。信任粒度是集群：一个成员的网关为它自己 Pod 的身份担保。联邦控制面没有高可用，成员是推模式、用管理员令牌访问，没有跨集群的 TCP/UDP 和 Pod 之间直连的网络。API、数据路径、故障转移规则和完整的缺失清单见 docs/DESIGN.md 6.6 节。`scripts/multicluster-test.sh` 在一台机器上跑一个联邦和三个成员集群。
 ## 内核：内存、用户程序、磁盘、设备
 
-内核管理虚拟机的全部内存：PVH 内存表上的帧分配器、自己的四级页表（内核各段 W^X、每个栈下面有保护页、第 0 页不映射）、从帧分配器扩展的堆。它把静态 ELF 程序作为 ring 3 进程运行（每个进程有自己的地址空间），节点磁盘用带日志、目录和权限的文件系统，开机时找出 virtio-rng、virtio-vsock 和 ACPI。
+内核管理虚拟机的全部内存：PVH 内存表上的帧分配器、自己的四级页表（内核各段 W^X、每个栈下面有保护页、第 0 页不映射）、从帧分配器扩展的堆。它把静态 ELF 程序作为 ring 3 进程运行（每个进程有自己的地址空间），节点磁盘用带日志、目录和权限的文件系统，开机时找出 virtio-rng、virtio-vsock 和 ACPI。进出内核的边界按 Linux 的做法加固：NMI、机器检查、调试陷阱和双重错误在各自的 IST 栈上跑，读 `MSR_GS_BASE` 决定要不要 `swapgs`（打在 SYSCALL 和它的 `swapgs` 之间、或 `swapgs` 和 `iretq` 之间的也能拿到对的每 CPU 数据），嵌套的 NMI 合并成外层再跑一遍，回用户态的 `iretq` 出错时按用户态的异常处理，内核栈溢出变成带崩溃记录的双重错误，而不是三重错误。
 
 Pod 可以不写 AgentScript，而是跑一个 ELF 程序：
 
@@ -473,7 +473,7 @@ spec:
 - 开机找到的设备是节点标签（`ak.agent/dev.virtio-rng`、`ak.agent/dev.acpi` ……），还有 `ak.agent/feat.usermode`。`akctl node poweroff 节点`（或 `reboot`）经 ACPI 关掉虚拟机。`run-node.sh` 设 `AK_LINK=vsock` 时控制面链路走 virtio-vsock（宿主机上跑 `scripts/vsock-bridge.py`），`AK_MEM` 设虚拟机内存。
 - 内核 panic 或出异常时打印寄存器和调用栈，把崩溃记录写进节点磁盘，下次开机作为节点事件报告（`akctl node crash 节点` 查看）。
 
-局限：一个任务一个进程，没有 fork/exec/线程/信号，系统调用编号是内核自己的（不兼容 Linux）；每个进程跑在它的 Pod 的内核线程里、在节点 agent 的大锁外执行，和别的线程一样被抢占；没有 `/dev/vhost-vsock` 的机器上 vsock 链路没跑过。详见 docs/DESIGN.md 的“内存管理”“用户态进程和系统调用”“设备”“文件系统”“崩溃处理”。
+局限：一个任务一个进程，没有 fork/exec/线程/信号，系统调用编号是内核自己的（不兼容 Linux）；每个进程跑在它的 Pod 的内核线程里、在节点 agent 的大锁外执行，和别的线程一样被抢占；没有 `/dev/vhost-vsock` 的机器上 vsock 链路没跑过；机器检查按 CPU 各自处理（没有跨 CPU 的会合，没有坏页隔离），x2APIC 的路径和 Intel 上 `iretq` 在 ring 0 出错只在 CI 的 KVM 机器上测得到（QEMU TCG 两样都没有）。详见 docs/DESIGN.md 的“内存管理”“用户态进程和系统调用”“进出内核的边界”“设备”“文件系统”“崩溃处理”。
 
 ## 目录
 
@@ -508,6 +508,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复，对象的 uid 一直不变 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG），虚拟机有 2 个 CPU，旁边同时跑调度器自检 |
+| `scripts/kernel-edge-test.sh` | 进出内核的边界，QEMU TCG 下 12 项（2 项 SKIP，KVM 下 13–14 项）：1、2、4 个 CPU 上本地 APIC 发的 NMI 风暴里用户程序做系统调用、出异常、换 CPU（检查寄存器、XMM、GS 和每 CPU 数据），NMI 嵌套，`swapgs` 窗口里的 NMI，用户态 `int3` / `ud2` / 单步，非规范的返回地址，`iretq` 出错，经 QEMU 监视器在用户态和内核态注入的机器检查，栈溢出经双重错误报告；x2APIC 只在 KVM 下测 |
 | `scripts/smp-test.sh` | 29 项多核内核节点的检查：1、2、4 个 CPU 和关掉中断时的自检，2 个 CPU 的节点上两个 CPU 密集的 Pod 同时跑，L2 Pod 和忙着的 Pod 一起跑，一个 CPU 上有死循环时服务型 Pod 和第二个 Pod 照样及时响应，高优先级的 Pod 先跑完，`sleep` / `time` / `ms`，APIC 定时器、MSI-X 和 IPI 的计数 |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
 | `scripts/akv-bench.sh` | 同一台机器上 akv 和 etcd 的对照压测（gRPC 和 JSON 网关） |
