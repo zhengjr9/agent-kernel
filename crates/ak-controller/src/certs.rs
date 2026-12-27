@@ -515,10 +515,7 @@ pub fn to_json(c: &Csr) -> String {
     Obj::new()
         .s("apiVersion", "certificates.k8s.io/v1")
         .s("kind", "CertificateSigningRequest")
-        .raw(
-            "metadata",
-            &crate::k8s::meta_json(&c.meta, &format!("csr-{}", c.meta.name), c.created),
-        )
+        .raw("metadata", &crate::k8s::meta_json(&c.meta, c.created))
         .raw("spec", &spec.finish())
         .raw("status", &status.finish())
         .finish()

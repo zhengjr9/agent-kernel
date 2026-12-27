@@ -268,14 +268,7 @@ impl Ingress {
         Obj::new()
             .s("apiVersion", "networking.k8s.io/v1")
             .s("kind", "Ingress")
-            .raw(
-                "metadata",
-                &crate::k8s::meta_json(
-                    &self.meta,
-                    &format!("ing-{}-{}", self.meta.namespace, self.meta.name),
-                    self.created,
-                ),
-            )
+            .raw("metadata", &crate::k8s::meta_json(&self.meta, self.created))
             .raw("spec", &self.spec)
             .raw("status", &format!(r#"{{"loadBalancer":{lb}}}"#))
             .finish()
@@ -298,13 +291,15 @@ impl Ingress {
 
 /// 内置的 IngressClass。
 pub fn class_json() -> String {
+    // 只读、不存储：固定的 uid（格式和别的对象一样是 UUID）
+    let uid = crate::uid::derived(&["IngressClass", CLASS]);
     Obj::new()
         .s("apiVersion", "networking.k8s.io/v1")
         .s("kind", "IngressClass")
         .raw(
             "metadata",
             &format!(
-                r#"{{"name":"{CLASS}","uid":"ingressclass-{CLASS}","resourceVersion":"1","creationTimestamp":"1970-01-01T00:00:00Z","annotations":{{"ingressclass.kubernetes.io/is-default-class":"true"}}}}"#
+                r#"{{"name":"{CLASS}","uid":"{uid}","resourceVersion":"1","creationTimestamp":"1970-01-01T00:00:00Z","annotations":{{"ingressclass.kubernetes.io/is-default-class":"true"}}}}"#
             ),
         )
         .raw("spec", r#"{"controller":"ak.agent/akd"}"#)
@@ -588,6 +583,7 @@ mod tests {
             namespace: "default".into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         };
         Ingress::parse(
             meta,
@@ -649,6 +645,7 @@ mod tests {
             namespace: "default".into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         };
         for spec in [
             r#"{}"#,

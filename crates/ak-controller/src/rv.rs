@@ -204,8 +204,8 @@ fn peek(key: &str, views: Vec<View>) -> Vec<View> {
         let seen = t.kinds.get(key).map(|(_, s)| s);
         views
             .into_iter()
-            .map(|v| {
-                match seen.and_then(|m| m.get(&(v.ns.clone(), v.name.clone()))) {
+            .map(
+                |v| match seen.and_then(|m| m.get(&(v.ns.clone(), v.name.clone()))) {
                     Some(s) if s.hash == v.rv => s.view.clone(),
                     Some(s) => View {
                         json: patch_rv(&v.json, s.rv),
@@ -217,8 +217,8 @@ fn peek(key: &str, views: Vec<View>) -> Vec<View> {
                         rv: String::new(),
                         ..v
                     },
-                }
-            })
+                },
+            )
             .collect()
     })
 }

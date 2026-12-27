@@ -41,6 +41,8 @@ pub struct StorageClass {
     pub created: u64,
     /// Immediate（马上绑定）或 WaitForFirstConsumer（等第一个用它的 Pod 调度好再按那个节点建卷）
     pub binding_mode: String,
+    /// metadata.uid（创建时分配，见 `uid.rs`）
+    pub uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +64,8 @@ pub struct Pv {
     pub local: Option<String>,
     /// `nodeAffinity`：local 卷所在的节点（`kubernetes.io/hostname`）
     pub node: Option<String>,
+    /// metadata.uid（创建时分配，见 `uid.rs`）
+    pub uid: String,
 }
 
 impl Pv {
@@ -79,6 +83,7 @@ pub struct Pvc {
     /// 绑定的 PV
     pub volume: Option<String>,
     pub created: u64,
+    /// 创建序号：动态建的 PV 叫 `pvc-<命名空间>-<序号>`（metadata.uid 是 `meta.uid`）
     pub uid: u64,
     /// 删除请求已收到，还有 Pod 在用
     pub deleting: bool,
@@ -234,6 +239,7 @@ pub fn parse_class(name: &str, j: &Json, now: u64) -> Result<StorageClass, Strin
         default,
         created: now,
         binding_mode: binding_mode.into(),
+        uid: String::new(),
     })
 }
 
@@ -282,6 +288,7 @@ pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
         files: BTreeMap::new(),
         local,
         node,
+        uid: String::new(),
     })
 }
 
@@ -512,9 +519,14 @@ pub fn mounts_json(m: &[Mount]) -> String {
 }
 
 fn cluster_meta(name: &str, labels: &[(String, String)], uid: &str, created: u64) -> String {
+    let uid = if uid.is_empty() {
+        crate::uid::derived(&["unassigned", name])
+    } else {
+        uid.to_string()
+    };
     Obj::new()
         .s("name", name)
-        .s("uid", uid)
+        .s("uid", &uid)
         .s("resourceVersion", "0")
         .raw("labels", &labels_json(labels))
         .s("creationTimestamp", &rfc3339(created))
@@ -524,7 +536,7 @@ fn cluster_meta(name: &str, labels: &[(String, String)], uid: &str, created: u64
 pub fn class_json(c: &StorageClass) -> String {
     let mut meta = Obj::new()
         .s("name", &c.name)
-        .s("uid", &format!("sc-{}", c.name))
+        .s("uid", &c.uid)
         .s("resourceVersion", "0")
         .raw("labels", &labels_json(&c.labels))
         .s("creationTimestamp", &rfc3339(c.created));
@@ -591,7 +603,7 @@ pub fn pv_json(p: &Pv) -> String {
         .s("kind", "PersistentVolume")
         .raw(
             "metadata",
-            &cluster_meta(&p.name, &p.labels, &format!("pv-{}", p.name), p.created),
+            &cluster_meta(&p.name, &p.labels, &p.uid, p.created),
         )
         .raw("spec", &spec.finish())
         .raw(
@@ -612,8 +624,7 @@ pub fn pvc_json(c: &Pvc, s: &State) -> String {
         None if c.volume.is_some() => "Lost",
         None => "Pending",
     };
-    let mut meta = Json::parse(&meta_json(&c.meta, &format!("pvc-{}", c.uid), c.created))
-        .unwrap_or(Json::Null);
+    let mut meta = Json::parse(&meta_json(&c.meta, c.created)).unwrap_or(Json::Null);
     if c.deleting {
         if let Json::Obj(m) = &mut meta {
             m.push(("deletionTimestamp".into(), Json::Str(rfc3339(unix_now()))));
@@ -773,6 +784,7 @@ pub fn bootstrap(s: &mut State) {
                 default: true,
                 created: unix_now(),
                 binding_mode: "Immediate".into(),
+                uid: crate::uid::new(),
             },
         );
     }
@@ -790,6 +802,7 @@ pub fn bootstrap(s: &mut State) {
                 default: false,
                 created: unix_now(),
                 binding_mode: "WaitForFirstConsumer".into(),
+                uid: crate::uid::new(),
             });
     }
 }
@@ -933,6 +946,7 @@ pub fn reconcile(s: &mut State) {
                     files: BTreeMap::new(),
                     local: local.then(|| format!("/local-path/{name}")),
                     node: if local { c.selected_node.clone() } else { None },
+                    uid: crate::uid::new(),
                 };
                 s.pvs.insert(name.clone(), pv);
                 let msg = match (local, &c.selected_node) {
@@ -945,7 +959,7 @@ pub fn reconcile(s: &mut State) {
                     kind: "PersistentVolumeClaim".into(),
                     ns: key.0.clone(),
                     name: key.1.clone(),
-                    uid: format!("pvc-{}", c.uid),
+                    uid: c.meta.uid.clone(),
                 });
                 s.event_for(
                     obj,
@@ -1390,10 +1404,10 @@ fn sa_file(s: &mut State, task: u64, op: &str, path: &str) -> Result<String, Str
     // exec 的伴随 Pod 用目标 Pod 的身份（伴随 Pod 跑完就删，绑在它身上的令牌会马上失效）
     let pod = match &t.meta.owner {
         Some((k, n)) if k == "Pod" => match s.find_pod(&ns, n) {
-            Some(id) => (n.clone(), format!("pod-{id}")),
-            None => (t.meta.name.clone(), format!("pod-{task}")),
+            Some(id) => (n.clone(), s.tasks[&id].meta.uid.clone()),
+            None => (t.meta.name.clone(), t.meta.uid.clone()),
         },
-        _ => (t.meta.name.clone(), format!("pod-{task}")),
+        _ => (t.meta.name.clone(), t.meta.uid.clone()),
     };
     let rel = path[SA_DIR.len()..].trim_start_matches('/').to_string();
     let ca = s.cluster_ca.clone();

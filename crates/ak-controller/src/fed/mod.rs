@@ -3109,7 +3109,7 @@ mod tests {
     fn builtin_crds_parse() {
         for c in federation_crds().into_iter().chain(mcs_crds()) {
             let j = Json::parse(&c).unwrap();
-            crate::crd::Crd::parse(&j, 1, 0).unwrap();
+            crate::crd::Crd::parse(&j, String::new(), 0).unwrap();
         }
     }
 }

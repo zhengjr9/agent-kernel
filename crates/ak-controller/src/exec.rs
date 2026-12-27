@@ -299,6 +299,7 @@ pub(crate) fn start_env(
         namespace: ns.into(),
         labels: vec![("ak.agent/exec-of".into(), name.into())],
         owner: Some(("Pod".into(), name.into())),
+        ..Default::default()
     };
     let eid = s
         .create_pod(meta, spec)

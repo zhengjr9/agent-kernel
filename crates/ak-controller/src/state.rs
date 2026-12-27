@@ -185,6 +185,8 @@ impl Phase {
 pub struct NamespaceObj {
     pub labels: Vec<(String, String)>,
     pub created: u64,
+    /// metadata.uid（显式建的命名空间创建时分配；隐含的命名空间见 `uid::namespace`）
+    pub uid: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -284,6 +286,10 @@ pub struct Meta {
     pub labels: Vec<(String, String)>,
     /// 属主（kind, name），比如 ("Job", "crawl")
     pub owner: Option<(String, String)>,
+    /// metadata.uid：创建时分配的随机 UUID，之后不变（见 `uid.rs`；新对象是空的，由 `uid::ensure` 填）
+    pub uid: String,
+    /// 属主的 uid（ownerReferences[].uid）；建对象时属主的 uid，删掉重建的同名属主不认
+    pub owner_uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -466,15 +472,16 @@ impl ObjRef {
             kind: "Pod".into(),
             ns: t.meta.namespace.clone(),
             name: t.meta.name.clone(),
-            uid: format!("pod-{}", t.id),
+            uid: t.meta.uid.clone(),
         }
     }
-    pub fn of(kind: &str, ns: &str, name: &str, uid_prefix: &str) -> ObjRef {
+    /// 存储的对象：uid 是它现在的 metadata.uid
+    pub fn of(s: &State, kind: &str, ns: &str, name: &str) -> ObjRef {
         ObjRef {
             kind: kind.into(),
             ns: ns.into(),
             name: name.into(),
-            uid: format!("{uid_prefix}-{name}"),
+            uid: crate::uid::of(s, kind, ns, name).unwrap_or_default(),
         }
     }
     pub fn node(name: &str) -> ObjRef {
@@ -803,15 +810,20 @@ impl State {
             let msg = format!("{}/{}: {e}", meta.namespace, meta.name);
             let owner = meta.owner.clone();
             if let Some((k, n)) = owner {
-                let uid = crate::k8s::owner_uid(&k, &n);
-                let prefix = uid
-                    .strip_suffix(&format!("-{n}"))
-                    .unwrap_or("obj")
-                    .to_string();
-                let obj = Some(ObjRef::of(&k, &meta.namespace, &n, &prefix));
+                let obj = Some(ObjRef::of(self, &k, &meta.namespace, &n));
                 self.event_for(obj, "control-plane", "admission", "pod.forbidden", &msg);
             }
             return Err(format!("FORBIDDEN:{e}"));
+        }
+        // 新 Pod 的 uid 和属主的 uid（属主删掉重建了，旧属主的 Pod 不会被新属主认领）
+        let mut meta = meta;
+        if meta.uid.is_empty() {
+            meta.uid = crate::uid::new();
+        }
+        if meta.owner_uid.is_empty() {
+            if let Some((k, n)) = &meta.owner {
+                meta.owner_uid = crate::uid::of(self, k, &meta.namespace, n).unwrap_or_default();
+            }
         }
         self.next_task += 1;
         let id = self.next_task;

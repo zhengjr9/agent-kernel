@@ -79,7 +79,11 @@ fn values(req: &Req) -> Vec<String> {
         if let Some(b) = body_json(req) {
             if eviction {
                 push_vals(&mut out, b.at(&["deleteOptions", "dryRun"]));
-            } else if b.get("kind").and_then(Json::str).is_none_or(|k| k == "DeleteOptions") {
+            } else if b
+                .get("kind")
+                .and_then(Json::str)
+                .is_none_or(|k| k == "DeleteOptions")
+            {
                 push_vals(&mut out, b.get("dryRun"));
             }
         }
@@ -154,9 +158,18 @@ mod tests {
         let body = r#"{"kind":"DeleteOptions","apiVersion":"v1","dryRun":["All"],"propagationPolicy":"Background"}"#;
         assert_eq!(requested(&req("DELETE", &d, &[], body)).ok(), Some(true));
         let bad = r#"{"dryRun":["Nope"]}"#;
-        assert_eq!(requested(&req("DELETE", &d, &[], bad)).unwrap_err().code, 400);
         assert_eq!(
-            requested(&req("DELETE", &d, &[], r#"{"propagationPolicy":"Foreground"}"#)).ok(),
+            requested(&req("DELETE", &d, &[], bad)).unwrap_err().code,
+            400
+        );
+        assert_eq!(
+            requested(&req(
+                "DELETE",
+                &d,
+                &[],
+                r#"{"propagationPolicy":"Foreground"}"#
+            ))
+            .ok(),
             Some(false)
         );
         // Eviction：deleteOptions.dryRun
@@ -169,6 +182,315 @@ mod tests {
             requested(&req("POST", px, &[("dryRun", "zzz")], "")).ok(),
             Some(false)
         );
+    }
+
+    fn call(
+        st: &Shared,
+        method: &str,
+        path: &str,
+        q: &[(&str, &str)],
+        ctype: &str,
+        body: &str,
+    ) -> Resp {
+        let mut r = req(method, path, q, body);
+        r.ctype = ctype.into();
+        r.raw = body.as_bytes().to_vec();
+        crate::api::route(&r, st)
+    }
+
+    const CRD: &str = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"widgets.example.com"},"spec":{"group":"example.com","scope":"Namespaced","names":{"plural":"widgets","singular":"widget","kind":"Widget"},"versions":[{"name":"v1","served":true,"storage":true,"subresources":{"status":{}},"schema":{"openAPIV3Schema":{"type":"object","properties":{"spec":{"type":"object","properties":{"size":{"type":"integer","maximum":10}}},"status":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}}}]}}"#;
+
+    /// 每种写操作 dry run 一遍：回答和真写一样（状态码、对象、校验和冲突），状态（持久化的快照、事件）一点没变。
+    #[test]
+    fn every_write_is_checked_and_nothing_changes() {
+        let st = crate::new_state();
+        let json = "application/json";
+        let merge = "application/merge-patch+json";
+        let ns = "/api/v1/namespaces/default";
+        for (path, body) in [
+            (
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                CRD,
+            ),
+            (
+                &format!("{ns}/configmaps") as &str,
+                r#"{"metadata":{"name":"c"},"data":{"a":"1"}}"#,
+            ),
+            ("/api/v1/namespaces", r#"{"metadata":{"name":"n1"}}"#),
+            (
+                &format!("{ns}/pods"),
+                r#"{"metadata":{"name":"p"},"spec":{"program":"1 ."}}"#,
+            ),
+            (
+                "/apis/apps/v1/namespaces/default/deployments",
+                r#"{"metadata":{"name":"d"},"spec":{"replicas":1,"template":{"metadata":{"labels":{"app":"d"}},"spec":{"program":"1 ."}}}}"#,
+            ),
+            (
+                "/apis/example.com/v1/namespaces/default/widgets",
+                r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w"},"spec":{"size":2}}"#,
+            ),
+        ] {
+            let r = call(&st, "POST", path, &[], json, body);
+            assert_eq!(r.code, 201, "{path}: {}", r.body);
+        }
+        crate::k8s::reconcile(&mut st.lock().unwrap());
+        let before = {
+            let s = st.lock().unwrap();
+            (
+                crate::persist::snapshot(&s),
+                s.events.len(),
+                s.tasks.len(),
+                s.next_task,
+            )
+        };
+        let dry = [("dryRun", "All")];
+        let cm = format!("{ns}/configmaps");
+        let cases: Vec<(&str, String, &[(&str, &str)], &str, &str, u16, &str)> = vec![
+            (
+                "POST",
+                cm.clone(),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"c2"},"data":{"a":"1"}}"#,
+                201,
+                r#""name":"c2""#,
+            ),
+            (
+                "POST",
+                cm.clone(),
+                &dry,
+                json,
+                r#"{"metadata":{"generateName":"g-"}}"#,
+                201,
+                r#""name":"g-"#,
+            ),
+            (
+                "POST",
+                cm.clone(),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"c"}}"#,
+                409,
+                "AlreadyExists",
+            ),
+            (
+                "POST",
+                cm.clone(),
+                &[("dryRun", "All"), ("fieldValidation", "Strict")],
+                json,
+                r#"{"metadata":{"name":"c4"},"bogus":1}"#,
+                400,
+                "unknown field",
+            ),
+            (
+                "POST",
+                cm.clone(),
+                &[("dryRun", "Bogus")],
+                json,
+                r#"{"metadata":{"name":"c5"}}"#,
+                400,
+                "Invalid dry run value",
+            ),
+            (
+                "PUT",
+                format!("{cm}/c"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"c","resourceVersion":"1"},"data":{"a":"9"}}"#,
+                409,
+                "Conflict",
+            ),
+            (
+                "PUT",
+                format!("{cm}/c"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"c","uid":"6b2c1e0a-935d-4f61-a407-3e9b51c82d70"},"data":{"a":"9"}}"#,
+                409,
+                "Precondition failed: UID",
+            ),
+            (
+                "PUT",
+                format!("{cm}/c"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"c"},"data":{"a":"9"}}"#,
+                200,
+                r#""a":"9""#,
+            ),
+            (
+                "PATCH",
+                format!("{cm}/c"),
+                &dry,
+                merge,
+                r#"{"data":{"a":"8"}}"#,
+                200,
+                r#""a":"8""#,
+            ),
+            (
+                "PATCH",
+                format!("{cm}/c3"),
+                &[("dryRun", "All"), ("fieldManager", "me")],
+                "application/apply-patch+yaml",
+                r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c3"},"data":{"x":"1"}}"#,
+                201,
+                r#""name":"c3""#,
+            ),
+            (
+                "DELETE",
+                format!("{cm}/c"),
+                &[],
+                json,
+                r#"{"kind":"DeleteOptions","apiVersion":"v1","dryRun":["All"]}"#,
+                200,
+                r#""name":"c""#,
+            ),
+            (
+                "DELETE",
+                format!("{cm}/c"),
+                &[],
+                json,
+                r#"{"dryRun":["All"],"preconditions":{"uid":"6b2c1e0a-935d-4f61-a407-3e9b51c82d70"}}"#,
+                409,
+                "Precondition failed",
+            ),
+            (
+                "POST",
+                format!("{ns}/pods"),
+                &dry,
+                json,
+                r#"{"metadata":{"name":"p2"},"spec":{"program":"1 ."}}"#,
+                201,
+                r#""phase":"Pending""#,
+            ),
+            (
+                "DELETE",
+                format!("{ns}/pods/p"),
+                &dry,
+                json,
+                "",
+                200,
+                r#""name":"p""#,
+            ),
+            (
+                "POST",
+                format!("{ns}/pods/p/eviction"),
+                &[],
+                json,
+                r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"p"},"deleteOptions":{"dryRun":["All"]}}"#,
+                201,
+                "Success",
+            ),
+            (
+                "PUT",
+                "/apis/apps/v1/namespaces/default/deployments/d/scale".into(),
+                &dry,
+                json,
+                r#"{"spec":{"replicas":5}}"#,
+                200,
+                r#""replicas":5"#,
+            ),
+            (
+                "DELETE",
+                "/apis/apps/v1/namespaces/default/deployments/d".into(),
+                &dry,
+                json,
+                "",
+                200,
+                r#""name":"d""#,
+            ),
+            (
+                "DELETE",
+                "/api/v1/namespaces/n1".into(),
+                &dry,
+                json,
+                "",
+                200,
+                "Terminating",
+            ),
+            (
+                "POST",
+                format!("{ns}/serviceaccounts/default/token"),
+                &dry,
+                json,
+                "{}",
+                201,
+                r#""token":"""#,
+            ),
+            (
+                "POST",
+                "/apis/example.com/v1/namespaces/default/widgets".into(),
+                &dry,
+                json,
+                r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w2"},"spec":{"size":3}}"#,
+                201,
+                r#""name":"w2""#,
+            ),
+            (
+                "POST",
+                "/apis/example.com/v1/namespaces/default/widgets".into(),
+                &dry,
+                json,
+                r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w3"},"spec":{"size":30}}"#,
+                422,
+                "Invalid",
+            ),
+            (
+                "PATCH",
+                "/apis/example.com/v1/namespaces/default/widgets/w/status".into(),
+                &dry,
+                merge,
+                r#"{"status":{"ok":true}}"#,
+                200,
+                r#""ok":true"#,
+            ),
+            (
+                "DELETE",
+                "/apis/example.com/v1/namespaces/default/widgets/w".into(),
+                &dry,
+                json,
+                "",
+                200,
+                r#""name":"w""#,
+            ),
+            (
+                "DELETE",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.com"
+                    .into(),
+                &dry,
+                json,
+                "",
+                200,
+                "widgets.example.com",
+            ),
+        ];
+        for (m, path, q, ctype, body, code, want) in cases {
+            let r = call(&st, m, &path, q, ctype, body);
+            assert_eq!(r.code, code, "{m} {path}: {}", r.body);
+            assert!(
+                r.body.contains(want),
+                "{m} {path}: want {want} in {}",
+                r.body
+            );
+            if code == 201 && m == "POST" && !path.ends_with("token") && !path.ends_with("eviction")
+            {
+                let j = Json::parse(&r.body).unwrap();
+                let uid = j.at(&["metadata", "uid"]).and_then(Json::str).unwrap_or("");
+                assert!(crate::uid::valid(uid), "{path}: uid {uid:?}");
+            }
+            let s = st.lock().unwrap();
+            let now = (
+                crate::persist::snapshot(&s),
+                s.events.len(),
+                s.tasks.len(),
+                s.next_task,
+            );
+            assert!(now == before, "{m} {path} changed the state");
+        }
+        // 真写照常
+        let r = call(&st, "DELETE", &format!("{cm}/c"), &[], json, "");
+        assert_eq!(r.code, 200, "{}", r.body);
+        assert!(st.lock().unwrap().configmaps.is_empty());
     }
 
     #[test]

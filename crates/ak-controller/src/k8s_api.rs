@@ -980,7 +980,11 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                         &k.0,
                         &crate::revision::name(&k.2, &r.hash),
                         labels,
-                        crate::revision::to_json(k, r),
+                        crate::revision::to_json(
+                            k,
+                            r,
+                            &crate::uid::of(s, &k.1, &k.0, &k.2).unwrap_or_default(),
+                        ),
                     )
                 })
             })
@@ -1064,7 +1068,7 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                         "metadata",
                         &Obj::new()
                             .s("name", &n)
-                            .s("uid", &format!("ns-{n}"))
+                            .s("uid", &crate::uid::namespace(s, &n))
                             .s("resourceVersion", "0")
                             .s("creationTimestamp", &crate::k8s::rfc3339(created))
                             .raw("labels", &crate::k8s::labels_json(&labels))
@@ -1324,7 +1328,7 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
             &Obj::new()
                 .s("name", &name)
                 .s("namespace", &ns)
-                .s("uid", &format!("ev-{}", e.id))
+                .s("uid", &crate::uid::event(e.id))
                 .s("resourceVersion", &e.seq.to_string())
                 .s("creationTimestamp", &first)
                 .finish(),
@@ -2394,7 +2398,16 @@ pub fn delete_namespace(s: &mut State, ns: &str) -> Result<usize, Fail> {
     Ok(n)
 }
 
+/// 建对象；成功时新对象（和它顺带建的对象）马上分到 uid，回答里就有。
 fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
+    let r = create_inner(s, kind, ns, j);
+    if r.is_ok() {
+        crate::uid::ensure(s);
+    }
+    r
+}
+
+fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
     let meta = meta_of(j, kind.name(), ns).map_err(|e| fail(400, "BadRequest", e))?;
     if exists(s, kind, ns, &meta.name) {
         return Err(fail(
@@ -2595,13 +2608,13 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
         }
         Kind::ServiceAccount => {
             s.next_sa_uid += 1;
-            let uid = s.next_sa_uid;
+            let seq = s.next_sa_uid;
             s.serviceaccounts.insert(
                 key,
                 crate::serviceaccount::ServiceAccount {
                     meta,
                     created: now,
-                    uid,
+                    seq,
                     automount: j.get("automountServiceAccountToken").and_then(Json::bool),
                 },
             );
@@ -2703,6 +2716,7 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
                 crate::state::NamespaceObj {
                     labels: meta.labels.clone(),
                     created: now,
+                    uid: crate::uid::new(),
                 },
             );
             crate::netpol::sync_ns_labels(s);
@@ -2737,7 +2751,17 @@ fn create(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fail> {
 }
 
 /// 用完整的新对象更新现有对象（PUT 和 PATCH 都走这里）。
+/// 改对象：uid 不变（有的类型是整个换成新解析出来的对象，这里把旧 uid 搬过去）。
 fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(), Fail> {
+    let nsk = if kind.namespaced() { ns } else { "" };
+    let uid = crate::uid::keep(s, kind.name(), nsk, name);
+    let r = update_inner(s, kind, ns, name, j);
+    crate::uid::restore(s, kind.name(), nsk, name, uid);
+    crate::uid::ensure(s);
+    r
+}
+
+fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(), Fail> {
     if let Some(n) = j.at(&["metadata", "name"]).and_then(Json::str) {
         if n != name {
             return Err(fail(400, "BadRequest", "metadata.name cannot be changed"));
@@ -3140,11 +3164,14 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
             let mut labels = labels;
             labels.retain(|(k, _)| k != "kubernetes.io/metadata.name");
             let now = unix_now();
+            // 隐含的命名空间第一次打标签：留着它原来（推出来）的 uid
+            let uid = crate::uid::namespace(s, name);
             s.namespaces
                 .entry(name.to_string())
                 .or_insert(crate::state::NamespaceObj {
                     labels: vec![],
                     created: now,
+                    uid,
                 })
                 .labels = labels;
             crate::netpol::sync_ns_labels(s);
@@ -3197,6 +3224,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                 taints,
                 unschedulable,
                 extended: old.extended.clone(),
+                uid: old.uid.clone(),
             };
             if user.unschedulable != old.unschedulable {
                 let what = if user.unschedulable {
@@ -3205,7 +3233,7 @@ fn update(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Result<(
                     "NodeSchedulable"
                 };
                 s.event_for(
-                    Some(crate::state::ObjRef::of("Node", "", name, "node")),
+                    Some(crate::state::ObjRef::node(name)),
                     name,
                     "api",
                     what,
@@ -3337,6 +3365,44 @@ fn delete(s: &mut State, kind: Kind, ns: &str, name: &str) -> bool {
         );
     }
     ok
+}
+
+/// 前提条件不满足（PUT 带的 uid、DELETE 的 preconditions）：409，和 Kubernetes 的写法一样
+fn precondition_failed(kind: Kind, name: &str, what: &str, want: &str, have: &str) -> Resp {
+    status_err(
+        409,
+        "Conflict",
+        &format!(
+            "Operation cannot be fulfilled on {} \"{name}\": Precondition failed: {what} in precondition: {want}, {what} in object meta: {have}",
+            kind.plural()
+        ),
+    )
+}
+
+/// DELETE 的 DeleteOptions.preconditions（uid、resourceVersion）：和现在的对象不一样时回 409。
+/// `kubectl delete` 的 `--wait` 和控制器删对象时用它确认删的是自己看到的那一个。
+pub(crate) fn preconditions_check(req: &Req, cur_json: &str) -> Option<(String, String, String)> {
+    let opts = crate::dryrun::body_json(req)?;
+    let pre = opts.get("preconditions")?;
+    let cur = Json::parse(cur_json).ok()?;
+    for (field, what) in [("uid", "UID"), ("resourceVersion", "ResourceVersion")] {
+        let Some(want) = pre.get(field).and_then(Json::str).filter(|w| !w.is_empty()) else {
+            continue;
+        };
+        let have = cur
+            .at(&["metadata", field])
+            .and_then(Json::str)
+            .unwrap_or("");
+        if want != have {
+            return Some((what.to_string(), want.to_string(), have.to_string()));
+        }
+    }
+    None
+}
+
+fn delete_preconditions(req: &Req, kind: Kind, name: &str, cur_json: &str) -> Option<Resp> {
+    let (what, want, have) = preconditions_check(req, cur_json)?;
+    Some(precondition_failed(kind, name, &what, &want, &have))
 }
 
 fn fail_resp(f: Fail) -> Resp {
@@ -4150,10 +4216,30 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             if t.ns.is_none() && t.kind.namespaced() {
                 return bad("create requires a namespace in the path");
             }
-            let j = match parse_body(&req.body) {
+            let mut j = match parse_body(&req.body) {
                 Ok(j) => j,
                 Err(e) => return bad(&e),
             };
+            // metadata.generateName：没写名字时用前缀加 5 个随机字符（和 Kubernetes 一样）
+            if j.at(&["metadata", "name"]).and_then(Json::str).is_none() {
+                if let Some(g) = j
+                    .at(&["metadata", "generateName"])
+                    .and_then(Json::str)
+                    .filter(|g| !g.is_empty())
+                    .map(String::from)
+                {
+                    let mut name = format!("{g}{}", crate::uid::name_suffix());
+                    for _ in 0..8 {
+                        if !exists(&s, t.kind, &ns, &name) {
+                            break;
+                        }
+                        name = format!("{g}{}", crate::uid::name_suffix());
+                    }
+                    if let Some(m) = j.get_mut("metadata") {
+                        m.set("name", Json::Str(name));
+                    }
+                }
+            }
             match create(&mut s, t.kind, &ns, &j) {
                 Ok(()) => {
                     // CSR 的申请人由服务端按发请求的用户填
@@ -4237,6 +4323,21 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 }
             }
             let old = Json::parse(&cur.json).unwrap_or(Json::Null);
+            let cur_uid = old
+                .at(&["metadata", "uid"])
+                .and_then(Json::str)
+                .unwrap_or("")
+                .to_string();
+            // PUT 带了 uid 就是前提条件：对象删掉重建过（uid 不一样）时回 409，和 Kubernetes 一样
+            if req.method == "PUT" {
+                if let Some(u) = body
+                    .at(&["metadata", "uid"])
+                    .and_then(Json::str)
+                    .filter(|u| !u.is_empty() && *u != cur_uid)
+                {
+                    return precondition_failed(t.kind, name, "UID", u, &cur_uid);
+                }
+            }
             let mut new = if req.method == "PATCH" {
                 let mut base = old.clone();
                 if req.ctype.contains("json-patch") {
@@ -4254,6 +4355,17 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             } else {
                 body
             };
+            // uid 不能改
+            if let Some(u) = new
+                .at(&["metadata", "uid"])
+                .and_then(Json::str)
+                .filter(|u| !u.is_empty() && *u != cur_uid)
+            {
+                return invalid(&format!(
+                    "{} \"{name}\" is invalid: metadata.uid: Invalid value: {u:?}: field is immutable",
+                    t.kind.name()
+                ));
+            }
             sync_env(&old, &mut new);
             match update(&mut s, t.kind, &ns, name, &new) {
                 Ok(()) => {
@@ -4402,8 +4514,20 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             {
                 Some(r) if r.get("kind").and_then(Json::str) == Some("Pod") => {
                     let pn = r.get("name").and_then(Json::str).unwrap_or("");
+                    let want = r.get("uid").and_then(Json::str).filter(|u| !u.is_empty());
                     match s.find_pod(&ns, pn) {
-                        Some(id) => Some((pn.to_string(), format!("pod-{id}"))),
+                        // 写了 uid 就必须是现在这个 Pod（和 Kubernetes 一样，防止绑到删掉重建的同名 Pod 上）
+                        Some(id) if want.is_some_and(|u| u != s.tasks[&id].meta.uid) => {
+                            return status_err(
+                                409,
+                                "Conflict",
+                                &format!(
+                                    "the UID in the bound object reference ({}) does not match the UID in record. The object might have been deleted and then recreated",
+                                    want.unwrap_or_default()
+                                ),
+                            )
+                        }
+                        Some(id) => Some((pn.to_string(), s.tasks[&id].meta.uid.clone())),
                         None => {
                             return status_err(404, "NotFound", &format!("pods \"{pn}\" not found"))
                         }
@@ -4537,6 +4661,12 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         }
         ("DELETE", Some(name), None) if t.kind == Kind::Namespace => {
             let cur = find_view(&s, t.kind, Some(&ns), name);
+            if let Some(r) = cur
+                .as_ref()
+                .and_then(|c| delete_preconditions(req, t.kind, name, &c.json))
+            {
+                return r;
+            }
             match delete_namespace(&mut s, name) {
                 Ok(_) => Resp::json(
                     200,
@@ -4551,6 +4681,13 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         }
         ("DELETE", Some(name), None) => {
             let cur = find_view(&s, t.kind, Some(&ns), name);
+            if let Some(r) = cur
+                .as_ref()
+                .filter(|_| t.kind.writable())
+                .and_then(|c| delete_preconditions(req, t.kind, name, &c.json))
+            {
+                return r;
+            }
             if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
             } else if !t.kind.writable() {

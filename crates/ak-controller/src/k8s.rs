@@ -984,6 +984,7 @@ pub fn meta_of(j: &Json, kind: &str, ns_from_path: &str) -> Result<Meta, String>
         namespace: ns_from_path.into(),
         labels: labels_of(m.get("labels")),
         owner: None,
+        ..Default::default()
     })
 }
 
@@ -1034,12 +1035,19 @@ pub fn data_of(j: &Json, base64: bool) -> Result<Vec<(String, String)>, String> 
 
 // ------------------------------------------------------------------ 资源 → JSON
 
-/// 生成 metadata；`resourceVersion` 先占位，[`finish_rv`] 再填成内容哈希。
-pub fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
+/// 生成 metadata；`resourceVersion` 先占位，[`finish_rv`] 再填成内容哈希。uid 是 `m.uid`
+/// （创建时分配的，见 `uid.rs`），ownerReferences 的 uid 是记下的属主 uid。
+pub fn meta_json(m: &Meta, created: u64) -> String {
+    let uid = if m.uid.is_empty() {
+        // 正常不会走到这里（写入和每轮控制器之后都会分配）；给一个格式正确的值
+        crate::uid::derived(&["unassigned", &m.namespace, &m.name])
+    } else {
+        m.uid.clone()
+    };
     let mut o = Obj::new()
         .s("name", &m.name)
         .s("namespace", &m.namespace)
-        .s("uid", uid)
+        .s("uid", &uid)
         .s("resourceVersion", "0")
         .raw("labels", &labels_json(&m.labels));
     if let Some((kind, name)) = &m.owner {
@@ -1051,7 +1059,7 @@ pub fn meta_json(m: &Meta, uid: &str, created: u64) -> String {
                     .s("apiVersion", owner_api(kind))
                     .s("kind", kind)
                     .s("name", name)
-                    .s("uid", &owner_uid(kind, name))
+                    .s("uid", &crate::uid::owner_of(m))
                     .b("controller", true)
                     .b("blockOwnerDeletion", true)
                     .finish()
@@ -1067,21 +1075,6 @@ fn owner_api(kind: &str) -> &'static str {
         "Deployment" | "ReplicaSet" | "DaemonSet" | "StatefulSet" => "apps/v1",
         _ => "v1",
     }
-}
-
-/// 属主对象的 uid（和各资源 `metadata.uid` 的写法一致）。
-pub fn owner_uid(kind: &str, name: &str) -> String {
-    let p = match kind {
-        "Job" => "job",
-        "CronJob" => "cj",
-        "Deployment" => "deploy",
-        "ReplicaSet" => "rs",
-        "DaemonSet" => "ds",
-        "StatefulSet" => "sts",
-        "Service" => "svc",
-        _ => "obj",
-    };
-    format!("{p}-{name}")
 }
 
 /// unix 秒 → `2026-12-25T06:00:00Z`
@@ -1111,7 +1104,9 @@ fn pod_meta(t: &Task) -> std::borrow::Cow<'_, Meta> {
                 return std::borrow::Cow::Borrowed(&t.meta);
             };
             let mut m = t.meta.clone();
-            m.owner = Some(("ReplicaSet".into(), format!("{n}-{h}")));
+            let rs = format!("{n}-{h}");
+            m.owner_uid = crate::replicaset::derived_uid(&t.meta.owner_uid, &rs);
+            m.owner = Some(("ReplicaSet".into(), rs));
             std::borrow::Cow::Owned(m)
         }
         _ => std::borrow::Cow::Borrowed(&t.meta),
@@ -1156,10 +1151,7 @@ pub fn pod_json(t: &Task) -> String {
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "Pod")
-        .raw(
-            "metadata",
-            &meta_json(&pod_meta(t), &format!("pod-{}", t.id), t.created),
-        )
+        .raw("metadata", &meta_json(&pod_meta(t), t.created))
         .raw("spec", &spec_json_on(&t.spec, t.node.as_deref()))
         .raw("status", &status)
         .finish()
@@ -1325,6 +1317,15 @@ pub fn node_labels(n: &Node) -> Vec<(String, String)> {
     v
 }
 
+/// 节点的 metadata.uid：第一次注册时分配，记在 `NodeUser` 里（随状态持久化；节点不能经 API 删）
+pub fn node_uid(n: &Node) -> String {
+    if n.user.uid.is_empty() {
+        crate::uid::derived(&["Node", &n.name])
+    } else {
+        n.user.uid.clone()
+    }
+}
+
 pub fn node_json(n: &Node) -> String {
     let ready = n.ready();
     Obj::new()
@@ -1335,7 +1336,7 @@ pub fn node_json(n: &Node) -> String {
             &Obj::new()
                 .s("name", &n.name)
                 // 节点事件的 involvedObject.uid 是节点名（和 kubelet 一样），kubectl describe node 两种都会查
-                .s("uid", &format!("node-{}", n.name))
+                .s("uid", &node_uid(n))
                 .s("creationTimestamp", &rfc3339(n.joined))
                 .s("resourceVersion", "0")
                 .raw("labels", &labels_json(&node_labels(n)))
@@ -1464,10 +1465,7 @@ pub fn job_json(j: &Job) -> String {
     Obj::new()
         .s("apiVersion", "batch/v1")
         .s("kind", "Job")
-        .raw(
-            "metadata",
-            &meta_json(&j.meta, &format!("job-{}", j.meta.name), j.created),
-        )
+        .raw("metadata", &meta_json(&j.meta, j.created))
         .raw(
             "spec",
             &Obj::new()
@@ -1502,7 +1500,7 @@ pub fn deployment_json(d: &Deployment, ok: u64, failed: u64) -> String {
         .raw(
             "metadata",
             &{
-                let m = meta_json(&d.meta, &format!("deploy-{}", d.meta.name), d.created);
+                let m = meta_json(&d.meta, d.created);
                 format!("{{\"generation\":{},{}", d.revision, &m[1..])
             },
         )
@@ -1569,10 +1567,7 @@ pub fn configmap_json(c: &ConfigMap) -> String {
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "ConfigMap")
-        .raw(
-            "metadata",
-            &meta_json(&c.meta, &format!("cm-{}", c.meta.name), c.created),
-        )
+        .raw("metadata", &meta_json(&c.meta, c.created))
         .raw("data", &data.finish())
         .finish()
 }
@@ -1586,10 +1581,7 @@ pub fn secret_json(c: &Secret) -> String {
         .s("apiVersion", "v1")
         .s("kind", "Secret")
         .s("type", &c.kind)
-        .raw(
-            "metadata",
-            &meta_json(&c.meta, &format!("secret-{}", c.meta.name), c.created),
-        )
+        .raw("metadata", &meta_json(&c.meta, c.created))
         .raw("data", &data.finish())
         .finish()
 }
@@ -1730,10 +1722,7 @@ pub fn service_json(s: &State, svc: &Service) -> String {
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "Service")
-        .raw(
-            "metadata",
-            &meta_json(&svc.meta, &format!("svc-{}", svc.meta.name), svc.created),
-        )
+        .raw("metadata", &meta_json(&svc.meta, svc.created))
         .raw(
             "spec",
             &Obj::new()
@@ -1847,6 +1836,7 @@ pub fn start_call_with(
         namespace: ns.into(),
         labels,
         owner: Some(("Service".into(), svc_name.into())),
+        ..Default::default()
     };
     let id = s
         .create_pod(meta, spec)
@@ -1964,6 +1954,8 @@ pub fn owned<'a>(
     kind: &'a str,
     name: &'a str,
 ) -> impl Iterator<Item = &'a Task> + 'a {
+    // 按属主的 uid 认：删掉重建的同名属主不认领旧属主的 Pod（属主已经不在了时只按名字）
+    let owner_uid = crate::uid::of(s, kind, ns, name);
     s.tasks.values().filter(move |t| {
         t.meta.namespace == ns
             && t.meta
@@ -1971,6 +1963,8 @@ pub fn owned<'a>(
                 .as_ref()
                 .map(|(k, n)| k == kind && n == name)
                 .unwrap_or(false)
+            && (t.meta.owner_uid.is_empty()
+                || owner_uid.as_deref().is_none_or(|u| u == t.meta.owner_uid))
     })
 }
 
@@ -1999,6 +1993,7 @@ fn spawn_pod(
         namespace: ns.into(),
         labels,
         owner: Some((owner_kind.into(), owner.into())),
+        ..Default::default()
     };
     let _ = s.create_pod(meta, t.spec.clone());
 }
@@ -2013,6 +2008,8 @@ pub fn reconcile(s: &mut State) {
     reconcile_deployments(s);
     reconcile_services(s);
     crate::netpol::refresh(s);
+    // 这一轮控制器建的对象：分配 uid、记下属主的 uid
+    crate::uid::ensure(s);
 }
 
 /// 回收 Service 调用留下的已结束 Pod（每个 Service 保留最近几个），并累计调用统计。
@@ -2068,7 +2065,7 @@ fn reconcile_jobs(s: &mut State) {
                 "job {ns}/{name} {c} ({ok}/{} succeeded, {failed} failed)",
                 j.completions
             );
-            let obj = Some(crate::state::ObjRef::of("Job", ns, name, "job"));
+            let obj = Some(crate::state::ObjRef::of(s, "Job", ns, name));
             s.event_for(obj, "control-plane", "job-controller", "job.finish", &msg);
             continue;
         }

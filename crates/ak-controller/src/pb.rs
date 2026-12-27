@@ -500,13 +500,17 @@ mod tests {
             j.at(&["preconditions", "uid"]).and_then(Json::str),
             Some("u-1")
         );
-        assert_eq!(j.get("dryRun").map(|d| d.to_string()), Some(r#"["All"]"#.into()));
+        assert_eq!(
+            j.get("dryRun").map(|d| d.to_string()),
+            Some(r#"["All"]"#.into())
+        );
         let tm = [ld(1, b"policy/v1"), ld(2, b"Eviction")].concat();
         let ev = [ld(1, &ld(1, b"p")), ld(2, &opts)].concat();
         let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &ev)].concat();
         let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
         assert_eq!(
-            j.at(&["deleteOptions", "propagationPolicy"]).and_then(Json::str),
+            j.at(&["deleteOptions", "propagationPolicy"])
+                .and_then(Json::str),
             Some("Background")
         );
 

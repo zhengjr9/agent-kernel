@@ -106,10 +106,7 @@ impl DaemonSet {
             .s("kind", "DaemonSet")
             .raw(
                 "metadata",
-                &with_generation(
-                    meta_json(&self.meta, &format!("ds-{}", self.meta.name), self.created),
-                    self.generation,
-                ),
+                &with_generation(meta_json(&self.meta, self.created), self.generation),
             )
             .raw(
                 "spec",
@@ -330,6 +327,8 @@ fn spawn(
         namespace: owner.namespace.clone(),
         labels,
         owner: Some((kind.into(), owner.name.clone())),
+        owner_uid: owner.uid.clone(),
+        ..Default::default()
     };
     let _ = s.create_pod(meta, spec);
 }
@@ -589,6 +588,7 @@ fn claim_templates(j: &Json) -> Result<Vec<Json>, String> {
             namespace: "default".into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         };
         crate::storage::parse_pvc(meta, c, 0, 0)
             .map_err(|e| format!("volumeClaimTemplates[{name}]: {e}"))?;
@@ -760,10 +760,7 @@ impl StatefulSet {
             .s("kind", "StatefulSet")
             .raw(
                 "metadata",
-                &with_generation(
-                    meta_json(&self.meta, &format!("sts-{}", self.meta.name), self.created),
-                    self.generation,
-                ),
+                &with_generation(meta_json(&self.meta, self.created), self.generation),
             )
             .raw(
                 "spec",
@@ -1011,6 +1008,7 @@ fn reconcile_statefulsets(s: &mut State) {
                             namespace: key.0.clone(),
                             labels,
                             owner: None,
+                            ..Default::default()
                         };
                         if let Ok(p) =
                             crate::storage::parse_pvc(pmeta, &c, crate::state::unix_now(), uid)
@@ -1417,10 +1415,7 @@ impl CronJob {
         Obj::new()
             .s("apiVersion", "batch/v1")
             .s("kind", "CronJob")
-            .raw(
-                "metadata",
-                &meta_json(&self.meta, &format!("cj-{}", self.meta.name), self.created),
-            )
+            .raw("metadata", &meta_json(&self.meta, self.created))
             .raw("spec", &self.spec_json())
             .raw(
                 "status",
@@ -1463,6 +1458,8 @@ fn cron_jobs(s: &State, meta: &Meta) -> Vec<(String, u64, Option<&'static str>, 
         .filter(|j| {
             j.meta.namespace == meta.namespace
                 && j.meta.owner.as_ref() == Some(&("CronJob".to_string(), meta.name.clone()))
+                // 按 uid 认：删掉重建的同名 CronJob 不认旧的 Job
+                && (meta.uid.is_empty() || j.meta.owner_uid.is_empty() || j.meta.owner_uid == meta.uid)
         })
         .map(|j| (j.meta.name.clone(), j.created, j.condition, j.seq))
         .collect();
@@ -1514,7 +1511,7 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
                         "{ns}/{name}: missed the scheduled time {} by more than startingDeadlineSeconds ({d}s), not starting",
                         crate::k8s::rfc3339(at)
                     );
-                    let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+                    let obj = Some(crate::state::ObjRef::of(s, "CronJob", ns, name));
                     s.event_for(
                         obj,
                         "control-plane",
@@ -1539,7 +1536,7 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
                 Concurrency::Forbid => {
                     c.skipped += 1;
                     let msg = format!("{ns}/{name}: skipped, previous run still active");
-                    let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+                    let obj = Some(crate::state::ObjRef::of(s, "CronJob", ns, name));
                     s.event_for(
                         obj,
                         "control-plane",
@@ -1568,6 +1565,8 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
                 namespace: ns.clone(),
                 labels,
                 owner: Some(("CronJob".into(), name.clone())),
+                owner_uid: c.meta.uid.clone(),
+                ..Default::default()
             },
             template: c.template.clone(),
             completions: c.completions,
@@ -1583,7 +1582,7 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
         };
         s.jobs.insert((ns.clone(), job_name.clone()), job);
         let msg = format!("{ns}/{name} -> job {job_name}");
-        let obj = Some(crate::state::ObjRef::of("CronJob", ns, name, "cj"));
+        let obj = Some(crate::state::ObjRef::of(s, "CronJob", ns, name));
         s.event_for(
             obj,
             "control-plane",
@@ -1601,6 +1600,7 @@ pub fn delete_cronjob_jobs(s: &mut State, ns: &str, name: &str) {
         namespace: ns.into(),
         labels: vec![],
         owner: None,
+        ..Default::default()
     };
     for (jn, _, _, _) in cron_jobs(s, &meta) {
         s.jobs.remove(&(ns.to_string(), jn.clone()));

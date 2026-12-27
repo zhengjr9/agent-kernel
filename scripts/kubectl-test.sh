@@ -1433,4 +1433,150 @@ has "default/xh-web -> 127\.10\.[0-9.]+:8095 on sim-c \(via the control plane\)"
   && pass "between pod networks of different hosts the control plane relays instead of connecting directly" || fail "xhost route: $(kubectl get events 2>&1 | grep xh-web | tail -3)"
 kubectl delete pod xh-web xh-client >/dev/null; kubectl delete svc xh-web >/dev/null
 kill $SIMC 2>/dev/null || true
+echo "== server-side dry run (dryRun=All)"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+cmdry() { printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s}\ndata: {a: "%s"}\n' "$1" "$2"; }
+kubectl get configmaps --watch-only --output-watch-events -o name --request-timeout=0 > target/kubectl-dry-watch.out 2>&1 &
+DWATCH=$!
+PIDS+=($DWATCH)
+sleep 1
+out=$(cmdry dry-new 1 | kubectl create --dry-run=server -f - -o jsonpath='{.metadata.name} {.metadata.uid} {.metadata.creationTimestamp}' 2>&1)
+read -r dn du dc <<<"$out"
+[[ $dn == dry-new && $du =~ $UUID_RE && -n $dc ]] && ! kubectl get configmap dry-new >/dev/null 2>&1 \
+  && pass "kubectl create --dry-run=server returns the object with uid and creationTimestamp, but stores nothing" || fail "dry create: $out / $(kubectl get configmap dry-new 2>&1)"
+has "configmap/dry-new created \(server dry run\)" bash -c "$(declare -f cmdry); cmdry dry-new 1 | kubectl apply --dry-run=server -f -" \
+  && ! kubectl get configmap dry-new >/dev/null 2>&1 && pass "kubectl apply --dry-run=server of a new object creates nothing" || fail "dry apply new"
+cmdry dry-cm 1 | kubectl apply -f - >/dev/null
+LIVE=$(kubectl get configmap dry-cm -o jsonpath='{.metadata.uid} {.metadata.resourceVersion}')
+out=$(cmdry dry-cm 2 | kubectl apply --dry-run=server -f - -o jsonpath='{.data.a} {.metadata.uid} {.metadata.resourceVersion}' 2>&1)
+[[ $out == "2 $LIVE" && $(kubectl get configmap dry-cm -o jsonpath='{.data.a} {.metadata.uid} {.metadata.resourceVersion}') == "1 $LIVE" ]] \
+  && pass "kubectl apply --dry-run=server returns the would-be object (same uid and resourceVersion) and changes nothing" || fail "dry apply: $out / live $(kubectl get configmap dry-cm -o jsonpath='{.data.a} {.metadata.uid} {.metadata.resourceVersion}')"
+cmdry dry-cm 2 > target/kubectl-dry-cm.yaml
+drc=0; dout=$(kubectl diff -f target/kubectl-dry-cm.yaml 2>&1) || drc=$?
+[[ $drc -eq 1 ]] && grep -q '^-  a: "1"' <<<"$dout" && grep -q '^+  a: "2"' <<<"$dout" && [[ $(kubectl get configmap dry-cm -o jsonpath='{.data.a}') == 1 ]] \
+  && pass "kubectl diff shows the change and leaves the object alone" || fail "diff ($drc): $dout"
+has "configmap/dry-cm patched" kubectl patch configmap dry-cm --dry-run=server -p '{"data":{"a":"3"}}' \
+  && has '^3$' kubectl patch configmap dry-cm --type=json --dry-run=server -p '[{"op":"replace","path":"/data/a","value":"3"}]' -o jsonpath='{.data.a}' \
+  && has '^4$' bash -c "$(declare -f cmdry); cmdry dry-cm 4 | kubectl apply --server-side --force-conflicts --dry-run=server -f - -o jsonpath='{.data.a}'" \
+  && has '^1$' kubectl get configmap dry-cm -o jsonpath='{.data.a}' \
+  && pass "patch (merge, JSON) and server-side apply with --dry-run=server change nothing" || fail "dry patch: $(kubectl get configmap dry-cm -o yaml 2>&1)"
+has 'configmap "dry-cm" deleted from default namespace \(server dry run\)' kubectl delete configmap dry-cm --dry-run=server \
+  && has '^1$' kubectl get configmap dry-cm -o jsonpath='{.data.a}' && pass "kubectl delete --dry-run=server keeps the object" || fail "dry delete: $(kubectl get configmap dry-cm 2>&1)"
+kubectl create namespace dry-ns >/dev/null
+has 'namespace "dry-ns" deleted \(server dry run\)' kubectl delete namespace dry-ns --dry-run=server && has '^Active$' kubectl get namespace dry-ns -o jsonpath='{.status.phase}' \
+  && pass "deleting a namespace with --dry-run=server keeps it" || fail "dry ns: $(kubectl get namespace dry-ns 2>&1)"
+kubectl delete namespace dry-ns >/dev/null
+has "deployment.apps/dry-deploy created \(server dry run\)" bash -c "sed 's/name: kubectl-loop/name: dry-deploy/; s/app: kubectl-loop/app: dry-deploy/g' examples/kubectl/deployment.yaml | kubectl apply --dry-run=server -f -" \
+  && sleep 1 && has "No resources found" kubectl get deploy,rs,pods -l app=dry-deploy && pass "a dry-run Deployment starts no controller work (no ReplicaSet, no pods)" || fail "dry deploy: $(kubectl get deploy,rs,pods -l app=dry-deploy 2>&1)"
+gen=$(printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {generateName: dry-gen-}\n' | kubectl create --dry-run=server -f - -o jsonpath='{.metadata.name}' 2>&1)
+[[ $gen =~ ^dry-gen-[a-z0-9]{5}$ ]] && ! kubectl get configmap "$gen" >/dev/null 2>&1 \
+  && pass "generateName is filled in the dry-run answer" || fail "dry generateName: $gen"
+has 'strict decoding error: unknown field "bogus"' bash -c "printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: dry-bad}\nbogus: 1\n' | kubectl apply --dry-run=server -f - 2>&1" \
+  && has 'is forbidden: exceeded quota' bash -c "kubectl create namespace dry-q >/dev/null; printf 'apiVersion: v1\nkind: ResourceQuota\nmetadata: {name: q, namespace: dry-q}\nspec: {hard: {configmaps: \"0\"}}\n' | kubectl apply -f - >/dev/null; printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: dry-q}\n' | kubectl apply --dry-run=server -f - 2>&1" \
+  && pass "dry runs are validated (fieldValidation=Strict) and admitted (ResourceQuota) like real writes" || fail "dry validation"
+kubectl delete namespace dry-q >/dev/null
+has 'Invalid dry run value: \\?"Bogus\\?"' bash -c "kubectl create --raw '/api/v1/namespaces/default/configmaps?dryRun=Bogus' -f target/kubectl-dry-cm.yaml 2>&1" \
+  && has 'BadRequest' curl -sk --noproxy '*' -H "Authorization: Bearer $TOKEN" -X DELETE -H 'Content-Type: application/json' -d '{"dryRun":["Nope"]}' https://$API/api/v1/namespaces/default/configmaps/dry-cm \
+  && kubectl get configmap dry-cm >/dev/null && pass "an unknown dryRun value is rejected with 400" || fail "bad dryRun"
+sleep 1.5
+kill $DWATCH 2>/dev/null || true
+[[ $(grep -c 'configmap/dry-' target/kubectl-dry-watch.out) -eq 1 ]] && grep -qE '^(ADDED )?configmap/dry-cm$' target/kubectl-dry-watch.out \
+  && pass "a watch saw only the real create, no dry-run writes" || fail "dry watch: $(cat target/kubectl-dry-watch.out)"
+! kubectl get events | grep -q 'dry-new\|dry-gen\|dry-deploy' && pass "dry runs record no events" || fail "dry events: $(kubectl get events | grep dry-)"
+
+echo "== object uids"
+U1=$(kubectl get configmap dry-cm -o jsonpath='{.metadata.uid}')
+[[ $U1 =~ $UUID_RE ]] && pass "metadata.uid is a random (version 4) UUID" || fail "uid format: $U1"
+kubectl label configmap dry-cm tier=x >/dev/null; cmdry dry-cm 5 | kubectl apply -f - >/dev/null
+[[ $(kubectl get configmap dry-cm -o jsonpath='{.metadata.uid}') == "$U1" ]] && pass "the uid stays the same across updates" || fail "uid changed on update"
+kubectl get configmap dry-cm -o yaml > target/kubectl-dry-old.yaml
+kubectl delete configmap dry-cm >/dev/null; cmdry dry-cm 1 | kubectl apply -f - >/dev/null
+U2=$(kubectl get configmap dry-cm -o jsonpath='{.metadata.uid}')
+[[ $U2 =~ $UUID_RE && $U2 != "$U1" ]] && pass "deleting and recreating an object with the same name gives a new uid" || fail "recreate uid: $U1 $U2"
+has "Precondition failed: UID in precondition: $U1" bash -c "grep -v resourceVersion target/kubectl-dry-old.yaml | kubectl replace -f - 2>&1" \
+  && pass "kubectl replace with the old object's uid is refused (409)" || fail "replace stale uid: $(grep -v resourceVersion target/kubectl-dry-old.yaml | kubectl replace -f - 2>&1)"
+pre() { curl -sk --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -X DELETE -H 'Content-Type: application/json' -d "{\"preconditions\":{\"uid\":\"$1\"}}" https://$API/api/v1/namespaces/default/configmaps/dry-cm; }
+[[ $(pre "$U1") == 409 ]] && kubectl get configmap dry-cm >/dev/null && [[ $(pre "$U2") == 200 ]] && ! kubectl get configmap dry-cm >/dev/null 2>&1 \
+  && pass "DELETE honours preconditions.uid" || fail "delete preconditions"
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: uid-deploy}
+spec:
+  replicas: 1
+  template:
+    metadata: {labels: {app: uid-deploy}}
+    spec: {program: '"x" emit'}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: uid-job}
+spec:
+  template:
+    spec: {program: '"j" emit'}
+Q
+wait_for "the uid-deploy and uid-job pods exist" 20 bash -c "kubectl get pods -l app=uid-deploy -o name | grep -q pod/ && kubectl get pods -l job-name=uid-job -o name | grep -q pod/"
+DU=$(kubectl get deployment uid-deploy -o jsonpath='{.metadata.uid}')
+RS=$(kubectl get rs -l app=uid-deploy -o jsonpath='{.items[0].metadata.uid} {.items[0].metadata.ownerReferences[0].uid}')
+PO=$(kubectl get pods -l app=uid-deploy -o jsonpath='{.items[0].metadata.ownerReferences[0].uid}')
+read -r rsu rso <<<"$RS"
+[[ $DU =~ $UUID_RE && $rso == "$DU" && $PO == "$rsu" && $rsu =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[1-8] ]] \
+  && pass "ownerReferences carry the owner's uid (Deployment -> ReplicaSet -> Pod)" || fail "owner refs: deploy $DU rs $RS pod $PO"
+JU=$(kubectl get job uid-job -o jsonpath='{.metadata.uid}')
+[[ $JU =~ $UUID_RE && $(kubectl get pods -l job-name=uid-job -o jsonpath='{.items[0].metadata.ownerReferences[0].uid}') == "$JU" ]] \
+  && pass "a Job's pods point at the Job's uid" || fail "job owner uid: $JU $(kubectl get pods -l job-name=uid-job -o yaml 2>&1 | grep -A6 ownerReferences)"
+kubectl delete deployment uid-deploy >/dev/null; kubectl delete job uid-job >/dev/null
+kubectl apply -f - >/dev/null <<'Q'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: uid-deploy}
+spec:
+  replicas: 1
+  template:
+    metadata: {labels: {app: uid-deploy}}
+    spec: {program: '"x" emit'}
+Q
+wait_for "the recreated Deployment has its own pod" 20 bash -c "kubectl get pods -l app=uid-deploy -o name | grep -q pod/"
+DU2=$(kubectl get deployment uid-deploy -o jsonpath='{.metadata.uid}')
+RS2=$(kubectl get rs -l app=uid-deploy -o jsonpath='{.items[0].metadata.uid}')
+POWN=$(kubectl get pods -l app=uid-deploy -o jsonpath='{range .items[*]}{.metadata.ownerReferences[0].uid}{"\n"}{end}' | sort -u)
+[[ $DU2 != "$DU" && $RS2 != "$rsu" && $POWN == "$RS2" ]] \
+  && pass "a recreated Deployment (same name) gets a new uid, and so does its ReplicaSet and its pods' owner" || fail "recreated deploy: $DU $DU2 $rsu $RS2 pods: $POWN"
+kubectl delete deployment uid-deploy >/dev/null
+# 持久化：重启后 uid 不变；老的状态文件（没有 uid）读回来时补上一次，之后也不变
+UD=target/kubectl-uid-data
+rm -rf "$UD"; mkdir -p "$UD"
+uakd() { ./target/release/akd --api 127.0.0.1:38280 --nodes 127.0.0.1:38270 --data-dir "$UD" 2>>target/kubectl-uid-akd.log & UPID=$!; PIDS+=($UPID); for _ in $(seq 50); do curl -s --noproxy '*' -o /dev/null http://127.0.0.1:38280/healthz && break; sleep 0.1; done; }
+uk() { kubectl --kubeconfig=/dev/null -s http://127.0.0.1:38280 "$@"; }
+uids() { uk get configmaps,serviceaccounts,namespaces,storageclasses -A -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}={.metadata.uid}{"\n"}{end}' | sort; }
+uakd
+cmdry keep 1 | uk apply -f - >/dev/null; uk create namespace keep-ns >/dev/null; uk create serviceaccount keep-sa >/dev/null
+sleep 1.5
+A1=$(uids); kill $UPID; wait $UPID 2>/dev/null || true; uakd
+A2=$(uids)
+[[ -n $A1 && $A1 == "$A2" ]] && ! grep -qvE "=[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" <<<"$A1" \
+  && pass "uids survive an akd restart (kept in the state file)" || fail "restart uids: $A1 / $A2"
+kill $UPID; wait $UPID 2>/dev/null || true
+python3 - "$UD/state.json" <<'PY'
+import re, sys
+p = sys.argv[1]
+t = open(p).read()
+# 老版本的状态文件：没有 uid / owner_uid 字段
+t = re.sub(r',"(uid|owner_uid)":"[^"]*"', '', t)
+open(p, "w").write(t)
+PY
+grep -q '"uid":"' "$UD/state.json" && fail "old-state fixture still has uids"
+uakd
+B1=$(uids); sleep 1.5; kill $UPID; wait $UPID 2>/dev/null || true; uakd
+B2=$(uids)
+[[ -n $B1 && $B1 == "$B2" ]] && grep -q '^ConfigMap/keep=' <<<"$B1" && ! grep -qvE "=[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" <<<"$B1" \
+  && [[ $(grep '^ConfigMap/keep=' <<<"$B1") != $(grep '^ConfigMap/keep=' <<<"$A1") ]] \
+  && pass "an old state file without uids loads, gets uids once and keeps them" || fail "old state: $B1 / $B2"
+sleep 1.5
+SNAP=$(sha256sum "$UD/state.json")
+cmdry keep 9 | uk apply --dry-run=server -f - >/dev/null; uk delete namespace keep-ns --dry-run=server >/dev/null; uk create configmap dry-only --dry-run=server >/dev/null
+sleep 1.5
+[[ $(sha256sum "$UD/state.json") == "$SNAP" && $(uk get configmap keep -o jsonpath='{.data.a}') == 1 ]] && ! uk get configmap dry-only >/dev/null 2>&1 \
+  && pass "dry runs leave the state file untouched" || fail "dry state file"
+kill $UPID; wait $UPID 2>/dev/null || true
 echo "kubectl compatibility test passed"

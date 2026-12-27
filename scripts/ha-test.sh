@@ -202,6 +202,10 @@ for i in 1 2 3; do no_mismatch "$i" && [[ $(checked "$i") -gt 0 ]] || ok=""; don
   || fail "cross-check: $(for i in 1 2 3; do status "$i"; echo; done)"
 
 echo "== kill the leader"
+# metadata.uid 随对象复制：切换主副本、整体重启以后都不变
+uidof() { $A get "$1" "$2" -o json 2>/dev/null | grep -oE '"uid":"[0-9a-f-]{36}"' | head -1 || true; }
+UID_CM=$(uidof configmap settings); UID_POD=$(uidof pod before)
+[[ -n $UID_CM && -n $UID_POD ]] && pass "objects have UUID uids ($UID_CM)" || fail "uids: $UID_CM $UID_POD"
 # 确认过的写入：回复以后马上杀掉主副本，新主副本上也要有
 AK_SERVER=${API[$L]} $A create configmap acked --from-literal k=committed >/dev/null \
   && pass "a write is acknowledged by the leader" || fail "acked write"
@@ -213,6 +217,8 @@ NL=$(leader)
 has '"mode":"ha"' $A get configmap settings -o json && pass "configmap written before the failover is still there" || fail "configmap lost"
 has '"k":"committed"' $A get configmap acked -o json && pass "the write acknowledged just before the leader was killed survived" || fail "acked write lost: $($A get configmaps 2>&1)"
 has "ran before the failover on ha-kernel" $A logs before && pass "pod output survived the failover" || fail "pod lost"
+[[ $(uidof configmap settings) == "$UID_CM" && $(uidof pod before) == "$UID_POD" ]] \
+  && pass "uids are the same on the new leader" || fail "uids after failover: $(uidof configmap settings) $(uidof pod before)"
 wait_for "all three nodes reconnect to the new leader" 60 bash -c "[[ \$($A get nodes | grep -c ' Ready') -eq 3 ]]"
 grep -qE "connection lost|connected to control plane 10.0.2.2:4700" "$D/ha-kernel.log" \
   && pass "kernel node moved to another control-plane address" || fail "kernel reconnect: $(tail -5 "$D/ha-kernel.log")"
@@ -287,6 +293,8 @@ L2=$(leader)
 has '"mode":"ha"' $A get configmap settings -o json && has '"k":"committed"' $A get configmap acked -o json \
   && has '"n":"150"' $A get configmap bulk-150 -o json && pass "configmaps are restored from the logs" || fail "restore: $($A get configmaps 2>&1)"
 has "ran after the failover on ha-kernel" $A logs after && pass "pod output is restored from the logs" || fail "pod restore"
+[[ $(uidof configmap settings) == "$UID_CM" && $(uidof pod before) == "$UID_POD" ]] \
+  && pass "uids are restored from the logs unchanged" || fail "uids after restart: $(uidof configmap settings) $(uidof pod before)"
 all_applied() { for i in 1 2 3; do [[ $(raft "$i" lastApplied) -gt 0 ]] || return 1; done; }
 wait_for "every replica applied the restored log" 20 all_applied
 

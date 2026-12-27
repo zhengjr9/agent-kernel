@@ -258,14 +258,7 @@ impl NetworkPolicy {
         Obj::new()
             .s("apiVersion", "networking.k8s.io/v1")
             .s("kind", "NetworkPolicy")
-            .raw(
-                "metadata",
-                &crate::k8s::meta_json(
-                    &self.meta,
-                    &format!("netpol-{}-{}", self.meta.namespace, self.meta.name),
-                    self.created,
-                ),
-            )
+            .raw("metadata", &crate::k8s::meta_json(&self.meta, self.created))
             .raw("spec", &spec.to_string())
             .finish()
     }
@@ -628,6 +621,7 @@ mod tests {
             namespace: ns.into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         }
     }
     fn end(ns: &str, l: &[(&str, &str)], ip: Option<&str>) -> End {

@@ -36,6 +36,8 @@ fn meta_obj(m: &Meta) -> String {
         .s("namespace", &m.namespace)
         .raw("labels", &k8s::labels_json(&m.labels))
         .raw("owner", &owner)
+        .s("uid", &m.uid)
+        .s("owner_uid", &m.owner_uid)
         .finish()
 }
 
@@ -50,6 +52,9 @@ fn meta_from(j: Option<&Json>) -> Result<Meta, String> {
         namespace: j.get("namespace").and_then(Json::str).unwrap_or("").into(),
         labels: k8s::labels_of(j.get("labels")),
         owner,
+        // 老的状态文件里没有 uid：读回来以后由 uid::ensure 补上一次
+        uid: j.get("uid").and_then(Json::str).unwrap_or("").into(),
+        owner_uid: j.get("owner_uid").and_then(Json::str).unwrap_or("").into(),
     })
 }
 
@@ -836,6 +841,7 @@ fn namespace_json(n: &String, x: &crate::state::NamespaceObj) -> String {
         .s("name", n)
         .raw("labels", &kv_obj(&x.labels))
         .n("created", x.created)
+        .s("uid", &x.uid)
         .finish()
 }
 
@@ -846,6 +852,7 @@ fn restore_namespace(s: &mut State, x: &Json) -> Result<(), String> {
             crate::state::NamespaceObj {
                 labels: kv_from(x.get("labels")),
                 created: u(x, "created"),
+                uid: st(x, "uid"),
             },
         );
     }
@@ -1310,7 +1317,8 @@ fn serviceaccount_json(_: &(String, String), a: &crate::serviceaccount::ServiceA
     Obj::new()
         .raw("meta", &meta_obj(&a.meta))
         .n("created", a.created)
-        .n("uid", a.uid)
+        // 键名沿用 uid（老的状态文件里就是这个序号）
+        .n("uid", a.seq)
         .raw(
             "automount",
             match a.automount {
@@ -1330,7 +1338,7 @@ fn restore_serviceaccount(s: &mut State, x: &Json) -> Result<(), String> {
         crate::serviceaccount::ServiceAccount {
             meta,
             created: u(x, "created"),
-            uid: u(x, "uid"),
+            seq: u(x, "uid"),
             automount: x.get("automount").and_then(Json::bool),
         },
     );
@@ -1359,6 +1367,7 @@ fn storageclass_json(_: &String, c: &crate::storage::StorageClass) -> String {
         .b("default", c.default)
         .n("created", c.created)
         .s("binding_mode", &c.binding_mode)
+        .s("uid", &c.uid)
         .finish()
 }
 
@@ -1375,6 +1384,7 @@ fn restore_storageclass(s: &mut State, x: &Json) -> Result<(), String> {
             .and_then(Json::str)
             .unwrap_or("Immediate")
             .into(),
+        uid: st(x, "uid"),
     };
     s.storage_classes.insert(c.name.clone(), c);
     Ok(())
@@ -1398,7 +1408,8 @@ fn pv_json(_: &String, p: &crate::storage::Pv) -> String {
         .n("created", p.created)
         .raw("files", &files)
         .opt_s("local", p.local.as_deref())
-        .opt_s("node", p.node.as_deref());
+        .opt_s("node", p.node.as_deref())
+        .s("uid", &p.uid);
     if let Some((ns, n)) = &p.claim {
         o = o.s("claim_ns", ns).s("claim", n);
     }
@@ -1430,6 +1441,7 @@ fn restore_pv(s: &mut State, x: &Json) -> Result<(), String> {
         files,
         local: x.get("local").and_then(Json::str).map(String::from),
         node: x.get("node").and_then(Json::str).map(String::from),
+        uid: st(x, "uid"),
     };
     s.pvs.insert(p.name.clone(), p);
     Ok(())
@@ -1514,6 +1526,7 @@ fn nodeuser_json(n: &String, u: &crate::placement::NodeUser) -> String {
         .raw("labels", &kv_obj(&u.labels))
         .raw("taints", &crate::placement::taints_json_full(&u.taints))
         .b("unschedulable", u.unschedulable)
+        .s("uid", &u.uid)
         .raw(
             "extended",
             &kv_obj(
@@ -1545,6 +1558,7 @@ fn restore_nodeuser(s: &mut State, x: &Json) -> Result<(), String> {
             .into_iter()
             .filter_map(|(k, v)| Some((k, v.parse().ok()?)))
             .collect(),
+        uid: st(x, "uid"),
     };
     if let Some(n) = s.nodes.get_mut(&name) {
         n.user = u.clone();
@@ -1599,7 +1613,10 @@ pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let text = std::fs::read_to_string(&f).map_err(|e| format!("read {}: {e}", f.display()))?;
-    restore(&mut st.lock().unwrap(), &text)?;
+    let mut s = st.lock().unwrap();
+    restore(&mut s, &text)?;
+    // 老的状态文件里没有 uid：这里补上一次（下一次写盘时存下来，之后就不变了）
+    crate::uid::ensure(&mut s);
     Ok(true)
 }
 

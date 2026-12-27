@@ -336,14 +336,7 @@ impl ResourceQuota {
         Obj::new()
             .s("apiVersion", "v1")
             .s("kind", "ResourceQuota")
-            .raw(
-                "metadata",
-                &crate::k8s::meta_json(
-                    &self.meta,
-                    &format!("quota-{}", self.meta.name),
-                    self.created,
-                ),
-            )
+            .raw("metadata", &crate::k8s::meta_json(&self.meta, self.created))
             .raw("spec", &self.spec_json())
             .raw(
                 "status",
@@ -554,14 +547,7 @@ impl LimitRange {
         Obj::new()
             .s("apiVersion", "v1")
             .s("kind", "LimitRange")
-            .raw(
-                "metadata",
-                &crate::k8s::meta_json(
-                    &self.meta,
-                    &format!("limits-{}", self.meta.name),
-                    self.created,
-                ),
-            )
+            .raw("metadata", &crate::k8s::meta_json(&self.meta, self.created))
             .raw("spec", &self.spec)
             .finish()
     }

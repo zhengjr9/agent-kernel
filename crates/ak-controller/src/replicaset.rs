@@ -19,6 +19,8 @@ pub struct RsInfo {
     pub current: u64,
     pub ready: u64,
     pub created: u64,
+    /// metadata.uid（Deployment 名下的从 Deployment 的 uid 推出来，单独建的是它自己的）
+    pub uid: String,
     pub json: String,
 }
 
@@ -33,7 +35,6 @@ fn hash_label(t: &crate::state::Task) -> Option<&str> {
 #[allow(clippy::too_many_arguments)]
 fn rs_json(
     meta: &Meta,
-    uid: &str,
     created: u64,
     tmpl: &PodTemplate,
     hash: Option<&str>,
@@ -53,7 +54,7 @@ fn rs_json(
         labels: tl,
         spec: tmpl.spec.clone(),
     };
-    let mut md = crate::json::Json::parse(&meta_json(meta, uid, created)).unwrap();
+    let mut md = crate::json::Json::parse(&meta_json(meta, created)).unwrap();
     if let Some(r) = revision {
         md.set(
             "annotations",
@@ -93,6 +94,12 @@ fn rs_json(
         .finish()
 }
 
+/// Deployment 名下的 ReplicaSet 的 uid：Deployment 的 uid 加上名字（模板哈希）算出来；
+/// Deployment 删掉重建了，它名下的 ReplicaSet 的 uid 也不一样。
+pub fn derived_uid(deploy_uid: &str, rs_name: &str) -> String {
+    crate::uid::derived(&[deploy_uid, "ReplicaSet", rs_name])
+}
+
 /// Deployment 名下的 ReplicaSet（当前模板一个；上一个模板一个，如果有）。
 fn derived(s: &State, d: &Deployment) -> Vec<RsInfo> {
     let ns = &d.meta.namespace;
@@ -127,10 +134,11 @@ fn derived(s: &State, d: &Deployment) -> Vec<RsInfo> {
             namespace: ns.clone(),
             labels: labels.clone(),
             owner: Some(("Deployment".into(), d.meta.name.clone())),
+            uid: derived_uid(&d.meta.uid, &name),
+            owner_uid: d.meta.uid.clone(),
         };
         let json = rs_json(
             &meta,
-            &crate::k8s::owner_uid("ReplicaSet", &name),
             d.created,
             &tmpl,
             Some(&hash),
@@ -148,6 +156,7 @@ fn derived(s: &State, d: &Deployment) -> Vec<RsInfo> {
             current,
             ready,
             created: d.created,
+            uid: meta.uid,
             json,
         });
     }
@@ -170,7 +179,6 @@ pub fn standalone_json(s: &State, r: &Deployment) -> RsInfo {
     }
     let json = rs_json(
         &r.meta,
-        &crate::k8s::owner_uid("ReplicaSet", &r.meta.name),
         r.created,
         &r.template,
         None,
@@ -188,6 +196,7 @@ pub fn standalone_json(s: &State, r: &Deployment) -> RsInfo {
         current,
         ready,
         created: r.created,
+        uid: r.meta.uid.clone(),
         json,
     }
 }

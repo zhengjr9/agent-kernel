@@ -28,6 +28,8 @@ pub struct NodeUser {
     pub unschedulable: bool,
     /// 扩展资源的容量（`PATCH nodes/{name}/status` 写进 `status.capacity`）
     pub extended: Vec<(String, u64)>,
+    /// 节点的 metadata.uid：第一次注册时分配，之后不变
+    pub uid: String,
 }
 
 pub const UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";

@@ -713,10 +713,10 @@ pub fn endpoints_json(s: &State, svc: &crate::k8s::Service) -> String {
         "[]".to_string()
     } else {
         let addrs = crate::json::arr(eps.iter().map(|(id, node, ip, _)| {
-            let name = s
+            let (name, uid) = s
                 .tasks
                 .get(id)
-                .map(|t| t.meta.name.clone())
+                .map(|t| (t.meta.name.clone(), t.meta.uid.clone()))
                 .unwrap_or_default();
             Obj::new()
                 .s("ip", ip)
@@ -727,7 +727,7 @@ pub fn endpoints_json(s: &State, svc: &crate::k8s::Service) -> String {
                         .s("kind", "Pod")
                         .s("namespace", ns)
                         .s("name", &name)
-                        .s("uid", &format!("pod-{id}"))
+                        .s("uid", &uid)
                         .finish(),
                 )
                 .finish()
@@ -758,7 +758,14 @@ pub fn endpoints_json(s: &State, svc: &crate::k8s::Service) -> String {
         .s("kind", "Endpoints")
         .raw(
             "metadata",
-            &crate::k8s::meta_json(&svc.meta, &format!("ep-{}", svc.meta.name), svc.created),
+            &crate::k8s::meta_json(
+                &crate::state::Meta {
+                    // Endpoints 由 Service 推出来，uid 跟着 Service 的 uid
+                    uid: crate::uid::derived(&[&svc.meta.uid, "Endpoints"]),
+                    ..svc.meta.clone()
+                },
+                svc.created,
+            ),
         )
         .raw("subsets", &subsets)
         .finish()
@@ -774,10 +781,10 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
     let ns = &svc.meta.namespace;
     let eps = endpoints(s, ns, svc);
     let items = crate::json::arr(eps.iter().map(|(id, node, ip, _)| {
-        let name = s
+        let (name, uid) = s
             .tasks
             .get(id)
-            .map(|t| t.meta.name.clone())
+            .map(|t| (t.meta.name.clone(), t.meta.uid.clone()))
             .unwrap_or_default();
         Obj::new()
             .raw("addresses", &crate::json::str_arr(&[ip.clone()]))
@@ -792,7 +799,7 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
                     .s("kind", "Pod")
                     .s("namespace", ns)
                     .s("name", &name)
-                    .s("uid", &format!("pod-{id}"))
+                    .s("uid", &uid)
                     .finish(),
             )
             .finish()
@@ -817,13 +824,12 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
         ),
     ];
     meta.owner = Some(("Service".into(), svc.meta.name.clone()));
+    meta.owner_uid = svc.meta.uid.clone();
+    meta.uid = crate::uid::derived(&[&svc.meta.uid, "EndpointSlice"]);
     Obj::new()
         .s("apiVersion", "discovery.k8s.io/v1")
         .s("kind", "EndpointSlice")
-        .raw(
-            "metadata",
-            &crate::k8s::meta_json(&meta, &format!("eps-{}", svc.meta.name), svc.created),
-        )
+        .raw("metadata", &crate::k8s::meta_json(&meta, svc.created))
         .s("addressType", "IPv4")
         .raw("endpoints", &items)
         .raw("ports", &ports)

@@ -155,7 +155,7 @@ pub fn to_json(s: &State, p: &Pdb) -> String {
         p.generation,
         crate::k8s::rfc3339(p.created)
     );
-    let meta = crate::k8s::meta_json(&p.meta, &format!("pdb-{}", p.meta.name), p.created);
+    let meta = crate::k8s::meta_json(&p.meta, p.created);
     Obj::new()
         .s("apiVersion", "policy/v1")
         .s("kind", "PodDisruptionBudget")

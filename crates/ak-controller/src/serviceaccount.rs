@@ -85,10 +85,7 @@ pub fn issue_jwt(
     };
     let mut k8s = Obj::new().s("namespace", ns).raw(
         "serviceaccount",
-        &Obj::new()
-            .s("name", name)
-            .s("uid", &format!("sa-{}", sa.uid))
-            .finish(),
+        &Obj::new().s("name", name).s("uid", &sa.meta.uid).finish(),
     );
     if let Some((pn, pu)) = &pod {
         k8s = k8s.raw("pod", &Obj::new().s("name", pn).s("uid", pu).finish());
@@ -159,15 +156,17 @@ pub fn verify_jwt(s: &State, token: &str, audiences: &[&str]) -> Option<(User, V
     let ns = k.get("namespace").and_then(Json::str)?;
     let name = k.at(&["serviceaccount", "name"]).and_then(Json::str)?;
     let uid = k.at(&["serviceaccount", "uid"]).and_then(Json::str)?;
+    // 绑定按存储的 uid 比较：删掉重建的同名 ServiceAccount / Pod 不认旧令牌。
+    // 升级前签发的令牌里是 `sa-<序号>` / `pod-<编号>`，序号和编号也是每次创建都不同的，照样认
     let sa = lookup(s, ns, name)?;
-    if format!("sa-{}", sa.uid) != uid {
+    if uid != sa.meta.uid && uid != format!("sa-{}", sa.seq) {
         return None;
     }
     if let Some(p) = k.get("pod") {
         let pn = p.get("name").and_then(Json::str)?;
         let pu = p.get("uid").and_then(Json::str)?;
         let id = s.find_pod(ns, pn)?;
-        if format!("pod-{id}") != pu {
+        if pu != s.tasks[&id].meta.uid && pu != format!("pod-{id}") {
             return None;
         }
     }
@@ -214,8 +213,9 @@ pub const DEFAULT_TOKEN_SECS: u64 = 3600;
 pub struct ServiceAccount {
     pub meta: Meta,
     pub created: u64,
-    /// 每次创建都不同（删了重建的同名 ServiceAccount 不认旧令牌）
-    pub uid: u64,
+    /// 创建序号（每次创建都不同）。现在令牌里绑的是 `meta.uid`；旧版本签发的令牌（`aksa_` 和
+    /// uid 写成 `sa-<序号>` 的 JWT）按它认，删了重建的同名 ServiceAccount 两种都不认
+    pub seq: u64,
     /// `automountServiceAccountToken`：false 时这个账号的 Pod 默认不挂令牌（Pod 自己写了的以 Pod 为准）
     pub automount: Option<bool>,
 }
@@ -224,10 +224,7 @@ pub fn sa_json(sa: &ServiceAccount) -> String {
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "ServiceAccount")
-        .raw(
-            "metadata",
-            &meta_json(&sa.meta, &format!("sa-{}", sa.uid), sa.created),
-        )
+        .raw("metadata", &meta_json(&sa.meta, sa.created))
         .raw(
             "automountServiceAccountToken",
             match sa.automount {
@@ -244,15 +241,18 @@ pub fn lookup(s: &State, ns: &str, name: &str) -> Option<ServiceAccount> {
     if let Some(sa) = s.serviceaccounts.get(&(ns.to_string(), name.to_string())) {
         return Some(sa.clone());
     }
+    // 隐含的 default：uid 从命名空间的 uid 推出来（命名空间删掉重建就变）
     (name == DEFAULT).then(|| ServiceAccount {
         meta: Meta {
             name: DEFAULT.into(),
             namespace: ns.into(),
             labels: vec![],
             owner: None,
+            uid: crate::uid::derived(&[&crate::uid::namespace(s, ns), "ServiceAccount", DEFAULT]),
+            owner_uid: String::new(),
         },
         created: 0,
-        uid: 0,
+        seq: 0,
         automount: None,
     })
 }
@@ -287,7 +287,7 @@ pub fn issue(s: &mut State, ns: &str, name: &str, secs: u64) -> Result<(String, 
     let sa = lookup(s, ns, name).ok_or_else(|| format!("serviceaccounts \"{name}\" not found"))?;
     ensure_key(s);
     let exp = unix_now() + secs.clamp(60, MAX_TOKEN_SECS);
-    let payload = format!("{ns}\n{name}\n{exp}\n{}", sa.uid);
+    let payload = format!("{ns}\n{name}\n{exp}\n{}", sa.seq);
     let sig = hmac::sign(&key(s), payload.as_bytes());
     Ok((
         format!(
@@ -325,7 +325,7 @@ fn verify_legacy(s: &State, token: &str) -> Option<User> {
         return None;
     }
     let sa = lookup(s, ns, name)?;
-    if sa.uid.to_string() != uid {
+    if sa.seq.to_string() != uid {
         return None;
     }
     Some(user_of(ns, name))
@@ -394,13 +394,17 @@ mod tests {
             namespace: "default".into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         };
         s.serviceaccounts.insert(
             ("default".into(), "bot".into()),
             ServiceAccount {
-                meta: meta.clone(),
+                meta: Meta {
+                    uid: crate::uid::new(),
+                    ..meta.clone()
+                },
                 created: 100,
-                uid: 1,
+                seq: 1,
                 automount: None,
             },
         );
@@ -409,9 +413,12 @@ mod tests {
         s.serviceaccounts.insert(
             ("default".into(), "bot".into()),
             ServiceAccount {
-                meta,
+                meta: Meta {
+                    uid: crate::uid::new(),
+                    ..meta
+                },
                 created: 100,
-                uid: 2,
+                seq: 2,
                 automount: None,
             },
         );
@@ -451,6 +458,50 @@ mod tests {
         )
         .unwrap();
         assert!(verify(&s, &bound).is_none());
+        // 绑在 Pod 上：按 Pod 的 uid 认，删掉重建的同名 Pod 不认
+        let id = s
+            .create_pod(
+                Meta {
+                    name: "p".into(),
+                    namespace: "default".into(),
+                    ..Default::default()
+                },
+                crate::state::TaskSpec::default(),
+            )
+            .unwrap();
+        let pu = s.tasks[&id].meta.uid.clone();
+        assert!(crate::uid::valid(&pu));
+        let (bound, _) = issue_jwt(
+            &mut s,
+            "default",
+            "default",
+            600,
+            &[],
+            Some(("p".into(), pu)),
+        )
+        .unwrap();
+        // 升级前签发的令牌（uid 写成 pod-<编号>）对这个 Pod 也认
+        let (legacy, _) = issue_jwt(
+            &mut s,
+            "default",
+            "default",
+            600,
+            &[],
+            Some(("p".into(), format!("pod-{id}"))),
+        )
+        .unwrap();
+        assert!(verify(&s, &bound).is_some() && verify(&s, &legacy).is_some());
+        s.delete_pod(id);
+        s.create_pod(
+            Meta {
+                name: "p".into(),
+                namespace: "default".into(),
+                ..Default::default()
+            },
+            crate::state::TaskSpec::default(),
+        )
+        .unwrap();
+        assert!(verify(&s, &bound).is_none() && verify(&s, &legacy).is_none());
         // 公钥文档里有签名用的 kid
         let kid = Json::parse(&String::from_utf8(b64url_decode(parts[0]).unwrap()).unwrap())
             .unwrap()

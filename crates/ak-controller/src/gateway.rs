@@ -284,6 +284,11 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
         user: s.node_users.get(name).cloned().unwrap_or_default(),
     };
     let mut node = node;
+    // 第一次注册的节点：分配 uid，记进 NodeUser（随状态持久化和复制，节点重连、akd 重启都不变）
+    if node.user.uid.is_empty() && s.is_leader() {
+        node.user.uid = crate::uid::new();
+        s.node_users.insert(name.to_string(), node.user.clone());
+    }
     // Pod 网络：每个节点一个编号（持久化），地址是 10.244.<编号>.1（内核的二层网段）或 127.10.<编号>.1（模拟节点）
     if let Some(kind) = node.podnet.clone() {
         let base = crate::netsvc::POD_INDEX_BASE.load(std::sync::atomic::Ordering::Relaxed);

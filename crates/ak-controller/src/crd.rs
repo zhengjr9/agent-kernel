@@ -50,7 +50,8 @@ pub struct Version {
 #[derive(Debug, Clone)]
 pub struct Crd {
     pub name: String,
-    pub uid: u64,
+    /// metadata.uid（创建时分配的随机 UUID，见 `uid.rs`）
+    pub uid: String,
     pub created: u64,
     pub labels: Vec<(String, String)>,
     pub group: String,
@@ -71,7 +72,8 @@ pub struct Crd {
 pub struct CustomObj {
     pub obj: Json,
     pub created: u64,
-    pub uid: u64,
+    /// metadata.uid（创建时分配的随机 UUID，见 `uid.rs`）
+    pub uid: String,
     pub generation: u64,
     /// metadata.managedFields（见 `ssa.rs`；自定义资源的列表都是 atomic）
     pub managed: Vec<crate::ssa::Entry>,
@@ -104,7 +106,7 @@ fn builtin_group(g: &str) -> bool {
 }
 
 impl Crd {
-    pub fn parse(j: &Json, uid: u64, created: u64) -> Result<Crd, String> {
+    pub fn parse(j: &Json, uid: String, created: u64) -> Result<Crd, String> {
         let name = j
             .at(&["metadata", "name"])
             .and_then(Json::str)
@@ -297,7 +299,7 @@ impl Crd {
                 "metadata",
                 &Obj::new()
                     .s("name", &self.name)
-                    .s("uid", &format!("crd-{}", self.uid))
+                    .s("uid", &self.uid)
                     .s("resourceVersion", "0")
                     .n("generation", 1)
                     .s("creationTimestamp", &ts)
@@ -1061,7 +1063,7 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
         .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
         .collect();
     if let Some(m) = j.get_mut("metadata") {
-        m.set("uid", Json::Str(format!("cr-{}", o.uid)));
+        m.set("uid", Json::Str(o.uid.clone()));
         m.set(
             "creationTimestamp",
             Json::Str(crate::k8s::rfc3339(o.created)),
@@ -1318,14 +1320,7 @@ fn admit(
         .map(String::from)
         .or_else(|| {
             let g = j.at(&["metadata", "generateName"]).and_then(Json::str)?;
-            let n = json::fnv(&format!("{g}{}{}", unix_now(), j)) % (36u64.pow(5));
-            let mut suf = String::new();
-            let mut x = n;
-            for _ in 0..5 {
-                suf.push(b"bcdfghjklmnpqrstvwxz2456789"[(x % 27) as usize] as char);
-                x /= 27;
-            }
-            Some(format!("{g}{suf}"))
+            Some(format!("{g}{}", crate::uid::name_suffix()))
         })
         .ok_or_else(|| {
             status_err(
@@ -1611,7 +1606,6 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &format!("{res} \"{name}\" already exists"),
                 );
             }
-            s.next_custom_uid += 1;
             let mut managed = Vec::new();
             crate::ssa::record_update(
                 &mut managed,
@@ -1625,7 +1619,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             let o = CustomObj {
                 obj: j,
                 created: unix_now(),
-                uid: s.next_custom_uid,
+                uid: crate::uid::new(),
                 generation: 1,
                 managed,
             };
@@ -1698,11 +1692,10 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 if status_sub {
                     j.remove("status");
                 }
-                s.next_custom_uid += 1;
                 let o = CustomObj {
                     obj: j,
                     created: unix_now(),
-                    uid: s.next_custom_uid,
+                    uid: crate::uid::new(),
                     generation: 1,
                     managed,
                 };
@@ -1822,7 +1815,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             let o = CustomObj {
                 obj: j,
                 created: cur.created,
-                uid: cur.uid,
+                uid: cur.uid.clone(),
                 generation,
                 managed,
             };
@@ -1836,6 +1829,14 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             Resp::json(200, v)
         }
         ("DELETE", Some(name), None) => {
+            // DeleteOptions.preconditions（uid、resourceVersion）
+            if let Some((what, want, have)) = views(&s, crd, version, None)
+                .into_iter()
+                .find(|v| v.ns == key.0 && v.name == key.1)
+                .and_then(|cur| crate::k8s_api::preconditions_check(req, &cur.json))
+            {
+                return status_err(409, "Conflict", &format!("Operation cannot be fulfilled on {res} \"{name}\": Precondition failed: {what} in precondition: {want}, {what} in object meta: {have}"));
+            }
             match s.custom.get_mut(&crd.name).and_then(|m| m.remove(&key)) {
                 Some(o) => {
                     let out = obj_view(crd, version, &o).json;
@@ -1932,9 +1933,7 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            s.next_custom_uid += 1;
-            let uid = s.next_custom_uid;
-            let c = match Crd::parse(&body, uid, unix_now()) {
+            let c = match Crd::parse(&body, crate::uid::new(), unix_now()) {
                 Ok(c) => c,
                 Err(e) => {
                     let name = body
@@ -1998,7 +1997,7 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
             } else {
                 body
             };
-            let c = match Crd::parse(&new, cur.uid, cur.created) {
+            let c = match Crd::parse(&new, cur.uid.clone(), cur.created) {
                 Ok(c) => c,
                 Err(e) => {
                     return status_err(
@@ -2028,16 +2027,23 @@ fn handle_crd(req: &Req, st: &Shared, t: &Target) -> Resp {
             s.crds.insert(name.clone(), c);
             Resp::json(200, crd_one(&s, &name).map(|v| v.json).unwrap_or_default())
         }
-        ("DELETE", Some(name), None) => match s.crds.remove(name) {
-            Some(c) => {
-                // 和 k8s 一样：删掉 CRD 会删掉它的所有对象
-                s.custom.remove(&c.name);
-                let out = view_of(&c).0;
-                crd_views(&s);
-                Resp::json(200, out)
+        ("DELETE", Some(name), None) => {
+            if let Some((what, want, have)) = crd_one(&s, name)
+                .and_then(|cur| crate::k8s_api::preconditions_check(req, &cur.json))
+            {
+                return status_err(409, "Conflict", &format!("Operation cannot be fulfilled on customresourcedefinitions.apiextensions.k8s.io \"{name}\": Precondition failed: {what} in precondition: {want}, {what} in object meta: {have}"));
             }
-            None => not_found(name),
-        },
+            match s.crds.remove(name) {
+                Some(c) => {
+                    // 和 k8s 一样：删掉 CRD 会删掉它的所有对象
+                    s.custom.remove(&c.name);
+                    let out = view_of(&c).0;
+                    crd_views(&s);
+                    Resp::json(200, out)
+                }
+                None => not_found(name),
+            }
+        }
         _ => status_err(
             405,
             "MethodNotAllowed",
@@ -2428,7 +2434,7 @@ pub fn crd_json(c: &Crd) -> String {
     {
         Obj::new()
             .s("name", &c.name)
-            .n("uid", c.uid)
+            .s("uid", &c.uid)
             .n("created", c.created)
             .raw("labels", &{
                 let mut o = Obj::new();
@@ -2453,7 +2459,7 @@ pub fn custom_json(crd: &str, m: &BTreeMap<(String, String), CustomObj>) -> Stri
                     Obj::new()
                         .raw("obj", &o.obj.to_string())
                         .n("created", o.created)
-                        .n("uid", o.uid)
+                        .s("uid", &o.uid)
                         .n("generation", o.generation)
                         .raw("managed", &crate::ssa::persist_json(&o.managed).to_string())
                         .finish()
@@ -2493,7 +2499,8 @@ pub fn restore_crd(s: &mut State, x: &Json) -> Result<(), String> {
         ]);
         let c = Crd::parse(
             &wrapped,
-            x.get("uid").and_then(Json::u64).unwrap_or(0),
+            // 老的状态文件里是数字：读成空的，由 uid::ensure 补上
+            x.get("uid").and_then(Json::str).unwrap_or("").into(),
             x.get("created").and_then(Json::u64).unwrap_or(0),
         )?;
         s.crds.insert(c.name.clone(), c);
@@ -2523,7 +2530,7 @@ pub fn restore_custom(s: &mut State, x: &Json) -> Result<(), String> {
                 CustomObj {
                     obj,
                     created: o.get("created").and_then(Json::u64).unwrap_or(0),
-                    uid: o.get("uid").and_then(Json::u64).unwrap_or(0),
+                    uid: o.get("uid").and_then(Json::str).unwrap_or("").into(),
                     generation: o.get("generation").and_then(Json::u64).unwrap_or(1),
                     managed: crate::ssa::entries_from(o.get("managed")),
                 },
@@ -2554,7 +2561,7 @@ mod tests {
             "status":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}}}]}}"#;
 
     fn crd() -> Crd {
-        Crd::parse(&Json::parse(CRD).unwrap(), 1, 0).unwrap()
+        Crd::parse(&Json::parse(CRD).unwrap(), crate::uid::new(), 0).unwrap()
     }
 
     #[test]
@@ -2601,7 +2608,7 @@ mod tests {
     fn crd_validation_and_paths() {
         assert!(Crd::parse(
             &Json::parse(&CRD.replace("widgets.example.com", "w.example.com")).unwrap(),
-            1,
+            String::new(),
             0
         )
         .is_err());
@@ -2611,7 +2618,7 @@ mod tests {
                     .replace("widgets.example.com", "widgets.apps")
             )
             .unwrap(),
-            1,
+            String::new(),
             0
         )
         .is_err());

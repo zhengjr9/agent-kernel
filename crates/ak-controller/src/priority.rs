@@ -42,6 +42,8 @@ pub fn builtins() -> Vec<PriorityClass> {
     .map(|(n, v, d)| PriorityClass {
         meta: Meta {
             name: n.into(),
+            // 内置的不存储：固定的 uid
+            uid: crate::uid::derived(&["PriorityClass", n]),
             ..Meta::default()
         },
         value: v,
@@ -143,10 +145,7 @@ pub fn to_json(c: &PriorityClass) -> String {
     Obj::new()
         .s("apiVersion", "scheduling.k8s.io/v1")
         .s("kind", "PriorityClass")
-        .raw(
-            "metadata",
-            &crate::k8s::meta_json(&c.meta, &format!("pc-{}", c.meta.name), c.created),
-        )
+        .raw("metadata", &crate::k8s::meta_json(&c.meta, c.created))
         .n("value", c.value)
         .b("globalDefault", c.global_default)
         .s("preemptionPolicy", &c.preemption)

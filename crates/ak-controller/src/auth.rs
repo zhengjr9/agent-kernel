@@ -431,6 +431,7 @@ pub fn bootstrap(s: &mut State) {
                 namespace: String::new(),
                 labels: vec![("kubernetes.io/bootstrapping".into(), "rbac-defaults".into())],
                 owner: None,
+                ..Default::default()
             },
             rules,
             created: crate::state::unix_now(),
@@ -531,10 +532,7 @@ pub fn role_json(r: &Role) -> String {
     Obj::new()
         .s("apiVersion", "rbac.authorization.k8s.io/v1")
         .s("kind", kind)
-        .raw(
-            "metadata",
-            &crate::k8s::meta_json(&r.meta, &format!("role-{}", r.meta.name), r.created),
-        )
+        .raw("metadata", &crate::k8s::meta_json(&r.meta, r.created))
         .raw("rules", &rules_json(&r.rules))
         .finish()
 }
@@ -548,10 +546,7 @@ pub fn binding_json(b: &Binding) -> String {
     Obj::new()
         .s("apiVersion", "rbac.authorization.k8s.io/v1")
         .s("kind", kind)
-        .raw(
-            "metadata",
-            &crate::k8s::meta_json(&b.meta, &format!("binding-{}", b.meta.name), b.created),
-        )
+        .raw("metadata", &crate::k8s::meta_json(&b.meta, b.created))
         .raw(
             "roleRef",
             &Obj::new()

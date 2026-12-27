@@ -61,11 +61,11 @@ impl Lease {
     }
 }
 
-fn json(meta: &Meta, uid: &str, created: u64, spec: String) -> String {
+fn json(meta: &Meta, created: u64, spec: String) -> String {
     Obj::new()
         .s("apiVersion", "coordination.k8s.io/v1")
         .s("kind", "Lease")
-        .raw("metadata", &meta_json(meta, uid, created))
+        .raw("metadata", &meta_json(meta, created))
         .raw("spec", &spec)
         .finish()
 }
@@ -79,12 +79,7 @@ pub fn lease_json(l: &Lease) -> String {
     if let Some(d) = l.duration {
         spec = spec.n("leaseDurationSeconds", d);
     }
-    json(
-        &l.meta,
-        &format!("lease-{}-{}", l.meta.namespace, l.meta.name),
-        l.created,
-        spec.finish(),
-    )
+    json(&l.meta, l.created, spec.finish())
 }
 
 fn micro(t: u64) -> String {
@@ -100,11 +95,15 @@ pub fn all(s: &State, ns: Option<&str>) -> Vec<LeaseView> {
     if ns.is_none_or(|n| n == NODE_LEASE_NS) {
         for n in s.nodes.values() {
             let renew = unix_now().saturating_sub(n.last_seen.elapsed().as_secs());
+            // 节点租约跟着节点：uid 从节点的 uid 推出来
+            let node_uid = crate::k8s::node_uid(n);
             let meta = Meta {
                 name: n.name.clone(),
                 namespace: NODE_LEASE_NS.into(),
                 labels: vec![],
                 owner: Some(("Node".into(), n.name.clone())),
+                uid: crate::uid::derived(&[&node_uid, "Lease"]),
+                owner_uid: node_uid,
             };
             let spec = Obj::new()
                 .s("holderIdentity", &n.name)
@@ -115,7 +114,7 @@ pub fn all(s: &State, ns: Option<&str>) -> Vec<LeaseView> {
                 NODE_LEASE_NS.to_string(),
                 n.name.clone(),
                 vec![],
-                json(&meta, &format!("lease-node-{}", n.name), n.joined, spec),
+                json(&meta, n.joined, spec),
             ));
         }
     }
@@ -143,6 +142,7 @@ mod tests {
             namespace: "default".into(),
             labels: vec![],
             owner: None,
+            ..Default::default()
         };
         let j = |h: &str| {
             Json::parse(&format!(

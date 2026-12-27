@@ -14,6 +14,8 @@ pub struct Revision {
     pub hash: String,
     pub template: PodTemplate,
     pub created: u64,
+    /// metadata.uid（记下这个版本时分配）
+    pub uid: String,
 }
 
 /// (命名空间, 控制器的 kind, 控制器名)
@@ -43,6 +45,7 @@ pub fn record(s: &mut State, key: &Key, tmpl: &PodTemplate, limit: u64, keep: &[
             hash: hash.clone(),
             template: tmpl.clone(),
             created: unix_now(),
+            uid: crate::uid::new(),
         });
     }
     revs.sort_by_key(|r| r.num);
@@ -69,7 +72,8 @@ pub fn remove_owner(s: &mut State, ns: &str, kind: &str, owner: &str) {
         .remove(&(ns.to_string(), kind.to_string(), owner.to_string()));
 }
 
-pub fn to_json(key: &Key, r: &Revision) -> String {
+/// `owner_uid` 是 StatefulSet / DaemonSet 现在的 uid（ownerReferences 用）。
+pub fn to_json(key: &Key, r: &Revision, owner_uid: &str) -> String {
     let (ns, kind, owner) = key;
     let mut labels = r.template.labels.clone();
     labels.push(("controller-revision-hash".into(), name(owner, &r.hash)));
@@ -83,7 +87,7 @@ pub fn to_json(key: &Key, r: &Revision) -> String {
             &Obj::new()
                 .s("name", &name(owner, &r.hash))
                 .s("namespace", ns)
-                .s("uid", &format!("cr-{owner}-{}", r.hash))
+                .s("uid", &r.uid)
                 .s("resourceVersion", "0")
                 .raw("labels", &labels_json(&labels))
                 .raw(
@@ -94,7 +98,7 @@ pub fn to_json(key: &Key, r: &Revision) -> String {
                             .s("apiVersion", "apps/v1")
                             .s("kind", kind)
                             .s("name", owner)
-                            .s("uid", &crate::k8s::owner_uid(kind, owner))
+                            .s("uid", owner_uid)
                             .b("controller", true)
                             .b("blockOwnerDeletion", true)
                             .finish()
@@ -135,6 +139,7 @@ pub fn elem_json((ns, kind, owner): &Key, revs: &[Revision]) -> String {
                         .s("hash", &r.hash)
                         .raw("template", &template_json(&r.template))
                         .n("created", r.created)
+                        .s("uid", &r.uid)
                         .finish()
                 })),
             )
@@ -221,6 +226,8 @@ pub fn restore_elem(s: &mut State, x: &Json) -> Result<(), String> {
                 hash: r.get("hash").and_then(Json::str).unwrap_or("").into(),
                 template: lenient_template(r.get("template").cloned().unwrap_or(Json::Null))?,
                 created: r.get("created").and_then(Json::u64).unwrap_or(0),
+                // 老的状态文件里没有：读回来以后由 uid::ensure 补上
+                uid: r.get("uid").and_then(Json::str).unwrap_or("").into(),
             });
         }
         s.revisions
@@ -256,7 +263,7 @@ mod tests {
         assert_eq!(record(&mut s, &key, &tmpl("3"), 2, &[h2.as_str()]), 4);
         let hashes: Vec<&str> = s.revisions[&key].iter().map(|r| r.hash.as_str()).collect();
         assert!(hashes.contains(&h2.as_str()) && hashes.contains(&tmpl("3").hash().as_str()));
-        let j = Json::parse(&to_json(&key, &s.revisions[&key][0])).unwrap();
+        let j = Json::parse(&to_json(&key, &s.revisions[&key][0], "")).unwrap();
         assert_eq!(
             j.at(&["data", "spec", "template", "$patch"])
                 .and_then(Json::str),
