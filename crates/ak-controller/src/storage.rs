@@ -26,6 +26,8 @@ pub const PROVISIONER: &str = "ak.agent/akd";
 pub const DEFAULT_CLASS: &str = "standard";
 /// 控制面把卷数据放在状态文件里，所以每个卷不能太大
 pub const MAX_VOLUME_BYTES: u64 = 1 << 30;
+/// 外部 CSI 驱动的卷的上限（数据在驱动那里，只是防止写错单位）
+pub const MAX_EXTERNAL_BYTES: u64 = 1 << 50;
 /// 一次读写的上限（节点链路一行最多 256 KiB 十六进制）
 pub const MAX_FILE_BYTES: usize = 96 * 1024;
 
@@ -256,10 +258,20 @@ pub fn parse_pv(name: &str, j: &Json, now: u64) -> Result<Pv, String> {
         .and_then(Json::str)
         .ok_or("spec.capacity.storage is required")?;
     let capacity = parse_quantity(cap)?;
-    if capacity > MAX_VOLUME_BYTES {
+    // 外部 CSI 驱动的卷：数据不在控制面上，不受控制面的大小上限限制
+    let external = j
+        .at(&["spec", "csi", "driver"])
+        .and_then(Json::str)
+        .is_some_and(|d| d != PROVISIONER);
+    let limit = if external {
+        MAX_EXTERNAL_BYTES
+    } else {
+        MAX_VOLUME_BYTES
+    };
+    if capacity > limit {
         return Err(format!(
             "capacity {cap} is larger than this control plane allows ({})",
-            format_quantity(MAX_VOLUME_BYTES)
+            format_quantity(limit)
         ));
     }
     let local = match j.at(&["spec", "local", "path"]).and_then(Json::str) {
@@ -316,16 +328,35 @@ fn node_affinity_host(j: Option<&Json>) -> Option<String> {
     })
 }
 
+/// PVC 请求的大小：控制面自己的卷（默认存储类、local-path）不超过 [`MAX_VOLUME_BYTES`]；
+/// 存储类的 provisioner 是外部 CSI 驱动时不限（见 `csi/`）。
+pub fn size_ok(s: &State, request: u64, class: Option<&str>) -> Result<(), String> {
+    let external = class
+        .map(String::from)
+        .or_else(|| default_class(s))
+        .and_then(|n| s.storage_classes.get(&n))
+        .is_some_and(|c| crate::csi::external_driver(s, &c.provisioner));
+    if !external && request > MAX_VOLUME_BYTES {
+        return Err(format!(
+            "requested {} is larger than this control plane allows ({})",
+            format_quantity(request),
+            format_quantity(MAX_VOLUME_BYTES)
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_pvc(meta: Meta, j: &Json, now: u64, uid: u64) -> Result<Pvc, String> {
     let req = j
         .at(&["spec", "resources", "requests", "storage"])
         .and_then(Json::str)
         .ok_or("spec.resources.requests.storage is required")?;
     let request = parse_quantity(req)?;
-    if request > MAX_VOLUME_BYTES {
+    // 控制面自己的卷的上限由 [`size_ok`] 按存储类查（外部 CSI 驱动的卷不受限）
+    if request > MAX_EXTERNAL_BYTES {
         return Err(format!(
             "requested {req} is larger than this control plane allows ({})",
-            format_quantity(MAX_VOLUME_BYTES)
+            format_quantity(MAX_EXTERNAL_BYTES)
         ));
     }
     Ok(Pvc {

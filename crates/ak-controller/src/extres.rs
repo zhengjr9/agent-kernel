@@ -87,7 +87,7 @@ const DEFS: &[Def] = &[
         categories: &[],
         status: false,
         props: &[("spec", "object")],
-        columns: &[("Drivers", "string", ".spec.drivers[*].name")],
+        columns: &[("Drivers", "string", ".spec.drivers[0].name")],
     },
     Def {
         group: STORAGE,

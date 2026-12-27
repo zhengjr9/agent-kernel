@@ -2475,6 +2475,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
             s.next_pvc_uid += 1;
             let uid = s.next_pvc_uid;
             let c = crate::storage::parse_pvc(meta, j, now, uid).map_err(e400)?;
+            crate::storage::size_ok(s, c.request, c.class.as_deref()).map_err(e400)?;
             s.pvcs.insert(key, c);
             crate::storage::reconcile(s);
         }
@@ -2787,6 +2788,9 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
     let e400 = |e: String| fail(400, "BadRequest", e);
     match kind {
         Kind::PersistentVolumeClaim => {
+            // 外部 CSI 驱动的存储类没有控制面的大小上限
+            let class = s.pvcs.get(&key).and_then(|c| c.class.clone());
+            let unlimited = crate::storage::size_ok(s, u64::MAX, class.as_deref()).is_ok();
             let c = s
                 .pvcs
                 .get_mut(&key)
@@ -2801,7 +2805,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 if want < c.request {
                     return Err(fail(422, "Invalid", "spec.resources.requests.storage: field can not be less than previous value"));
                 }
-                if want > crate::storage::MAX_VOLUME_BYTES {
+                if !unlimited && want > crate::storage::MAX_VOLUME_BYTES {
                     return Err(fail(
                         422,
                         "Invalid",

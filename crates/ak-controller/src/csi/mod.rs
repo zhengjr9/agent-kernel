@@ -1003,7 +1003,13 @@ fn needs(s: &State) -> Vec<Need> {
 fn pod_event(st: &Shared, n: &Need, reason: &str, msg: &str) {
     let mut s = st.lock().unwrap();
     let o = ObjRef::of(&s, "Pod", &n.pod.0, &n.pod.1);
-    s.event_for(Some(o), &n.node, "kubelet", reason, msg);
+    // attach 是 attachdetach-controller 的事，mount 是 kubelet 的（和 Kubernetes 的事件来源一样）
+    let source = if reason.contains("Attach") {
+        "attachdetach-controller"
+    } else {
+        "kubelet"
+    };
+    s.event_for(Some(o), &n.node, source, reason, msg);
 }
 
 fn mount_error(st: &Shared, n: &Need, reason: &str, msg: String) {
@@ -1528,7 +1534,8 @@ fn remove_empty_dirs(path: &Path, base: &Path) {
         if p == base || !p.starts_with(base) {
             break;
         }
-        if std::fs::remove_dir(p).is_err() {
+        // 已经不在了（驱动删掉了 publish 的目标）就接着往上删
+        if std::fs::symlink_metadata(p).is_ok() && std::fs::remove_dir(p).is_err() {
             break;
         }
         cur = p.parent();
