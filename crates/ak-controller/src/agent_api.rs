@@ -27,6 +27,10 @@ fn user_of(req: &Req) -> String {
 
 /// RBAC 属性（`api::attr_for` 调用）：(资源, 命名空间, 动词)
 pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &'static str)> {
+    // 模型 harness 的会话、请求、预算（见 harness_api.rs）
+    if let Some(a) = crate::harness_api::attr(req, segs) {
+        return Some(a);
+    }
     let resource = match segs.first() {
         Some(&"memory") => "memory",
         Some(&"approvals") => "approvals",
@@ -60,6 +64,9 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+    if let Some(r) = crate::harness_api::route(req, st, text) {
+        return Some(r);
+    }
     let q = |k: &str| req.query.get(k).map(String::as_str);
     Some(match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["memory"]) => {

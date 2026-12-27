@@ -793,14 +793,14 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         },
         ("GET", ["usage"]) => {
             if text {
-                Resp::text(crate::harness::usage(true))
+                Resp::text(crate::harness::usage(&st.lock().unwrap(), true))
             } else {
-                Resp::json(200, crate::harness::usage(false))
+                Resp::json(200, crate::harness::usage(&st.lock().unwrap(), false))
             }
         }
         ("GET", ["transcripts"]) => {
             let ns = req.query.get("namespace").map(String::as_str);
-            let body = crate::harness::transcripts_list(ns, text);
+            let body = crate::harness::transcripts_list(&st.lock().unwrap(), ns, text);
             if text {
                 Resp::text(body)
             } else {
@@ -813,7 +813,8 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 .get("since")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            match crate::harness::transcript(ns, pod, text, since) {
+            let t = crate::harness::transcript(&st.lock().unwrap(), ns, pod, text, since);
+            match t {
                 Some(b) if text => Resp::text(b),
                 Some(b) => Resp::json(200, b),
                 None => Resp::err(404, &format!("no transcript for pod {ns}/{pod}")),

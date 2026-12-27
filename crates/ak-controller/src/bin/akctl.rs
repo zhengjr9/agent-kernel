@@ -68,7 +68,14 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   模型 / Agent：
   transcript <pod> [-f] [-o json]     Pod 调模型的执行记录（每一步的模型调用、工具调用、token、耗时）
   transcripts                         有执行记录的 Pod
-  usage                               各命名空间和 Pod 的模型用量（调用次数、token、费用）
+  transcript rm <pod>                 删掉一个 Pod 的执行记录
+  usage                               各命名空间、Pod 和模型的用量（累计，加上当天、当月）
+  budgets [pod]                       生效的模型预算：用了多少、还剩多少、什么时候重置
+  sessions                            chat 会话（随控制面状态持久化、随高可用复制）
+  session <pod> [会话]                一个 Pod 的会话，或一段会话的全部消息
+  session rm <pod> [会话]             删掉一个 Pod 的会话（或其中一段）
+  agentruns                           进行中的 ask / chat / agent 请求（Agent 循环到了第几步）
+  agentrun <pod>                      一个 Pod 的请求（-o json 带循环的消息和工具调用）
   metrics                             akd 的 Prometheus 指标
   eval <评测文件> [--json] [--min-score 0.8] [--keep]
                                       跑一组 Agent 任务并打分（见 examples/evals/）
@@ -1171,6 +1178,91 @@ fn main() {
                 }
                 Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
                 Err(e) => die(&e),
+            }
+        }
+        ["transcript", "rm", pod] => {
+            match http(&server, "DELETE", &format!("/transcripts/{nsv}/{pod}"), "") {
+                Ok((200, b)) => {
+                    let n = Json::parse(&b)
+                        .ok()
+                        .and_then(|j| j.get("deleted").and_then(Json::u64))
+                        .unwrap_or(0);
+                    println!("transcript of {nsv}/{pod} deleted ({n} step(s))");
+                }
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["sessions"] => {
+            let q = if all_ns {
+                String::new()
+            } else {
+                format!("&namespace={nsv}")
+            };
+            if output.as_deref() == Some("json") {
+                print!(
+                    "{}",
+                    get(&format!("/sessions?{}", q.trim_start_matches('&')))
+                );
+            } else {
+                print!("{}", get(&format!("/sessions?format=text{q}")));
+            }
+        }
+        ["session", "rm", pod, rest @ ..] => {
+            let q = rest
+                .first()
+                .map(|c| format!("?conversation={}", enc(c)))
+                .unwrap_or_default();
+            match http(&server, "DELETE", &format!("/sessions/{nsv}/{pod}{q}"), "") {
+                Ok((200, b)) => {
+                    let n = Json::parse(&b)
+                        .ok()
+                        .and_then(|j| j.get("deleted").and_then(Json::u64))
+                        .unwrap_or(0);
+                    println!("{n} conversation(s) of {nsv}/{pod} deleted");
+                }
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
+        ["session", pod, rest @ ..] => {
+            let mut q = Vec::new();
+            if let Some(c) = rest.first() {
+                q.push(format!("conversation={}", enc(c)));
+            }
+            if output.as_deref() != Some("json") {
+                q.push("format=text".into());
+            }
+            print!("{}", get(&format!("/sessions/{nsv}/{pod}?{}", q.join("&"))));
+        }
+        ["agentruns"] => {
+            let q = if all_ns {
+                String::new()
+            } else {
+                format!("namespace={nsv}")
+            };
+            if output.as_deref() == Some("json") {
+                print!("{}", get(&format!("/agentruns?{q}")));
+            } else {
+                print!("{}", get(&format!("/agentruns?format=text&{q}")));
+            }
+        }
+        ["agentrun", pod] => {
+            if output.as_deref() == Some("json") {
+                print!("{}", get(&format!("/agentruns/{nsv}/{pod}")));
+            } else {
+                print!("{}", get(&format!("/agentruns/{nsv}/{pod}?format=text")));
+            }
+        }
+        ["budgets", rest @ ..] if rest.len() <= 1 => {
+            let path = match rest.first() {
+                Some(p) => format!("/budgets/{nsv}/{p}"),
+                None => format!("/budgets/{nsv}"),
+            };
+            if output.as_deref() == Some("json") {
+                print!("{}", get(&path));
+            } else {
+                print!("{}", get(&format!("{path}?format=text")));
             }
         }
         ["transcript", pod, rest @ ..] => {

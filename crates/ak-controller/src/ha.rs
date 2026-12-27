@@ -783,6 +783,11 @@ impl HaState {
         };
     }
 
+    /// 本副本当上主副本的那个任期（模型 harness 的线程按它判断自己是不是还在同一任期里）
+    pub fn leader_term(&self) -> u64 {
+        self.leader_term
+    }
+
     /// 主副本的编号（akv 的主副本）
     pub fn leader(&self) -> Option<u64> {
         let l = self.kv.status.lock().unwrap().leader;

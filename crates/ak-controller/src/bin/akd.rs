@@ -390,8 +390,10 @@ fn main() {
             let st = st.clone();
             thread::spawn(move || gateway::serve(gw, st));
         }
-        let st = st.clone();
-        thread::spawn(move || scheduler::run(st));
+        let st2 = st.clone();
+        thread::spawn(move || scheduler::run(st2));
+        // 模型 harness 的持久状态：过期的会话、执行记录和结束了的请求定期清掉
+        ak_controller::hstore::start_gc(st.clone());
     }
     if let Some(dir) = data_dir {
         let st = st.clone();

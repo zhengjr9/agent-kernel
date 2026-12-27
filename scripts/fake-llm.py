@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""假的模型服务器和 MCP 服务器（只给 scripts/agent-harness-test.sh 用，不连任何真的模型 API）。
+"""假的模型服务器和 MCP 服务器（给 scripts/agent-harness-test.sh 和 scripts/harness-persist-test.sh 用，
+不连任何真的模型 API）。
 
   fake-llm.py PORT [--tls-port P --cert C --key-file K] [--log FILE] [--key API_KEY]
 
@@ -7,6 +8,7 @@
 - POST /v1/chat/completions      OpenAI 兼容的 Chat Completions（检查 Authorization: Bearer）
 - POST /mcp                      MCP Streamable HTTP：initialize、tools/list（SSE 回答）、tools/call
 - GET  /requests                 收到过的模型请求（JSON 数组，去掉了密钥）
+- POST /tool/<名字>[?sleep=秒]   假的有副作用的工具（数调用次数），GET /toolcount 看次数
 
 回答是确定性的：
 - 最后一条用户消息里有 `TOOL 名字 {参数}` 行、请求带了工具、还没有工具结果：按这些行发起工具调用（多行就是并行）
@@ -41,6 +43,7 @@ LOG = opt("--log")
 LOCK = threading.Lock()
 REQUESTS = []
 FAULTS = {}  # (model) -> 下一次要不要出错
+TOOLCOUNT = {}  # 假工具（POST /tool/<名字>）被调用了几次
 
 
 def log(entry):
@@ -69,22 +72,48 @@ def text_of(content):
     return "".join(out)
 
 
+SLEPT = set()  # (任务的哈希, 第几轮)：SLEEP<n> 只睡一次（akd 重启以后重发的同一轮马上回答）
+
+
+def tool_lines(text, prefix):
+    out = []
+    for i, line in enumerate(l.strip()[len(prefix):] for l in text.splitlines() if l.strip().startswith(prefix)):
+        name, _, args = line.partition(" ")
+        try:
+            a = json.loads(args or "{}")
+        except ValueError:
+            a = {}
+        out.append((name, a))
+    return out
+
+
 def decide(system, msgs, tools):
-    """msgs: [(role, text, tool_results[(name, content)], tool_uses[(id,name)])] → (text, calls)"""
+    """msgs: [(role, text, tool_results[(name, content)], tool_uses[(id,name)])] → (text, calls)
+
+    多轮的工具调用：任务（第一条用户消息）里写 `R<n> TOOL 名字 {参数}`，第 n 轮（前面有 n-1 轮工具结果）
+    就调这些；`SLEEP<n> 秒` 让第 n 轮的回答先睡这么久（同一个任务同一轮只睡一次）。"""
     last = msgs[-1] if msgs else ("user", "", [], [])
+    goal = next((m[1] for m in msgs if m[0] == "user" and not m[2]), "")
+    rnd = 1 + sum(1 for m in msgs if m[0] == "assistant" and m[3])
+    for line in goal.splitlines():
+        if line.strip().startswith("SLEEP%d " % rnd):
+            key = (hash(goal), rnd)
+            with LOCK:
+                first = key not in SLEPT
+                SLEPT.add(key)
+            if first:
+                time.sleep(float(line.split()[1]))
+    if tools:
+        planned = tool_lines(goal, "R%d TOOL " % rnd)
+        if planned:
+            return "", [("call_%d_%d" % (rnd, i), n, a) for i, (n, a) in enumerate(planned)]
     if last[2]:
         parts = ["%s=%s" % (n, c.strip()) for n, c in last[2]]
         return "done: " + "; ".join(parts), []
     text = last[1]
     calls = []
     if tools:
-        for i, line in enumerate(l for l in text.splitlines() if l.strip().startswith("TOOL ")):
-            rest = line.strip()[5:]
-            name, _, args = rest.partition(" ")
-            try:
-                a = json.loads(args or "{}")
-            except ValueError:
-                a = {}
+        for i, (name, a) in enumerate(tool_lines(text, "TOOL ")):
             calls.append(("call_%d_%d" % (len(msgs), i), name, a))
     if calls:
         return "", calls
@@ -169,12 +198,31 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/requests":
             with LOCK:
                 self.send(200, json.dumps(REQUESTS))
+        elif self.path == "/toolcount":
+            with LOCK:
+                self.send(200, json.dumps(TOOLCOUNT))
         else:
             self.send(404, "{}")
+
+    def tool(self, raw):
+        """假的有副作用的工具：POST /tool/<名字>[?sleep=秒] 数调用次数（`GET /toolcount` 看），可以先睡一会儿"""
+        path, _, query = self.path.partition("?")
+        name = path[len("/tool/"):]
+        with LOCK:
+            TOOLCOUNT[name] = TOOLCOUNT.get(name, 0) + 1
+            n = TOOLCOUNT[name]
+        log({"path": "/tool", "tool": name, "body": raw, "n": n, "t": time.time()})
+        for kv in query.split("&"):
+            k, _, v = kv.partition("=")
+            if k == "sleep":
+                time.sleep(float(v))
+        self.send(200, "ok %s #%d" % (name, n), ctype="text/plain")
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n).decode()
+        if self.path.startswith("/tool/"):
+            return self.tool(raw)
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:

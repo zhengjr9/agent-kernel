@@ -7,6 +7,9 @@
 //! 不保存：节点（重启后内核节点会自动重连注册）、事件流、进行中的 Service 调用。
 //! 重启时处于 Running 的 Pod 先保持 Running：节点重新注册时报告还在跑就接着用，没报告或宽限期内没回来才重排。
 use crate::auth::{Binding, Role};
+use crate::hstore::{
+    key_run, key_sess, key_str, key_trace, parse_run, parse_sess, parse_str, parse_trace,
+};
 use crate::json::{self, Json, Obj};
 use crate::k8s::{self, ConfigMap, Deployment, Job, PodTemplate, Secret, Service};
 use crate::state::{HookReg, Meta, Phase, State, Task};
@@ -591,6 +594,47 @@ pub static FIELDS: &[Field] = &[
         s.next_audit = v.u64().unwrap_or(0).max(top);
         Ok(())
     }),
+    // 模型 harness 的持久状态（见 hstore.rs）
+    keyed!(
+        "model_sessions",
+        model_sessions,
+        key_sess,
+        parse_sess,
+        crate::hstore::session_json,
+        crate::hstore::restore_session
+    ),
+    keyed!(
+        "model_traces",
+        model_traces,
+        key_trace,
+        parse_trace,
+        crate::hstore::chunk_json,
+        crate::hstore::restore_chunk
+    ),
+    keyed!(
+        "model_usage",
+        model_usage,
+        key_str,
+        parse_str,
+        crate::hstore::ledger_json,
+        crate::hstore::restore_ledger
+    ),
+    keyed!(
+        "model_rate",
+        model_rate,
+        key_str,
+        parse_str,
+        crate::hstore::window_json,
+        crate::hstore::restore_window
+    ),
+    keyed!(
+        "model_runs",
+        model_runs,
+        key_run,
+        parse_run,
+        crate::hstore::run_json,
+        crate::hstore::restore_run
+    ),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {
@@ -1608,6 +1652,7 @@ pub fn state_file(dir: &Path) -> PathBuf {
 
 /// 启动时调用：有状态文件就读回来。
 pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
+    let _ = DIR.set(dir.to_path_buf());
     let f = state_file(dir);
     if !f.exists() {
         return Ok(false);
@@ -1618,6 +1663,29 @@ pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
     // 老的状态文件里没有 uid：这里补上一次（下一次写盘时存下来，之后就不变了）
     crate::uid::ensure(&mut s);
     Ok(true)
+}
+
+/// `--data-dir`（`run` 开始时记下）；`flush` 用它马上写一次
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// 后台线程和 `flush` 不能同时写临时文件
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 马上把整个状态写盘（模型 harness 在“先落盘再动作”的地方调用，见 `hstore::durable`）。
+/// 没有 `--data-dir` 时什么都不做，返回 true；写盘失败返回 false。
+pub fn flush(st: &Shared) -> bool {
+    let Some(dir) = DIR.get() else {
+        return true;
+    };
+    // 先拿写锁再取快照：后台线程不会在这之后写一份更旧的
+    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = snapshot(&st.lock().unwrap());
+    match write_atomic(dir, &snap) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[persist] write {}: {e}", state_file(dir).display());
+            false
+        }
+    }
 }
 
 fn write_atomic(dir: &Path, text: &str) -> std::io::Result<()> {
@@ -1640,9 +1708,11 @@ fn write_atomic(dir: &Path, text: &str) -> std::io::Result<()> {
 
 /// 后台线程：每秒检查一次，有变化就写盘。
 pub fn run(st: Shared, dir: PathBuf) {
+    let _ = DIR.set(dir.clone());
     let mut last = String::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let snap = snapshot(&st.lock().unwrap());
         if snap != last {
             match write_atomic(&dir, &snap) {

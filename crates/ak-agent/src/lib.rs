@@ -2443,8 +2443,8 @@ impl TaskHost<'_> {
                     Tool::ChatSystem => "system",
                     _ => "reset",
                 };
-                let line = Line::new("CHAT")
-                    .num("task", self.task)
+                let line = self
+                    .model_seq(Line::new("CHAT").num("task", self.task))
                     .kv("op", op)
                     .text("conv", &arg0)
                     .text("text", &get(1))
@@ -2454,8 +2454,8 @@ impl TaskHost<'_> {
             }
             Tool::Agent => {
                 // 模型驱动的循环在控制面；它要调工具时发 TOOLCALL 过来，在这里（按本任务的权限和 Hook）执行
-                let line = Line::new("AGENT")
-                    .num("task", self.task)
+                let line = self
+                    .model_seq(Line::new("AGENT").num("task", self.task))
                     .text("goal", &arg0)
                     .finish();
                 self.wait_answer_for(line, MODEL_TIMEOUT_SECS)
@@ -3460,11 +3460,22 @@ impl TaskHost<'_> {
 
     /// 把问题发给控制面，阻塞等待对应的 ANSWER；期间收到的其他消息先积压。
     fn ask(&mut self, prompt: &str) -> Result<String, String> {
-        let req = Line::new("ASK")
-            .num("task", self.task)
+        let req = self
+            .model_seq(Line::new("ASK").num("task", self.task))
             .text("prompt", prompt)
             .finish();
         self.wait_answer_for(req, MODEL_TIMEOUT_SECS)
+    }
+
+    /// ASK / CHAT / AGENT 带上这次调用的编号（`seq=`）：akd 重启或换了主副本以后节点重发请求时，
+    /// 控制面按 (任务, 编号, 内容) 认出是同一个请求，接着做或者直接回已经有的答案。
+    /// 模型调用的工具里面（Pod 导出的词又调了 ask）和嵌套运行里不带：那里的编号会重复。
+    fn model_seq(&self, l: Line) -> Line {
+        if self.depth == 0 && !self.opts.in_model_tool {
+            l.num("seq", self.opts.seq)
+        } else {
+            l
+        }
     }
 
     /// 控制面的模型循环要调一个工具（`TOOLCALL`）：按任务的权限检查、经 tool.call Hook，在本节点执行。

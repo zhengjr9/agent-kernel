@@ -1,22 +1,37 @@
 //! Agent harness（模型这一侧）：`ask` / `chat` / `agent` 三种工具在控制面的实现。
 //!
 //! - `ask`：一问一答（老接口，没有配置时行为和以前一样：`AK_LLM_CMD` 或模拟答案）；
-//! - `chat`：多轮对话，历史按 (Pod, 会话名) 存在 akd 内存里，超过上下文窗口时丢掉或总结最早的几轮；
+//! - `chat`：多轮对话，历史按 (Pod, 会话名) 存，超过上下文窗口时丢掉或总结最早的几轮；
 //! - `agent`：模型驱动的循环。Pod 声明模型能调哪些工具（内置工具、Pod 程序里导出的词、MCP 服务器），
 //!   akd 把它们作为 function/tool 定义发给模型；模型要调工具时 akd 发 `TOOLCALL` 给 Pod 所在的节点，
 //!   节点按任务的权限检查、经 tool.call Hook 执行（NetworkPolicy、卷的挂载表照常生效），结果送回模型，
 //!   直到模型给出答案、或者到了步数 / 预算上限。
 //!
-//! 每次调用都记账（token、按配置的价格算的费用）、检查命名空间和 Pod 的预算、按命名空间限速，
-//! 每一步记进 Pod 的执行记录（`/transcripts/<ns>/<pod>`），指标在 `/metrics`（Prometheus 文本格式）。
-//! 这些都在 akd 进程内存里：akd 重启或切换主副本后会话历史、记录和用量从零开始（预算也是）。
+//! 每次调用都记账（token、按配置的价格算的费用）、检查命名空间、Pod 和模型的预算（累计、按天、按月）、
+//! 按命名空间限速，每一步记进 Pod 的执行记录（`/transcripts/<ns>/<pod>`），指标在 `/metrics`。
+//!
+//! **持久化**（见 `hstore.rs`）：会话、执行记录、用量账本、限速窗口和进行中的请求都在 `State` 里，
+//! 随 `state.json` 持久化、随高可用复制，akd 重启或切换主副本以后还在（预算不会重置）。
+//! 只有指标（Prometheus 计数器）、等节点回答的通道和正在跑的线程在内存里。
+//!
+//! **接着做**：节点在 akd 重启或换了主副本以后重新注册，把还在等回答的请求再发一遍（带同一个
+//! `seq=`）。akd 认出持久状态里的同一个请求：已经做完的直接回答案；没做完的 Agent 循环从最后一步接着做：
+//! - 每次模型回答以后，循环的消息和这一轮要做的工具调用记下来；
+//! - **有副作用**的工具调用（`kv!`、`notify`、`call`、非 GET 的 `http` / `k8s_api`、`file!`、`file-`、
+//!   `tcp`、`udp`、Pod 导出的词、MCP 工具）发给节点之前，先把“已经发出”这件事落盘（高可用时等多数副本
+//!   提交），拿到结果以后再记下结果；
+//! - 恢复时：有结果的调用不再做；没发出去的照常做；**发出去了却没有结果**的，读的工具再做一次，
+//!   有副作用的绝不再做，循环以“结果未知”的错误结束（`outcome unknown: …`，事件
+//!   `agent.outcome-unknown`），程序可以用 `try` 接住自己决定（和 `checkpoint.rs` 的幂等键是同一个规则）；
+//! - 模型调用本身没有副作用：恢复时最后一次没记下回答的模型调用再调一次（费用照算）。
+use crate::hstore::{self, Loop, Step, ToolCall, Usage};
 use crate::json::{esc, Json, Obj};
 use crate::model::{self, Block, Failure, Message, Reply, Request, Role, ToolSpec};
 use crate::modelcfg::Config;
 use crate::state::State;
 use crate::Shared;
 use ak_proto::{Line, Msg};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -31,13 +46,12 @@ const MAX_TOOL_RESULT: usize = 16 * 1024;
 const MAX_ARG: usize = 4000;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
-const MAX_STEPS_PER_POD: usize = 500;
-const MAX_PODS: usize = 512;
-const MAX_CONVS: usize = 1024;
 const DEFAULT_AGENT_SYSTEM: &str = "You are an agent running inside the AI-native agent kernel. \
 Use the provided tools when they help with the task. When you are done, reply with the final answer only.";
+/// 本副本不再是同一任期的主副本：请求不再往下做，也不回答（节点会连到新的主副本重发）
+const LOST: &str = "the control plane is no longer the leader";
 
-// ------------------------------------------------------------------ 全局状态
+// ------------------------------------------------------------------ 内存里的状态
 
 /// 一个 Pod（发请求的任务）
 #[derive(Debug, Clone)]
@@ -49,48 +63,8 @@ pub struct Pod {
     pub caps: Vec<String>,
     /// NetworkPolicy 出站白名单（MCP 连接按它检查）
     pub egress: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Usage {
-    pub calls: u64,
-    pub errors: u64,
-    pub input: u64,
-    pub output: u64,
-    pub cost: f64,
-}
-
-/// 一步执行记录
-#[derive(Debug, Clone)]
-pub struct Step {
-    pub seq: u64,
-    pub ts: u64,
-    pub trace: String,
-    pub task: u64,
-    /// ask chat agent summarize tool retry error answer
-    pub kind: String,
-    pub name: String,
-    pub detail: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cost: f64,
-    pub latency_ms: u64,
-    pub ok: bool,
-}
-
-#[derive(Default)]
-struct Transcript {
-    steps: VecDeque<Step>,
-    next: u64,
-    last: u64,
-}
-
-#[derive(Default)]
-struct Conv {
-    system: Option<String>,
-    summary: Option<String>,
-    messages: Vec<Message>,
-    used: u64,
+    /// 开始时的任期：只在还是这个任期的主副本时改状态（见 `hstore::writable`）
+    pub epoch: u64,
 }
 
 const BUCKETS: [f64; 11] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
@@ -114,6 +88,8 @@ impl Hist {
     }
 }
 
+/// Prometheus 计数器：进程内的（akd 重启后从零开始，和别的 Prometheus 计数器一样）。
+/// 用量和预算按的是持久的账本（`hstore::Ledger`），不是这里。
 #[derive(Default)]
 struct Metrics {
     /// (命名空间, provider, model, outcome)
@@ -134,6 +110,10 @@ struct Metrics {
     runs: BTreeMap<(String, String, String), u64>,
     budget_refusals: BTreeMap<String, u64>,
     rate_limited: BTreeMap<String, u64>,
+    /// 接着做的请求（akd 重启或切换主副本以后）、回了缓存答案的请求、结果未知的工具调用
+    resumed: BTreeMap<(String, String), u64>,
+    replayed: BTreeMap<(String, String), u64>,
+    outcome_unknown: BTreeMap<String, u64>,
 }
 
 /// 一个正在进行的请求：节点重新注册后会把请求再发一遍，这时只换掉回答的连接
@@ -141,24 +121,20 @@ struct Inflight {
     tx: Arc<Mutex<mpsc::Sender<String>>>,
 }
 
+/// (任务, 动词, 调用编号, 内容的哈希)
+type ReqKey = (u64, String, Option<u64>, u64);
+
 #[derive(Default)]
 struct Harness {
-    convs: BTreeMap<(u64, String), Conv>,
-    ns_usage: BTreeMap<String, Usage>,
-    pod_usage: BTreeMap<(String, String), Usage>,
-    rate: BTreeMap<String, VecDeque<Instant>>,
-    transcripts: BTreeMap<(String, String), Transcript>,
     metrics: Metrics,
     /// (任务, 调用编号) → 等节点回 TOOLRESULT 的一方
     pending: BTreeMap<(u64, u64), mpsc::Sender<(bool, String)>>,
-    next_call: u64,
-    /// (任务, 动词, 内容的哈希)
-    inflight: BTreeMap<(u64, String, u64), Inflight>,
+    inflight: BTreeMap<ReqKey, Inflight>,
     /// 正在跑 Agent 循环的任务（一个任务同时只跑一个）
     agents: std::collections::BTreeSet<u64>,
-    tick: u64,
 }
 
+/// 锁的顺序：先 `State`（`st.lock()`）后这里，拿着这里的锁时不去拿 `State` 的锁。
 fn h() -> std::sync::MutexGuard<'static, Harness> {
     static H: OnceLock<Mutex<Harness>> = OnceLock::new();
     H.get_or_init(Default::default)
@@ -181,36 +157,14 @@ fn clip_answer(s: &str) -> String {
     model::clip(s, MAX_ANSWER - 4)
 }
 
-fn record(pod: &Pod, mut step: Step) {
-    let mut g = h();
-    g.tick += 1;
-    let tick = g.tick;
-    if !g
-        .transcripts
-        .contains_key(&(pod.ns.clone(), pod.name.clone()))
-        && g.transcripts.len() >= MAX_PODS
-    {
-        // 最久没动过的 Pod 的记录让位
-        if let Some(k) = g
-            .transcripts
-            .iter()
-            .min_by_key(|(_, t)| t.last)
-            .map(|(k, _)| k.clone())
-        {
-            g.transcripts.remove(&k);
-        }
+/// 记一步执行记录（不再是主副本时不记）
+fn record(st: &Shared, pod: &Pod, step: Step) {
+    let mut s = st.lock().unwrap();
+    if !hstore::writable(&s, pod.epoch) {
+        return;
     }
-    let t = g
-        .transcripts
-        .entry((pod.ns.clone(), pod.name.clone()))
-        .or_default();
-    t.next += 1;
-    step.seq = t.next;
-    t.last = tick;
-    t.steps.push_back(step);
-    while t.steps.len() > MAX_STEPS_PER_POD {
-        t.steps.pop_front();
-    }
+    let lim = hstore::limits(&s);
+    hstore::record_step(&mut s, &pod.ns, &pod.name, step, &lim);
 }
 
 fn step(pod: &Pod, trace: &str, kind: &str, name: &str, detail: String) -> Step {
@@ -241,86 +195,45 @@ fn live(st: &Shared, id: u64, text: &str) {
 }
 
 fn alive(st: &Shared, pod: &Pod) -> bool {
-    st.lock().unwrap().tasks.get(&pod.id).is_some_and(|t| {
-        t.phase == crate::state::Phase::Running && t.node.as_deref() == Some(pod.node.as_str())
-    })
+    let s = st.lock().unwrap();
+    hstore::writable(&s, pod.epoch)
+        && s.tasks.get(&pod.id).is_some_and(|t| {
+            t.phase == crate::state::Phase::Running && t.node.as_deref() == Some(pod.node.as_str())
+        })
 }
 
 // ------------------------------------------------------------------ 预算、限速、记账
 
-fn check_budget(pod: &Pod, cfg: &Config) -> Result<(), String> {
-    let g = h();
-    let ns = g.ns_usage.get(&pod.ns).cloned().unwrap_or_default();
-    let p = g
-        .pod_usage
-        .get(&(pod.ns.clone(), pod.name.clone()))
-        .cloned()
-        .unwrap_or_default();
-    let tok = |u: &Usage| u.input + u.output;
-    if let Some(b) = cfg.ns_budget_usd {
-        if ns.cost >= b {
-            return Err(format!(
-                "model budget exhausted: namespace {} has spent ${:.4} of its ${b:.4} budget",
-                pod.ns, ns.cost
-            ));
-        }
+fn check_budget(st: &Shared, pod: &Pod, cfg: &Config) -> Result<(), String> {
+    let s = st.lock().unwrap();
+    if !hstore::writable(&s, pod.epoch) {
+        return Err(LOST.into());
     }
-    if let Some(b) = cfg.ns_budget_tokens {
-        if tok(&ns) >= b {
-            return Err(format!(
-                "model budget exhausted: namespace {} has used {} of its {b} tokens",
-                pod.ns,
-                tok(&ns)
-            ));
-        }
-    }
-    if let Some(b) = cfg.pod_budget_usd {
-        if p.cost >= b {
-            return Err(format!(
-                "model budget exhausted: pod {}/{} has spent ${:.4} of its ${b:.4} budget",
-                pod.ns, pod.name, p.cost
-            ));
-        }
-    }
-    if let Some(b) = cfg.pod_budget_tokens {
-        if tok(&p) >= b {
-            return Err(format!(
-                "model budget exhausted: pod {}/{} has used {} of its {b} tokens",
-                pod.ns,
-                pod.name,
-                tok(&p)
-            ));
-        }
-    }
-    Ok(())
+    hstore::check_budget(&s, &pod.ns, &pod.name, cfg)
 }
 
-/// 每个命名空间每分钟最多 `per_min` 次：满了就等（最多到 `deadline`）。
-fn rate_limit(ns: &str, per_min: u32, deadline: Instant) -> Result<(), String> {
+/// 每个命名空间每分钟最多 `per_min` 次：满了就等（最多到 `deadline`）。窗口随状态持久化。
+fn rate_limit(st: &Shared, pod: &Pod, per_min: u32, deadline: Instant) -> Result<(), String> {
     if per_min == 0 {
         return Ok(());
     }
-    let window = Duration::from_secs(60);
+    let ns = pod.ns.as_str();
     let mut counted = false;
     loop {
         let wait = {
-            let mut g = h();
-            let q = g.rate.entry(ns.to_string()).or_default();
-            let now = Instant::now();
-            while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
-                q.pop_front();
+            let mut s = st.lock().unwrap();
+            if !hstore::writable(&s, pod.epoch) {
+                return Err(LOST.into());
             }
-            if q.len() < per_min as usize {
-                q.push_back(now);
-                return Ok(());
+            match hstore::rate_take(&mut s, ns, per_min, hstore::now_ms()) {
+                None => return Ok(()),
+                Some(ms) => Duration::from_millis(ms),
             }
-            if !counted {
-                counted = true;
-                *g.metrics.rate_limited.entry(ns.to_string()).or_default() += 1;
-            }
-            let q = g.rate.get(ns).unwrap();
-            (*q.front().unwrap() + window).saturating_duration_since(now)
         };
+        if !counted {
+            counted = true;
+            *h().metrics.rate_limited.entry(ns.to_string()).or_default() += 1;
+        }
         if Instant::now() + wait > deadline {
             return Err(format!(
                 "model rate limit: namespace {ns} is limited to {per_min} calls per minute"
@@ -332,6 +245,29 @@ fn rate_limit(ns: &str, per_min: u32, deadline: Instant) -> Result<(), String> {
 
 fn cost_of(cfg: &Config, r: &Reply) -> f64 {
     (r.input_tokens as f64 * cfg.price_in + r.output_tokens as f64 * cfg.price_out) / 1e6
+}
+
+/// 记一次调用的用量（命名空间、Pod、模型三个账本），然后落盘：akd 马上重启也不会把这次调用忘掉
+/// （预算用完了重启以后还是用完的）。不再是主副本时返回 `LOST`。
+fn charge(st: &Shared, pod: &Pod, cfg: &Config, u: &Usage) -> Result<(), String> {
+    {
+        let mut s = st.lock().unwrap();
+        if !hstore::writable(&s, pod.epoch) {
+            return Err(LOST.into());
+        }
+        hstore::charge(
+            &mut s,
+            &pod.ns,
+            &pod.name,
+            cfg.ep.provider.name(),
+            &cfg.ep.model,
+            u,
+        );
+    }
+    if !hstore::durable(st) && !hstore::writable(&st.lock().unwrap(), pod.epoch) {
+        return Err(LOST.into());
+    }
+    Ok(())
 }
 
 /// 调一次模型：预算、限速、流式输出、重试、记账、指标、执行记录都在这里。
@@ -348,24 +284,29 @@ fn model_call(
 ) -> Result<Reply, String> {
     let prov = cfg.ep.provider.name().to_string();
     let mdl = cfg.ep.model.clone();
-    if let Err(e) = check_budget(pod, cfg) {
+    if let Err(e) = check_budget(st, pod, cfg) {
+        if e == LOST {
+            return Err(e);
+        }
         *h().metrics
             .budget_refusals
             .entry(pod.ns.clone())
             .or_default() += 1;
         let mut s = step(pod, trace, "error", kind, e.clone());
         s.ok = false;
-        record(pod, s);
+        record(st, pod, s);
         st.lock()
             .unwrap()
             .event(&pod.node, &format!("task:{}", pod.id), "model.budget", &e);
         return Err(e);
     }
     let deadline = Instant::now() + cfg.ep.timeout;
-    if let Err(e) = rate_limit(&pod.ns, cfg.rate_per_min, deadline) {
-        let mut s = step(pod, trace, "error", kind, e.clone());
-        s.ok = false;
-        record(pod, s);
+    if let Err(e) = rate_limit(st, pod, cfg.rate_per_min, deadline) {
+        if e != LOST {
+            let mut s = step(pod, trace, "error", kind, e.clone());
+            s.ok = false;
+            record(st, pod, s);
+        }
         return Err(e);
     }
     let mut ep = cfg.ep.clone();
@@ -398,7 +339,7 @@ fn model_call(
             format!("{} ({}), retrying", f.msg, f.kind),
         );
         s.ok = false;
-        record(pod, s);
+        record(st, pod, s);
     };
     let r = model::complete(&ep, &req, &mut on_delta, &mut on_retry);
     if streamed {
@@ -407,8 +348,7 @@ fn model_call(
         thread::sleep(Duration::from_millis(120));
     }
     let secs = start.elapsed().as_secs_f64();
-    let mut g = h();
-    g.metrics
+    h().metrics
         .latency
         .entry((prov.clone(), mdl.clone()))
         .or_default()
@@ -416,33 +356,22 @@ fn model_call(
     match r {
         Ok(reply) => {
             let cost = cost_of(cfg, &reply);
-            let u = g.ns_usage.entry(pod.ns.clone()).or_default();
-            u.calls += 1;
-            u.input += reply.input_tokens;
-            u.output += reply.output_tokens;
-            u.cost += cost;
-            let u = g
-                .pod_usage
-                .entry((pod.ns.clone(), pod.name.clone()))
-                .or_default();
-            u.calls += 1;
-            u.input += reply.input_tokens;
-            u.output += reply.output_tokens;
-            u.cost += cost;
-            let m = &mut g.metrics;
-            *m.calls
-                .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "ok".into()))
-                .or_default() += 1;
-            *m.tokens
-                .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "input".into()))
-                .or_default() += reply.input_tokens;
-            *m.tokens
-                .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "output".into()))
-                .or_default() += reply.output_tokens;
-            *m.cost
-                .entry((pod.ns.clone(), prov.clone(), mdl.clone()))
-                .or_default() += cost;
-            drop(g);
+            {
+                let g = &mut h();
+                let m = &mut g.metrics;
+                *m.calls
+                    .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "ok".into()))
+                    .or_default() += 1;
+                *m.tokens
+                    .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "input".into()))
+                    .or_default() += reply.input_tokens;
+                *m.tokens
+                    .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "output".into()))
+                    .or_default() += reply.output_tokens;
+                *m.cost
+                    .entry((pod.ns.clone(), prov.clone(), mdl.clone()))
+                    .or_default() += cost;
+            }
             let calls: Vec<&str> = reply.calls.iter().map(|c| c.1.as_str()).collect();
             let mut detail = format!(
                 "{}/{} stop={} attempts={}",
@@ -459,7 +388,19 @@ fn model_call(
             s.output_tokens = reply.output_tokens;
             s.cost = cost;
             s.latency_ms = (secs * 1000.0) as u64;
-            record(pod, s);
+            record(st, pod, s);
+            charge(
+                st,
+                pod,
+                cfg,
+                &Usage {
+                    calls: 1,
+                    errors: 0,
+                    input: reply.input_tokens,
+                    output: reply.output_tokens,
+                    cost,
+                },
+            )?;
             if cfg.log_steps {
                 live(
                     st,
@@ -476,25 +417,31 @@ fn model_call(
             Ok(reply)
         }
         Err(f) => {
-            *g.metrics
-                .calls
-                .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "error".into()))
-                .or_default() += 1;
-            *g.metrics
-                .errors
-                .entry((pod.ns.clone(), prov.clone(), f.kind.to_string()))
-                .or_default() += 1;
-            g.ns_usage.entry(pod.ns.clone()).or_default().errors += 1;
-            g.pod_usage
-                .entry((pod.ns.clone(), pod.name.clone()))
-                .or_default()
-                .errors += 1;
-            drop(g);
+            {
+                let mut g = h();
+                *g.metrics
+                    .calls
+                    .entry((pod.ns.clone(), prov.clone(), mdl.clone(), "error".into()))
+                    .or_default() += 1;
+                *g.metrics
+                    .errors
+                    .entry((pod.ns.clone(), prov.clone(), f.kind.to_string()))
+                    .or_default() += 1;
+            }
             let e = format!("model call failed: {}", f.msg);
             let mut s = step(pod, trace, "error", kind, format!("{e} ({})", f.kind));
             s.ok = false;
             s.latency_ms = (secs * 1000.0) as u64;
-            record(pod, s);
+            record(st, pod, s);
+            charge(
+                st,
+                pod,
+                cfg,
+                &Usage {
+                    errors: 1,
+                    ..Usage::default()
+                },
+            )?;
             Err(e)
         }
     }
@@ -559,16 +506,21 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
         node: node.to_string(),
         caps: t.spec.caps.clone(),
         egress: crate::netpol::egress_list(s, t).map(|l| l.join(",")),
+        epoch: hstore::epoch(s),
     };
-    let key = (id, m.verb.to_string(), crate::json::fnv(&payload));
+    let verb = m.verb.to_string();
+    // 节点给的调用编号（新节点在 ask / chat / agent 上都带；同一个编号、同样的内容是同一个请求）
+    let seq = m.get_u64("seq");
+    let hash = crate::json::fnv(&payload);
+    let key: ReqKey = (id, verb.clone(), seq, hash);
     {
-        let mut g = h();
-        // 节点重新注册后又发了一遍同一个请求：答案改走新连接
+        let g = h();
+        // 节点重新注册后又发了一遍同一个请求（akd 没重启）：答案改走新连接
         if let Some(f) = g.inflight.get(&key) {
             *f.tx.lock().unwrap() = tx.clone();
             return;
         }
-        if m.verb == "AGENT" && g.agents.contains(&id) {
+        if verb == "AGENT" && g.agents.contains(&id) {
             drop(g);
             let _ = tx.send(answer_line(
                 id,
@@ -576,15 +528,83 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
             ));
             return;
         }
-        // 不在了的 Pod 的会话顺手清掉
-        if g.convs.len() > MAX_CONVS / 2 {
-            g.convs.retain(|(task, _), _| s.tasks.contains_key(task));
+    }
+    // 持久状态里的同一个请求：akd 重启或切换主副本以后节点重发的
+    let rk = (id, verb.clone());
+    let prev = s.model_runs.get(&rk).cloned();
+    let resume = match &prev {
+        Some(r) if r.same(seq, hash) => {
+            if let Some((ok, text)) = &r.done {
+                // 已经做完了，答案没送到（或者节点没收到）：直接回，不再调模型、不再做工具
+                let ans = if *ok {
+                    Ok(text.clone())
+                } else {
+                    Err(text.clone())
+                };
+                *h().metrics
+                    .replayed
+                    .entry((pod.ns.clone(), verb.to_lowercase()))
+                    .or_default() += 1;
+                let lim = hstore::limits(s);
+                let st0 = step(
+                    &pod,
+                    &r.trace,
+                    "answer",
+                    &verb.to_lowercase(),
+                    "answered again from the saved result (request resent after a control-plane restart)".into(),
+                );
+                hstore::record_step(s, &pod.ns, &pod.name, st0, &lim);
+                let _ = tx.send(answer_line(id, &ans));
+                return;
+            }
+            true
         }
+        _ => false,
+    };
+    let now = crate::state::unix_now();
+    let trace = match (&prev, resume) {
+        (Some(r), true) => r.trace.clone(),
+        _ => trace_id(),
+    };
+    if resume {
+        if let Some(r) = s.model_runs.get_mut(&rk) {
+            r.resumed += 1;
+            r.node = node.to_string();
+            r.updated = now;
+        }
+        *h().metrics
+            .resumed
+            .entry((pod.ns.clone(), verb.to_lowercase()))
+            .or_default() += 1;
+    } else {
+        // 新请求：换掉这个任务同一种动词的旧记录（TOOLCALL 的编号接着往上数）
+        let next_call = prev.as_ref().map(|r| r.next_call).unwrap_or(0);
+        s.model_runs.insert(
+            rk.clone(),
+            hstore::Run {
+                task: id,
+                verb: verb.clone(),
+                seq,
+                hash,
+                trace: trace.clone(),
+                ns: pod.ns.clone(),
+                pod: pod.name.clone(),
+                node: node.to_string(),
+                started: now,
+                updated: now,
+                next_call,
+                ..hstore::Run::default()
+            },
+        );
     }
     let cfg = match crate::modelcfg::resolve(s, id) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(answer_line(id, &Err(format!("model config: {e}"))));
+            let e = format!("model config: {e}");
+            if let Some(r) = s.model_runs.get_mut(&rk) {
+                r.done = Some((false, e.clone()));
+            }
+            let _ = tx.send(answer_line(id, &Err(e)));
             return;
         }
     };
@@ -593,17 +613,21 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
         let mut g = h();
         g.inflight
             .insert(key.clone(), Inflight { tx: slot.clone() });
-        if m.verb == "AGENT" {
+        if verb == "AGENT" {
             g.agents.insert(id);
         }
     }
-    let trace = trace_id();
-    let verb = m.verb.to_string();
-    if verb != "ASK" {
+    if verb != "ASK" || resume {
+        // ASK 的事件上面已经记过（老的格式）
+        let point = if resume {
+            "model.resume".to_string()
+        } else {
+            verb.to_lowercase()
+        };
         s.event(
             node,
             &format!("task:{id}"),
-            &verb.to_lowercase(),
+            &point,
             &format!(
                 "trace={trace} {}",
                 model::clip(&payload.replace('\u{0}', " "), 200)
@@ -630,28 +654,48 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
                 }
             });
         }
+        if resume {
+            record(
+                &st,
+                &pod,
+                step(
+                    &pod,
+                    &trace,
+                    "resume",
+                    &verb.to_lowercase(),
+                    "the node resent the request after a control-plane restart or failover; continuing from the saved state".into(),
+                ),
+            );
+        }
         let start = Instant::now();
         let r = match verb.as_str() {
             "ASK" => run_ask(&st, &pod, &cfg, &trace, &payload),
-            "AGENT" => run_agent(&st, &pod, &cfg, &trace, &payload, &slot),
+            "AGENT" => run_agent(&st, &pod, &cfg, &trace, &payload, &slot, resume),
             _ => run_chat(&st, &pod, &cfg, &trace, &op, &conv, &text),
         };
         done.store(true, Ordering::SeqCst);
         let kind = verb.to_lowercase();
+        let lost = matches!(&r, Err(e) if e == LOST);
         {
             let mut g = h();
-            *g.metrics
-                .runs
-                .entry((
-                    pod.ns.clone(),
-                    kind.clone(),
-                    if r.is_ok() { "ok" } else { "error" }.into(),
-                ))
-                .or_default() += 1;
+            if !lost {
+                *g.metrics
+                    .runs
+                    .entry((
+                        pod.ns.clone(),
+                        kind.clone(),
+                        if r.is_ok() { "ok" } else { "error" }.into(),
+                    ))
+                    .or_default() += 1;
+            }
             g.inflight.remove(&key);
             if verb == "AGENT" {
                 g.agents.remove(&pod.id);
             }
+        }
+        if lost {
+            // 退位了：新的主副本手里有提交过的状态，节点会连过去重发
+            return;
         }
         let mut s = step(
             &pod,
@@ -665,7 +709,23 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
         );
         s.ok = r.is_ok();
         s.latency_ms = start.elapsed().as_millis() as u64;
-        record(&pod, s);
+        record(&st, &pod, s);
+        {
+            // 答案先记下来再发：节点没收到、重发时直接回它
+            let mut s = st.lock().unwrap();
+            if hstore::writable(&s, pod.epoch) {
+                if let Some(run) = s.model_runs.get_mut(&(pod.id, verb.clone())) {
+                    if run.same(seq, hash) || run.seq.is_none() {
+                        run.done = Some(match &r {
+                            Ok(t) => (true, t.clone()),
+                            Err(e) => (false, e.clone()),
+                        });
+                        run.updated = crate::state::unix_now();
+                    }
+                }
+            }
+        }
+        hstore::durable(&st);
         send(&slot, answer_line(pod.id, &r));
     });
 }
@@ -742,6 +802,36 @@ fn system_with_summary(base: Option<&str>, summary: Option<&str>) -> Option<Stri
     }
 }
 
+/// 改一个会话（主副本上），新会话超过 `maxSessions` 时拒绝
+fn with_session<R>(
+    st: &Shared,
+    pod: &Pod,
+    conv: &str,
+    create: bool,
+    f: impl FnOnce(&mut hstore::Session) -> R,
+) -> Result<R, String> {
+    let mut s = st.lock().unwrap();
+    if !hstore::writable(&s, pod.epoch) {
+        return Err(LOST.into());
+    }
+    let key = (pod.ns.clone(), pod.name.clone(), conv.to_string());
+    if !s.model_sessions.contains_key(&key) {
+        if !create {
+            return Ok(f(&mut hstore::Session::default()));
+        }
+        if s.model_sessions.len() >= hstore::limits(&s).max_sessions {
+            return Err("too many conversations".into());
+        }
+    }
+    let now = crate::state::unix_now();
+    let x = s.model_sessions.entry(key).or_default();
+    if x.created == 0 {
+        x.created = now;
+    }
+    x.used = now;
+    Ok(f(x))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_chat(
     st: &Shared,
@@ -755,35 +845,27 @@ fn run_chat(
     if conv.is_empty() || conv.len() > 128 {
         return Err("conversation name must be 1-128 bytes".into());
     }
-    let key = (pod.id, conv.to_string());
     match op {
         "reset" => {
-            h().convs.remove(&key);
+            let mut s = st.lock().unwrap();
+            if !hstore::writable(&s, pod.epoch) {
+                return Err(LOST.into());
+            }
+            hstore::delete_sessions(&mut s, &pod.ns, &pod.name, Some(conv));
             return Ok(String::new());
         }
         "system" => {
-            let mut g = h();
-            if !g.convs.contains_key(&key) && g.convs.len() >= MAX_CONVS {
-                return Err("too many conversations".into());
-            }
-            g.convs.entry(key).or_default().system =
-                Some(text.to_string()).filter(|t| !t.is_empty());
+            with_session(st, pod, conv, true, |x| {
+                x.system = Some(text.to_string()).filter(|t| !t.is_empty());
+            })?;
             return Ok(String::new());
         }
         "send" => {}
         _ => return Err(format!("unknown chat op {op:?}")),
     }
-    let (sys0, mut summary, mut msgs) = {
-        let mut g = h();
-        if !g.convs.contains_key(&key) && g.convs.len() >= MAX_CONVS {
-            return Err("too many conversations".into());
-        }
-        g.tick += 1;
-        let tick = g.tick;
-        let c = g.convs.entry(key.clone()).or_default();
-        c.used = tick;
-        (c.system.clone(), c.summary.clone(), c.messages.clone())
-    };
+    let (sys0, mut summary, mut msgs) = with_session(st, pod, conv, true, |x| {
+        (x.system.clone(), x.summary.clone(), x.messages.clone())
+    })?;
     let base = sys0.or_else(|| cfg.system.clone());
     msgs.push(Message::user(text));
     let sys = system_with_summary(base.as_deref(), summary.as_deref());
@@ -806,7 +888,7 @@ fn run_chat(
             ),
         );
         s.ok = true;
-        record(pod, s);
+        record(st, pod, s);
         if cfg.summarize {
             let mut src = String::new();
             if let Some(old) = &summary {
@@ -832,13 +914,26 @@ fn run_chat(
     let sys = system_with_summary(base.as_deref(), summary.as_deref());
     let r = model_call(st, pod, cfg, trace, "chat", sys.as_deref(), &msgs, &[])?;
     msgs.push(Message::assistant(&r.text));
-    {
-        let mut g = h();
-        let c = g.convs.entry(key).or_default();
-        c.messages = msgs;
-        c.summary = summary;
+    let answer = clip_answer(&r.text);
+    // 会话和这个请求的答案一起改（同一把锁里）：重启后节点重发时不会多出一轮
+    let mut s = st.lock().unwrap();
+    if !hstore::writable(&s, pod.epoch) {
+        return Err(LOST.into());
     }
-    Ok(clip_answer(&r.text))
+    let lim = hstore::limits(&s);
+    hstore::cap_messages(&mut msgs, lim.session_messages);
+    let x = s
+        .model_sessions
+        .entry((pod.ns.clone(), pod.name.clone(), conv.to_string()))
+        .or_default();
+    x.messages = msgs;
+    x.summary = summary;
+    x.turns += 1;
+    x.used = crate::state::unix_now();
+    if let Some(run) = s.model_runs.get_mut(&(pod.id, "CHAT".to_string())) {
+        run.done = Some((true, answer.clone()));
+    }
+    Ok(answer)
 }
 
 // ------------------------------------------------------------------ 工具
@@ -1001,22 +1096,17 @@ fn positional(params: &[String], args: &Json) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// 让节点执行一个工具（发 TOOLCALL，等 TOOLRESULT）。
+/// 让节点执行一个工具（发 `TOOLCALL call=编号`，等 TOOLRESULT）。
 fn node_tool(
     st: &Shared,
     pod: &Pod,
     slot: &Arc<Mutex<mpsc::Sender<String>>>,
+    call: u64,
     word: &str,
     args: &[String],
 ) -> (bool, String) {
     let (wtx, wrx) = mpsc::channel();
-    let call = {
-        let mut g = h();
-        g.next_call += 1;
-        let c = g.next_call;
-        g.pending.insert((pod.id, c), wtx);
-        c
-    };
+    h().pending.insert((pod.id, call), wtx);
     let mut l = Line::new("TOOLCALL")
         .num("task", pod.id)
         .num("call", call)
@@ -1049,6 +1139,66 @@ fn node_tool(
 
 // ------------------------------------------------------------------ Agent 循环
 
+/// 把循环的状态放进这个请求的持久记录（不等落盘）
+fn save_loop(st: &Shared, pod: &Pod, lp: &Loop) -> Result<(), String> {
+    let mut s = st.lock().unwrap();
+    if !hstore::writable(&s, pod.epoch) {
+        return Err(LOST.into());
+    }
+    if let Some(r) = s.model_runs.get_mut(&(pod.id, "AGENT".to_string())) {
+        r.agent = Some(lp.clone());
+        r.updated = crate::state::unix_now();
+    }
+    Ok(())
+}
+
+/// 第 `i` 个工具调用要发出去了：分一个 TOOLCALL 编号、记下“已经发出”。有副作用的先落盘
+/// （高可用时等多数副本提交），落不下来就不做。
+fn begin_call(st: &Shared, pod: &Pod, lp: &mut Loop, i: usize) -> Result<u64, String> {
+    let call = {
+        let mut s = st.lock().unwrap();
+        if !hstore::writable(&s, pod.epoch) {
+            return Err(LOST.into());
+        }
+        let n = hstore::alloc_call(&mut s, pod.id, "AGENT");
+        lp.calls[i].call = n;
+        if let Some(r) = s.model_runs.get_mut(&(pod.id, "AGENT".to_string())) {
+            r.agent = Some(lp.clone());
+            r.updated = crate::state::unix_now();
+        }
+        n
+    };
+    if lp.calls[i].effect && !hstore::durable(st) {
+        if !hstore::writable(&st.lock().unwrap(), pod.epoch) {
+            return Err(LOST.into());
+        }
+        return Err(format!(
+            "tool call {} ({}) was not run: the control plane could not commit it to a majority of replicas",
+            lp.calls[i].id, lp.calls[i].name
+        ));
+    }
+    Ok(call)
+}
+
+/// 模型这一轮要的调用：路由和参数，以及有没有副作用
+fn plan_call(routes: &BTreeMap<String, Route>, id: String, name: &str, args: &Json) -> ToolCall {
+    let effect = match routes.get(name) {
+        Some(Route::Node { word, params }) => positional(params, args)
+            .map(|a| hstore::tool_effect(word, &a))
+            .unwrap_or(false),
+        Some(Route::Mcp { .. }) => true,
+        None => false,
+    };
+    ToolCall {
+        id,
+        name: name.to_string(),
+        args: args.clone(),
+        call: 0,
+        effect,
+        result: None,
+    }
+}
+
 fn run_agent(
     st: &Shared,
     pod: &Pod,
@@ -1056,10 +1206,11 @@ fn run_agent(
     trace: &str,
     goal: &str,
     slot: &Arc<Mutex<mpsc::Sender<String>>>,
+    resume: bool,
 ) -> Result<String, String> {
     let (mut specs, mut routes, notes) = builtin_specs(cfg, &pod.caps);
     for n in notes {
-        record(pod, step(pod, trace, "note", "tools", n));
+        record(st, pod, step(pod, trace, "note", "tools", n));
     }
     // MCP 服务器：先列出工具（akd 连过去，按 Pod 的 NetworkPolicy 出站规则检查）
     let mut sessions: Vec<crate::mcp::Session> = Vec::new();
@@ -1073,7 +1224,7 @@ fn run_agent(
                 "MCP servers need cap \"http\"; skipped".into(),
             );
             s.ok = false;
-            record(pod, s);
+            record(st, pod, s);
             continue;
         }
         let start = Instant::now();
@@ -1106,12 +1257,12 @@ fn run_agent(
                     format!("{url}: {} tool(s): {}", got.len(), got.join(",")),
                 );
                 s.latency_ms = start.elapsed().as_millis() as u64;
-                record(pod, s);
+                record(st, pod, s);
             }
             Err(e) => {
                 let mut s = step(pod, trace, "error", &format!("mcp:{name}"), e);
                 s.ok = false;
-                record(pod, s);
+                record(st, pod, s);
             }
         }
     }
@@ -1119,15 +1270,82 @@ fn run_agent(
         .system
         .clone()
         .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM.to_string());
-    let mut msgs = vec![Message::user(goal)];
-    for n in 1..=cfg.max_steps {
+    // 接着做时从持久的状态开始，否则从任务开始
+    let saved = if resume {
+        st.lock()
+            .unwrap()
+            .model_runs
+            .get(&(pod.id, "AGENT".to_string()))
+            .and_then(|r| r.agent.clone())
+    } else {
+        None
+    };
+    let mut lp = match saved {
+        Some(lp) => {
+            let open = lp.calls.iter().filter(|c| c.result.is_none()).count();
+            record(
+                st,
+                pod,
+                step(
+                    pod,
+                    trace,
+                    "resume",
+                    "agent",
+                    format!(
+                        "continuing after {} model step(s); {} of {} tool call(s) of the last step still to do",
+                        lp.step,
+                        open,
+                        lp.calls.len()
+                    ),
+                ),
+            );
+            lp
+        }
+        None => Loop {
+            messages: vec![Message::user(goal)],
+            ..Loop::default()
+        },
+    };
+    save_loop(st, pod, &lp)?;
+    loop {
         // Pod 被删掉或者重排了：不再调模型
         if !alive(st, pod) {
+            if !hstore::writable(&st.lock().unwrap(), pod.epoch) {
+                return Err(LOST.into());
+            }
             return Err("the pod is no longer running".into());
         }
-        let dropped = trim_agent(Some(&system), &mut msgs, cfg.context_tokens);
+        if !lp.calls.is_empty() {
+            exec_calls(st, pod, trace, slot, &routes, &sessions, &mut lp)?;
+            let results = lp
+                .calls
+                .iter()
+                .map(|c| {
+                    let (ok, text) = c.result.clone().unwrap_or((false, "no result".into()));
+                    Block::ToolResult {
+                        id: c.id.clone(),
+                        content: text,
+                        error: !ok,
+                    }
+                })
+                .collect();
+            lp.messages.push(Message {
+                role: Role::User,
+                blocks: results,
+            });
+            lp.calls.clear();
+            save_loop(st, pod, &lp)?;
+        }
+        if lp.step >= cfg.max_steps {
+            return Err(format!(
+                "agent stopped after {} step(s) without a final answer (maxSteps)",
+                cfg.max_steps
+            ));
+        }
+        let dropped = trim_agent(Some(&system), &mut lp.messages, cfg.context_tokens);
         if dropped > 0 {
             record(
+                st,
                 pod,
                 step(
                     pod,
@@ -1141,8 +1359,20 @@ fn run_agent(
                 ),
             );
         }
+        let n = lp.step + 1;
         let kind = format!("agent step {n}");
-        let reply = model_call(st, pod, cfg, trace, &kind, Some(&system), &msgs, &specs)?;
+        let reply = model_call(
+            st,
+            pod,
+            cfg,
+            trace,
+            &kind,
+            Some(&system),
+            &lp.messages,
+            &specs,
+        )?;
+        lp.tokens += reply.input_tokens + reply.output_tokens;
+        lp.cost += cost_of(cfg, &reply);
         let mut blocks = Vec::new();
         if !reply.text.is_empty() {
             blocks.push(Block::Text(reply.text.clone()));
@@ -1159,145 +1389,191 @@ fn run_agent(
                 name: name.clone(),
                 input: args.clone(),
             });
-            calls.push((id, name.clone(), args.clone()));
+            calls.push(plan_call(&routes, id, name, args));
         }
-        msgs.push(Message {
+        lp.messages.push(Message {
             role: Role::Assistant,
             blocks,
         });
-        if calls.is_empty() {
+        lp.step = n;
+        lp.calls = calls;
+        save_loop(st, pod, &lp)?;
+        if lp.calls.is_empty() {
             return Ok(clip_answer(&reply.text));
         }
-        let results = exec_calls(st, pod, cfg, trace, slot, &routes, &sessions, &calls);
-        msgs.push(Message {
-            role: Role::User,
-            blocks: results,
-        });
         // 工具用掉的预算也算：下一轮之前再检查
     }
-    Err(format!(
-        "agent stopped after {} step(s) without a final answer (maxSteps)",
-        cfg.max_steps
-    ))
 }
 
-/// 执行模型这一轮要的全部工具调用。节点上的工具按顺序一个个执行（节点 agent 是单线程的），
-/// MCP 工具在节点授权以后各开一个线程并行执行；结果按调用的顺序返回。
+/// 一个工具调用有了结果：记进循环、指标、执行记录和事件流
+fn finish_call(
+    st: &Shared,
+    pod: &Pod,
+    trace: &str,
+    lp: &mut Loop,
+    i: usize,
+    ok: bool,
+    text: String,
+    ms: u64,
+) {
+    let text = model::clip(&text, MAX_TOOL_RESULT);
+    let name = lp.calls[i].name.clone();
+    *h().metrics
+        .tools
+        .entry((
+            pod.ns.clone(),
+            name.clone(),
+            if ok { "ok" } else { "error" }.into(),
+        ))
+        .or_default() += 1;
+    let mut s = step(
+        pod,
+        trace,
+        "tool",
+        &name,
+        format!(
+            "args={} -> {}{:?}",
+            model::clip(&lp.calls[i].args.to_string(), 200),
+            if ok { "" } else { "error " },
+            model::clip(&text, 300)
+        ),
+    );
+    s.ok = ok;
+    s.latency_ms = ms;
+    record(st, pod, s);
+    {
+        let mut s = st.lock().unwrap();
+        if hstore::writable(&s, pod.epoch) {
+            s.event(
+                &pod.node,
+                &format!("task:{}", pod.id),
+                "agent.tool",
+                &format!("trace={trace} {name} {}", if ok { "ok" } else { "error" }),
+            );
+        }
+    }
+    lp.calls[i].result = Some((ok, text));
+}
+
+/// 执行模型这一轮要的工具调用（恢复时跳过已经有结果的）。节点上的工具按顺序一个个执行（节点 agent
+/// 是单线程的），MCP 工具在节点授权以后各开一个线程并行执行。每个结果一有就记进持久状态。
 #[allow(clippy::too_many_arguments)]
 fn exec_calls(
     st: &Shared,
     pod: &Pod,
-    _cfg: &Config,
     trace: &str,
     slot: &Arc<Mutex<mpsc::Sender<String>>>,
     routes: &BTreeMap<String, Route>,
     sessions: &[crate::mcp::Session],
-    calls: &[(String, String, Json)],
-) -> Vec<Block> {
-    enum Pending {
-        Done(bool, String, u64),
-        Thread(thread::JoinHandle<(bool, String)>, Instant),
+    lp: &mut Loop,
+) -> Result<(), String> {
+    // 恢复时：发出去了却没有结果的调用（akd 在等它的结果时重启或换了主副本）
+    for i in 0..lp.calls.len() {
+        let c = &lp.calls[i];
+        if c.result.is_some() || c.call == 0 {
+            continue;
+        }
+        if c.effect {
+            let e = format!(
+                "outcome unknown: tool call {} ({}) was sent to the node before the control plane restarted or failed over, and its result never arrived; it is not repeated",
+                c.id, c.name
+            );
+            *h().metrics
+                .outcome_unknown
+                .entry(pod.ns.clone())
+                .or_default() += 1;
+            let mut s = step(pod, trace, "error", &c.name, e.clone());
+            s.ok = false;
+            record(st, pod, s);
+            let mut s = st.lock().unwrap();
+            if hstore::writable(&s, pod.epoch) {
+                let obj = s.tasks.get(&pod.id).map(crate::state::ObjRef::pod);
+                s.event_for(
+                    obj,
+                    &pod.node,
+                    "harness",
+                    "agent.outcome-unknown",
+                    &format!("trace={trace} {} ({}) not repeated", c.id, c.name),
+                );
+            }
+            return Err(e);
+        }
+        // 读的工具：再做一次（新的编号，旧编号迟到的结果不认）
+        lp.calls[i].call = 0;
     }
-    let mut pend = Vec::new();
-    for (_, name, args) in calls {
+    let mut threads: Vec<(usize, thread::JoinHandle<(bool, String)>, Instant)> = Vec::new();
+    for i in 0..lp.calls.len() {
+        if lp.calls[i].result.is_some() {
+            continue;
+        }
         let start = Instant::now();
-        let p = match routes.get(name) {
-            None => Pending::Done(false, format!("unknown tool {name:?}"), 0),
-            Some(Route::Node { word, params }) => match positional(params, args) {
-                Err(e) => Pending::Done(false, e, 0),
+        let (name, args) = (lp.calls[i].name.clone(), lp.calls[i].args.clone());
+        match routes.get(&name) {
+            None => finish_call(
+                st,
+                pod,
+                trace,
+                lp,
+                i,
+                false,
+                format!("unknown tool {name:?}"),
+                0,
+            ),
+            Some(Route::Node { word, params }) => match positional(params, &args) {
+                Err(e) => finish_call(st, pod, trace, lp, i, false, e, 0),
                 Ok(a) => {
-                    let (ok, out) = node_tool(st, pod, slot, word, &a);
-                    Pending::Done(ok, out, start.elapsed().as_millis() as u64)
+                    let call = begin_call(st, pod, lp, i)?;
+                    let (ok, out) = node_tool(st, pod, slot, call, word, &a);
+                    let ms = start.elapsed().as_millis() as u64;
+                    finish_call(st, pod, trace, lp, i, ok, out, ms);
+                    save_loop(st, pod, lp)?;
                 }
             },
             Some(Route::Mcp { server, tool }) => {
                 let sess = &sessions[*server];
-                let (ok, why) = node_tool(st, pod, slot, &format!("mcp:{}/{tool}", sess.name), &[]);
+                let call = begin_call(st, pod, lp, i)?;
+                let (ok, why) = node_tool(
+                    st,
+                    pod,
+                    slot,
+                    call,
+                    &format!("mcp:{}/{tool}", sess.name),
+                    &[],
+                );
                 if !ok {
-                    Pending::Done(false, why, start.elapsed().as_millis() as u64)
+                    let ms = start.elapsed().as_millis() as u64;
+                    finish_call(st, pod, trace, lp, i, false, why, ms);
+                    save_loop(st, pod, lp)?;
                 } else {
                     let mut sess = sess.clone();
-                    let (tool, args) = (tool.clone(), args.clone());
-                    Pending::Thread(
+                    let tool = tool.clone();
+                    threads.push((
+                        i,
                         thread::spawn(move || match sess.call_tool(&tool, &args) {
                             Ok((t, err)) => (!err, t),
                             Err(e) => (false, e),
                         }),
                         start,
-                    )
+                    ));
                 }
             }
-        };
-        pend.push(p);
+        }
     }
-    let mut out = Vec::new();
-    for ((id, name, args), p) in calls.iter().zip(pend) {
-        let (ok, text, ms) = match p {
-            Pending::Done(ok, t, ms) => (ok, t, ms),
-            Pending::Thread(j, start) => {
-                let (ok, t) = j.join().unwrap_or((false, "MCP call panicked".into()));
-                (ok, t, start.elapsed().as_millis() as u64)
-            }
-        };
-        let text = model::clip(&text, MAX_TOOL_RESULT);
-        *h().metrics
-            .tools
-            .entry((
-                pod.ns.clone(),
-                name.clone(),
-                if ok { "ok" } else { "error" }.into(),
-            ))
-            .or_default() += 1;
-        let mut s = step(
-            pod,
-            trace,
-            "tool",
-            name,
-            format!(
-                "args={} -> {}{:?}",
-                model::clip(&args.to_string(), 200),
-                if ok { "" } else { "error " },
-                model::clip(&text, 300)
-            ),
-        );
-        s.ok = ok;
-        s.latency_ms = ms;
-        record(pod, s);
-        st.lock().unwrap().event(
-            &pod.node,
-            &format!("task:{}", pod.id),
-            "agent.tool",
-            &format!("trace={trace} {name} {}", if ok { "ok" } else { "error" }),
-        );
-        out.push(Block::ToolResult {
-            id: id.clone(),
-            content: text,
-            error: !ok,
-        });
+    for (i, j, start) in threads {
+        let (ok, t) = j.join().unwrap_or((false, "MCP call panicked".into()));
+        let ms = start.elapsed().as_millis() as u64;
+        finish_call(st, pod, trace, lp, i, ok, t, ms);
     }
-    out
+    save_loop(st, pod, lp)?;
+    // 这一轮的结果落下来再调下一次模型：重启以后不会把做完的调用当成“结果未知”
+    if !hstore::durable(st) && !hstore::writable(&st.lock().unwrap(), pod.epoch) {
+        return Err(LOST.into());
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ API：执行记录、用量、指标
 
-fn step_json(s: &Step) -> String {
-    Obj::new()
-        .n("seq", s.seq)
-        .n("ts", s.ts)
-        .s("trace", &s.trace)
-        .n("task", s.task)
-        .s("kind", &s.kind)
-        .s("name", &s.name)
-        .s("detail", &s.detail)
-        .n("inputTokens", s.input_tokens)
-        .n("outputTokens", s.output_tokens)
-        .raw("costUSD", &Json::Num(s.cost).to_string())
-        .n("latencyMs", s.latency_ms)
-        .b("ok", s.ok)
-        .finish()
-}
-
-/// `kubectl logs` 风格的一行
 fn step_line(s: &Step) -> String {
     let mut l = format!(
         "#{:<4} {} {} {:<14} {:<16}",
@@ -1324,60 +1600,59 @@ fn step_line(s: &Step) -> String {
     l
 }
 
-pub fn transcript(ns: &str, pod: &str, text: bool, since: u64) -> Option<String> {
-    let g = h();
-    let t = g.transcripts.get(&(ns.to_string(), pod.to_string()))?;
-    let steps = t.steps.iter().filter(|s| s.seq > since);
+pub fn transcript(s: &State, ns: &str, pod: &str, text: bool, since: u64) -> Option<String> {
+    let mut steps = hstore::steps(s, ns, pod).peekable();
+    steps.peek()?;
+    let steps = steps.filter(|x| x.seq > since);
     Some(if text {
         steps.map(step_line).collect()
     } else {
         Obj::new()
             .s("namespace", ns)
             .s("pod", pod)
-            .raw("steps", &crate::json::arr(steps.map(step_json)))
+            .raw("steps", &crate::json::arr(steps.map(hstore::step_json)))
             .finish()
     })
 }
 
-pub fn transcripts_list(ns: Option<&str>, text: bool) -> String {
-    let g = h();
-    let items = g
-        .transcripts
-        .iter()
-        .filter(|((n, _), _)| ns.is_none_or(|x| x == n));
+pub fn transcripts_list(s: &State, ns: Option<&str>, text: bool) -> String {
+    let pods = hstore::trace_pods(s);
+    let items = pods.iter().filter(|((n, _), ..)| ns.is_none_or(|x| x == n));
     if text {
         let mut o = format!(
             "{:<16} {:<32} {:>6} {}\n",
             "NAMESPACE", "POD", "STEPS", "LAST TRACE"
         );
-        for ((n, p), t) in items {
+        for ((n, p), c, last) in items {
             let _ = writeln!(
                 o,
                 "{:<16} {:<32} {:>6} {}",
                 n,
                 p,
-                t.steps.len(),
-                t.steps.back().map(|s| s.trace.as_str()).unwrap_or("-")
+                c,
+                last.map(|s| s.trace.as_str()).unwrap_or("-")
             );
         }
         o
     } else {
-        crate::json::arr(items.map(|((n, p), t)| {
+        crate::json::arr(items.map(|((n, p), c, last)| {
             Obj::new()
                 .s("namespace", n)
                 .s("pod", p)
-                .n("steps", t.steps.len())
-                .s(
-                    "lastTrace",
-                    t.steps.back().map(|s| s.trace.as_str()).unwrap_or(""),
-                )
+                .n("steps", c)
+                .s("lastTrace", last.map(|s| s.trace.as_str()).unwrap_or(""))
+                .n("lastSeq", last.map(|s| s.seq).unwrap_or(0))
+                .n("lastTs", last.map(|s| s.ts).unwrap_or(0))
                 .finish()
         }))
     }
 }
 
-pub fn usage(text: bool) -> String {
-    let g = h();
+/// `GET /usage`：每个命名空间、Pod、模型的累计用量，加上当天和当月（UTC）的
+pub fn usage(s: &State, text: bool) -> String {
+    let now = crate::state::unix_now();
+    let today = now / 86400;
+    let month = hstore::month_of(today);
     let uj = |u: &Usage| {
         Obj::new()
             .n("calls", u.calls)
@@ -1386,42 +1661,108 @@ pub fn usage(text: bool) -> String {
             .n("outputTokens", u.output)
             .raw("costUSD", &Json::Num(u.cost).to_string())
     };
+    let mut nss = Vec::new();
+    let mut pods = Vec::new();
+    let mut models = Vec::new();
+    for (k, l) in s.model_usage.iter() {
+        if let Some(n) = k.strip_prefix("ns/") {
+            nss.push((n.to_string(), l));
+        } else if let Some((n, p)) = k.strip_prefix("pod/").and_then(|r| r.split_once('/')) {
+            pods.push((n.to_string(), p.to_string(), l));
+        } else if let Some(r) = k.strip_prefix("model/") {
+            let mut it = r.splitn(3, '/');
+            let (n, pr, m) = (
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+            );
+            models.push((n.to_string(), pr.to_string(), m.to_string(), l));
+        }
+    }
     if text {
         let mut o = format!(
-            "{:<16} {:<32} {:>6} {:>6} {:>10} {:>10} {:>12}\n",
-            "NAMESPACE", "POD", "CALLS", "ERRORS", "IN", "OUT", "COST(USD)"
+            "{:<16} {:<32} {:>6} {:>6} {:>10} {:>10} {:>12} {:>10} {:>12} {:>12}\n",
+            "NAMESPACE",
+            "POD",
+            "CALLS",
+            "ERRORS",
+            "IN",
+            "OUT",
+            "COST(USD)",
+            "TODAY(TOK)",
+            "TODAY(USD)",
+            "MONTH(USD)"
         );
-        let row = |o: &mut String, n: &str, p: &str, u: &Usage| {
+        let row = |o: &mut String, n: &str, p: &str, l: &hstore::Ledger| {
+            let u = &l.total;
+            let d = l.daily_at(now);
+            let m = l.monthly_at(now);
             let _ = writeln!(
                 o,
-                "{:<16} {:<32} {:>6} {:>6} {:>10} {:>10} {:>12.6}",
-                n, p, u.calls, u.errors, u.input, u.output, u.cost
+                "{:<16} {:<32} {:>6} {:>6} {:>10} {:>10} {:>12.6} {:>10} {:>12.6} {:>12.6}",
+                n,
+                p,
+                u.calls,
+                u.errors,
+                u.input,
+                u.output,
+                u.cost,
+                d.tokens(),
+                d.cost,
+                m.cost
             );
         };
-        for (n, u) in &g.ns_usage {
-            row(&mut o, n, "*", u);
+        for (n, l) in &nss {
+            row(&mut o, n, "*", l);
         }
-        for ((n, p), u) in &g.pod_usage {
-            row(&mut o, n, p, u);
+        for (n, p, l) in &pods {
+            row(&mut o, n, p, l);
+        }
+        for (n, pr, m, l) in &models {
+            row(&mut o, n, &format!("model:{pr}/{m}"), l);
         }
         return o;
     }
+    let with_windows = |o: Obj, l: &hstore::Ledger| {
+        o.raw(
+            "daily",
+            &uj(&l.daily_at(now))
+                .s("day", &hstore::day_name(today))
+                .finish(),
+        )
+        .raw(
+            "monthly",
+            &uj(&l.monthly_at(now))
+                .s("month", &hstore::month_name(month))
+                .finish(),
+        )
+    };
     Obj::new()
         .raw(
             "namespaces",
             &crate::json::arr(
-                g.ns_usage
-                    .iter()
-                    .map(|(n, u)| uj(u).s("namespace", n).finish()),
+                nss.iter()
+                    .map(|(n, l)| with_windows(uj(&l.total).s("namespace", n), l).finish()),
             ),
         )
         .raw(
             "pods",
-            &crate::json::arr(
-                g.pod_usage
-                    .iter()
-                    .map(|((n, p), u)| uj(u).s("namespace", n).s("pod", p).finish()),
-            ),
+            &crate::json::arr(pods.iter().map(|(n, p, l)| {
+                with_windows(uj(&l.total).s("namespace", n).s("pod", p), l).finish()
+            })),
+        )
+        .raw(
+            "models",
+            &crate::json::arr(models.iter().map(|(n, pr, m, l)| {
+                with_windows(
+                    uj(&l.total)
+                        .s("namespace", n)
+                        .s("provider", pr)
+                        .s("model", m),
+                    l,
+                )
+                .finish()
+            })),
         )
         .finish()
 }
@@ -1597,12 +1938,62 @@ pub fn metrics(s: &State) -> String {
     }
     head(
         &mut o,
+        "ak_agent_resumed_total",
+        "counter",
+        "Requests continued from the saved state after a control-plane restart or failover.",
+    );
+    for ((ns, k), v) in &m.resumed {
+        let _ = writeln!(
+            o,
+            "ak_agent_resumed_total{{namespace=\"{}\",kind=\"{k}\"}} {v}",
+            lbl(ns)
+        );
+    }
+    head(
+        &mut o,
+        "ak_agent_replayed_total",
+        "counter",
+        "Resent requests answered from the saved result.",
+    );
+    for ((ns, k), v) in &m.replayed {
+        let _ = writeln!(
+            o,
+            "ak_agent_replayed_total{{namespace=\"{}\",kind=\"{k}\"}} {v}",
+            lbl(ns)
+        );
+    }
+    head(
+        &mut o,
+        "ak_agent_outcome_unknown_total",
+        "counter",
+        "Side-effecting tool calls whose result was lost in a restart; the loop ended instead of repeating them.",
+    );
+    for (ns, v) in &m.outcome_unknown {
+        let _ = writeln!(
+            o,
+            "ak_agent_outcome_unknown_total{{namespace=\"{}\"}} {v}",
+            lbl(ns)
+        );
+    }
+    drop(g);
+    head(
+        &mut o,
         "ak_agent_conversations",
         "gauge",
-        "Chat conversations kept in memory.",
+        "Chat conversations kept (persisted with the control-plane state).",
     );
-    let _ = writeln!(o, "ak_agent_conversations {}", g.convs.len());
-    drop(g);
+    let _ = writeln!(o, "ak_agent_conversations {}", s.model_sessions.len());
+    head(
+        &mut o,
+        "ak_agent_inflight",
+        "gauge",
+        "ask / chat / agent requests saved as not yet answered.",
+    );
+    let _ = writeln!(
+        o,
+        "ak_agent_inflight {}",
+        s.model_runs.values().filter(|r| r.done.is_none()).count()
+    );
     // 集群本身的几个量
     head(
         &mut o,
@@ -1740,22 +2131,31 @@ mod tests {
             node: "n".into(),
             caps: vec![],
             egress: None,
+            epoch: 0,
         }
     }
 
     #[test]
     fn budgets_refuse_when_exhausted() {
+        let st = crate::new_state();
         let p = pod("budget-test-ns");
         let cfg = Config {
             pod_budget_tokens: Some(100),
             ..Config::default()
         };
-        assert!(check_budget(&p, &cfg).is_ok());
-        h().pod_usage
-            .entry((p.ns.clone(), p.name.clone()))
-            .or_default()
-            .input = 150;
-        let e = check_budget(&p, &cfg).unwrap_err();
+        assert!(check_budget(&st, &p, &cfg).is_ok());
+        charge(
+            &st,
+            &p,
+            &cfg,
+            &Usage {
+                calls: 1,
+                input: 150,
+                ..Usage::default()
+            },
+        )
+        .unwrap();
+        let e = check_budget(&st, &p, &cfg).unwrap_err();
         assert!(
             e.contains("budget exhausted: pod budget-test-ns/p has used 150 of its 100 tokens"),
             "{e}"
@@ -1764,34 +2164,55 @@ mod tests {
             ns_budget_usd: Some(0.01),
             ..Config::default()
         };
-        h().ns_usage.entry(p.ns.clone()).or_default().cost = 0.02;
-        assert!(check_budget(&p, &cfg)
+        charge(
+            &st,
+            &p,
+            &cfg,
+            &Usage {
+                cost: 0.02,
+                ..Usage::default()
+            },
+        )
+        .unwrap();
+        assert!(check_budget(&st, &p, &cfg)
             .unwrap_err()
             .contains("namespace budget-test-ns has spent $0.0200"));
+        // 账本在状态里：持久化来回以后预算还是用完的
+        let snap = crate::persist::snapshot(&st.lock().unwrap());
+        let st2 = crate::new_state();
+        crate::persist::restore(&mut st2.lock().unwrap(), &snap).unwrap();
+        assert!(check_budget(&st2, &p, &cfg).is_err());
     }
 
     #[test]
     fn rate_limit_waits_then_refuses() {
-        let ns = "rate-test-ns";
+        let st = crate::new_state();
+        let p = pod("rate-test-ns");
         let far = Instant::now() + Duration::from_secs(5);
-        assert!(rate_limit(ns, 2, far).is_ok());
-        assert!(rate_limit(ns, 2, far).is_ok());
+        assert!(rate_limit(&st, &p, 2, far).is_ok());
+        assert!(rate_limit(&st, &p, 2, far).is_ok());
         // 第三次要等将近一分钟，超过了截止时间
-        let e = rate_limit(ns, 2, Instant::now() + Duration::from_millis(100)).unwrap_err();
+        let e = rate_limit(&st, &p, 2, Instant::now() + Duration::from_millis(100)).unwrap_err();
         assert!(e.contains("limited to 2 calls per minute"));
-        assert!(h().metrics.rate_limited.get(ns).copied() >= Some(1));
+        assert!(h().metrics.rate_limited.get(&p.ns).copied() >= Some(1));
+        // 窗口在状态里
+        assert_eq!(st.lock().unwrap().model_rate[&p.ns].ms.len(), 2);
     }
 
     #[test]
     fn transcript_and_metrics_render() {
+        let st = crate::new_state();
         let p = pod("metrics-test-ns");
         let mut s = step(&p, "abc", "tool", "kv_get", "args={} -> \"1\"".into());
         s.latency_ms = 3;
-        record(&p, s);
-        let t = transcript(&p.ns, &p.name, true, 0).unwrap();
+        record(&st, &p, s);
+        let g = st.lock().unwrap();
+        let t = transcript(&g, &p.ns, &p.name, true, 0).unwrap();
         assert!(t.contains("abc tool"), "{t}");
-        let j = transcript(&p.ns, &p.name, false, 0).unwrap();
+        let j = transcript(&g, &p.ns, &p.name, false, 0).unwrap();
         assert!(Json::parse(&j).is_ok());
+        assert!(transcript(&g, &p.ns, "nope", false, 0).is_none());
+        drop(g);
         *h().metrics
             .calls
             .entry((p.ns.clone(), "mock".into(), "m\"x".into(), "ok".into()))
@@ -1799,5 +2220,37 @@ mod tests {
         let m = metrics(&State::default());
         assert!(m.contains("# TYPE ak_model_requests_total counter"));
         assert!(m.contains(r#"ak_model_requests_total{namespace="metrics-test-ns",provider="mock",model="m\"x",outcome="ok"} 1"#));
+    }
+
+    #[test]
+    fn outcome_unknown_for_side_effects_in_flight() {
+        let st = crate::new_state();
+        let p = pod("resume-test-ns");
+        let (tx, _rx) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(tx));
+        let routes = BTreeMap::new();
+        let mut lp = Loop::default();
+        // 有副作用、发出去了、没有结果：不再做，循环以“结果未知”结束
+        lp.calls.push(ToolCall {
+            id: "c1".into(),
+            name: "kv_set".into(),
+            args: Json::Obj(vec![]),
+            call: 3,
+            effect: true,
+            result: None,
+        });
+        let e = exec_calls(&st, &p, "t", &slot, &routes, &[], &mut lp).unwrap_err();
+        assert!(
+            e.starts_with("outcome unknown: tool call c1 (kv_set)"),
+            "{e}"
+        );
+        // 读的工具：再做一次（这里路由表是空的，所以结果是 unknown tool，但不会是结果未知）
+        lp.calls[0].effect = false;
+        exec_calls(&st, &p, "t", &slot, &routes, &[], &mut lp).unwrap();
+        assert_eq!(lp.calls[0].call, 0);
+        assert!(lp.calls[0]
+            .result
+            .as_ref()
+            .is_some_and(|r| r.1.contains("unknown tool")));
     }
 }
