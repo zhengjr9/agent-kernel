@@ -3209,11 +3209,13 @@ impl TaskHost<'_> {
         body: &str,
         source: &str,
     ) -> Option<Result<(u16, String), String>> {
-        let v4 = match ip {
-            ak_proto::ipv6::IpAddr::V4(a) => *a,
-            ak_proto::ipv6::IpAddr::V6(a) => ak_proto::ipv6::v4_of_pod6(a)?,
+        let (v4, peer) = match ip {
+            ak_proto::ipv6::IpAddr::V4(a) => (*a, self.own4),
+            // 经 IPv6 连过去时，对端地址是调用方 Pod 的 IPv6 地址
+            ak_proto::ipv6::IpAddr::V6(a) => (ak_proto::ipv6::v4_of_pod6(a)?, self.own6),
         };
-        self.local_call(v4, port, method, path, body, source)
+        let peer = peer.unwrap_or("").to_string();
+        self.local_call_from(v4, port, method, path, body, source, &peer)
     }
 
     /// `tcp` / `udp` 工具发往 IPv6 地址：路由和 [`TaskHost::http6`] 一样。
@@ -3430,6 +3432,22 @@ impl TaskHost<'_> {
         body: &str,
         source: &str,
     ) -> Option<Result<(u16, String), String>> {
+        let peer = self.own4.unwrap_or("").to_string();
+        self.local_call_from(ip, port, method, path, body, source, &peer)
+    }
+
+    /// [`TaskHost::local_call`]，`peer` 是服务方看到的对端地址（调用方 Pod 自己的 IPv4 或 IPv6 地址）。
+    #[allow(clippy::too_many_arguments)]
+    fn local_call_from(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+        method: &str,
+        path: &str,
+        body: &str,
+        source: &str,
+        peer: &str,
+    ) -> Option<Result<(u16, String), String>> {
         // 本节点的地址：节点的 Pod IP，或者本节点某个服务型 Pod 的 IP
         let mine = |a: &str| ak_proto::dns::parse_ipv4(a) == Some(ip);
         if !self.pod_ip.is_some_and(mine) && !self.local.iter().any(|s| mine(&s.ip)) {
@@ -3446,8 +3464,7 @@ impl TaskHost<'_> {
             return Some(Err("too many nested pod-to-pod calls on this node".into()));
         }
         // 同一个节点上就地跑：对端地址就是调用方 Pod 自己的地址（和走网络时一样）
-        let peer = self.own4.unwrap_or("").to_string();
-        let (code, out) = self.serve_local(idx, method, path, body, source, &peer);
+        let (code, out) = self.serve_local(idx, method, path, body, source, peer);
         Some(Ok((code, out)))
     }
 

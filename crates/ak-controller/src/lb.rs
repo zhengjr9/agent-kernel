@@ -323,6 +323,10 @@ pub fn status_json(lb: &Lb) -> String {
 
 /// `kubectl get svc` 的 EXTERNAL-IP 列。
 pub fn external_ip_text(svc: &crate::k8s::Service) -> String {
+    // ExternalName 的这一列是目标名字（和 kubectl 一样）
+    if let Some(n) = &svc.external_name {
+        return n.clone();
+    }
     match &svc.lb {
         Some(l) if !l.ingress.is_empty() => l.ingress.join(","),
         Some(_) => "<pending>".into(),

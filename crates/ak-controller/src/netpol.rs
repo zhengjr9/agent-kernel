@@ -518,7 +518,13 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
         .filter(|t| !t.phase.finished() && t.id != server.id)
         .filter(|t| {
             let src = End::of_task(t);
-            ingress_allowed(s, &src, &dst, port) && egress_allowed(s, &src, &dst, port)
+            // 按名字列出的只是 podSelector / namespaceSelector 选中的 Pod；`ipBlock` 按连接的源地址判断
+            // （下面的 `net:` 项），和 Kubernetes 一样：双栈的 Pod 从 IPv4 地址连过来时只有 IPv4 的 ipBlock 算数
+            let by_name = End {
+                ip: None,
+                ..src.clone()
+            };
+            ingress_allowed(s, &by_name, &dst, port) && egress_allowed(s, &src, &dst, port)
         })
         .map(|t| {
             // 带上 Pod 的地址：节点按连接的对端地址认出它（Pod 有自己的网络命名空间，源地址就是它的）
