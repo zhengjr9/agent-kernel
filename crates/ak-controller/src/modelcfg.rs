@@ -545,4 +545,54 @@ mod tests {
         assert!(apply_map(&s, &mut c, "team", &kv(&[("apiKeyEnv", "HOME")])).is_err());
         assert!(apply_map(&s, &mut c, "team", &kv(&[("apiKeySecret", "nope/k")])).is_err());
     }
+
+    #[test]
+    fn budgets_parse_and_only_add_up() {
+        let b = parse_budgets(
+            "namespace/daily/usd=5, model/monthly/tokens=2000000;\npod/total/calls=3",
+        )
+        .unwrap();
+        assert_eq!(b.len(), 3);
+        assert_eq!(
+            b[0],
+            Budget {
+                scope: BudgetScope::Namespace,
+                period: Period::Daily,
+                unit: Unit::Usd,
+                limit: 5.0
+            }
+        );
+        assert_eq!(
+            (b[1].scope, b[1].period, b[1].unit),
+            (BudgetScope::Model, Period::Monthly, Unit::Tokens)
+        );
+        assert_eq!(
+            (b[2].scope, b[2].period, b[2].unit),
+            (BudgetScope::Pod, Period::Total, Unit::Calls)
+        );
+        assert_eq!(
+            parse_budgets("ns/day/usd=1").unwrap()[0].period,
+            Period::Daily
+        );
+        for bad in [
+            "namespace/daily=5",
+            "team/daily/usd=1",
+            "pod/weekly/usd=1",
+            "pod/daily/eur=1",
+            "pod/daily/usd=-1",
+            "pod/daily/usd=x",
+        ] {
+            assert!(parse_budgets(bad).is_err(), "{bad}");
+        }
+        // 注解只能再加：集群的一条加上 Pod 的一条，两条都要满足
+        let mut c = Config::default();
+        c.budgets = parse_budgets("namespace/monthly/usd=100").unwrap();
+        apply_annotations(
+            &mut c,
+            &kv(&[("model.ak.dev/budgets", "pod/daily/calls=10")]),
+        )
+        .unwrap();
+        assert_eq!(c.budgets.len(), 2);
+        assert!(apply_annotations(&mut c, &kv(&[("model.ak.dev/budgets", "bogus")])).is_err());
+    }
 }

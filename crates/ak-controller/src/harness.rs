@@ -1527,6 +1527,13 @@ fn exec_calls(
                     let ms = start.elapsed().as_millis() as u64;
                     finish_call(st, pod, trace, lp, i, ok, out, ms);
                     save_loop(st, pod, lp)?;
+                    // 有副作用的调用一有结果就落下来：这之后 akd 重启，它不会被当成“结果未知”
+                    if lp.calls[i].effect
+                        && !hstore::durable(st)
+                        && !hstore::writable(&st.lock().unwrap(), pod.epoch)
+                    {
+                        return Err(LOST.into());
+                    }
                 }
             },
             Some(Route::Mcp { server, tool }) => {
