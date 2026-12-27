@@ -9,12 +9,17 @@
 //! 以及回用户态时 `swapgs` 到 `iretq` 之间（`ak_enter_user` 末尾）。这时来的 NMI、#MC、#DB
 //! （都不受 IF 控制）按 RPL 判断会以为 GS 已经是内核的，一碰每 CPU 数据就是读地址 0 附近，缺页、崩溃。
 //!
-//! 所以 IST 上的向量（#DB 1、NMI 2、#DF 8、#PF 14、#MC 18）不看 RPL，而是像 Linux 的
-//! `paranoid_entry` 那样按值判断：读 MSR_GS_BASE，和这个 CPU 内核 GS 的已知值比较，不一样才
+//! 所以 IST 上的向量（#DB 1 → IST4、NMI 2 → IST2、#DF 8 → IST1、#MC 18 → IST3）不看 RPL，而是像
+//! Linux 的 `paranoid_entry` 那样按值判断：读 MSR_GS_BASE，和这个 CPU 内核 GS 的已知值比较，不一样才
 //! `swapgs`，返回前再换回去。“已知值”存在每个 IST 栈顶上面的 64 字节数据区里（[`setup`] 填），
 //! 进来时 rsp 离栈顶的距离是固定的，所以不用 GS 就能找到它。没有打开 FSGSBASE（不让用户态写 GS 基址），
-//! 所以用 `rdmsr` 而不是 `rdgsbase`。从用户态（RPL 3）来的 #DB / #PF / #MC 一定是用户的 GS，
+//! 所以用 `rdmsr` 而不是 `rdgsbase`。从用户态（RPL 3）来的 #DB / #MC 一定是用户的 GS，
 //! 照旧 `swapgs` 后交给进程运行时（不返回）；#DF 总是当内核态处理（停机）。
+//!
+//! 缺页（#PF）和 Linux 一样不走 IST：两个窗口里只有 `swapgs`、`iretq` 和对内核栈的访问，不会缺页，
+//! 按 RPL 判断就够了；而放在 IST 上的话，缺页处理里（包括 `user_trap` 存现场、崩溃转储）再缺页会从
+//! 同一个栈顶进来、盖掉外层的帧。内核栈溢出时缺页的帧压不上去（栈指针已经在保护页里），CPU 转成
+//! 双重错误，在 IST1 上报告“内核栈溢出”（crash.rs 按 CR2 认保护页）并写崩溃记录，不会三重错误。
 //!
 //! ## NMI 和 NMI 嵌套
 //!
@@ -50,10 +55,9 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const IST_DF: u64 = 1;
-pub const IST_PF: u64 = 2;
-pub const IST_NMI: u64 = 3;
-pub const IST_MC: u64 = 4;
-pub const IST_DB: u64 = 5;
+pub const IST_NMI: u64 = 2;
+pub const IST_MC: u64 = 3;
+pub const IST_DB: u64 = 4;
 /// 每块 IST 栈（和 NMI 工作栈）顶上留的数据区
 const DATA: u64 = 64;
 
@@ -69,7 +73,7 @@ const MCG_CTL: u32 = 0x17B;
 global_asm!(
     r#"
     .section .text
-    // IST 上的异常（#DB 1、#DF 8、#PF 14、#MC 18）：桩已经压了错误码（或 0）和向量号，
+    // IST 上的异常（#DB 1、#DF 8、#MC 18）：桩已经压了错误码（或 0）和向量号，
     // 进来时 rsp = D - 56，D 是这块 IST 栈的数据区，[D] 是这个 CPU 内核 GS 的值
     .global ak_paranoid_entry
 ak_paranoid_entry:
@@ -139,7 +143,7 @@ ak_paranoid_entry:
     add rsp, 16
     iretq
 
-    // NMI（IST3）：进来时 rsp = D - 40（硬件帧，没有错误码）；[D + 24] = W，NMI 工作栈的数据区：
+    // NMI（IST2）：进来时 rsp = D - 40（硬件帧，没有错误码）；[D + 24] = W，NMI 工作栈的数据区：
     // [W + 8] NEST，[W + 16] PENDING，[W + 24] 内核 GS 的值；外层 NMI 的帧复制在 [W - 40, W)
     .global ak_nmi_entry
 ak_nmi_entry:
@@ -292,7 +296,7 @@ ak_edge_enter_bad_ss:
     swapgs
     jmp ak_user_iret
 
-    // 启动处理器的 NMI、#MC、#DB 栈（双重错误和缺页的在 boot.rs），每块下面一页保护页
+    // 启动处理器的 NMI 栈、NMI 工作栈、#MC 栈（双重错误和 #DB 的在 boot.rs），每块下面一页保护页
     .section .bss
     .balign 4096
     .global ak_ist_nmi_guard
@@ -313,12 +317,6 @@ ak_ist_mc_guard:
     .skip 16 * 1024
     .global ak_ist_mc_top
 ak_ist_mc_top:
-    .global ak_ist_db_guard
-ak_ist_db_guard:
-    .skip 4096
-    .skip 16 * 1024
-    .global ak_ist_db_top
-ak_ist_db_top:
 "#,
     krsp = const crate::sched::OFF_USER_KRSP,
     ctx = const crate::sched::OFF_USER_CTX,
@@ -330,11 +328,9 @@ extern "C" {
     static ak_ist_nmi_top: u8;
     static ak_nmi_work_top: u8;
     static ak_ist_mc_top: u8;
-    static ak_ist_db_top: u8;
     static ak_ist_nmi_guard: u8;
     static ak_nmi_work_guard: u8;
     static ak_ist_mc_guard: u8;
-    static ak_ist_db_guard: u8;
     static ak_nmi_int3_ret: u8;
     fn ak_nmi_test_int3();
     fn ak_syscall_entry();
@@ -348,7 +344,7 @@ pub static AK_NMI_NESTED: AtomicU64 = AtomicU64::new(0);
 pub static AK_NMI_REDIRECTS: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub static AK_NMI_REPEATS: AtomicU64 = AtomicU64::new(0);
-/// IST 上的异常（#DB / #DF / #PF / #MC）在内核态遇到用户 GS 的次数
+/// IST 上的异常（#DB / #DF / #MC）在内核态遇到用户 GS 的次数
 #[no_mangle]
 pub static AK_IST_GS_WINDOW: AtomicU64 = AtomicU64::new(0);
 
@@ -382,13 +378,12 @@ static NEST_REQ: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX
 pub static NEST_DONE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// 每个 CPU 的 IST 栈、NMI 工作栈和中转栈的范围 [低, 高)，中断栈检查用
-static mut RANGES: [[(u64, u64); 7]; MAX_CPUS] = [[(0, 0); 7]; MAX_CPUS];
+static mut RANGES: [[(u64, u64); 6]; MAX_CPUS] = [[(0, 0); 6]; MAX_CPUS];
 
 /// 一个 CPU 的各块栈的栈顶和大小
 pub struct Stacks {
     pub rsp0: (u64, u64),
     pub df: (u64, u64),
-    pub pf: (u64, u64),
     pub nmi: (u64, u64),
     pub nmi_work: (u64, u64),
     pub mc: (u64, u64),
@@ -405,11 +400,11 @@ pub fn bsp_stacks(rsp0: u64) -> Stacks {
     Stacks {
         rsp0: (rsp0, 64 << 10),
         df: (top(core::ptr::addr_of!(ist_df_top)), 16 << 10),
-        pf: (top(core::ptr::addr_of!(ist_pf_top)), 32 << 10),
         nmi: (top(core::ptr::addr_of!(ak_ist_nmi_top)), 16 << 10),
         nmi_work: (top(core::ptr::addr_of!(ak_nmi_work_top)), 32 << 10),
         mc: (top(core::ptr::addr_of!(ak_ist_mc_top)), 16 << 10),
-        db: (top(core::ptr::addr_of!(ak_ist_db_top)), 16 << 10),
+        // boot.rs 里原来给缺页用的那块 IST 栈（缺页不再走 IST，见上面）
+        db: (top(core::ptr::addr_of!(ist_pf_top)), 32 << 10),
     }
 }
 
@@ -419,7 +414,6 @@ pub fn ap_stacks() -> Stacks {
     Stacks {
         rsp0: s(16 << 10),
         df: s(16 << 10),
-        pf: s(16 << 10),
         nmi: s(16 << 10),
         nmi_work: s(32 << 10),
         mc: s(16 << 10),
@@ -428,21 +422,15 @@ pub fn ap_stacks() -> Stacks {
 }
 
 /// 启动处理器那几块保护页（paging.rs 把它们设成不映射）
-pub fn bsp_guard_pages() -> [u64; 4] {
+pub fn bsp_guard_pages() -> [u64; 3] {
     [
         sym(core::ptr::addr_of!(ak_ist_nmi_guard)),
         sym(core::ptr::addr_of!(ak_nmi_work_guard)),
         sym(core::ptr::addr_of!(ak_ist_mc_guard)),
-        sym(core::ptr::addr_of!(ak_ist_db_guard)),
     ]
 }
 
-pub const BSP_GUARD_NAMES: [&str; 4] = [
-    "NMI stack",
-    "NMI work stack",
-    "machine-check stack",
-    "debug stack",
-];
+pub const BSP_GUARD_NAMES: [&str; 3] = ["NMI stack", "NMI work stack", "machine-check stack"];
 
 /// 第 `c` 个 CPU 内核 GS 的值（它的每 CPU 数据的地址）
 fn kgs(c: usize) -> u64 {
@@ -461,7 +449,6 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
         d
     };
     let df = data(s.df.0);
-    let pf = data(s.pf.0);
     let mc = data(s.mc.0);
     let db = data(s.db.0);
     let nmi = data(s.nmi.0);
@@ -471,7 +458,7 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
         ((nmi + 24) as *mut u64).write(w);
         ((w + 24) as *mut u64).write(g);
         let r = &mut (*core::ptr::addr_of_mut!(RANGES))[c];
-        for (i, (top, size)) in [s.rsp0, s.df, s.pf, s.nmi, s.nmi_work, s.mc, s.db]
+        for (i, (top, size)) in [s.rsp0, s.df, s.nmi, s.nmi_work, s.mc, s.db]
             .iter()
             .enumerate()
         {
@@ -480,7 +467,6 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
     }
     let mut ist = [0u64; 7];
     ist[(IST_DF - 1) as usize] = df;
-    ist[(IST_PF - 1) as usize] = pf;
     ist[(IST_NMI - 1) as usize] = nmi;
     ist[(IST_MC - 1) as usize] = mc;
     ist[(IST_DB - 1) as usize] = db;

@@ -304,7 +304,8 @@ fn gs_is_kernel() -> bool {
 }
 
 struct Stress {
-    deadline: u64,
+    /// 主线程判断够了以后置位，风暴线程和用户线程看到就收工
+    stop: core::sync::atomic::AtomicBool,
     runs: AtomicU64,
     bad: crate::sync::SpinLock<Vec<String>>,
     migrations: AtomicU64,
@@ -323,7 +324,7 @@ fn stress(t: &mut Tally, secs: u64, ext: bool) {
     let before: Vec<u64> = (0..n).map(nmis).collect();
     let nested0 = counter(&AK_NMI_NESTED);
     let s = Arc::new(Stress {
-        deadline: crate::clock::millis() + secs * 1000,
+        stop: core::sync::atomic::AtomicBool::new(false),
         runs: AtomicU64::new(0),
         bad: crate::sync::SpinLock::new(Vec::new()),
         migrations: AtomicU64::new(0),
@@ -341,7 +342,7 @@ fn stress(t: &mut Tally, secs: u64, ext: bool) {
             let next = apic_of((c + 1) % n);
             let me = apic_of(c);
             let mut i = 0u64;
-            while crate::clock::millis() < s2.deadline {
+            while !s2.stop.load(Ordering::Acquire) {
                 for _ in 0..16 {
                     crate::apic::send_nmi(next);
                     crate::apic::send_nmi(me);
@@ -361,7 +362,7 @@ fn stress(t: &mut Tally, secs: u64, ext: bool) {
             s.workers.fetch_add(1, Ordering::AcqRel);
             crate::sched::spawn(&format!("edge-user{c}.{k}"), 1, None, move || {
                 let mut j = 0u64;
-                while crate::clock::millis() < s2.deadline {
+                while !s2.stop.load(Ordering::Acquire) {
                     let (argv, code, want): (&[&str], i64, &str) = match j % 4 {
                         0 | 2 => (&["/bin/edge", "stress", "64"], 0, "stress ok"),
                         1 => (&["/bin/evil", "null"], 139, "null pointer"),
@@ -401,9 +402,28 @@ fn stress(t: &mut Tally, secs: u64, ext: bool) {
             });
         }
     }
+    // 至少跑 `secs` 秒；宿主机很忙（TCG、和别的测试抢 CPU）时客户机拿到的时间少，再延长到每个 CPU
+    // 都处理过 NMI、有 NMI 打进过用户态（单 CPU 且没有外部 NMI 时打不进去，见上面）、用户程序跑了
+    // 每个 CPU 至少 4 个为止，最多再等 120 秒
+    let t0 = crate::clock::millis();
+    let enough = || {
+        let user: u64 = (0..n)
+            .map(|c| NMIS_USER[c].load(Ordering::Relaxed))
+            .sum::<u64>()
+            - before_user;
+        (0..n).all(|c| nmis(c) > before[c])
+            && (user > 0 || (n == 1 && !ext))
+            && s.runs.load(Ordering::Relaxed) >= 4 * n as u64
+    };
     wait(
-        || s.workers.load(Ordering::Acquire) == 0,
+        || crate::clock::millis() >= t0 + secs * 1000 && enough(),
         secs * 1000 + 120_000,
+    );
+    s.stop.store(true, Ordering::Release);
+    wait(|| s.workers.load(Ordering::Acquire) == 0, 120_000);
+    crate::println!(
+        "[edgetest]      storm ran {} ms",
+        crate::clock::millis() - t0
     );
     let bad = s.bad.lock().clone();
     let runs = s.runs.load(Ordering::Relaxed);
@@ -556,7 +576,8 @@ fn overflow(n: u64) -> u64 {
     overflow(n + 1) + pad[7]
 }
 
-/// `crashtest=kstack`：内核线程栈溢出，踩到 kstack.rs 的保护区（缺页在 IST2 上报告、写崩溃记录）；
+/// `crashtest=kstack`：内核线程栈溢出，踩到 kstack.rs 的保护区（缺页的帧压不上去，变成双重错误，
+/// 在 IST1 上报告、写崩溃记录）；
 /// `crashtest=dfault`：#GP 的门设成不存在后触发 #GP，投递时再出 #NP，变成双重错误（IST1）。
 pub fn crash(kind: &str) -> ! {
     match kind {

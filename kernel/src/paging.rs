@@ -54,9 +54,9 @@ fn sym(p: *const u8) -> u64 {
     p as u64
 }
 
-/// 各个内核栈下面的保护页（不映射）：启动栈、双重错误 / 缺页的 IST 栈、陷入栈，
-/// 以及 entry.rs 里 NMI / NMI 工作栈 / #MC / #DB 的栈。
-pub fn guard_pages() -> [u64; 8] {
+/// 各个内核栈下面的保护页（不映射）：启动栈、双重错误 / #DB 的 IST 栈（#DB 用的是 boot.rs 里的
+/// ist_pf）、陷入栈，以及 entry.rs 里 NMI / NMI 工作栈 / #MC 的栈。
+pub fn guard_pages() -> [u64; 7] {
     let e = crate::entry::bsp_guard_pages();
     [
         sym(core::ptr::addr_of!(boot_stack_guard)),
@@ -66,7 +66,6 @@ pub fn guard_pages() -> [u64; 8] {
         e[0],
         e[1],
         e[2],
-        e[3],
     ]
 }
 
@@ -76,12 +75,11 @@ pub fn in_guard(va: u64) -> Option<&'static str> {
     let names = [
         "boot stack",
         "double-fault stack",
-        "page-fault stack",
+        "debug stack",
         "trap stack",
         e[0],
         e[1],
         e[2],
-        e[3],
     ];
     guard_pages()
         .iter()

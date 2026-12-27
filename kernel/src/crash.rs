@@ -101,9 +101,9 @@ pub fn exception(f: &Frame) -> ! {
         f.error,
         if f.cs & 3 == 3 { "user" } else { "kernel" }
     );
+    let guard = crate::paging::in_guard(cr2)
+        .or_else(|| crate::kstack::in_guard(cr2).then_some("kernel thread stack"));
     if f.vector == 14 {
-        let guard = crate::paging::in_guard(cr2)
-            .or_else(|| crate::kstack::in_guard(cr2).then_some("kernel thread stack"));
         match guard {
             Some(stack) if f.rsp.abs_diff(cr2) < 64 * 1024 => {
                 out!("    kernel stack overflow: {stack} hit its guard page at {cr2:#x}\n")
@@ -138,7 +138,16 @@ pub fn exception(f: &Frame) -> ! {
         );
     }
     if f.vector == 8 {
-        out!("    double fault: an exception while delivering another one (handled on IST1)\n");
+        // 缺页不走 IST：栈指针已经落进保护页时缺页的帧压不上去，CPU 转成双重错误（IST1）。
+        // CR2 还是那次缺页的地址，栈指针就在它附近
+        match guard {
+            Some(stack) if f.rsp.abs_diff(cr2) < 64 * 1024 => out!(
+                "    kernel stack overflow: {stack} hit its guard page at {cr2:#x} (the page fault could not be pushed on that stack: double fault, handled on IST1)\n"
+            ),
+            _ => out!(
+                "    double fault: an exception while delivering another one (handled on IST1)\n"
+            ),
+        }
     }
     out!(
         "    rip={:#x} rsp={:#x} rflags={:#x} cr2={:#x} cs={:#x}\n",

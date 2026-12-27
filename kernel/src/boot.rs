@@ -110,7 +110,8 @@ boot_stack:
     .skip 256 * 1024
     .global boot_stack_top
 boot_stack_top:
-    // 双重错误（IST1）、缺页（IST2）各自的栈，用户态进来的其他异常用陷入栈（TSS.RSP0）
+    // 双重错误（IST1）的栈；ist_pf 这块现在是 #DB（IST4）的栈（名字沿用，缺页不再走 IST，见 entry.rs）；
+    // 用户态进来的其他异常用陷入栈（TSS.RSP0）
     .global ist_df_guard
 ist_df_guard:
     .skip 4096

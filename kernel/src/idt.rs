@@ -11,7 +11,8 @@
 //!   回到进入用户态的那个内核调用点（`process::Process::enter` 返回）。用户进程跑在调度器的内核线程里，
 //!   所以时钟中断打断用户程序以后，那个线程回到内核再决定让不让出 CPU（见 process.rs）。
 //!
-//! 双重错误、NMI 用 IST1，缺页用 IST2（内核栈溢出时还有栈可用），每个 CPU 的 TSS 各有一套，见 gdt.rs。
+//! 双重错误 IST1、NMI IST2、机器检查 IST3、#DB IST4（偏执入口，见 entry.rs），每个 CPU 的 TSS 各有一套，
+//! 见 gdt.rs。缺页不走 IST：内核栈溢出时缺页的帧压不上去，变成双重错误，在 IST1 上报告。
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,7 +59,7 @@ isr_2:
     ISR_ERR 11
     ISR_ERR 12
     ISR_ERR 13
-    PARANOID_ERR 14
+    ISR_ERR 14
     ISR_NOERR 15
     ISR_NOERR 16
     ISR_ERR 17
@@ -417,12 +418,11 @@ pub fn init() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         for (v, &h) in ak_isr_table.iter().enumerate() {
-            use crate::entry::{IST_DB, IST_DF, IST_MC, IST_NMI, IST_PF};
+            use crate::entry::{IST_DB, IST_DF, IST_MC, IST_NMI};
             let ist: u64 = match v {
                 1 => IST_DB,
                 2 => IST_NMI,
                 8 => IST_DF,
-                14 => IST_PF,
                 18 => IST_MC,
                 _ => 0,
             };
