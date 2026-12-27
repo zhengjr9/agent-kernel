@@ -1010,7 +1010,8 @@ impl State {
             return;
         }
         t.adopt_by = None;
-        if t.attempts >= MAX_ATTEMPTS {
+        // 镜像容器按 restartPolicy 的重启不算重试次数
+        if t.attempts.saturating_sub(crate::oci::restarts(id)) >= MAX_ATTEMPTS {
             t.phase = Phase::Failed;
             t.reason = format!("{why}; gave up after {} attempts", t.attempts);
             t.finished = Some(unix_now());

@@ -4101,16 +4101,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             ),
             None if matches!(
                 crate::pb::kind_of(&req.raw).as_deref(),
-                Some("Deployment" | "Job" | "CronJob" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Pod")
+                Some("DaemonSet" | "StatefulSet" | "ReplicaSet")
             ) => status_err(
-                422,
-                "Invalid",
-                "this object came from a container image (kubectl create/run --image); agent-kernel workloads are AgentScript programs, so write a manifest with spec.program and use kubectl apply -f",
+                415,
+                "UnsupportedMediaType",
+                "protobuf request bodies for this workload kind are not decoded; write a manifest and use kubectl apply -f (Deployment, Job, CronJob and Pod are decoded, so kubectl create deployment|job|cronjob --image work)",
             ),
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest and RBAC objects; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
             ),
         };
     }

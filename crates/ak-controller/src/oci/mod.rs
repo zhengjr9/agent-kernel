@@ -191,6 +191,8 @@ pub struct PodImage {
     pub pull_policy: String,
     /// `spec.imagePullSecrets[].name`
     pub pull_secrets: Vec<String>,
+    /// `spec.restartPolicy`（Always、OnFailure、Never；没写时和 Kubernetes 一样是 Always）
+    pub restart_policy: String,
 }
 
 fn str_list(j: Option<&Json>, what: &str) -> Result<Option<Vec<String>>, String> {
@@ -257,6 +259,15 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
             return Err("spec.containers[0].command / args must not contain newlines".into());
         }
     }
+    let restart_policy = match spec.get("restartPolicy").and_then(Json::str) {
+        None | Some("") => "Always".to_string(),
+        Some(p @ ("Always" | "OnFailure" | "Never")) => p.to_string(),
+        Some(p) => {
+            return Err(format!(
+                "spec.restartPolicy: Unsupported value: {p:?}: supported values: \"Always\", \"OnFailure\", \"Never\""
+            ))
+        }
+    };
     let pull_secrets = spec
         .get("imagePullSecrets")
         .and_then(Json::arr)
@@ -277,6 +288,7 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
         working_dir,
         pull_policy,
         pull_secrets,
+        restart_policy,
     }))
 }
 
@@ -848,6 +860,14 @@ pub fn prepare(s: &mut State, id: u64) -> Result<Option<RunImage>, String> {
     let Some(pi) = t.spec.image.clone() else {
         return Ok(None);
     };
+    if let Some(left) = restart_wait(id) {
+        return Err(format!(
+            "CrashLoopBackOff: back-off {}s restarting failed container={} pod={}",
+            left.as_secs().max(1),
+            pi.name,
+            t.meta.name
+        ));
+    }
     let attempt = t.attempts;
     let ns = t.meta.namespace.clone();
     let r = ImageRef::parse(&pi.image).map_err(|e| format!("InvalidImageName: {e}"))?;
@@ -1052,6 +1072,10 @@ pub fn forget_gone(s: &State) {
         .lock()
         .unwrap()
         .retain(|id, _| s.tasks.contains_key(id));
+    RESTARTS
+        .lock()
+        .unwrap()
+        .retain(|id, _| s.tasks.contains_key(id));
     // Always 的拉取状态每个 Pod 一条：Pod 没了就不要了
     PULLS.lock().unwrap().retain(|k, _| {
         let parts: Vec<&str> = k.split('|').collect();
@@ -1092,6 +1116,106 @@ pub fn chunk(s: &State, node: &str, id: u64, digest: &str, off: u64) -> Result<S
     let mut buf = vec![0u8; CHUNK.min((total - off.min(total)) as usize)];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
     Ok(format!("{total}\n{}", json::b64_encode(&buf)))
+}
+
+// ------------------------------------------------------------------ 重启（restartPolicy）
+
+/// 容器重启的记录：任务号 → (重启了几次, 什么时候之前不重启, 上一次的退出：退出码、原因、开始、结束)
+struct Restart {
+    count: u32,
+    until: Instant,
+    last: (i32, String, Option<u64>, Option<u64>),
+}
+
+static RESTARTS: Mutex<BTreeMap<u64, Restart>> = Mutex::new(BTreeMap::new());
+
+/// CrashLoopBackOff 的等待：10 秒起、翻倍、最多 5 分钟（和 kubelet 一样）；跑满 10 分钟才退出的从头算
+const RESTART_START: Duration = Duration::from_secs(10);
+const RESTART_MAX: Duration = Duration::from_secs(300);
+
+fn restart_wait(id: u64) -> Option<Duration> {
+    let g = RESTARTS.lock().unwrap();
+    let r = g.get(&id)?;
+    let now = Instant::now();
+    (r.until > now).then(|| r.until - now)
+}
+
+/// 容器重启了几次（`restartCount`；节点掉线的重排不算）
+pub fn restarts(id: u64) -> u32 {
+    RESTARTS.lock().unwrap().get(&id).map_or(0, |r| r.count)
+}
+
+/// 上一次运行的退出（`containerStatuses[].lastState.terminated`）
+pub fn last_state(id: u64) -> Option<(i32, String, Option<u64>, Option<u64>)> {
+    RESTARTS.lock().unwrap().get(&id).map(|r| r.last.clone())
+}
+
+/// 节点报了结果（RESULT）以后调：镜像容器按 restartPolicy 要重启时，Pod 回到 Pending
+/// （容器状态 `waiting: CrashLoopBackOff`），等退避时间过了调度器再发 RUN；返回是否重启。
+pub fn after_exit(s: &mut State, id: u64) -> bool {
+    use crate::state::Phase;
+    let Some(t) = s.tasks.get_mut(&id) else {
+        return false;
+    };
+    let Some(pi) = &t.spec.image else {
+        return false;
+    };
+    let restart = match pi.restart_policy.as_str() {
+        "Always" => t.phase.finished(),
+        "OnFailure" => t.phase == Phase::Failed,
+        _ => false,
+    };
+    if !restart {
+        return false;
+    }
+    let name = pi.name.clone();
+    let code = t
+        .exit_code
+        .unwrap_or(if t.phase == Phase::Succeeded { 0 } else { 1 });
+    let reason = if t.phase == Phase::Succeeded {
+        "Completed"
+    } else if t.reason == "OOMKilled" {
+        "OOMKilled"
+    } else {
+        "Error"
+    };
+    let ran = match (t.started, t.finished) {
+        (Some(a), Some(b)) => b.saturating_sub(a),
+        _ => 0,
+    };
+    let (count, wait) = {
+        let mut g = RESTARTS.lock().unwrap();
+        let r = g.entry(id).or_insert(Restart {
+            count: 0,
+            until: Instant::now(),
+            last: (0, String::new(), None, None),
+        });
+        // 跑了 10 分钟以上才退出的：退避从头算
+        let streak = if ran >= 600 { 0 } else { r.count };
+        let wait = RESTART_START
+            .saturating_mul(1 << streak.min(10))
+            .min(RESTART_MAX);
+        r.count += 1;
+        r.until = Instant::now() + wait;
+        r.last = (code, reason.to_string(), t.started, t.finished);
+        (r.count, wait)
+    };
+    t.phase = Phase::Pending;
+    t.node = None;
+    t.finished = None;
+    t.exit_code = None;
+    t.reason = format!(
+        "CrashLoopBackOff: back-off {}s restarting failed container={name} pod={}",
+        wait.as_secs(),
+        t.meta.name
+    );
+    let msg = format!(
+        "Back-off restarting failed container {name} (exit code {code}, restart {count}, next in {}s)",
+        wait.as_secs()
+    );
+    let obj = Some(crate::state::ObjRef::pod(t));
+    s.event_for(obj, "control-plane", "kubelet", "image.backoff", &msg);
+    true
 }
 
 #[cfg(test)]

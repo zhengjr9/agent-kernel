@@ -146,3 +146,20 @@ mod tests {
         assert_eq!(v.find_free(0x1000, 0x1000, 0x9000), Some(0x6000));
     }
 }
+
+#[cfg(test)]
+mod dbg_tests {
+    use super::*;
+    #[test]
+    fn stack_like() {
+        let top = 0x7fff_ffff_0000u64 - (24 << 20);
+        let mut v = Vmas::new();
+        v.insert(0x7fff_ffff_0000 - (8 << 20), 0x7fff_ffff_0000, 3);
+        let p = v.find_free(2101248, 0x1000_0000_0000, top).unwrap();
+        std::println!("p={p:#x}");
+        v.insert(p, p + 2101248, 0);
+        assert!(v.protect(p + 4096, p + 4096 + 2097152, 3));
+        std::println!("{:?}", v.iter().collect::<Vec<_>>());
+        assert_eq!(v.find(top - 0x32a8).map(|x| x.prot), Some(3));
+    }
+}

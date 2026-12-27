@@ -284,6 +284,9 @@ pub fn tick(s: &mut State) -> usize {
                         } else {
                             format!("had untolerated taint {{{}: {}}}", tn.key, tn.value)
                         }
+                    } else if t.spec.image.is_some() && !n.features.iter().any(|f| f == "oci") {
+                        // OCI 镜像要内核的 Linux 系统调用 ABI（模拟节点、老内核没有）
+                        "cannot run container images (no feat.oci)".to_string()
                     } else if !fits(n, &t.spec) {
                         "don't have what the pod needs (caps, vmx or runtimeClass)".to_string()
                     } else if let Err(r) = crate::topology::check(s, t, n) {

@@ -1500,7 +1500,8 @@ fn sys(
             if a % 4096 != 0 {
                 return Ok(Err(EINVAL));
             }
-            let prot = b as u32 & 7;
+            // mprotect(addr, len, prot)
+            let prot = d as u32 & 7;
             if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
                 return Ok(Err(EACCES));
             }

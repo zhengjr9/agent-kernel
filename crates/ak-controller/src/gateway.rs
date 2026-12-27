@@ -440,6 +440,8 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                     t.exit_code = Some(code as i32);
                 }
             }
+            // OCI 镜像的容器：按 restartPolicy 重启（CrashLoopBackOff）
+            crate::oci::after_exit(s, id);
             // 实时输出不要了（完整输出在 Pod 里），是否实时发留着（Pod 重跑时接着发）
             if let Some(x) = s.stdio.get_mut(&id) {
                 x.live = String::new();

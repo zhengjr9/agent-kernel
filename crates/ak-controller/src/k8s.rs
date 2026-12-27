@@ -637,7 +637,8 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     let fuel = spec
         .get("fuel")
         .and_then(Json::u64)
-        .unwrap_or(100_000)
+        // OCI 镜像的容器没写 fuel 时给上限（100 秒 CPU 一次运行；长期跑的服务大多在睡）
+        .unwrap_or(if image.is_some() { 10_000_000 } else { 100_000 })
         .clamp(1, 10_000_000);
     let sel = spec.get("nodeSelector");
     let require_vmx = spec.get("requireVmx").and_then(Json::bool).unwrap_or(false)
@@ -900,7 +901,12 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw("env", &env)
         .raw("envFrom", &env_from)
         .raw("agent", &crate::governance::agent_json(&s.agent))
-        .s("restartPolicy", "Never")
+        .s(
+            "restartPolicy",
+            s.image
+                .as_ref()
+                .map_or("Never", |p| p.restart_policy.as_str()),
+        )
         .raw(
             "imagePullSecrets",
             &s.image
@@ -1251,7 +1257,16 @@ fn container_status(t: &Task) -> String {
                         )
                         .opt_s(
                             "message",
-                            (!ok && !t.reason.is_empty()).then_some(t.reason.as_str()),
+                            if t.spec.image.is_some() {
+                                // 镜像容器：节点报的最后一条错误（退出码、段错误、超限……）
+                                t.output
+                                    .lines()
+                                    .rev()
+                                    .find_map(|l| l.strip_prefix("error: "))
+                                    .filter(|_| !ok)
+                            } else {
+                                (!ok && !t.reason.is_empty()).then_some(t.reason.as_str())
+                            },
                         )
                         .opt_s("startedAt", started.as_deref())
                         .opt_s("finishedAt", t.finished.map(rfc3339).as_deref())
@@ -1273,6 +1288,7 @@ fn container_status(t: &Task) -> String {
                                 | "InvalidImageName"
                                 | "ContainerCreating"
                                 | "CreateContainerError"
+                                | "CrashLoopBackOff"
                         ) =>
                 {
                     (r, Some(m))
@@ -1331,6 +1347,24 @@ fn container_status(t: &Task) -> String {
         )
         .n("restartCount", t.attempts.saturating_sub(1) as u64)
         .raw("state", &state)
+        .raw(
+            "lastState",
+            &crate::oci::last_state(t.id)
+                .map(|(code, reason, a, b)| {
+                    Obj::new()
+                        .raw(
+                            "terminated",
+                            &Obj::new()
+                                .n("exitCode", code as i64)
+                                .s("reason", &reason)
+                                .opt_s("startedAt", a.map(rfc3339).as_deref())
+                                .opt_s("finishedAt", b.map(rfc3339).as_deref())
+                                .finish(),
+                        )
+                        .finish()
+                })
+                .unwrap_or_else(|| "{}".into()),
+        )
         .finish()])
 }
 
