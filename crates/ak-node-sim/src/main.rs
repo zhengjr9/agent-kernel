@@ -137,6 +137,80 @@ struct PodNet {
     /// 不阻塞的 http：每个请求一个线程，结果从通道取
     pending:
         std::collections::BTreeMap<u32, std::sync::mpsc::Receiver<Result<(u16, String), String>>>,
+    /// agent 选的 Pod（`netns_use`）：发往 Pod 网络（127.10.0.0/16）的连接先绑这个 Pod 的地址，
+    /// 对方看到的源地址就是 Pod IP。模拟节点没有真正的网络命名空间（端口空间、回环和宿主机共用），
+    /// 只做到源地址这一点
+    current: Option<std::net::Ipv4Addr>,
+}
+
+/// 发往模拟 Pod 网络（127.10.0.0/16）时用的源地址：选了 Pod 而且目标在 Pod 网络上才绑。
+fn pod_source(
+    src: Option<std::net::Ipv4Addr>,
+    dst: &std::net::SocketAddr,
+) -> Option<std::net::Ipv4Addr> {
+    let pod = |a: &std::net::Ipv4Addr| a.octets()[0] == 127 && a.octets()[1] == 10;
+    match dst.ip() {
+        std::net::IpAddr::V4(d) if pod(&d) => src.filter(pod),
+        _ => None,
+    }
+}
+
+/// 先绑源地址再连（std 没有 bind-before-connect，Linux 上直接调 libc 的 socket / bind / connect）。
+#[cfg(target_os = "linux")]
+fn connect_from(src: std::net::Ipv4Addr, sa: &std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    use std::os::fd::FromRawFd;
+    #[repr(C)]
+    struct SockAddrIn {
+        family: u16,
+        port: [u8; 2],
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+    extern "C" {
+        fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
+        fn connect(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let std::net::SocketAddr::V4(dst) = sa else {
+        return TcpStream::connect_timeout(sa, Duration::from_secs(5));
+    };
+    let mk = |ip: std::net::Ipv4Addr, port: u16| SockAddrIn {
+        family: 2,
+        port: port.to_be_bytes(),
+        addr: ip.octets(),
+        zero: [0; 8],
+    };
+    let len = std::mem::size_of::<SockAddrIn>() as u32;
+    // AF_INET, SOCK_STREAM | SOCK_CLOEXEC
+    let fd = unsafe { socket(2, 1 | 0o2000000, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let local = mk(src, 0);
+    let remote = mk(*dst.ip(), dst.port());
+    // SAFETY: fd 是刚建的 socket，地址结构按 Linux 的 sockaddr_in 排列
+    unsafe {
+        if bind(fd, &local, len) != 0 || connect(fd, &remote, len) != 0 {
+            let e = std::io::Error::last_os_error();
+            close(fd);
+            return Err(e);
+        }
+        Ok(TcpStream::from_raw_fd(fd))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connect_from(_src: std::net::Ipv4Addr, sa: &std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(sa, Duration::from_secs(5))
+}
+
+/// 连一个地址；发往 Pod 网络时用 Pod 自己的地址作源地址。
+fn dial(sa: &std::net::SocketAddr, src: Option<std::net::Ipv4Addr>) -> std::io::Result<TcpStream> {
+    match pod_source(src, sa) {
+        Some(ip) => connect_from(ip, sa),
+        None => TcpStream::connect_timeout(sa, Duration::from_secs(5)),
+    }
 }
 
 /// 按行协议的一条连接：不阻塞地读，收齐一行交给 agent，等它回答再交下一行。
@@ -153,6 +227,8 @@ struct LineConn {
     /// 第一行是别的 agent 发的 `AK-SOURCE …` 时记下的来源
     source: String,
     first: bool,
+    /// 对端地址
+    peer: String,
 }
 
 type Request = (String, String, Vec<(String, String)>, String);
@@ -238,16 +314,16 @@ fn read_raw(s: &mut TcpStream) -> Option<String> {
 }
 
 /// `udp://地址:端口`：发一个数据报，等 3 秒内回来的第一个（`udp` 工具）。
-fn udp(url: &str, data: &str) -> Result<(u16, String), String> {
+fn udp(url: &str, data: &str, src: Option<std::net::Ipv4Addr>) -> Result<(u16, String), String> {
     let hp = url.strip_prefix("udp://").ok_or("bad udp address")?;
     let sa: std::net::SocketAddr = hp.parse().map_err(|_| format!("bad address {hp}"))?;
     if data.len() > 1400 {
         return Err("a UDP datagram can carry at most 1400 bytes here".into());
     }
-    let local = if sa.ip().is_loopback() {
-        "127.0.0.1:0"
-    } else {
-        "0.0.0.0:0"
+    let local: std::net::SocketAddr = match pod_source(src, &sa) {
+        Some(ip) => std::net::SocketAddr::new(ip.into(), 0),
+        None if sa.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
+        None => "0.0.0.0:0".parse().unwrap(),
     };
     let s = std::net::UdpSocket::bind(local).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
@@ -266,12 +342,11 @@ fn udp(url: &str, data: &str) -> Result<(u16, String), String> {
 }
 
 /// `tcp://地址:端口`：连上、发出 data、关掉写方向，读到对方关闭（`tcp` 工具）。
-fn tcp(url: &str, data: &str) -> Result<(u16, String), String> {
+fn tcp(url: &str, data: &str, src: Option<std::net::Ipv4Addr>) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let hp = url.strip_prefix("tcp://").ok_or("bad tcp address")?;
     let sa: std::net::SocketAddr = hp.parse().map_err(|_| format!("bad address {hp}"))?;
-    let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
-        .map_err(|e| format!("connection to {sa} failed: {e}"))?;
+    let mut s = dial(&sa, src).map_err(|e| format!("connection to {sa} failed: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
     s.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     let _ = s.shutdown(std::net::Shutdown::Write);
@@ -315,13 +390,17 @@ impl Platform for Host {
         ip: Option<[u8; 4]>,
         source: &str,
     ) -> Result<(u16, String), String> {
+        let src = self.4.current;
         if url.starts_with("tcp://") {
-            return tcp(url, body);
+            return tcp(url, body, src);
         }
         if url.starts_with("udp://") {
-            return udp(url, body);
+            return udp(url, body, src);
         }
-        http(method, url, body, ip, source)
+        if url.starts_with("icmp://") {
+            return Err("ping is not supported on simulated nodes".into());
+        }
+        http(method, url, body, ip, source, src)
     }
     fn http_async(&self) -> bool {
         true
@@ -341,13 +420,17 @@ impl Platform for Host {
             body.to_string(),
             source.to_string(),
         );
+        if u.starts_with("icmp://") {
+            return Err("ping is not supported on simulated nodes".into());
+        }
+        let src = self.4.current;
         std::thread::spawn(move || {
             let r = if u.starts_with("tcp://") {
-                tcp(&u, &b)
+                tcp(&u, &b, src)
             } else if u.starts_with("udp://") {
-                udp(&u, &b)
+                udp(&u, &b, src)
             } else {
-                http(&m, &u, &b, ip, &s)
+                http(&m, &u, &b, ip, &s, src)
             };
             let _ = tx.send(r);
         });
@@ -452,6 +535,9 @@ impl Platform for Host {
     fn set_pod_ip(&mut self, ip: &str) {
         self.4.ip = ip.parse().ok();
     }
+    fn netns_use(&mut self, ip4: Option<&str>) {
+        self.4.current = ip4.and_then(|a| a.parse().ok());
+    }
     fn listen(&mut self, ip: &str, port: u16, proto: Proto) -> Result<(), String> {
         let ip: std::net::Ipv4Addr = if ip.is_empty() {
             self.4.ip.ok_or("no pod IP assigned yet")?
@@ -510,6 +596,7 @@ impl Platform for Host {
                     path: String::new(),
                     body: String::from_utf8_lossy(&buf[..n]).into_owned(),
                     source: String::new(),
+                    peer: from.ip().to_string(),
                 });
             }
         }
@@ -564,6 +651,7 @@ impl Platform for Host {
                         path: String::new(),
                         body: text,
                         source: c.source.clone(),
+                        peer: c.peer.clone(),
                     });
                 }
                 if c.eof {
@@ -575,7 +663,8 @@ impl Platform for Host {
             i += 1;
         }
         for (ip, port, proto, l) in &pn.listeners {
-            if let Ok((s, _)) = l.accept() {
+            if let Ok((s, from)) = l.accept() {
+                let peer = from.ip().to_string();
                 if *proto == Proto::Line {
                     if s.set_nonblocking(true).is_err() {
                         continue;
@@ -591,6 +680,7 @@ impl Platform for Host {
                         busy: false,
                         source: String::new(),
                         first: true,
+                        peer,
                     });
                     continue;
                 }
@@ -610,6 +700,7 @@ impl Platform for Host {
                         path: String::new(),
                         body,
                         source: String::new(),
+                        peer,
                     });
                 }
                 let Some((method, path, headers, body)) = read_request(&mut s) else {
@@ -631,6 +722,7 @@ impl Platform for Host {
                     path,
                     body,
                     source,
+                    peer,
                 });
             }
         }
@@ -671,6 +763,7 @@ fn http(
     body: &str,
     ip: Option<[u8; 4]>,
     source: &str,
+    src: Option<std::net::Ipv4Addr>,
 ) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let rest = url
@@ -692,8 +785,7 @@ fn http(
         None => host.parse().map_err(|_| format!("cannot resolve {host}"))?,
     };
     let sa = std::net::SocketAddr::new(v4.into(), port);
-    let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
-        .map_err(|e| format!("connection to {sa} failed: {e}"))?;
+    let mut s = dial(&sa, src).map_err(|e| format!("connection to {sa} failed: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
     let ctype = if body.is_empty() {
         ""

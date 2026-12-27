@@ -7,6 +7,8 @@
 //!   否则查 DHCP 给的 DNS 服务器。
 //!
 //! 内核是单核轮询的，网络栈放在一个全局里，谁要用就先 `poll` 一下。
+//!
+//! 上联网卡只有 IPv4（QEMU user 网络）；IPv6 只在 Pod 网络（fd00:10:244::/56）上，见 `podnet.rs`。
 use crate::clock;
 use crate::println;
 use crate::virtio_net::VirtioNet;
@@ -19,7 +21,9 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address,
+};
 
 pub(crate) struct Dev(pub(crate) VirtioNet);
 
@@ -309,6 +313,70 @@ impl Net {
     }
 }
 
+impl Net {
+    /// 查一个名字的 AAAA 记录（集群 DNS，经上联网卡的 IPv4 去问；超时重试一次）。
+    pub fn resolve6(&mut self, name: &str) -> Result<[u8; 16], String> {
+        let server = self
+            .cluster_dns
+            .or_else(|| {
+                self.dhcp_dns
+                    .map(|d| IpEndpoint::new(IpAddress::Ipv4(d), 53))
+            })
+            .ok_or("no DNS server (no cluster DNS and none from DHCP)")?;
+        if self.ip.is_none() {
+            return Err("network is not configured (no DHCP lease)".into());
+        }
+        let mut sock = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+        );
+        let port = self.port();
+        sock.bind(port).map_err(|e| format!("dns bind: {e:?}"))?;
+        let h = self.sockets.add(sock);
+        let mut result = Err(format!("DNS server {server} did not answer"));
+        'tries: for _ in 0..2 {
+            self.dns_id = self.dns_id.wrapping_add(1);
+            let id = self.dns_id;
+            let q = match ak_proto::dns::query_type(id, name, ak_proto::dns::TYPE_AAAA) {
+                Ok(q) => ak_proto::dns::with_edns(q, 1232),
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
+            };
+            if let Err(e) = self
+                .sockets
+                .get_mut::<udp::Socket>(h)
+                .send_slice(&q, server)
+            {
+                result = Err(format!("dns send: {e:?}"));
+                break;
+            }
+            let deadline = clock::millis() + DNS_TIMEOUT_MS;
+            while clock::millis() < deadline {
+                self.poll();
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                let mut buf = [0u8; 1500];
+                if let Ok((n, _)) = s.recv_slice(&mut buf) {
+                    match ak_proto::dns::parse_response6(&buf[..n], id) {
+                        Ok(a) => {
+                            result = Ok(a[0]);
+                            break 'tries;
+                        }
+                        Err("bad DNS response") => continue,
+                        Err(e) => {
+                            result = Err(format!("{name}: {e}"));
+                            break 'tries;
+                        }
+                    }
+                }
+            }
+        }
+        self.sockets.remove(h);
+        result
+    }
+}
+
 /// `IP:端口[,IP:端口…]`（高可用时有多个控制面副本）。
 pub fn parse_endpoints(s: &str) -> Option<Vec<IpEndpoint>> {
     let v: Option<Vec<IpEndpoint>> = s.split(',').map(parse_endpoint).collect();
@@ -448,6 +516,11 @@ const HTTP_TIMEOUT_MS: u64 = 15_000;
 /// 一个进行中的 HTTP/1.1 请求（不阻塞：[`HttpConn::step`] 推进一次）。
 pub struct HttpConn {
     pod: bool,
+    /// Pod 网络上的连接在哪个网络命名空间里（发起它的 Pod；节点自己的是节点地址）
+    ns: Option<Ipv4Address>,
+    /// `icmp://`：ping，发一个回显请求等回答，结果是往返的毫秒数
+    icmp: bool,
+    started: u64,
     /// `udp://`：发一个数据报，等一个回答
     udp: bool,
     /// `tcp://`：原始字节，发完关掉写方向，读到对方关闭，不解析 HTTP
@@ -464,9 +537,14 @@ pub struct HttpConn {
     deadline: u64,
 }
 
-fn stack(pod: bool) -> Option<&'static mut dyn TcpStack> {
+fn stack(pod: bool, ns: Option<Ipv4Address>) -> Option<&'static mut dyn TcpStack> {
     if pod {
-        crate::podnet::get().map(|p| p as &mut dyn TcpStack)
+        let p = crate::podnet::get()?;
+        // 先选好命名空间：连接的 socket 在那个命名空间自己的表里
+        if !p.select(ns?) {
+            return None;
+        }
+        Some(p as &mut dyn TcpStack)
     } else {
         get().map(|n| n as &mut dyn TcpStack)
     }
@@ -499,34 +577,87 @@ pub fn http_begin(
 ) -> Result<HttpConn, String> {
     let raw = url.starts_with("tcp://");
     let udp = url.starts_with("udp://");
+    let icmp = url.starts_with("icmp://");
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("tcp://"))
         .or_else(|| url.strip_prefix("udp://"))
+        .or_else(|| url.strip_prefix("icmp://"))
         .ok_or("only http:// URLs are supported")?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (
+    // IPv6 地址写在方括号里：`[fd00:10:244:3::7]:8080`
+    let (host, port) = match ak_proto::ipv6::split_host_port(hostport) {
+        Some((h, Some(p))) => (
             h,
             p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
         ),
-        None => (hostport, 80),
+        Some((h, None)) => (h, 80),
+        None => return Err(format!("bad host in {url}")),
     };
-    let addr = match ip {
-        Some(a) => Ipv4Address::new(a[0], a[1], a[2], a[3]),
-        None => host.parse().map_err(|_| format!("cannot resolve {host}"))?,
+    let addr: IpAddress = match ip {
+        Some(a) => IpAddress::Ipv4(Ipv4Address::new(a[0], a[1], a[2], a[3])),
+        None => match ak_proto::ipv6::IpAddr::parse(host) {
+            Some(ak_proto::ipv6::IpAddr::V4(a)) => {
+                IpAddress::Ipv4(Ipv4Address::new(a[0], a[1], a[2], a[3]))
+            }
+            Some(ak_proto::ipv6::IpAddr::V6(a)) => IpAddress::Ipv6(Ipv6Address::from(a)),
+            None => return Err(format!("cannot resolve {host}")),
+        },
     };
-    let ep = IpEndpoint::new(IpAddress::Ipv4(addr), port);
-    // 10.244.0.0/16 是 Pod 网络，走第二块网卡直连对端节点
-    let pod = crate::podnet::get().is_some_and(|p| p.covers(addr));
+    let ep = IpEndpoint::new(addr, port);
+    // 10.244.0.0/16 和 fd00:10:244::/56 是 Pod 网络，走第二块网卡直连对端节点
+    let pod = crate::podnet::get().is_some_and(|p| match addr {
+        IpAddress::Ipv4(a) => p.covers(a),
+        IpAddress::Ipv6(a) => p.covers6(a),
+    });
     if !pod {
+        if addr.version() == smoltcp::wire::IpVersion::Ipv6 {
+            return Err(format!(
+                "no route to {host}: this node has IPv6 only on the pod network"
+            ));
+        }
+        if icmp {
+            return Err(format!("ping {host}: ping only works on the pod network"));
+        }
         let n = get().ok_or("this node has no network")?;
         if n.ip.is_none() {
             return Err("network is not configured (no DHCP lease)".into());
         }
+    }
+    // 从哪个网络命名空间发出：agent 选的 Pod（netns_use），没选就是节点自己
+    let ns = if pod {
+        crate::podnet::get().and_then(|p| p.current_ns())
+    } else {
+        None
+    };
+    if icmp {
+        let p = crate::podnet::get().ok_or("this node has no pod network")?;
+        if !p.select(ns.ok_or("pod network has no address yet")?) {
+            return Err("network namespace went away".into());
+        }
+        let ident = (clock::rdtsc() as u16) | 1;
+        let own = p.sel_owns(&addr);
+        let h = p.ping_open(ident)?;
+        return Ok(HttpConn {
+            pod,
+            ns,
+            icmp: true,
+            started: clock::millis(),
+            udp: false,
+            raw: false,
+            // 发给自己：不出命名空间，马上回答
+            shut: own,
+            up: false,
+            h,
+            ep,
+            req: Vec::new(),
+            sent: 0,
+            resp: Vec::from([ident as u8, (ident >> 8) as u8]),
+            deadline: clock::millis() + UDP_TIMEOUT_MS,
+        });
     }
     let req = if raw || udp {
         String::from(body)
@@ -541,7 +672,7 @@ pub fn http_begin(
         }
     )
     };
-    let n = stack(pod).ok_or("this node has no network")?;
+    let n = stack(pod, ns).ok_or("this node has no network")?;
     if udp && req.len() > 1400 {
         return Err("a UDP datagram can carry at most 1400 bytes here".into());
     }
@@ -552,6 +683,9 @@ pub fn http_begin(
     };
     Ok(HttpConn {
         pod,
+        ns,
+        icmp: false,
+        started: clock::millis(),
         udp,
         raw,
         shut: false,
@@ -571,13 +705,54 @@ const UDP_TIMEOUT_MS: u64 = 3_000;
 impl HttpConn {
     /// 不要结果了（任务被取消）：关掉连接。
     pub fn abort(&mut self) {
-        if let Some(n) = stack(self.pod) {
+        if self.icmp {
+            if let Some(p) = crate::podnet::get() {
+                if self.ns.is_some_and(|k| p.select(k)) {
+                    p.ping_close(self.h);
+                }
+            }
+            return;
+        }
+        if let Some(n) = stack(self.pod, self.ns) {
             if self.udp {
                 n.udp_close(self.h);
             } else {
                 n.close(self.h);
             }
         }
+    }
+
+    /// ping：在命名空间里发一个 ICMP / ICMPv6 回显请求，等对方的回显回答。
+    fn step_icmp(&mut self) -> Option<Result<(u16, String), String>> {
+        let Some(p) = crate::podnet::get() else {
+            return Some(Err("network went away".into()));
+        };
+        if !self.ns.is_some_and(|k| p.select(k)) {
+            return Some(Err("network namespace went away".into()));
+        }
+        // 发给自己的地址：命名空间自己回答
+        if self.shut {
+            p.ping_close(self.h);
+            return Some(Ok((200, String::from("0"))));
+        }
+        p.poll();
+        let _ = p.select(self.ns.unwrap());
+        let ident = u16::from(self.resp[0]) | (u16::from(self.resp[1]) << 8);
+        let mut sent = self.sent > 0;
+        let got = p.ping_step(self.h, self.ep.addr, ident, &mut sent);
+        if sent {
+            self.sent = 1;
+        }
+        if got {
+            p.ping_close(self.h);
+            let ms = clock::millis().saturating_sub(self.started);
+            return Some(Ok((200, format!("{ms}"))));
+        }
+        if clock::millis() > self.deadline {
+            p.ping_close(self.h);
+            return Some(Err(format!("ping {}: no reply in 3s", self.ep.addr)));
+        }
+        None
     }
 
     /// UDP：发出数据报，等第一个从对方回来的数据报。
@@ -612,7 +787,10 @@ impl HttpConn {
 
     /// 推进一次；完成（成功或失败）时返回结果并关掉连接。
     pub fn step(&mut self) -> Option<Result<(u16, String), String>> {
-        let Some(n) = stack(self.pod) else {
+        if self.icmp {
+            return self.step_icmp();
+        }
+        let Some(n) = stack(self.pod, self.ns) else {
             return Some(Err("network went away".into()));
         };
         if self.udp {

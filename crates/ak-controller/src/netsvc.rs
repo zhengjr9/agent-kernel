@@ -11,7 +11,9 @@
 //! - SRV：`_<端口名>._<协议>.<svc>.<ns>.svc.cluster.local` → 这个命名端口（目标是 Service 的名字，
 //!   无头服务是每个后端 Pod），`<svc>.<ns>.svc.cluster.local` 的 SRV 列出所有端口；附加段带目标的 A 记录；
 //! - PTR：`d.c.b.a.in-addr.arpa` → ClusterIP 反查 Service 名字，Pod IP 反查 `a-b-c-d.<ns>.pod.cluster.local`；
-//! - AAAA 和其他类型：名字存在时回空答案（没有 IPv6）；
+//! - AAAA（双栈，见 `dualstack.rs`）：Service 的 IPv6 ClusterIP、无头服务后端和 Pod 的 IPv6 地址；
+//!   `ip6.arpa` 的 PTR 反查 IPv6 的 ClusterIP 和 Pod 地址；只有 IPv6 的 Service 没有 A 记录；
+//! - 其他类型（和没有 IPv6 地址的名字的 AAAA）：名字存在时回空答案；
 //! - 其他名字转发给上游 DNS（`--dns-upstream`，默认取 `/etc/resolv.conf` 的第一个 nameserver），
 //!   结果按记录的 TTL 缓存（最多 5 分钟，没有记录的否定回答缓存 10 秒）。
 //!
@@ -83,8 +85,14 @@ pub fn cluster_lookup(s: &State, name: &str) -> Option<Result<Vec<[u8; 4]>, ()>>
             None => Err(()),
             // ExternalName：名字存在、只有 CNAME（见 external_target）
             Some(sv) if sv.external_name.is_some() => Ok(vec![]),
+            // 只有 IPv6 的 Service（`ipFamilies: [IPv6]`）：名字存在，没有 A 记录
+            Some(sv) if !sv.net.has(crate::dualstack::Family::V4) => Ok(vec![]),
             Some(sv) => match &sv.cluster_ip {
-                Some(c) => Ok(ip(c).into_iter().collect()),
+                // 双栈：IPv4 的 ClusterIP（主地址族是 IPv6 时是第二个地址）
+                Some(_) => Ok(crate::dualstack::cluster_ips(sv)
+                    .iter()
+                    .filter_map(|c| ip(c))
+                    .collect()),
                 None => {
                     // 无头服务：选择器选中的、正在运行的 Pod
                     let ips: Vec<[u8; 4]> = s
@@ -400,9 +408,19 @@ pub fn answer(st: &Shared, q: &[u8], upstream: Option<SocketAddr>) -> Option<Vec
     }
     if ty == TYPE_PTR {
         let s = st.lock().unwrap();
-        if let Some(r) = ptr_lookup(&s, &name) {
+        // IPv4 的 in-addr.arpa 和 IPv6 的 ip6.arpa（双栈的 ClusterIP 和 Pod 地址）
+        if let Some(r) = ptr_lookup(&s, &name).or_else(|| crate::dualstack::ptr6_lookup(&s, &name))
+        {
             let code = if r.is_empty() { NXDOMAIN } else { NOERROR };
             return response_records(q, code, &r, &[], TTL);
+        }
+    }
+    if ty == ak_proto::dns::TYPE_AAAA {
+        // 双栈：Service 的 IPv6 ClusterIP、无头服务的后端和 Pod 的 IPv6 地址
+        let s = st.lock().unwrap();
+        if let Some(ips) = crate::dualstack::aaaa_lookup(&s, &name) {
+            let recs: Vec<Record> = ips.into_iter().map(Record::Aaaa).collect();
+            return response_records(q, NOERROR, &recs, &[], TTL);
         }
     }
     let local = {
@@ -596,10 +614,12 @@ fn port_and_path(url: &str) -> (u16, String) {
 
 /// 找 ClusterIP 对应的 Service：(命名空间, 名字)。
 pub fn service_by_ip(s: &State, ip: &str, port: u16) -> Result<(String, String), String> {
+    // 双栈：主地址和第二个地址族的地址都算（IPv6 按规范形式比较）
+    let ip = &crate::dualstack::normalize(ip);
     let sv = s
         .services
         .values()
-        .find(|v| v.cluster_ip.as_deref() == Some(ip))
+        .find(|v| crate::dualstack::cluster_ips(v).iter().any(|c| c == ip))
         .ok_or_else(|| format!("no service has cluster IP {ip} (connection refused)"))?;
     if !sv.ports.is_empty() && !sv.ports.iter().any(|p| p.port == u64::from(port)) {
         return Err(format!(
@@ -851,6 +871,9 @@ pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String
 /// 经节点链路把请求转给服务型 Pod（`INVOKE`），结果交给 `to`。
 /// 按 Pod IP 和端口找服务型 Pod（每个 Pod 有自己的 IP；按节点地址访问时按端口找节点上的 Pod）。
 pub fn pod_by_ip(s: &State, ip: &str, port: u16) -> Option<(u64, String)> {
+    // IPv6 的 Pod 地址（fd00:10:244:k::h）按它对应的 IPv4 地址找
+    let v4 = crate::dualstack::v4_of(ip);
+    let ip = v4.as_deref().unwrap_or(ip);
     let running = |t: &&crate::state::Task| {
         t.phase == crate::state::Phase::Running && t.spec.ports.contains(&port)
     };
@@ -908,6 +931,16 @@ pub fn invoke_conn(
         .text("path", &path)
         .text("body", &req.body)
         .text("source", source);
+    // 发起方是集群里的 Pod（控制面按任务号认出它）：带上它自己的地址，服务方的 `REQUEST_PEER` 和
+    // NetworkPolicy 看到的是发起方 Pod 的 IP（和它直连时一样）
+    let caller_ip = match &to {
+        crate::state::Invoke::Task { task, .. } => s.tasks.get(task).and_then(|t| t.pod_ip.clone()),
+        _ => None,
+    };
+    let line = match caller_ip {
+        Some(ip) => line.kv("peer", &ip),
+        None => line,
+    };
     let line = if conn != 0 {
         line.num("conn", u64::from(conn))
     } else {

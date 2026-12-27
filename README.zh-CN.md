@@ -29,11 +29,11 @@
 |---|---|
 | 🧠 **内核即节点** | `no_std` 的 x86_64 内核，PVH 直启。kubelet 的活儿内置在里面：注册、心跳、跑 Pod、开端口、挂卷、上报状态。中断驱动（APIC 定时器、IOAPIC、MSI-X）、多核（SMP），有抢占式的优先级调度器：每个 Pod 跑在自己的内核线程里，一个节点默认每个 CPU 同时跑一个 Pod。用自己的页表管理虚拟机的全部内存，把静态 ELF 程序作为隔离的 ring 3 进程运行，节点磁盘是带日志和权限的文件系统。 |
 | 🪝 **给 AI Agent 的 Hook** | Agent 把逻辑挂到内核里的 `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`，和控制面上的 `admission`、`schedule`。Hook 看得到工具的全部参数，能观察、拒绝或者交给人批准，可以限定在一个命名空间里，可以要求带 HMAC 或 Ed25519 签名；每个判定都记进审计记录。 |
-| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep`。 |
+| 📜 **AgentScript 沙箱** | 一个小型 Forth 方言，有整数、浮点、字符串、列表和映射、JSON、正则、`try`/`catch`、命名值和标准库。权限在编译期检查，燃料和内存上限强制执行。工具有 `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`ping`、`file`、`sleep`。 |
 | ♻️ **扛得住故障的 Agent** | 记忆在控制面里，默认每个 Pod 一份，也可以在命名空间里共享，随高可用复制。写了 `checkpoint: true` 的 Pod 丢了节点以后在另一个节点上从最后一次工具调用接着跑，已经做过的调用不会重做。每个 Pod 的工具预算和人工批准把 Agent 管住。 |
 | ☸️ **Kubernetes 同形控制面** | `akd` 提供 Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、配额、PDB 等等，自带调度器、控制器、watch、server-side apply、准入 webhook（修改型和校验型，经 HTTPS 调用）、经 gRPC 对接的外部 CSI 驱动（建卷、attach、扩容、快照和恢复），高可用经内嵌的 akv 复制（一个对象一个键，etcd 风格的 Raft）。 |
 | 🧬 **嵌套虚拟化** | 内核本身是 L1 hypervisor：AMD 用 SVM + 嵌套页表，Intel 用 VMX + EPT。Pod 写 `runtimeClassName: l2` 时，内核把自己 fork 一份放进隔离的 L2 guest 里跑这个 Pod。 |
-| 🌐 **Pod 网络** | 每个节点一个 /24，每个 Pod 一个 IP；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络，用集群密钥加密和认证。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward 都是现成的。 |
+| 🌐 **Pod 网络** | 每个节点一个 IPv4 /24 和一个 IPv6 /64，每个 Pod 一个双栈地址；每台宿主机一个交换机，之间用 VXLAN 叠加网络连成一张跨机器的二层网络，用集群密钥加密和认证。内核节点上每个 Pod 有自己的网络命名空间：自己的源地址、端口、回环和 socket。服务型 Pod 能收 HTTP、原始 TCP、按行的 TCP 和 UDP。集群 DNS（A 和 AAAA）、双栈的 ClusterIP、NetworkPolicy、Ingress、NodePort、带内置地址池的 LoadBalancer、port-forward 都是现成的。 |
 | 💬 **实时、可交互的 Agent** | 程序跑着时输出就一段段送出来。`kubectl exec -it POD -- sh` 打开一个真正的终端和 shell：行编辑、历史、Tab 补全、窗口大小、Ctrl-C 都有。程序用 `stdin@` 读一行、`key@` 读一个按键，用 `tty!` 切原始模式，用 `tty@` 读窗口大小。`attach -i`、`logs -f` 也是实时的。 |
 | 🌍 **多集群联邦** | `akd --federation` 用 PropagationPolicy 和 OverridePolicy 把普通资源分发到多个成员集群（副本划分、按 region 分布、故障转移和恢复后搬回），多集群服务 API 让 Agent 按 `clusterset.local` 名字经双向 TLS 网关 `call` 别的集群里的 Service。 |
 | 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。还有每个 Pod 的执行记录、Prometheus 的 `/metrics` 和评测工具。 |
@@ -378,6 +378,32 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同一个文件拷到每台�
 
 密钥文件每 2 秒重新读一次，可以一行一个写两把：用第一把发，两把都收，所以换密钥分三步做、不用重启（见 docs/DESIGN.md 的“覆盖网络的加密和认证”）。密钥是全集群共用的：没有每台宿主机自己的身份，也没有前向保密。`scripts/podnet-crypto-test.sh` 和 `scripts/smoke.sh` 在一台机器上跑这种部署。
 
+## Pod 的网络命名空间、IPv6 和 LoadBalancer
+
+内核节点上每个 Pod 跑的时候有自己的网络命名空间：自己的接口（MAC、IPv4 和 IPv6 地址、邻居表）、端口空间和 socket 表，经网桥接到节点的 Pod 网卡上。Pod 在 Pod 网络上发起的连接用 Pod 自己的地址作源地址，所以对方的 `REQUEST_PEER` 和 NetworkPolicy 的 `ipBlock` 看到的是这个 Pod，不是节点。同一个节点上两个 Pod 都能监听 8080，`127.0.0.1` / `::1` 只到 Pod 自己。发往 Pod 网络以外的流量还是用节点的地址发出。模拟节点是简化的模型：发起连接时 bind Pod 自己的地址，但端口和回环和宿主机共用。
+
+Pod 网络是双栈的：节点 *k* 还有 `fd00:10:244:k::/64`，Pod `10.244.k.h` 还有 `fd00:10:244:k::h`。Service 支持 `ipFamilyPolicy`、`ipFamilies` 和 `clusterIPs`（IPv6 的 ClusterIP 从 `fd00:10:96::/112` 里分），集群 DNS 回答 AAAA 和 `ip6.arpa`，每个地址族一个 EndpointSlice，`http`、`tcp`、`udp` 和 `ping` 工具（caps `ping`）经覆盖网络走 IPv6。
+
+`type: LoadBalancer` 由 akd 自带的、类似 MetalLB 的控制器处理：从 `--lb-pool` 和 ConfigMap `kube-system/akd-loadbalancer` 里分地址，认 `loadBalancerIP` 和 `loadBalancerClass`，写 `status.loadBalancer.ingress`，池用完时 Service 是 `<pending>`，Service 删掉时释放地址。akd 在分到的每个地址上监听，把 TCP 和 UDP 转给端点。`externalTrafficPolicy: Local` 时 Pod 能看到客户端的地址，只用从 akd 这台机器接上来的节点上的端点。`Cluster`（默认）时客户端地址看不到：
+
+```bash
+./target/release/akd --lb-pool 127.13.0.10-127.13.0.20 &   # 127/8 都在回环上：不要 root
+cat <<'YAML' | akctl apply -f -
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  type: LoadBalancer
+  ipFamilyPolicy: PreferDualStack
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+akctl get svc web                    # EXTERNAL-IP 127.13.0.10；clusterIPs 里有一个 IPv4 和一个 IPv6 地址
+curl http://127.13.0.10/
+```
+
+akd 从不改宿主机的网络配置。真实部署时把池里的地址加到 akd 所在机器的网卡上，或者开 `ip_nonlocal_bind` 再把这些地址路由到这台机器。没有 ARP 或 BGP 宣告。`scripts/netns-test.sh` 在两个 QEMU 内核节点上跑全部这些；局限见 docs/DESIGN.md 的“每个 Pod 一个网络命名空间”“IPv6（双栈）”和“LoadBalancer”。
+
 ## 多集群联邦
 
 `akd --federation NAME` 把 akd 变成联邦控制面，照 Karmada 和 Kubernetes 的多集群服务 API（KEP-1645）来做。它保留 akd 的 API、RBAC、watch 和持久化，但不接节点、不跑工作负载控制器：普通的资源连同一条 `PropagationPolicy` 提交到这里，联邦在成员集群里建、改、删这些对象，把状态汇总回来，某个集群坏了就把它的副本挪走。
@@ -505,6 +531,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/kernel-test.sh` | 40 项，测内核本身：内存大小、帧分配器和页表、用户态 ELF Pod 的输出和退出码、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
+| `scripts/netns-test.sh` | 49 项，两台“宿主机”上的两个 QEMU 内核节点：Pod 自己的网络命名空间（服务方和 NetworkPolicy 看到的是 Pod 自己的源地址、同一节点上用同一个端口、自己的回环）、经覆盖网络的 IPv6 Pod 间 http、TCP、UDP 和 ping、双栈和只要 IPv6 的 Service、AAAA 和 `ip6.arpa`、IPv6 的 EndpointSlice、IPv6 的 `ipBlock`，以及 LoadBalancer 的分配、转发（TCP 和 UDP）、`Local` 和 `Cluster`、释放和 `<pending>` |
 | `scripts/kubectl-test.sh` | 358 项：官方 `kubectl` 经 HTTPS 操作 `akd`，包括什么都不改的服务端 dry run（`--dry-run=server`、`kubectl diff`）和对象的 uid（随机 UUID，重建换新的，重启后不变） |
 | `scripts/webhook-test.sh` | 45 项：官方 `kubectl` 对着一个假的 HTTPS AdmissionReview 服务器：JSONPatch 修改、拒绝的消息和警告、带子资源的规则、命名空间和对象选择器、`matchConditions`、重新调用、服务器停掉时 `failurePolicy` 的 Ignore 和 Fail、超时、`caBundle`、Service 引用、dry run 和 `sideEffects`、Pod、`deployments/scale` 和自定义资源 |
 | `scripts/csi-test.sh` | 57 项：对着经 TCP 和 unix 套接字说 gRPC 的假 CSI 驱动：建卷、Pod 读写卷、经 VolumeAttachment 的 attach 和 detach、替节点做 NodeStage 和 NodePublish、在线扩容、快照、恢复和克隆、回收策略、驱动出错时的事件，以及 `akd` 重启 |

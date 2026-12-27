@@ -42,6 +42,9 @@ pub(crate) struct Job {
     /// Pod 的身份（securityContext.runAsUser / runAsGroup）
     pub uid: u32,
     pub gid: u32,
+    /// Pod 自己的地址（RUN 的 `podip=` / `podip6=`）：任务跑的时候有自己的网络命名空间
+    pub ip4: Option<String>,
+    pub ip6: Option<String>,
 }
 
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
@@ -138,7 +141,14 @@ fn worker<L: Link + 'static, P: Platform + 'static>(
     rt.lock();
     // SAFETY: 见 serve；run_job 进出时都拿着锁
     unsafe {
+        // Pod 的网络命名空间：任务跑的时候在，跑完就拆
+        if let Some(ip) = &job.ip4 {
+            (*p).plat.netns_up(ip, job.ip6.as_deref().unwrap_or(""));
+        }
         let exec = run_job(p, rt, &job);
+        if let Some(ip) = &job.ip4 {
+            (*p).plat.netns_down(ip);
+        }
         (*p).agent.task_run = job.run;
         if job.bin.is_some() {
             (*p).agent.last_exit = Some(exit_code(&exec));
@@ -307,6 +317,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         src: &job.src,
         uid: job.uid,
         gid: job.gid,
+        own4: job.ip4.as_deref(),
+        own6: job.ip6.as_deref(),
     };
     // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777，都属于 root
     host.plat.fs_cred(0, 0);

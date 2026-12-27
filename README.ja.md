@@ -29,11 +29,11 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 |---|---|
 | 🧠 **カーネル＝ノード** | `no_std` の x86_64 カーネル、PVH ブート。kubelet の役割を内蔵し、登録、ハートビート、Pod の実行、ポートの公開、ボリュームのマウント、状態の報告を行います。割り込み駆動（APIC タイマ、IOAPIC、MSI-X）でマルチコア（SMP）、プリエンプティブな優先度スケジューラを持ち、Pod はそれぞれ自分のカーネルスレッドで動きます。ノードは既定で CPU ごとに 1 つの Pod を同時に動かします。独自のページテーブルで VM のメモリをすべて管理し、静的 ELF プログラムを隔離された ring 3 プロセスとして動かし、ノードのディスクはジャーナルと権限のあるファイルシステムで管理します。 |
 | 🪝 **AI エージェント向けフック** | カーネル内の `boot`、`task.start`、`tool.call`、`tool.result`、`model.before`、`model.after`、`task.exit`、`heartbeat`、`memory.pressure`、コントロールプレーンの `admission`、`schedule` にロジックを掛けられます。フックはツールの全引数を見て、観察、拒否、人への承認依頼ができ、名前空間に限定したり HMAC / Ed25519 の署名を必須にしたりできます。判定はすべて監査記録に残ります。 |
-| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。整数、浮動小数点、文字列、リストとマップ、JSON、正規表現、`try`/`catch`、名前付きの値、標準ライブラリがあります。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`file`、`sleep` など。 |
+| 📜 **AgentScript サンドボックス** | 小さな Forth 方言。整数、浮動小数点、文字列、リストとマップ、JSON、正規表現、`try`/`catch`、名前付きの値、標準ライブラリがあります。権限はコンパイル時に検査し、燃料（fuel）とメモリの上限を強制します。ツールは `ask`、`chat`、`agent`、`kv`、`call`、`api`、`http`、`tcp`、`udp`、`ping`、`file`、`sleep` など。 |
 | ♻️ **障害に強いエージェント** | 記憶はコントロールプレーンにあり、既定では Pod ごと、名前空間内で共有もでき、高可用で複製されます。`checkpoint: true` の Pod はノードを失っても別のノードで最後のツール呼び出しから再開し、済んだ呼び出しは繰り返しません。Pod ごとのツール予算と人による承認でエージェントを制御します。 |
 | ☸️ **Kubernetes 形のコントロールプレーン** | `akd` は Pod、Deployment、Job、CronJob、DaemonSet、StatefulSet、Service、Ingress、CRD、RBAC、クォータ、PDB などを提供し、スケジューラ、コントローラ、watch、server-side apply、アドミッション webhook（Mutating と Validating、HTTPS で呼び出し）、gRPC でつなぐ外部 CSI ドライバ（プロビジョニング、attach、拡張、スナップショットと復元）、組み込みの akv で複製される高可用性（オブジェクトごとに 1 キー、etcd 流の Raft）も備えます。 |
 | 🧬 **入れ子仮想化** | カーネル自身が L1 ハイパーバイザです。AMD は SVM＋ネストページング、Intel は VMX＋EPT。`runtimeClassName: l2` の Pod では、カーネルが自分を分離された L2 ゲストへ fork して実行します。 |
-| 🌐 **Pod ネットワーク** | ノードごとに /24、Pod ごとに 1 つの IP を割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。オーバーレイはクラスタ鍵で暗号化・認証されます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS、ClusterIP、NetworkPolicy、Ingress、NodePort、port-forward も組み込みです。 |
+| 🌐 **Pod ネットワーク** | ノードごとに IPv4 の /24 と IPv6 の /64、Pod ごとにデュアルスタックのアドレスを割り当てます。ホストごとのスイッチを VXLAN オーバーレイでつなぎ、ホストをまたぐ 1 つの L2 ネットワークにします。オーバーレイはクラスタ鍵で暗号化・認証されます。カーネルノードでは各 Pod が自分のネットワーク名前空間（自分の送信元アドレス、ポート、ループバック、ソケット）を持ちます。サービス Pod は HTTP、生の TCP、行単位の TCP、UDP を受けられます。クラスタ DNS（A と AAAA）、デュアルスタックの ClusterIP、NetworkPolicy、Ingress、NodePort、アドレスプール内蔵の LoadBalancer、port-forward も組み込みです。 |
 | 💬 **リアルタイムで対話できるエージェント** | プログラムの実行中から出力が流れます。`kubectl exec -it POD -- sh` で本物の端末とシェルが開きます。行編集、履歴、Tab 補完、ウィンドウサイズの変更、Ctrl-C に対応しています。プログラムは `stdin@` で 1 行、`key@` で 1 キーを読み、`tty!` で raw モードに切り替え、`tty@` でウィンドウサイズを読みます。`attach -i` と `logs -f` もリアルタイムです。 |
 | 🌍 **マルチクラスタフェデレーション** | `akd --federation` は PropagationPolicy と OverridePolicy で普通のリソースをメンバークラスタに配ります（レプリカ分割、region 分散、フェイルオーバーと復帰）。Multi-Cluster Services API により、エージェントは相互 TLS のゲートウェイを通して別クラスタの Service を `clusterset.local` の名前で `call` できます。 |
 | 🤖 **モデル側のエージェント・ハーネス** | `akd` が Anthropic Messages API と OpenAI 互換のエンドポイントに自分でつなぎます（ストリーミング、リトライ、レート制限、トークンと費用の記録、予算）。設定は名前空間ごとの ConfigMap と Secret です。`chat` は会話を保ち、`agent` ではモデルが主導します。モデルのツール呼び出し（組み込みツール、Pod が公開するワード、MCP サーバー）は Pod のノードに戻って実行され、Pod の caps、フック、NetworkPolicy がそのまま効きます。Pod ごとの実行記録、Prometheus の `/metrics`、評価ツールも付いています。 |
@@ -378,6 +378,32 @@ head -c 32 /dev/urandom | base64 > podnet.key     # 同じファイルを全ホ�
 
 鍵ファイルは 2 秒ごとに読み直されます。1 行に 1 つずつ 2 つの鍵を書けます。送信は 1 つ目、受信は両方なので、再起動なしに 3 段階で鍵を入れ替えられます（docs/DESIGN.md の「覆盖网络的加密和认证」を参照）。鍵はクラスタ全体で共有です。ホストごとの身元も前方秘匿性もありません。`scripts/podnet-crypto-test.sh` と `scripts/smoke.sh` がこの構成を 1 台のマシンで検証します。
 
+## Pod のネットワーク名前空間、IPv6、LoadBalancer
+
+カーネルノードでは、各 Pod が動いている間、自分のネットワーク名前空間を持ちます。自分のインターフェース（MAC、IPv4 と IPv6 のアドレス、近隣テーブル）、ポート空間、ソケットテーブルがあり、ブリッジでノードの Pod NIC につながります。Pod が Pod ネットワーク上で張る接続の送信元は Pod 自身のアドレスなので、相手の `REQUEST_PEER` も NetworkPolicy の `ipBlock` もノードではなくその Pod を見ます。同じノードの 2 つの Pod がどちらも 8080 で待ち受けられ、`127.0.0.1` / `::1` は Pod 自身にしか届きません。Pod ネットワークの外への通信は今まで通りノードのアドレスで出ていきます。シミュレートノードは簡略化したモデルで、送信時に Pod のアドレスを bind しますが、ポートとループバックはホストと共有です。
+
+Pod ネットワークはデュアルスタックです。ノード *k* には `fd00:10:244:k::/64` もあり、Pod `10.244.k.h` には `fd00:10:244:k::h` もあります。Service は `ipFamilyPolicy`、`ipFamilies`、`clusterIPs` を受け付け（IPv6 の ClusterIP は `fd00:10:96::/112` から）、クラスタ DNS は AAAA と `ip6.arpa` に答え、EndpointSlice はアドレスファミリーごとに 1 つです。`http`、`tcp`、`udp` と `ping` ツール（caps `ping`）はオーバーレイ越しに IPv6 で動きます。
+
+`type: LoadBalancer` は akd に組み込まれた MetalLB 風のコントローラーが扱います。`--lb-pool` と ConfigMap `kube-system/akd-loadbalancer` からアドレスを割り当て、`loadBalancerIP` と `loadBalancerClass` に従い、`status.loadBalancer.ingress` を書きます。プールが空なら Service は `<pending>` のままで、Service を消すとアドレスは解放されます。akd は割り当てた各アドレスで待ち受け、TCP と UDP をエンドポイントに転送します。`externalTrafficPolicy: Local` では Pod からクライアントのアドレスが見え、akd のホストからつながっているノードのエンドポイントだけを使います。`Cluster`（既定）ではクライアントのアドレスは見えません。
+
+```bash
+./target/release/akd --lb-pool 127.13.0.10-127.13.0.20 &   # 127/8 はループバック上なので root は不要
+cat <<'YAML' | akctl apply -f -
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  type: LoadBalancer
+  ipFamilyPolicy: PreferDualStack
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+akctl get svc web                    # EXTERNAL-IP は 127.13.0.10、clusterIPs には IPv4 と IPv6 のアドレス
+curl http://127.13.0.10/
+```
+
+akd はホストのネットワーク設定を変えません。実際の運用では、プールのアドレスを akd のホストのインターフェースに追加するか、`ip_nonlocal_bind` を有効にしてそのホストへルーティングします。ARP や BGP による広告はありません。`scripts/netns-test.sh` が 2 つの QEMU カーネルノードでこれをすべて確かめます。制限は docs/DESIGN.md の「每个 Pod 一个网络命名空间」「IPv6（双栈）」「LoadBalancer」を見てください。
+
 ## マルチクラスタフェデレーション
 
 `akd --federation NAME` で akd はフェデレーションのコントロールプレーンになります。Karmada と Kubernetes の Multi-Cluster Services API（KEP-1645）にならったものです。akd の API、RBAC、watch、永続化はそのままで、ノードもワークロードコントローラも動かしません。普通のリソースを `PropagationPolicy` と一緒にここへ送ると、フェデレーションがメンバークラスタでそれを作成・更新・削除し、状態を集約し、障害が起きたクラスタからレプリカを移します。
@@ -505,6 +531,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/kernel-test.sh` | 40 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、ユーザーモード ELF Pod の出力と終了コード、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
+| `scripts/netns-test.sh` | 49 項目：2 台の「ホスト」上の 2 つの QEMU カーネルノードで、Pod 自身のネットワーク名前空間（サーバーと NetworkPolicy から見える Pod 自身の送信元アドレス、同じノードでの同じポート、専用のループバック）、オーバーレイ越しの IPv6 での Pod 間 http・TCP・UDP・ping、デュアルスタックと IPv6 だけの Service、AAAA と `ip6.arpa`、IPv6 の EndpointSlice、IPv6 の `ipBlock`、LoadBalancer の割り当て・転送（TCP と UDP）・`Local` と `Cluster`・解放と `<pending>` |
 | `scripts/kubectl-test.sh` | 358 項目：公式 `kubectl` が HTTPS で `akd` を操作します。何も変更しないサーバー側 dry run（`--dry-run=server`、`kubectl diff`）とオブジェクトの uid（ランダムな UUID、作り直すと新しくなり、再起動しても変わらない）を含みます |
 | `scripts/webhook-test.sh` | 45 項目：公式 `kubectl` で偽の HTTPS AdmissionReview サーバーを相手に、JSONPatch による変更、拒否のメッセージと警告、サブリソースを含むルール、名前空間とオブジェクトのセレクタ、`matchConditions`、再呼び出し、サーバー停止時の `failurePolicy` Ignore と Fail、タイムアウト、`caBundle`、Service 参照、dry run と `sideEffects`、Pod、`deployments/scale`、カスタムリソースを確かめます |
 | `scripts/csi-test.sh` | 57 項目：TCP と unix ソケットで gRPC を話す偽の CSI ドライバを相手に、プロビジョニング、Pod によるボリュームの読み書き、VolumeAttachment による attach と detach、ノードに代わっての NodeStage と NodePublish、オンライン拡張、スナップショット、復元とクローン、回収ポリシー、ドライバのエラーのイベント、`akd` の再起動を確かめます |

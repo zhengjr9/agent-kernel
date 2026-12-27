@@ -27,6 +27,8 @@ pub mod checkpoint;
 pub mod crd;
 pub mod csi;
 pub mod dryrun;
+// 双栈：Pod 和 Service 的 IPv6 地址、AAAA、IPv6 的 EndpointSlice
+pub mod dualstack;
 pub mod eval;
 pub mod exec;
 pub mod extres;
@@ -43,6 +45,8 @@ pub mod json;
 pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
+// type: LoadBalancer 的地址分配和转发（相当于 MetalLB）
+pub mod lb;
 pub mod llm;
 pub mod mcp;
 pub mod mcs;

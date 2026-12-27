@@ -421,15 +421,20 @@ pub fn tick(s: &mut State) -> usize {
         let serving = t.spec.ports.first().copied();
         // 这个 Pod 自己的 IP（节点在 Pod 网络里时）
         let own_ip = crate::netsvc::alloc_pod_ip(s, &name);
+        // 每个 Pod 一个网络命名空间（内核节点）：不管是不是服务型 Pod 都带上它自己的地址，
+        // 它发起的连接用这个源地址；内核二层 Pod 网络上的 Pod 还有 IPv6 地址（双栈）
+        if let Some(ip) = &own_ip {
+            line = line.kv("podip", ip);
+            if let Some(v6) = ak_proto::ipv6::pod6_text(ip) {
+                line = line.kv("podip6", &v6);
+            }
+        }
         let mut allow_sent = None;
         if let Some(port) = serving {
             line = line.num("serve", u64::from(port));
             match t.spec.port_proto(port) {
                 "http" => {}
                 p => line = line.kv("proto", p),
-            }
-            if let Some(ip) = &own_ip {
-                line = line.kv("podip", ip);
             }
             let allow = crate::netpol::allow_list(s, t);
             if let Some(a) = &allow {
@@ -444,6 +449,14 @@ pub fn tick(s: &mut State) -> usize {
             .num("run", u64::from(t.attempts + 1))
             .text("prog", &t.spec.src)
             .finish();
+        // NetworkPolicy 按对端地址认人：新 Pod 的地址先下发给放行它的服务型 Pod（POLICY 在 RUN 之前发出），
+        // 免得它一开始就发起的连接因为白名单里还没有它的地址被拒绝
+        if own_ip.is_some() && !s.netpols.is_empty() {
+            let old = s.tasks.get(&id).and_then(|t| t.pod_ip.clone());
+            s.tasks.get_mut(&id).unwrap().pod_ip = own_ip.clone();
+            crate::netpol::refresh(s);
+            s.tasks.get_mut(&id).unwrap().pod_ip = old;
+        }
         // 高可用：绑定结果先复制给多数副本再发 RUN（ha::run 里发），主副本这时挂了，新主副本
         // 知道这个 Pod 绑在哪个节点上，节点重新注册时没报告它就重排，不会两处都跑
         let ha = s.ha.is_some();

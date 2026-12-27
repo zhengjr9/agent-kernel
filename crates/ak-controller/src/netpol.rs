@@ -11,9 +11,14 @@
 //! - Agent 的 `http` 工具直接连 IP：控制面把出站白名单（IP 段和端口）随 RUN 下发，节点连之前检查；
 //!   `https://` 出站由控制面检查。
 //!
-//! 和 k8s 的区别：集群 DNS 查询总是放行（相当于默认放行 kube-dns）；同一个节点上的 Pod 共用节点地址，
-//! 所以 `ipBlock` 看到的是节点的地址；集群外经 `services/proxy` 进来的请求只有规则不限来源、或者
-//! `ipBlock` 包含 0.0.0.0/0 时才放行；只认 TCP（Agent 只发 HTTP）。
+//! 每个 Pod 有自己的网络命名空间以后，Pod 自己发起的连接的源地址就是 Pod 的 IP：下发给节点的来源白名单
+//! 每项带上那个 Pod 的地址（`命名空间/Pod 名@IPv4@IPv6`），节点按连接的对端地址判断，不再只信
+//! `X-AK-Source` / `AK-SOURCE`；`ipBlock` 下发成 `net:网段`，按对端地址匹配（集群外的客户端也能被
+//! `ipBlock` 放行，比如 `externalTrafficPolicy: Local` 的 LoadBalancer 保留下来的客户端地址）。
+//! `ipBlock` 可以是 IPv6 的网段（双栈的 Pod 地址 `fd00:10:244:k::h` 由它的 IPv4 地址推出来）。
+//!
+//! 和 k8s 的区别：集群 DNS 查询总是放行（相当于默认放行 kube-dns）；集群外经 `services/proxy` 进来的
+//! 请求只有规则不限来源、或者 `ipBlock` 包含 0.0.0.0/0 时才放行；只认 TCP（Agent 只发 HTTP）。
 use crate::json::{self, Json, Obj};
 use crate::state::{Meta, State, Task};
 use std::collections::BTreeMap;
@@ -87,6 +92,11 @@ pub enum Peer {
         cidr: (u32, u8),
         except: Vec<(u32, u8)>,
     },
+    /// IPv6 的 `ipBlock`
+    IpBlock6 {
+        cidr: ([u8; 16], u8),
+        except: Vec<([u8; 16], u8)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,11 +155,25 @@ fn parse_rules(j: Option<&Json>, peer_key: &str) -> Result<Vec<Rule>, String> {
                 let mut v = Vec::new();
                 for p in list {
                     if let Some(b) = p.get("ipBlock") {
-                        let cidr = parse_cidr(
-                            b.get("cidr")
-                                .and_then(Json::str)
-                                .ok_or("ipBlock.cidr is required")?,
-                        )?;
+                        let text = b
+                            .get("cidr")
+                            .and_then(Json::str)
+                            .ok_or("ipBlock.cidr is required")?;
+                        if text.contains(':') {
+                            // IPv6 的网段
+                            let c6 = |t: &str| {
+                                ak_proto::ipv6::parse_cidr6(t)
+                                    .ok_or_else(|| format!("invalid CIDR {t:?}"))
+                            };
+                            let cidr = c6(text)?;
+                            let mut except = Vec::new();
+                            for e in b.get("except").and_then(Json::arr).unwrap_or(&[]) {
+                                except.push(c6(e.str().unwrap_or(""))?);
+                            }
+                            v.push(Peer::IpBlock6 { cidr, except });
+                            continue;
+                        }
+                        let cidr = parse_cidr(text)?;
                         let mut except = Vec::new();
                         for e in b.get("except").and_then(Json::arr).unwrap_or(&[]) {
                             except.push(parse_cidr(e.str().unwrap_or(""))?);
@@ -325,8 +349,21 @@ fn ns_labels(ns: &str) -> Vec<(String, String)> {
         .unwrap_or_else(|| vec![("kubernetes.io/metadata.name".into(), ns.into())])
 }
 
+/// 一端的 IPv6 地址：内核 Pod 网络上的 Pod 由它的 IPv4 地址推出来。
+fn ip6_of(e: &End) -> Option<[u8; 16]> {
+    e.ip.and_then(|v| ak_proto::ipv6::pod6_of_v4(v.to_be_bytes()))
+}
+
 fn peer_matches(p: &Peer, policy_ns: &str, other: &End) -> bool {
     match p {
+        Peer::IpBlock6 { cidr, except } => match ip6_of(other) {
+            Some(ip) => {
+                ak_proto::ipv6::in_cidr6(&ip, *cidr)
+                    && !except.iter().any(|e| ak_proto::ipv6::in_cidr6(&ip, *e))
+            }
+            // 集群外的客户端：只有 ::/0 放行
+            None => other.ip.is_none() && !other.pod && cidr.1 == 0 && except.is_empty(),
+        },
         Peer::IpBlock { cidr, except } => match other.ip {
             Some(ip) => in_cidr(ip, *cidr) && !except.iter().any(|e| in_cidr(ip, *e)),
             // 集群外的客户端：只有 0.0.0.0/0 放行
@@ -481,12 +518,89 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
         .filter(|t| !t.phase.finished() && t.id != server.id)
         .filter(|t| {
             let src = End::of_task(t);
-            ingress_allowed(s, &src, &dst, port) && egress_allowed(s, &src, &dst, port)
+            // 按名字列出的只是 podSelector / namespaceSelector 选中的 Pod；`ipBlock` 按连接的源地址判断
+            // （下面的 `net:` 项），和 Kubernetes 一样：双栈的 Pod 从 IPv4 地址连过来时只有 IPv4 的 ipBlock 算数
+            let by_name = End {
+                ip: None,
+                ..src.clone()
+            };
+            ingress_allowed(s, &by_name, &dst, port) && egress_allowed(s, &src, &dst, port)
         })
-        .map(|t| format!("{}/{}", t.meta.namespace, t.meta.name))
+        .map(|t| {
+            // 带上 Pod 的地址：节点按连接的对端地址认出它（Pod 有自己的网络命名空间，源地址就是它的）
+            let mut e = format!("{}/{}", t.meta.namespace, t.meta.name);
+            if let Some(ip) = &t.pod_ip {
+                e.push('@');
+                e.push_str(ip);
+                if let Some(v6) = crate::dualstack::pod_ip6(t) {
+                    e.push('@');
+                    e.push_str(&v6);
+                }
+            }
+            e
+        })
         .collect();
+    // ipBlock：按对端地址放行的网段（集群外的客户端）
+    for p in selecting(s, &dst, true) {
+        for r in p.ingress.iter().filter(|r| port_matches(&r.ports, port)) {
+            for peer in r.peers.iter().flatten() {
+                match peer {
+                    Peer::IpBlock { cidr, except } => {
+                        let ip = |x: u32| {
+                            let b = x.to_be_bytes();
+                            format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+                        };
+                        let mut e = format!("net:{}/{}", ip(cidr.0), cidr.1);
+                        for x in except {
+                            e.push_str(&format!("!{}/{}", ip(x.0), x.1));
+                        }
+                        v.push(e);
+                    }
+                    Peer::IpBlock6 { cidr, except } => {
+                        let mut e =
+                            format!("net:[{}/{}", ak_proto::ipv6::fmt_ipv6(&cidr.0), cidr.1);
+                        for x in except {
+                            e.push_str(&format!("!{}/{}", ak_proto::ipv6::fmt_ipv6(&x.0), x.1));
+                        }
+                        e.push(']');
+                        v.push(e);
+                    }
+                    Peer::Pods { .. } => {}
+                }
+            }
+        }
+    }
     v.sort();
+    v.dedup();
     Some(v)
+}
+
+/// 集群外的客户端从地址 `ip` 访问 Service（`externalTrafficPolicy: Local` 的 LoadBalancer 保留了客户端地址）：
+/// `ipBlock` 按这个地址判断。
+pub fn check_from_outside(s: &State, ns: &str, svc: &str, ip: Option<u32>) -> Result<(), String> {
+    let Some(dst) = backend_end(s, ns, svc).or_else(|| {
+        // 后端只有服务型 Pod（没有 Deployment）：按选中的第一个 Pod 的标签
+        let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
+        s.tasks
+            .values()
+            .find(|t| t.meta.namespace == ns && crate::netsvc::selected(sv, t))
+            .map(End::of_task)
+    }) else {
+        return Ok(());
+    };
+    let src = End {
+        ns: String::new(),
+        labels: vec![],
+        ip,
+        pod: false,
+    };
+    let port = service_port(s, ns, svc);
+    if !ingress_allowed(s, &src, &dst, port) {
+        return Err(format!(
+            "service {ns}/{svc}: ingress on port {port} denied by NetworkPolicy"
+        ));
+    }
+    Ok(())
 }
 
 /// 任务直连 IP 时的出站白名单，写成 `网段[!例外…]:端口`（端口 `*` 表示不限，`a-b` 是范围）；不受出站策略约束时是 None。
@@ -516,7 +630,7 @@ pub fn egress_list(s: &State, t: &Task) -> Option<Vec<String>> {
                     .collect()
             };
             let nets: Vec<String> = match &r.peers {
-                None => vec!["0.0.0.0/0".into()],
+                None => vec!["0.0.0.0/0".into(), "[::/0]".into()],
                 Some(peers) => peers
                     .iter()
                     .flat_map(|peer| match peer {
@@ -527,16 +641,35 @@ pub fn egress_list(s: &State, t: &Task) -> Option<Vec<String>> {
                             }
                             vec![e]
                         }
-                        // Pod 对端：它们现在的地址
-                        Peer::Pods { .. } => s
-                            .tasks
-                            .values()
-                            .filter(|o| {
-                                !o.phase.finished()
-                                    && peer_matches(peer, &p.meta.namespace, &End::of_task(o))
-                            })
-                            .filter_map(|o| End::of_task(o).ip.map(|a| format!("{}/32", ip(a))))
-                            .collect(),
+                        // IPv6：网段写在方括号里（ak_proto::policy::entry_allows6）
+                        Peer::IpBlock6 { cidr, except } => {
+                            let mut e =
+                                format!("[{}/{}", ak_proto::ipv6::fmt_ipv6(&cidr.0), cidr.1);
+                            for x in except {
+                                e.push_str(&format!("!{}/{}", ak_proto::ipv6::fmt_ipv6(&x.0), x.1));
+                            }
+                            e.push(']');
+                            vec![e]
+                        }
+                        // Pod 对端：它们现在的地址（IPv4 和 IPv6）
+                        Peer::Pods { .. } => {
+                            s.tasks
+                                .values()
+                                .filter(|o| {
+                                    !o.phase.finished()
+                                        && peer_matches(peer, &p.meta.namespace, &End::of_task(o))
+                                })
+                                .flat_map(|o| {
+                                    let e = End::of_task(o);
+                                    e.ip.map(|a| format!("{}/32", ip(a)))
+                                        .into_iter()
+                                        .chain(ip6_of(&e).map(|a| {
+                                            format!("[{}/128]", ak_proto::ipv6::fmt_ipv6(&a))
+                                        }))
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect()
+                        }
                     })
                     .collect(),
             };
@@ -716,5 +849,95 @@ mod tests {
             ip("10.1.2.3"),
             8080
         ));
+    }
+
+    /// 每个 Pod 有自己的源地址以后：按名字列出的只有 podSelector 选中的 Pod，ipBlock（IPv4 和 IPv6）
+    /// 下发成 `net:` 项、由节点按连接的源地址判断；双栈的 Pod 按 IPv6 的 ipBlock 选中时也不会因此在
+    /// IPv4 上放行。
+    #[test]
+    fn allow_list_by_address_and_ipblock6() {
+        let mut s = State::default();
+        let pod =
+            |s: &mut State, name: &str, labels: &[(&str, &str)], ip: &str, port: Option<u16>| {
+                let mut m = meta("default", name);
+                m.labels = labels
+                    .iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect();
+                let spec = crate::state::TaskSpec {
+                    ports: port.into_iter().collect(),
+                    ..Default::default()
+                };
+                let id = s.create_pod(m, spec).unwrap();
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.pod_ip = Some(ip.into());
+                t.phase = crate::state::Phase::Running;
+                id
+            };
+        let srv = pod(&mut s, "db", &[("app", "db")], "10.244.2.9", Some(8080));
+        pod(&mut s, "api", &[("role", "api")], "10.244.1.5", None);
+        pod(&mut s, "other", &[], "10.244.1.6", None);
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"app":"db"}},
+                "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"api"}}},
+                                    {"ipBlock":{"cidr":"fd00:10:244:1::/64","except":["fd00:10:244:1::7/128"]}},
+                                    {"ipBlock":{"cidr":"192.0.2.0/24"}}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "db".into()),
+            NetworkPolicy::parse(meta("default", "db"), &np, 0).unwrap(),
+        );
+        let list = allow_list(&s, &s.tasks[&srv].clone()).unwrap();
+        // api 按名字（带它的 IPv4 和 IPv6 地址），other 只被 IPv6 的 ipBlock 选中：不按名字列出
+        assert!(
+            list.contains(&"default/api@10.244.1.5@fd00:10:244:1::5".to_string()),
+            "{list:?}"
+        );
+        assert!(
+            !list.iter().any(|e| e.starts_with("default/other")),
+            "{list:?}"
+        );
+        assert!(
+            list.contains(&"net:[fd00:10:244:1::/64!fd00:10:244:1::7/128]".to_string()),
+            "{list:?}"
+        );
+        assert!(list.contains(&"net:192.0.2.0/24".to_string()), "{list:?}");
+        // 出站：IPv6 的 ipBlock 写成方括号的项，Pod 对端带上它的 IPv6 地址
+        let np = Json::parse(
+            r#"{"spec":{"podSelector":{"matchLabels":{"role":"api"}},"policyTypes":["Egress"],
+                "egress":[{"to":[{"ipBlock":{"cidr":"2001:db8::/32"}},{"podSelector":{"matchLabels":{"app":"db"}}}],"ports":[{"port":8080}]}]}}"#,
+        )
+        .unwrap();
+        s.netpols.insert(
+            ("default".into(), "api-out".into()),
+            NetworkPolicy::parse(meta("default", "api-out"), &np, 0).unwrap(),
+        );
+        let api = s
+            .tasks
+            .values()
+            .find(|t| t.meta.name == "api")
+            .unwrap()
+            .clone();
+        let eg = egress_list(&s, &api).unwrap().join(",");
+        let v6 = |x: &str| ak_proto::ipv6::parse_ipv6(x).unwrap();
+        assert!(
+            ak_proto::policy::allows6(&eg, &v6("2001:db8::1"), 8080),
+            "{eg}"
+        );
+        assert!(
+            ak_proto::policy::allows6(&eg, &v6("fd00:10:244:2::9"), 8080),
+            "{eg}"
+        );
+        assert!(
+            !ak_proto::policy::allows6(&eg, &v6("fd00:10:244:2::8"), 8080),
+            "{eg}"
+        );
+        assert!(ak_proto::policy::allows(&eg, [10, 244, 2, 9], 8080), "{eg}");
+        assert!(!ak_proto::policy::allows(&eg, [10, 244, 2, 9], 80), "{eg}");
+        // 错误的 IPv6 网段
+        let bad = Json::parse(r#"{"spec":{"podSelector":{},"ingress":[{"from":[{"ipBlock":{"cidr":"fd00::/129"}}]}]}}"#)
+            .unwrap();
+        assert!(NetworkPolicy::parse(meta("default", "bad"), &bad, 0).is_err());
     }
 }

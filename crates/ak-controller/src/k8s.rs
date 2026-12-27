@@ -257,6 +257,10 @@ pub struct Service {
     pub seq: u64,
     pub calls_ok: u64,
     pub calls_failed: u64,
+    /// 双栈：`ipFamilies` / `ipFamilyPolicy` 和第二个地址族的 ClusterIP（见 `dualstack.rs`）
+    pub net: crate::dualstack::Families,
+    /// `type: LoadBalancer`：设置和分到的外部地址（见 `lb.rs`）；别的类型是 None
+    pub lb: Option<crate::lb::Lb>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,11 +301,8 @@ fn u32_ip(v: u32) -> String {
 /// 10.96.0.1 留给 API 服务器（和 k8s 一样），自动分配从 10.96.0.10 开始。
 pub fn allocate_cluster_ip(s: &State, want: Option<&str>) -> Result<String, String> {
     let base = ip_u32("10.96.0.0").unwrap();
-    let used = |ip: &str| {
-        s.services
-            .values()
-            .any(|v| v.cluster_ip.as_deref() == Some(ip))
-    };
+    // 双栈 Service 的第二个地址也算占着
+    let used = |ip: &str| crate::dualstack::ip_in_use(s, ip);
     if let Some(w) = want.filter(|w| !w.is_empty()) {
         let v = ip_u32(w).ok_or_else(|| {
             format!("spec.clusterIP: Invalid value: {w:?}: must be a valid IP address")
@@ -1131,16 +1132,8 @@ pub fn pod_json(t: &Task) -> String {
         .opt_s("hostIP", t.host_ip.as_deref())
         .opt_s("nominatedNodeName", t.nominated.as_deref())
         .opt_s("podIP", t.pod_ip.as_deref().or(t.host_ip.as_deref()))
-        .raw(
-            "podIPs",
-            &json::arr(
-                t.pod_ip
-                    .iter()
-                    .chain(t.host_ip.iter())
-                    .take(1)
-                    .map(|ip| Obj::new().s("ip", ip).finish()),
-            ),
-        )
+        // 双栈：内核节点上的 Pod 还有 IPv6 地址（fd00:10:244:k::h）
+        .raw("podIPs", &crate::dualstack::pod_ips_json(t))
         .n("requestsServed", t.served)
         .n("requestsFailed", t.serve_errors)
         .n("requestsDenied", t.denied)
@@ -1346,9 +1339,13 @@ pub fn node_json(n: &Node) -> String {
         .raw("spec", &{
             let mut o = Obj::new();
             if let Some(cidr) = n.pod_ip.as_deref().and_then(crate::netsvc::pod_cidr) {
+                // 双栈：内核节点还有一个 IPv6 的 /64
+                let cidrs: Vec<String> = std::iter::once(cidr.clone())
+                    .chain(n.pod_ip.as_deref().and_then(crate::dualstack::node_cidr6))
+                    .collect();
                 o = o
                     .s("podCIDR", &cidr)
-                    .raw("podCIDRs", &json::str_arr([&cidr]));
+                    .raw("podCIDRs", &json::str_arr(&cidrs));
             }
             let taints = n.user.effective_taints();
             if !taints.is_empty() {
@@ -1598,7 +1595,8 @@ pub fn service_type(j: &Json) -> Result<Option<String>, String> {
         .and_then(Json::str)
         .unwrap_or("ClusterIP");
     match ty {
-        "ClusterIP" | "NodePort" => Ok(None),
+        // LoadBalancer 的地址由 akd 自带的负载均衡控制器分配（lb.rs）
+        "ClusterIP" | "NodePort" | "LoadBalancer" => Ok(None),
         "ExternalName" => {
             let n = j
                 .at(&["spec", "externalName"])
@@ -1621,14 +1619,21 @@ pub fn service_type(j: &Json) -> Result<Option<String>, String> {
             Ok(Some(n))
         }
         other => Err(format!(
-            "spec.type: Unsupported value: {other:?}: supported values: \"ClusterIP\", \"ExternalName\", \"NodePort\""
+            "spec.type: Unsupported value: {other:?}: supported values: \"ClusterIP\", \"ExternalName\", \"LoadBalancer\", \"NodePort\""
         )),
     }
 }
 
-/// `spec.type: NodePort`。
+/// `spec.type: NodePort`（LoadBalancer 也分节点端口，除非 `allocateLoadBalancerNodePorts: false`）。
 pub fn is_node_port(j: &Json) -> bool {
-    j.at(&["spec", "type"]).and_then(Json::str) == Some("NodePort")
+    match j.at(&["spec", "type"]).and_then(Json::str) {
+        Some("NodePort") => true,
+        Some("LoadBalancer") => j
+            .at(&["spec", "allocateLoadBalancerNodePorts"])
+            .and_then(Json::bool)
+            .unwrap_or(true),
+        _ => false,
+    }
 }
 
 /// 给 NodePort Service 的端口分配节点端口：清单里写了的检查范围和有没有被别的 Service 占着，
@@ -1719,50 +1724,58 @@ pub fn service_json(s: &State, svc: &Service) -> String {
             .map(|t| t.meta.owner.as_ref() == Some(&("Service".to_string(), svc.meta.name.clone())))
             .unwrap_or(false)
     });
+    let spec = Obj::new()
+        .raw("selector", &sel.finish())
+        .s(
+            "type",
+            if svc.external_name.is_some() {
+                "ExternalName"
+            } else if svc.lb.is_some() {
+                "LoadBalancer"
+            } else if svc.node_port {
+                "NodePort"
+            } else {
+                "ClusterIP"
+            },
+        )
+        .raw(
+            "clusterIP",
+            &if svc.external_name.is_some() {
+                "null".to_string()
+            } else {
+                json::esc(svc.cluster_ip.as_deref().unwrap_or("None"))
+            },
+        )
+        .raw(
+            "externalName",
+            &svc.external_name
+                .as_deref()
+                .map(json::esc)
+                .unwrap_or("null".into()),
+        )
+        .raw(
+            "clusterIPs",
+            &json::str_arr(&crate::dualstack::cluster_ips(svc)),
+        )
+        .raw("ports", &service_ports_json(&svc.ports))
+        .s("sessionAffinity", "None");
+    let spec = crate::dualstack::spec_fields(spec, svc);
+    let spec = match &svc.lb {
+        Some(l) => crate::lb::spec_fields(spec, l),
+        None => spec,
+    };
+    let status = match &svc.lb {
+        Some(l) => Obj::new().raw("loadBalancer", &crate::lb::status_json(l)),
+        None => Obj::new(),
+    };
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "Service")
         .raw("metadata", &meta_json(&svc.meta, svc.created))
-        .raw(
-            "spec",
-            &Obj::new()
-                .raw("selector", &sel.finish())
-                .s(
-                    "type",
-                    if svc.external_name.is_some() {
-                        "ExternalName"
-                    } else if svc.node_port {
-                        "NodePort"
-                    } else {
-                        "ClusterIP"
-                    },
-                )
-                .raw(
-                    "clusterIP",
-                    &if svc.external_name.is_some() {
-                        "null".to_string()
-                    } else {
-                        json::esc(svc.cluster_ip.as_deref().unwrap_or("None"))
-                    },
-                )
-                .raw(
-                    "externalName",
-                    &svc.external_name
-                        .as_deref()
-                        .map(json::esc)
-                        .unwrap_or("null".into()),
-                )
-                .raw(
-                    "clusterIPs",
-                    &json::str_arr(&svc.cluster_ip.iter().cloned().collect::<Vec<_>>()),
-                )
-                .raw("ports", &service_ports_json(&svc.ports))
-                .s("sessionAffinity", "None")
-                .finish(),
-        )
+        .raw("spec", &spec.finish())
         .raw(
             "status",
-            &Obj::new()
+            &status
                 .raw("backends", &json::str_arr(&backends))
                 .n("inflight", inflight.count())
                 .n("callsSucceeded", svc.calls_ok)
@@ -2007,6 +2020,8 @@ pub fn reconcile(s: &mut State) {
     reconcile_jobs(s);
     reconcile_deployments(s);
     reconcile_services(s);
+    // LoadBalancer Service 的外部地址
+    crate::lb::reconcile(s);
     crate::netpol::refresh(s);
     // 这一轮控制器建的对象：分配 uid、记下属主的 uid
     crate::uid::ensure(s);

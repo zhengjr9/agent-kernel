@@ -27,6 +27,8 @@ pub mod akfs;
 pub mod akfs2;
 pub mod dns;
 pub mod policy;
+// 双栈：IPv6 地址、Pod 网络和 Service 的 IPv6 段
+pub mod ipv6;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -259,6 +259,30 @@ impl Platform for KernelPlatform {
             p.respond(conn, code, body);
         }
     }
+    // 每个 Pod 一个网络命名空间（podnet.rs）
+    fn netns_up(&mut self, ip4: &str, ip6: &str) {
+        if let Some(p) = podnet::get() {
+            if let Err(e) = p.netns_up(ip4, ip6) {
+                println!("[pod]  netns {ip4}: {e}");
+            }
+        }
+    }
+    fn netns_down(&mut self, ip4: &str) {
+        if let Some(p) = podnet::get() {
+            p.netns_down(ip4);
+        }
+    }
+    fn netns_use(&mut self, ip4: Option<&str>) {
+        if let Some(p) = podnet::get() {
+            p.netns_use(ip4);
+        }
+    }
+    fn resolve6(&mut self, name: &str) -> Result<[u8; 16], String> {
+        net::get().ok_or("this node has no network")?.resolve6(name)
+    }
+    fn pod_loopback(&self) -> bool {
+        true
+    }
 }
 
 #[no_mangle]

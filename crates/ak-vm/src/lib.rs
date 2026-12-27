@@ -106,6 +106,9 @@ pub enum Tool {
     Time,
     /// `ms` ( -- millis ) 节点开机以来的毫秒数（单调递增，量时间用）。无需授权
     Ms,
+    /// `ping` ( host -- ms ) 发一个 ICMP / ICMPv6 回显请求（主机名、IPv4 或 IPv6 地址），返回往返毫秒数，
+    /// 3 秒没有回答时报错，需要 caps=ping
+    Ping,
 }
 
 /// 全部工具（文档和测试用）。
@@ -141,6 +144,7 @@ pub const TOOLS: &[Tool] = &[
     Tool::Sleep,
     Tool::Time,
     Tool::Ms,
+    Tool::Ping,
 ];
 
 impl Tool {
@@ -177,6 +181,7 @@ impl Tool {
             Tool::Sleep => "sleep",
             Tool::Time => "time",
             Tool::Ms => "ms",
+            Tool::Ping => "ping",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -196,6 +201,7 @@ impl Tool {
             Tool::Key | Tool::TtySet | Tool::TtyGet => None,
             Tool::Chat | Tool::ChatSystem | Tool::ChatReset | Tool::Agent => Some("ask"),
             Tool::Sleep | Tool::Time | Tool::Ms => None,
+            Tool::Ping => Some("ping"),
         }
     }
     pub fn arity(self) -> usize {
@@ -210,6 +216,7 @@ impl Tool {
             Tool::FilePut => 2,
             Tool::Chat | Tool::ChatSystem => 2,
             Tool::ChatReset | Tool::Agent => 1,
+            Tool::Ping => 1,
         }
     }
     /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
