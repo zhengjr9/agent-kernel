@@ -1454,9 +1454,13 @@ fn spec_part(j: &Json) -> Json {
     }
 }
 
-fn patch(base: &mut Json, req: &Req, body: &Json) -> Result<(), Resp> {
+fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
     if req.ctype.contains("json-patch") {
         crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
+    } else if req.ctype.contains("strategic-merge-patch") && crate::extres::is_builtin(&crd.name) {
+        // 内置的扩展资源在 kubectl 看来是内置类型，`kubectl apply` 发 strategic merge patch
+        // （webhooks 按 name 合并，见 smp.rs）
+        crate::smp::apply(base, body).map_err(|e| status_err(422, "Invalid", &e))
     } else if req.ctype.contains("strategic-merge-patch") {
         Err(status_err(
             415,
@@ -1600,7 +1604,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             let mut cur = Json::parse(&scale_json(&o.obj, &ns, name, &spec_p, &status_p))
                 .unwrap_or(Json::Null);
             if req.method == "PATCH" {
-                if let Err(r) = patch(&mut cur, req, &body) {
+                if let Err(r) = patch(&mut cur, req, &body, crd) {
                     return r;
                 }
             } else {
@@ -1818,7 +1822,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 }
             } else if req.method == "PATCH" {
                 let mut base = old_json.clone();
-                if let Err(r) = patch(&mut base, req, &body) {
+                if let Err(r) = patch(&mut base, req, &body, crd) {
                     return r;
                 }
                 base

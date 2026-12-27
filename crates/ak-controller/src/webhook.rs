@@ -489,6 +489,8 @@ pub struct Attrs {
     pub op: &'static str,
     /// 这个资源所有在服务的版本（matchPolicy: Equivalent 用）
     pub versions: Vec<String>,
+    /// 子资源的对象不是资源自己的类型时（`deployments/scale` 是 autoscaling/v1 的 Scale）：(组, 版本)
+    pub kind_gv: Option<(String, String)>,
 }
 
 impl Attrs {
@@ -511,7 +513,17 @@ impl Attrs {
             name: name.to_string(),
             op,
             versions: vec![version],
+            kind_gv: None,
         }
+    }
+
+    /// 内置类型的 scale 子资源：对象是 autoscaling/v1 的 Scale
+    pub fn scale(kind: crate::k8s_api::Kind, ns: &str, name: &str) -> Attrs {
+        let mut a = Attrs::builtin(kind, ns, name, "UPDATE");
+        a.sub = "scale".into();
+        a.kind = "Scale".into();
+        a.kind_gv = Some(("autoscaling".into(), "v1".into()));
+        a
     }
 
     /// 自定义资源（和内置的扩展资源）
@@ -543,6 +555,7 @@ impl Attrs {
                 .filter(|v| v.served)
                 .map(|v| v.name.clone())
                 .collect(),
+            kind_gv: None,
         }
     }
 }
@@ -926,9 +939,13 @@ pub fn intercept(req: &Req, st: &Shared) -> Option<Resp> {
 
 fn request_json(req: &Req, cap: &Captured, obj: Option<&Json>, dry: bool, uid: &str) -> String {
     let a = &cap.attrs;
+    let (kg, kv) = a
+        .kind_gv
+        .clone()
+        .unwrap_or_else(|| (a.group.clone(), a.version.clone()));
     let gvk = Obj::new()
-        .s("group", &a.group)
-        .s("version", &a.version)
+        .s("group", &kg)
+        .s("version", &kv)
         .s("kind", &a.kind)
         .finish();
     let gvr = Obj::new()
@@ -1019,7 +1036,8 @@ enum Outcome {
         patch: Option<Json>,
         warnings: Vec<String>,
     },
-    Denied(Resp),
+    /// 拒绝的回答和 webhook 给的警告（校验型的在别的线程里调，警告由调用方记）
+    Denied(Resp, Vec<String>),
 }
 
 /// 调用失败（调不通、超时、回答不对）
@@ -1048,11 +1066,14 @@ fn invoke(
     }
     // dry run 的请求不能调有副作用的 webhook：整个请求被拒绝（不看 failurePolicy）
     if dry && !matches!(h.side_effects.as_str(), "None" | "NoneOnDryRun") {
-        return Ok(Some(Outcome::Denied(crate::k8s_api::status_err(
-            400,
-            "BadRequest",
-            &format!("admission webhook {:?} does not support dry run", h.name),
-        ))));
+        return Ok(Some(Outcome::Denied(
+            crate::k8s_api::status_err(
+                400,
+                "BadRequest",
+                &format!("admission webhook {:?} does not support dry run", h.name),
+            ),
+            vec![],
+        )));
     }
     let uid = crate::uid::new();
     let rj = request_json(req, cap, obj, dry, &uid);
@@ -1081,9 +1102,6 @@ fn invoke(
         .and_then(Json::bool)
         .ok_or("received invalid webhook response: response.allowed is missing")?;
     if !allowed {
-        for w in &warnings {
-            warn(w);
-        }
         let st = r.get("status");
         let code = st
             .and_then(|x| x.get("code"))
@@ -1106,9 +1124,10 @@ fn invoke(
         } else {
             format!("{denied} without explanation")
         };
-        return Ok(Some(Outcome::Denied(crate::k8s_api::status_err(
-            code, reason, &text,
-        ))));
+        return Ok(Some(Outcome::Denied(
+            crate::k8s_api::status_err(code, reason, &text),
+            warnings,
+        )));
     }
     let patch = match r.get("patch").and_then(Json::str) {
         Some(p) if !p.is_empty() && h.mutating => {
@@ -1177,7 +1196,10 @@ fn mutate_one(
         }
         Err(e) => Err(call_error(h, &e)),
         Ok(None) => Ok(None),
-        Ok(Some(Outcome::Denied(r))) => Err(r),
+        Ok(Some(Outcome::Denied(r, warnings))) => {
+            warnings.iter().for_each(|w| warn(w));
+            Err(r)
+        }
         Ok(Some(Outcome::Allowed { patch, warnings })) => {
             for w in &warnings {
                 warn(w);
@@ -1230,7 +1252,8 @@ fn validate(
                 deny.get_or_insert(call_error(h, &e));
             }
             Ok(None) => {}
-            Ok(Some(Outcome::Denied(r))) => {
+            Ok(Some(Outcome::Denied(r, warnings))) => {
+                warnings.iter().for_each(|w| warn(w));
                 deny.get_or_insert(r);
             }
             Ok(Some(Outcome::Allowed { warnings, .. })) => {

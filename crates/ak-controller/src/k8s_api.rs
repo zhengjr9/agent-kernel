@@ -3453,6 +3453,20 @@ fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: 
         .finish()
 }
 
+/// scale 子资源的对象（autoscaling/v1 的 Scale）
+fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
+    Obj::new()
+        .s("apiVersion", "autoscaling/v1")
+        .s("kind", "Scale")
+        .raw(
+            "metadata",
+            &Obj::new().s("name", name).s("namespace", ns).finish(),
+        )
+        .raw("spec", &Obj::new().n("replicas", replicas).finish())
+        .raw("status", &Obj::new().n("replicas", active).finish())
+        .finish()
+}
+
 /// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
 pub(crate) fn resource_list(group_version: &str) -> Option<String> {
     let mut items = Vec::new();
@@ -4601,9 +4615,35 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     Ok(j) => j,
                     Err(e) => return bad(&e),
                 };
-                let Some(r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
+                let Some(mut r) = body.at(&["spec", "replicas"]).and_then(Json::u64) else {
                     return bad("spec.replicas is required");
                 };
+                // 准入 webhook 的 `deployments/scale` 这类规则：对象是 autoscaling/v1 的 Scale
+                let cur_replicas = if t.kind != Kind::StatefulSet {
+                    crate::k8s::sets(&s, t.kind.name())
+                        .get(&key)
+                        .map(|d| (d.replicas, d.active))
+                } else {
+                    s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
+                };
+                if let Some((old_r, active)) = cur_replicas {
+                    let scale_obj = |n: u64| {
+                        Json::parse(&scale_json(name, &ns, n, active)).unwrap_or(Json::Null)
+                    };
+                    let old = scale_obj(old_r);
+                    let mut new = scale_obj(r);
+                    if let Err(e) = crate::webhook::at_store(
+                        crate::webhook::Attrs::scale(t.kind, &ns, name),
+                        Some(&mut new),
+                        Some(&old),
+                    ) {
+                        return e;
+                    }
+                    match new.at(&["spec", "replicas"]).and_then(Json::u64) {
+                        Some(n) => r = n,
+                        None => return bad("spec.replicas is required"),
+                    }
+                }
                 let found = if t.kind != Kind::StatefulSet {
                     crate::k8s::sets_mut(&mut s, t.kind.name())
                         .get_mut(&key)
@@ -4644,19 +4684,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
             };
             match cur {
-                Some((replicas, active)) => Resp::json(
-                    200,
-                    Obj::new()
-                        .s("apiVersion", "autoscaling/v1")
-                        .s("kind", "Scale")
-                        .raw(
-                            "metadata",
-                            &Obj::new().s("name", name).s("namespace", &ns).finish(),
-                        )
-                        .raw("spec", &Obj::new().n("replicas", replicas).finish())
-                        .raw("status", &Obj::new().n("replicas", active).finish())
-                        .finish(),
-                ),
+                Some((replicas, active)) => {
+                    Resp::json(200, scale_json(name, &ns, replicas, active))
+                }
                 None => not_found(t.kind, name),
             }
         }
