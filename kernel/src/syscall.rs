@@ -269,9 +269,18 @@ pub fn describe_fault(vector: u64, error: u64, cr2: u64) -> (String, i32) {
                 11,
             )
         }
+        13 if error == crate::entry::BAD_RIP => (
+            "bad return address: the saved rip is not canonical (not entered)".into(),
+            11,
+        ),
         13 => (
             "general protection fault (privileged instruction or bad memory access)".into(),
             11,
+        ),
+        1 => ("debug trap (single step)".into(), 5),
+        18 => (
+            format!("machine check (bank status {error:#x}, address {cr2:#x})"),
+            7,
         ),
         6 => ("illegal instruction".into(), 4),
         0 => ("divide error".into(), 8),

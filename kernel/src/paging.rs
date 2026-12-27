@@ -54,23 +54,34 @@ fn sym(p: *const u8) -> u64 {
     p as u64
 }
 
-/// 各个内核栈下面的保护页（不映射）。
-pub fn guard_pages() -> [u64; 4] {
+/// 各个内核栈下面的保护页（不映射）：启动栈、双重错误 / 缺页的 IST 栈、陷入栈，
+/// 以及 entry.rs 里 NMI / NMI 工作栈 / #MC / #DB 的栈。
+pub fn guard_pages() -> [u64; 8] {
+    let e = crate::entry::bsp_guard_pages();
     [
         sym(core::ptr::addr_of!(boot_stack_guard)),
         sym(core::ptr::addr_of!(ist_df_guard)),
         sym(core::ptr::addr_of!(ist_pf_guard)),
         sym(core::ptr::addr_of!(trap_stack_guard)),
+        e[0],
+        e[1],
+        e[2],
+        e[3],
     ]
 }
 
 /// 一个地址是不是落在内核栈的保护页里（缺页处理据此报“内核栈溢出”）。
 pub fn in_guard(va: u64) -> Option<&'static str> {
+    let e = crate::entry::BSP_GUARD_NAMES;
     let names = [
         "boot stack",
         "double-fault stack",
         "page-fault stack",
         "trap stack",
+        e[0],
+        e[1],
+        e[2],
+        e[3],
     ];
     guard_pages()
         .iter()
@@ -234,6 +245,40 @@ unsafe fn map_kernel_2m(pa: u64, extra: u64) -> bool {
     let j = ((pa >> 21) & 511) as usize;
     if pd[j] & P == 0 {
         pd[j] = (pa & !((2 << 20) - 1)) | P | W | PS | global() | nx() | extra;
+    }
+    true
+}
+
+/// 在内核地址空间（PML4 第 0 项，所有进程共享）里把一个 4 KiB 页 `va` 映射到物理页 `pa`（可写、不可执行、全局）。
+/// 中间几级表从帧分配器拿。只给恒等映射以外的专用区间用（kstack.rs 的线程栈区），
+/// 那里的映射建好后不再拆，所以不用做 TLB 击落。`va` 已经映射过时返回 false。
+pub fn map_kernel_page(va: u64, pa: u64) -> bool {
+    if va >> 39 != 0 || va % PAGE != 0 {
+        return false;
+    }
+    unsafe {
+        let mut t = core::ptr::addr_of!(KPDPT) as u64;
+        for level in (1..3).rev() {
+            let idx = ((va >> (12 + 9 * level)) & 511) as usize;
+            let e = table(t)[idx];
+            if e & P != 0 && e & PS != 0 {
+                return false;
+            }
+            t = if e & P == 0 {
+                let Some(n) = mm::alloc_zeroed() else {
+                    return false;
+                };
+                table(t)[idx] = n | P | W;
+                n
+            } else {
+                e & ADDR
+            };
+        }
+        let idx = ((va >> 12) & 511) as usize;
+        if table(t)[idx] & P != 0 {
+            return false;
+        }
+        table(t)[idx] = (pa & ADDR) | P | W | global() | nx();
     }
     true
 }

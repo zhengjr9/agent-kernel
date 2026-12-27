@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const USER_BINS: &[&str] = &["hello", "evil", "systest"];
+const USER_BINS: &[&str] = &["hello", "evil", "systest", "edge"];
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();

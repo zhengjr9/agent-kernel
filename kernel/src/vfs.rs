@@ -277,6 +277,8 @@ pub fn write_crash_record(text: &str) -> bool {
         let buf = &mut *core::ptr::addr_of_mut!(BUF);
         akfs2::encode_crash(text, crate::rtc::unix_now(), buf);
         let dev = &mut *dev;
+        // 崩溃路径（可能在 IST 栈上、关着中断、其余 CPU 已经停了）不能睡下等中断：轮询 used 环
+        dev.irq = false;
         dev.write(akfs2::CRASH_SECTOR, buf).is_ok() && dev.flush().is_ok()
     }
 }

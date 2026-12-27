@@ -16,12 +16,15 @@ mod apic;
 mod boot;
 mod clock;
 mod crash;
+mod edgetest;
 mod elf;
+mod entry;
 mod gdt;
 mod heap;
 mod idt;
 mod io;
 mod irq;
+mod kstack;
 mod l2;
 mod mm;
 mod net;
@@ -280,6 +283,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // 物理内存：帧分配器管全部可用内存，内核换上自己的四级页表，堆从此可以向帧分配器扩展
     mm::init(&boot.regions, &[(boot.start_info, boot.start_info + 4096)]);
     paging::init(&boot.regions);
+    // 机器检查（CR4.MCE、MCA 银行）和 TSC_AUX；AP 上线时各自再调一次（smp.rs）
+    entry::cpu_init(0);
     heap::HEAP.enable_growth();
     process::init();
     rng::init();
@@ -596,6 +601,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
     if let Some(t) = boot.arg("crashtest") {
         selftest::crash_test(t);
+    }
+    // 进出内核的边界情况（NMI 风暴、偏执入口、iretq 出错、#DB / int3 / #MC，见 edgetest.rs）
+    if let Some(t) = boot.arg("edgetest") {
+        edgetest::run(t, &boot);
     }
     if let Some(t) = boot.arg("acpitest") {
         println!("[acpitest] {t} through ACPI");

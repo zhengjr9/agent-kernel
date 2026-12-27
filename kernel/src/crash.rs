@@ -75,6 +75,8 @@ fn begin() -> bool {
         crate::io::halt_forever();
     }
     buf().n = 0;
+    // 其余 CPU 停下（NMI，见 entry.rs），免得它们接着往控制台和磁盘写
+    crate::entry::stop_other_cpus();
     true
 }
 
@@ -93,13 +95,16 @@ pub fn exception(f: &Frame) -> ! {
     begin();
     let cr2 = unsafe { crate::io::read_cr2() };
     out!(
-        "\n!!! CPU exception {} ({}) error={:#x} in kernel mode\n",
+        "\n!!! CPU exception {} ({}) error={:#x} in {} mode\n",
         f.vector,
         crate::idt::name(f.vector),
-        f.error
+        f.error,
+        if f.cs & 3 == 3 { "user" } else { "kernel" }
     );
     if f.vector == 14 {
-        match crate::paging::in_guard(cr2) {
+        let guard = crate::paging::in_guard(cr2)
+            .or_else(|| crate::kstack::in_guard(cr2).then_some("kernel thread stack"));
+        match guard {
             Some(stack) if f.rsp.abs_diff(cr2) < 64 * 1024 => {
                 out!("    kernel stack overflow: {stack} hit its guard page at {cr2:#x}\n")
             }
@@ -116,6 +121,24 @@ pub fn exception(f: &Frame) -> ! {
                 crate::idt::pf_reason(f.error)
             ),
         }
+    }
+    if f.vector == 18 {
+        let m = crate::entry::mce_take();
+        out!(
+            "    machine check: bank {} status={:#x} addr={:#x} mcg_status={:#x}{}\n",
+            m.bank,
+            m.status,
+            m.addr,
+            m.mcg_status,
+            if f.cs & 3 == 3 {
+                " (processor context corrupt, from user mode)"
+            } else {
+                " (in kernel mode)"
+            }
+        );
+    }
+    if f.vector == 8 {
+        out!("    double fault: an exception while delivering another one (handled on IST1)\n");
     }
     out!(
         "    rip={:#x} rsp={:#x} rflags={:#x} cr2={:#x} cs={:#x}\n",

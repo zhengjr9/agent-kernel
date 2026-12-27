@@ -7,9 +7,11 @@
 //!
 //! TSS 里：RSP0 是用户态陷入（异常、中断）时的栈。用户态被打断以后陷入处理把现场存进进程的上下文，
 //! 马上切回进入用户态的那个内核线程的栈（见 process.rs），所以 RSP0 只是每个 CPU 一块很小的中转栈，
-//! 切换线程时不用改。IST1 给双重错误和 NMI、IST2 给缺页，这样内核栈溢出踩到保护页时还有栈可用，
-//! 能把现场打印出来而不是三重错误重启。启动处理器用内核映像里带保护页的那几块栈（boot.rs），
-//! 其余 CPU 的从堆上分（启动它们之前由启动处理器分好，见 [`prepare_ap`]）。
+//! 切换线程时不用改。IST1 给双重错误、IST2 给缺页、IST3 给 NMI、IST4 给机器检查、IST5 给 #DB
+//! （这几个向量走偏执入口，见 entry.rs），这样内核栈溢出踩到保护页时还有栈可用，能把现场打印出来
+//! 而不是三重错误重启，NMI 和 #MC 来的时候也不依赖被打断的栈。启动处理器用内核映像里带保护页的
+//! 那几块栈（boot.rs、entry.rs），其余 CPU 的从 kstack.rs 分（下面都是不映射的保护区，
+//! 启动它们之前由启动处理器分好，见 [`prepare_ap`]）。
 //! VMX 的 VM exit 要求宿主 TR 非零，vmx.rs 用当前 CPU 的 TSS（选择子 0x18）。
 use crate::sched::MAX_CPUS;
 use core::arch::asm;
@@ -21,9 +23,6 @@ pub const UDATA: u16 = 0x30 | 3;
 pub const UCODE: u16 = 0x38 | 3;
 /// STAR[63:48]：SYSRET 的选择子基准
 pub const STAR_USER_BASE: u16 = 0x28;
-
-/// 其余 CPU 的中转栈和 IST 栈的大小
-const AP_STACK: usize = 16 * 1024;
 
 #[repr(C, packed)]
 pub struct Tss {
@@ -69,8 +68,6 @@ struct Ptr {
 }
 
 extern "C" {
-    static ist_df_top: u8;
-    static ist_pf_top: u8;
     static trap_stack_top: u8;
 }
 
@@ -93,13 +90,14 @@ pub fn gdtr(c: usize) -> (u64, u16) {
     }
 }
 
-/// 填好第 `c` 个 CPU 的 TSS（三块栈的栈顶）和它的 GDT 里的 TSS 描述符。
-fn prepare(c: usize, rsp0: u64, ist_df: u64, ist_pf: u64) {
+/// 填好第 `c` 个 CPU 的 TSS（中转栈和 IST 栈的栈顶，IST 栈顶上的数据区见 entry.rs）和它的 GDT 里的
+/// TSS 描述符。
+fn prepare(c: usize, s: &crate::entry::Stacks) {
+    let ist = crate::entry::setup(c, s);
     unsafe {
         let tss = &mut *core::ptr::addr_of_mut!(TSS[c]);
-        tss.rsp[0] = rsp0;
-        tss.ist[0] = ist_df;
-        tss.ist[1] = ist_pf;
+        tss.rsp[0] = s.rsp0.0;
+        tss.ist = ist;
         let base = tss_of(c);
         let limit = (core::mem::size_of::<Tss>() - 1) as u64;
         let gdt = &mut *core::ptr::addr_of_mut!(GDT[c]);
@@ -117,20 +115,15 @@ fn prepare(c: usize, rsp0: u64, ist_df: u64, ist_pf: u64) {
 pub fn init_bsp() {
     prepare(
         0,
-        core::ptr::addr_of!(trap_stack_top) as u64,
-        core::ptr::addr_of!(ist_df_top) as u64,
-        core::ptr::addr_of!(ist_pf_top) as u64,
+        &crate::entry::bsp_stacks(core::ptr::addr_of!(trap_stack_top) as u64),
     );
     load(0);
 }
 
-/// 启动第 `c` 个 AP 之前由启动处理器调用：从堆上分它的三块栈，填好它的 TSS 和 GDT。
+/// 启动第 `c` 个 AP 之前由启动处理器调用：分它的中转栈和 IST 栈（kstack.rs，带保护区），
+/// 填好它的 TSS 和 GDT。
 pub fn prepare_ap(c: usize) {
-    let stack = || {
-        let s = alloc::vec![0u8; AP_STACK].leak();
-        (s.as_ptr() as u64 + AP_STACK as u64) & !15
-    };
-    prepare(c, stack(), stack(), stack());
+    prepare(c, &crate::entry::ap_stacks());
 }
 
 /// 在第 `c` 个 CPU 上装它自己的 GDT、重新装段寄存器、装 TR。

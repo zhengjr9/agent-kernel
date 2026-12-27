@@ -157,6 +157,7 @@ extern "C" fn ak_ap_main(cpu: u64) -> ! {
     sched::set_gs(c, apic_id);
     crate::idt::load();
     crate::paging::cpu_init();
+    crate::entry::cpu_init(c);
     crate::process::init();
     crate::apic::init_local();
     sched::NCPUS.fetch_max(c + 1, Ordering::AcqRel);
@@ -192,9 +193,8 @@ pub fn start_aps(max: usize) -> usize {
         // 这个 AP 的 GDT 和 TSS（中转栈、IST 栈从堆上分）
         crate::gdt::prepare_ap(c);
         let (gdt_base, gdt_limit) = crate::gdt::gdtr(c);
-        // 每个 AP 一块启动栈（之后就是它的空闲线程的栈），永不释放
-        let stack = alloc::vec![0u8; AP_STACK].leak();
-        let top = (stack.as_ptr() as u64 + AP_STACK as u64) & !15;
+        // 每个 AP 一块启动栈（之后就是它的空闲线程的栈），永不释放；下面是保护区（kstack.rs）
+        let top = crate::kstack::alloc_forever(AP_STACK);
         unsafe {
             // 先把 APIC ID 记到它的每 CPU 数据里（AP 自己设 GS 时用）
             sched::set_gs_slot(c, apic_id);

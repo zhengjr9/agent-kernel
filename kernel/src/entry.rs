@@ -1,0 +1,795 @@
+//! 进出内核的边界情况：IST 上的异常和 NMI 的“偏执入口”（paranoid entry）、NMI 嵌套、
+//! iretq 回用户态时出错的修复、机器检查（#MC）、单步（#DB）、每个 CPU 的一致性检查。
+//!
+//! ## 为什么要偏执入口
+//!
+//! 用户态时 GS 基址是用户的，内核的每 CPU 数据（`sched::PerCpu`）的地址在 KERNEL_GS_BASE 里，
+//! 进出内核时 `swapgs`。普通的异常和中断桩看被打断的 CS 的 RPL：是 3 就 `swapgs`。但有几个窗口
+//! CPU 已经在 ring 0、GS 却还是用户的：SYSCALL 进来到 `swapgs` 之间（`ak_syscall_entry` 第一条指令），
+//! 以及回用户态时 `swapgs` 到 `iretq` 之间（`ak_enter_user` 末尾）。这时来的 NMI、#MC、#DB
+//! （都不受 IF 控制）按 RPL 判断会以为 GS 已经是内核的，一碰每 CPU 数据就是读地址 0 附近，缺页、崩溃。
+//!
+//! 所以 IST 上的向量（#DB 1、NMI 2、#DF 8、#PF 14、#MC 18）不看 RPL，而是像 Linux 的
+//! `paranoid_entry` 那样按值判断：读 MSR_GS_BASE，和这个 CPU 内核 GS 的已知值比较，不一样才
+//! `swapgs`，返回前再换回去。“已知值”存在每个 IST 栈顶上面的 64 字节数据区里（[`setup`] 填），
+//! 进来时 rsp 离栈顶的距离是固定的，所以不用 GS 就能找到它。没有打开 FSGSBASE（不让用户态写 GS 基址），
+//! 所以用 `rdmsr` 而不是 `rdgsbase`。从用户态（RPL 3）来的 #DB / #PF / #MC 一定是用户的 GS，
+//! 照旧 `swapgs` 后交给进程运行时（不返回）；#DF 总是当内核态处理（停机）。
+//!
+//! ## NMI 和 NMI 嵌套
+//!
+//! CPU 从送出 NMI 到下一次 `iretq` 之间屏蔽 NMI；但 NMI 处理里只要有一次异常返回（`iretq`），
+//! 屏蔽就解除了，下一个 NMI 会从同一个 IST 栈顶进来、盖掉外层 NMI 的中断帧。做法（Linux 的思路，
+//! 换成更简单的布局）：
+//!
+//! - 每个 CPU 两块栈：NMI 的 IST 栈（只放硬件压的帧和几条指令用的临时值）和 NMI 的工作栈；
+//!   工作栈栈顶上面的数据区里有 NEST（外层 NMI 在跑）、PENDING（期间又来过 NMI）和内核 GS 的值；
+//! - 第一层 NMI 置 NEST、把硬件帧复制到工作栈、切过去，在工作栈上做偏执的 GS 判断、调 [`ak_nmi`]；
+//!   此后 IST 栈顶可以随便被盖；
+//! - 嵌套的 NMI（被打断的是内核态且 NEST = 1）只置 PENDING、马上 `iretq`，不调处理函数、不碰 GS；
+//! - 外层收尾：恢复寄存器和 GS 以后，在“收尾窗口”里看 PENDING：有就从头再跑一遍（repeat），
+//!   没有就清 NEST、`iretq`。清 NEST 到 `iretq` 之间来的 NMI 看到的 NEST 已经是 0，所以嵌套判断还看
+//!   被打断的 RIP：落在收尾窗口里（`ak_nmi_window` .. `ak_nmi_window_end`，内核代码地址，
+//!   用户态伪造不了）就把它的返回地址改成 `ak_nmi_repeat`，让外层再跑一遍，而不是当成新的第一层
+//!   去盖工作栈上外层的帧。
+//!
+//! NMI 处理函数不拿锁、不打印（被打断的代码可能正拿着锁），只计数、做 GS 检查、响应测试钩子和
+//! “崩溃了，其余 CPU 停下”的请求。内核按软浮点编译，NMI 不碰 x87/SSE 状态，用户态的 XMM 寄存器
+//! 原样保留（edgetest 在 NMI 风暴里检查）。
+//!
+//! ## 回用户态
+//!
+//! 回用户态只用 `iretq`（不用 SYSRET：Intel 上 SYSRET 遇到非规范的 RCX 在 ring 0 出 #GP，
+//! 而那时 RSP 已经是用户的）。`iretq` 本身在 ring 0 出错时（Intel 上返回地址非规范是在 ring 0 报 #GP，
+//! 段选择子不对也是）GS 已经是用户的：`Process::enter` 进去之前先检查 RIP 是不是规范地址
+//! （不是就直接按 #GP 杀进程），另外 idt.rs 的桩看到出错的 RIP 正好是 `ak_user_iret` 时按用户态陷入处理
+//! （先 `swapgs`，现场取 iret 帧里用户的 RIP/RSP，见 [`ak_bad_iret`]），像 Linux 的 `fixup_bad_iret`。
+use crate::idt::Frame;
+use crate::sched::MAX_CPUS;
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub const IST_DF: u64 = 1;
+pub const IST_PF: u64 = 2;
+pub const IST_NMI: u64 = 3;
+pub const IST_MC: u64 = 4;
+pub const IST_DB: u64 = 5;
+/// 每块 IST 栈（和 NMI 工作栈）顶上留的数据区
+const DATA: u64 = 64;
+
+/// `Trap::Fault` 的错误码里用它表示“返回地址不是规范地址，没有进用户态”
+pub const BAD_RIP: u64 = 0xBAD0_0000_0000_0001;
+
+const MSR_GS_BASE: u32 = 0xC000_0101;
+const MSR_TSC_AUX: u32 = 0xC000_0103;
+const MCG_CAP: u32 = 0x179;
+const MCG_STATUS: u32 = 0x17A;
+const MCG_CTL: u32 = 0x17B;
+
+global_asm!(
+    r#"
+    .section .text
+    // IST 上的异常（#DB 1、#DF 8、#PF 14、#MC 18）：桩已经压了错误码（或 0）和向量号，
+    // 进来时 rsp = D - 56，D 是这块 IST 栈的数据区，[D] 是这个 CPU 内核 GS 的值
+    .global ak_paranoid_entry
+ak_paranoid_entry:
+    cld
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    // 从用户态来的（#DF 除外）：GS 一定是用户的，换掉，交给进程运行时（不返回）
+    cmp qword ptr [rsp + 15*8], 8
+    je 1f
+    test qword ptr [rsp + 18*8], 3
+    jz 1f
+    swapgs
+    mov rdi, rsp
+    and rsp, -16
+    call ak_user_trap
+    ud2
+1:
+    // 内核态：按值判断 GS（可能正好在 swapgs 前后的窗口里）
+    mov ecx, 0xC0000101
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    xor ebx, ebx
+    cmp rax, [rsp + 22*8]
+    je 2f
+    swapgs
+    mov ebx, 1
+    lock inc qword ptr [rip + AK_IST_GS_WINDOW]
+2:
+    mov rdi, rsp
+    mov r12, rsp
+    and rsp, -16
+    call ak_kernel_trap
+    mov rsp, r12
+    test ebx, ebx
+    jz 3f
+    swapgs
+3:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+    // NMI（IST3）：进来时 rsp = D - 40（硬件帧，没有错误码）；[D + 24] = W，NMI 工作栈的数据区：
+    // [W + 8] NEST，[W + 16] PENDING，[W + 24] 内核 GS 的值；外层 NMI 的帧复制在 [W - 40, W)
+    .global ak_nmi_entry
+ak_nmi_entry:
+    test qword ptr [rsp + 8], 3
+    jnz 4f
+    push rax
+    lea rax, [rip + ak_nmi_window]
+    cmp [rsp + 8], rax
+    jb 2f
+    lea rax, [rip + ak_nmi_window_end]
+    cmp [rsp + 8], rax
+    jae 2f
+    // 打断了外层 NMI 的收尾：让外层回到 repeat 再跑一遍
+    lea rax, [rip + ak_nmi_repeat]
+    mov [rsp + 8], rax
+    lock inc qword ptr [rip + AK_NMI_REDIRECTS]
+    pop rax
+    iretq
+2:
+    mov rax, [rsp + 48 + 24]
+    cmp qword ptr [rax + 8], 0
+    je 3f
+    // 嵌套：外层还在跑，记一笔，外层收尾时再跑一遍
+    mov qword ptr [rax + 16], 1
+    lock inc qword ptr [rip + AK_NMI_NESTED]
+    pop rax
+    iretq
+3:
+    pop rax
+4:
+    // 第一层：置 NEST，把硬件帧和 rax/rbx 复制到工作栈，切过去
+    push rax
+    push rbx
+    mov rax, [rsp + 56 + 24]
+    mov qword ptr [rax + 8], 1
+    mov rbx, [rsp + 16]
+    mov [rax - 40], rbx
+    mov rbx, [rsp + 24]
+    mov [rax - 32], rbx
+    mov rbx, [rsp + 32]
+    mov [rax - 24], rbx
+    mov rbx, [rsp + 40]
+    mov [rax - 16], rbx
+    mov rbx, [rsp + 48]
+    mov [rax - 8], rbx
+    mov rbx, [rsp + 8]
+    mov [rax - 48], rbx
+    mov rbx, [rsp]
+    mov [rax - 56], rbx
+    lea rsp, [rax - 56]
+    pop rbx
+    pop rax
+    // rsp = W - 40
+ak_nmi_body:
+    cld
+    push 0
+    push 2
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    // rsp = W - 176
+    mov ecx, 0xC0000101
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    xor r12d, r12d
+    cmp rax, [rsp + 176 + 24]
+    je 1f
+    swapgs
+    mov r12d, 1
+1:
+    mov qword ptr [rsp + 176 + 16], 0
+    mov rdi, rsp
+    mov esi, r12d
+    mov r13, rsp
+    and rsp, -16
+    call ak_nmi
+    mov rsp, r13
+    test r12d, r12d
+    jz 2f
+    swapgs
+2:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    // 收尾窗口（rsp = W - 40，寄存器和 GS 都已经是被打断时的）：这里来的嵌套 NMI 改道到 repeat
+    .global ak_nmi_window
+ak_nmi_window:
+    cmp qword ptr [rsp + 40 + 16], 0
+    jne ak_nmi_repeat
+    mov qword ptr [rsp + 40 + 8], 0
+    iretq
+ak_nmi_repeat:
+    mov qword ptr [rsp + 40 + 8], 1
+    .global ak_nmi_window_end
+ak_nmi_window_end:
+    lock inc qword ptr [rip + AK_NMI_REPEATS]
+    jmp ak_nmi_body
+
+    // NMI 嵌套测试里的 int3（内核态的 #BP 只有从这里来的才处理完返回）
+    .global ak_nmi_test_int3
+ak_nmi_test_int3:
+    int3
+    .global ak_nmi_int3_ret
+ak_nmi_int3_ret:
+    ret
+
+    // 测试用的进入用户态：和 ak_enter_user 一样，但 iret 帧里的 SS 是内核数据段（RPL 0），
+    // iretq 回 ring 3 时在 ring 0 出 #GP，GS 已经是用户的：测 ak_bad_iret 的修复
+    .global ak_edge_enter_bad_ss
+ak_edge_enter_bad_ss:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov gs:[{krsp}], rsp
+    mov gs:[{ctx}], rdi
+    push 0x10
+    push qword ptr [rdi + 128]
+    push qword ptr [rdi + 136]
+    push 0x3b
+    push qword ptr [rdi + 120]
+    swapgs
+    jmp ak_user_iret
+
+    // 启动处理器的 NMI、#MC、#DB 栈（双重错误和缺页的在 boot.rs），每块下面一页保护页
+    .section .bss
+    .balign 4096
+    .global ak_ist_nmi_guard
+ak_ist_nmi_guard:
+    .skip 4096
+    .skip 16 * 1024
+    .global ak_ist_nmi_top
+ak_ist_nmi_top:
+    .global ak_nmi_work_guard
+ak_nmi_work_guard:
+    .skip 4096
+    .skip 32 * 1024
+    .global ak_nmi_work_top
+ak_nmi_work_top:
+    .global ak_ist_mc_guard
+ak_ist_mc_guard:
+    .skip 4096
+    .skip 16 * 1024
+    .global ak_ist_mc_top
+ak_ist_mc_top:
+    .global ak_ist_db_guard
+ak_ist_db_guard:
+    .skip 4096
+    .skip 16 * 1024
+    .global ak_ist_db_top
+ak_ist_db_top:
+"#,
+    krsp = const crate::sched::OFF_USER_KRSP,
+    ctx = const crate::sched::OFF_USER_CTX,
+);
+
+extern "C" {
+    static ist_df_top: u8;
+    static ist_pf_top: u8;
+    static ak_ist_nmi_top: u8;
+    static ak_nmi_work_top: u8;
+    static ak_ist_mc_top: u8;
+    static ak_ist_db_top: u8;
+    static ak_ist_nmi_guard: u8;
+    static ak_nmi_work_guard: u8;
+    static ak_ist_mc_guard: u8;
+    static ak_ist_db_guard: u8;
+    static ak_nmi_int3_ret: u8;
+    fn ak_nmi_test_int3();
+    fn ak_syscall_entry();
+    pub fn ak_edge_enter_bad_ss(ctx: *mut crate::process::UserCtx) -> u64;
+}
+
+// 汇编里直接 `lock inc` 的计数
+#[no_mangle]
+pub static AK_NMI_NESTED: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static AK_NMI_REDIRECTS: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static AK_NMI_REPEATS: AtomicU64 = AtomicU64::new(0);
+/// IST 上的异常（#DB / #DF / #PF / #MC）在内核态遇到用户 GS 的次数
+#[no_mangle]
+pub static AK_IST_GS_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+/// 每个 CPU 处理了多少次 NMI（调 [`ak_nmi`] 的次数；嵌套合并的不另算）
+pub static NMIS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// 其中打断用户态的
+pub static NMIS_USER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// 其中打在内核态、GS 却是用户的（swapgs 前后的窗口里，偏执入口换过 GS）
+pub static NMIS_WINDOW: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// NMI 处理里 GS 基址不对的次数（应该永远是 0）
+pub static GS_BAD: AtomicU64 = AtomicU64::new(0);
+/// 进用户态回来以后每 CPU 数据不一致的次数（[`CHECKS`] 打开时检查，应该是 0）
+pub static PERCPU_BAD: AtomicU64 = AtomicU64::new(0);
+/// 中断打断了正在 IST 栈或中转栈上跑的代码的次数（应该是 0）
+pub static IRQ_ON_IST: AtomicU64 = AtomicU64::new(0);
+/// iretq 回用户态在 ring 0 出错、按用户态陷入处理的次数
+pub static BAD_IRETS: AtomicU64 = AtomicU64::new(0);
+/// 跨过 SYSCALL 的单步在内核入口第一条指令上的 #DB（忽略掉）
+pub static ENTRY_DB: AtomicU64 = AtomicU64::new(0);
+/// 内核态的测试 int3（NMI 嵌套测试用）
+pub static KERNEL_BP: AtomicU64 = AtomicU64::new(0);
+/// 用户态的机器检查（进程被杀）
+pub static MCE_USER: AtomicU64 = AtomicU64::new(0);
+
+/// 打开额外的一致性检查（edgetest 用；平时关着，省掉每次进出用户态的 rdmsr）
+pub static CHECKS: AtomicBool = AtomicBool::new(false);
+/// 崩溃了：其余 CPU 收到 NMI 后停下
+static STOP: AtomicBool = AtomicBool::new(false);
+/// 测试钩子：这个 CPU 下一次 NMI 里先给自己发一个 NMI，再执行一次 int3（返回时解除 NMI 屏蔽）
+static NEST_REQ: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+pub static NEST_DONE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// 每个 CPU 的 IST 栈、NMI 工作栈和中转栈的范围 [低, 高)，中断栈检查用
+static mut RANGES: [[(u64, u64); 7]; MAX_CPUS] = [[(0, 0); 7]; MAX_CPUS];
+
+/// 一个 CPU 的各块栈的栈顶和大小
+pub struct Stacks {
+    pub rsp0: (u64, u64),
+    pub df: (u64, u64),
+    pub pf: (u64, u64),
+    pub nmi: (u64, u64),
+    pub nmi_work: (u64, u64),
+    pub mc: (u64, u64),
+    pub db: (u64, u64),
+}
+
+fn sym(p: *const u8) -> u64 {
+    p as u64
+}
+
+/// 启动处理器的栈：都在内核映像里，下面有保护页（L2 沙箱的 guest 是映像的副本，也用这一套）。
+pub fn bsp_stacks(rsp0: u64) -> Stacks {
+    let top = |p: *const u8| p as u64;
+    Stacks {
+        rsp0: (rsp0, 64 << 10),
+        df: (top(core::ptr::addr_of!(ist_df_top)), 16 << 10),
+        pf: (top(core::ptr::addr_of!(ist_pf_top)), 32 << 10),
+        nmi: (top(core::ptr::addr_of!(ak_ist_nmi_top)), 16 << 10),
+        nmi_work: (top(core::ptr::addr_of!(ak_nmi_work_top)), 32 << 10),
+        mc: (top(core::ptr::addr_of!(ak_ist_mc_top)), 16 << 10),
+        db: (top(core::ptr::addr_of!(ak_ist_db_top)), 16 << 10),
+    }
+}
+
+/// 其余 CPU 的栈：从 kstack.rs 分（每块下面都是不映射的保护区），启动它之前由启动处理器调用。
+pub fn ap_stacks() -> Stacks {
+    let s = |n: usize| (crate::kstack::alloc_forever(n), n as u64);
+    Stacks {
+        rsp0: s(16 << 10),
+        df: s(16 << 10),
+        pf: s(16 << 10),
+        nmi: s(16 << 10),
+        nmi_work: s(32 << 10),
+        mc: s(16 << 10),
+        db: s(16 << 10),
+    }
+}
+
+/// 启动处理器那几块保护页（paging.rs 把它们设成不映射）
+pub fn bsp_guard_pages() -> [u64; 4] {
+    [
+        sym(core::ptr::addr_of!(ak_ist_nmi_guard)),
+        sym(core::ptr::addr_of!(ak_nmi_work_guard)),
+        sym(core::ptr::addr_of!(ak_ist_mc_guard)),
+        sym(core::ptr::addr_of!(ak_ist_db_guard)),
+    ]
+}
+
+pub const BSP_GUARD_NAMES: [&str; 4] = [
+    "NMI stack",
+    "NMI work stack",
+    "machine-check stack",
+    "debug stack",
+];
+
+/// 第 `c` 个 CPU 内核 GS 的值（它的每 CPU 数据的地址）
+fn kgs(c: usize) -> u64 {
+    crate::sched::cpu(c) as *const crate::sched::PerCpu as u64
+}
+
+/// 填好第 `c` 个 CPU 各块 IST 栈顶上的数据区，返回 TSS 里 IST1–IST7 的值。
+pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
+    let g = kgs(c);
+    let data = |top: u64| -> u64 {
+        let d = (top & !15) - DATA;
+        unsafe {
+            core::ptr::write_bytes(d as *mut u8, 0, DATA as usize);
+            (d as *mut u64).write(g);
+        }
+        d
+    };
+    let df = data(s.df.0);
+    let pf = data(s.pf.0);
+    let mc = data(s.mc.0);
+    let db = data(s.db.0);
+    let nmi = data(s.nmi.0);
+    let w = data(s.nmi_work.0);
+    unsafe {
+        // [D + 24] = W；[W + 8] NEST、[W + 16] PENDING 清零，[W + 24] 内核 GS
+        ((nmi + 24) as *mut u64).write(w);
+        ((w + 24) as *mut u64).write(g);
+        let r = &mut (*core::ptr::addr_of_mut!(RANGES))[c];
+        for (i, (top, size)) in [s.rsp0, s.df, s.pf, s.nmi, s.nmi_work, s.mc, s.db]
+            .iter()
+            .enumerate()
+        {
+            r[i] = (top - size, *top);
+        }
+    }
+    let mut ist = [0u64; 7];
+    ist[(IST_DF - 1) as usize] = df;
+    ist[(IST_PF - 1) as usize] = pf;
+    ist[(IST_NMI - 1) as usize] = nmi;
+    ist[(IST_MC - 1) as usize] = mc;
+    ist[(IST_DB - 1) as usize] = db;
+    ist
+}
+
+fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+    let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+    (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+fn mca() -> bool {
+    let (_, _, _, edx) = cpuid(1);
+    edx & (1 << 7) != 0 && edx & (1 << 14) != 0
+}
+
+fn mc_banks() -> u32 {
+    if mca() {
+        (unsafe { crate::io::rdmsr(MCG_CAP) } & 0xff) as u32
+    } else {
+        0
+    }
+}
+
+/// 每个 CPU 上线时调一次：打开机器检查（CR4.MCE；没开的话 #MC 直接让 CPU 关机，也就是三重错误），
+/// 让所有 MCA 银行报告错误（MCG_CTL / MCi_CTL 全 1）并清掉旧的状态；RDTSCP 的 TSC_AUX 设成 CPU 编号
+/// （用户程序用 `rdtscp` 知道自己在哪个 CPU 上，edgetest 数迁移用）。
+pub fn cpu_init(c: usize) {
+    unsafe {
+        let (_, _, _, edx) = cpuid(1);
+        if mca() {
+            let cap = crate::io::rdmsr(MCG_CAP);
+            if cap & (1 << 8) != 0 {
+                crate::io::wrmsr(MCG_CTL, u64::MAX);
+            }
+            for i in 0..(cap & 0xff) as u32 {
+                crate::io::wrmsr(0x400 + 4 * i, u64::MAX);
+                crate::io::wrmsr(0x401 + 4 * i, 0);
+            }
+            crate::io::wrmsr(MCG_STATUS, 0);
+        }
+        if edx & (1 << 7) != 0 {
+            crate::io::write_cr4(crate::io::read_cr4() | (1 << 6));
+        }
+        let (_, _, _, edx81) = cpuid(0x8000_0001);
+        if edx81 & (1 << 27) != 0 {
+            crate::io::wrmsr(MSR_TSC_AUX, c as u64);
+        }
+    }
+}
+
+/// 一次机器检查的记录
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Mce {
+    pub bank: u32,
+    pub status: u64,
+    pub addr: u64,
+    pub mcg_status: u64,
+}
+
+impl Mce {
+    /// 处理器现场坏了（PCC）：不能只杀进程
+    pub fn fatal(&self) -> bool {
+        self.status & (1 << 57) != 0
+    }
+}
+
+/// 读出第一个有效（VAL）的 MCA 银行，清掉所有有效银行的状态和 MCG_STATUS（不清 MCIP 的话
+/// 下一次机器检查会直接关机）。
+pub fn mce_take() -> Mce {
+    let mut m = Mce::default();
+    unsafe {
+        if !mca() {
+            return m;
+        }
+        m.mcg_status = crate::io::rdmsr(MCG_STATUS);
+        let mut found = false;
+        for i in 0..mc_banks() {
+            let st = crate::io::rdmsr(0x401 + 4 * i);
+            if st & (1 << 63) == 0 {
+                continue;
+            }
+            if !found {
+                found = true;
+                m.bank = i;
+                m.status = st;
+                // ADDRV（bit 58）才有地址
+                if st & (1 << 58) != 0 {
+                    m.addr = crate::io::rdmsr(0x402 + 4 * i);
+                }
+            }
+            crate::io::wrmsr(0x401 + 4 * i, 0);
+        }
+        crate::io::wrmsr(MCG_STATUS, 0);
+    }
+    m
+}
+
+/// 地址是不是规范的（第 47 位往上全是它的符号扩展）
+pub fn canonical(a: u64) -> bool {
+    ((a as i64) << 16 >> 16) as u64 == a
+}
+
+/// 不靠 GS 找出当前 CPU 的编号（本地 APIC ID 对照每 CPU 数据里记的）：NMI 和检查里用，
+/// 这样 GS 万一不对也能发现，而不是先崩在读 GS 上。
+fn cpu_by_apic() -> usize {
+    if !crate::apic::enabled() {
+        return 0;
+    }
+    let id = crate::apic::id();
+    let n = crate::sched::ncpus().min(MAX_CPUS);
+    (0..n)
+        .find(|&i| crate::sched::cpu(i).apic_id == id)
+        .unwrap_or(0)
+}
+
+fn gs_base() -> u64 {
+    unsafe { crate::io::rdmsr(MSR_GS_BASE) }
+}
+
+fn gs0() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, gs:[0]", out(reg) v, options(nostack, readonly, preserves_flags)) };
+    v
+}
+
+/// NMI 处理函数（在 NMI 工作栈上，GS 已经是内核的）。只做不拿锁的事。
+/// `swapped`：进来时 GS 是用户的、入口换过。
+#[no_mangle]
+extern "C" fn ak_nmi(f: &mut Frame, swapped: u32) {
+    let c = cpu_by_apic();
+    if STOP.load(Ordering::Relaxed) {
+        crate::io::halt_forever();
+    }
+    NMIS[c].fetch_add(1, Ordering::Relaxed);
+    if f.cs & 3 == 3 {
+        NMIS_USER[c].fetch_add(1, Ordering::Relaxed);
+    } else if swapped != 0 {
+        NMIS_WINDOW[c].fetch_add(1, Ordering::Relaxed);
+    }
+    let want = kgs(c);
+    if gs_base() != want || gs0() != want {
+        GS_BAD.fetch_add(1, Ordering::Relaxed);
+    }
+    if NEST_REQ[c].swap(false, Ordering::AcqRel) {
+        // 先给自己发一个 NMI（NMI 还屏蔽着，它挂起），再来一次 int3：int3 返回的 iretq 解除屏蔽，
+        // 挂起的 NMI 马上进来，正好嵌套在这一层里
+        crate::apic::send_nmi(crate::sched::cpu(c).apic_id);
+        nmi_test_int3();
+        NEST_DONE[c].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn nmi_test_int3() {
+    unsafe { ak_nmi_test_int3() }
+}
+
+/// 内核态的异常（idt.rs 的 `isr_common` 和上面的偏执入口调过来）：只有两种是预期的、处理完返回，
+/// 其余的打印、写崩溃记录、停机（crash.rs）。
+#[no_mangle]
+extern "C" fn ak_kernel_trap(f: &mut Frame) {
+    match f.vector {
+        // NMI 嵌套测试里的 int3
+        3 if f.rip == sym(core::ptr::addr_of!(ak_nmi_int3_ret)) => {
+            KERNEL_BP.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // 用户程序带着 TF 执行 SYSCALL：有的 CPU 在内核入口第一条指令上报单步（这时 GS 还是用户的，
+        // 偏执入口已经处理）。FMASK 已经清了 TF，忽略这一次就行
+        1 if f.rip == ak_syscall_entry as *const () as u64 => {
+            f.rflags &= !(1 << 8);
+            unsafe {
+                asm!("mov {0}, 0xFFFF0FF0", "mov dr6, {0}", out(reg) _, options(nomem, nostack))
+            };
+            ENTRY_DB.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        _ => {}
+    }
+    crate::crash::exception(f)
+}
+
+/// `iretq` 回用户态时在 ring 0 出错（idt.rs 的桩已经 `swapgs`）：出错的“现场”其实是 iret 帧里
+/// 要回去的用户态，取出用户的 RIP / RFLAGS / RSP，按用户态陷入处理（杀进程），内核照常运行。
+#[no_mangle]
+extern "C" fn ak_bad_iret(f: &mut Frame) -> ! {
+    BAD_IRETS.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        let fr = f.rsp as *const u64;
+        f.rip = fr.read();
+        f.cs = fr.add(1).read();
+        f.rflags = fr.add(2).read();
+        f.rsp = fr.add(3).read();
+        f.ss = fr.add(4).read();
+    }
+    crate::process::user_trap(f)
+}
+
+/// 用户态陷入时按向量补充现场（process.rs 的 `user_trap` 调）：#MC 读出银行状态放进错误码和 cr2，
+/// 处理器现场坏了的话整个内核停机；#DB 清 DR6。
+pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) {
+    match f.vector {
+        18 => {
+            let m = mce_take();
+            if m.fatal() {
+                crate::crash::exception(f);
+            }
+            MCE_USER.fetch_add(1, Ordering::Relaxed);
+            *error = m.status;
+            *cr2 = m.addr;
+        }
+        1 => unsafe {
+            asm!("mov {0}, 0xFFFF0FF0", "mov dr6, {0}", out(reg) _, options(nomem, nostack));
+        },
+        _ => {}
+    }
+}
+
+/// 崩溃时让其余 CPU 停下（NMI 不受关中断影响），免得它们继续往控制台和磁盘写。
+pub fn stop_other_cpus() {
+    if crate::apic::enabled() && crate::sched::ncpus() > 1 {
+        STOP.store(true, Ordering::SeqCst);
+        crate::apic::send_nmi_others();
+    }
+}
+
+/// 测试：在内核态 `swapgs` 换成用户的 GS（关着中断，和 SYSCALL 入口、回用户态前的窗口一样），
+/// 给自己发一个 NMI、空转等它进来，再换回来。返回窗口里处理了几次 NMI。
+pub fn nmi_in_swapgs_window() -> u64 {
+    let c = cpu_by_apic();
+    let me = crate::sched::cpu(c).apic_id;
+    let w = &NMIS_WINDOW[c];
+    let before = w.load(Ordering::Relaxed);
+    let irq = crate::sync::irq_save();
+    unsafe {
+        asm!("swapgs", options(nomem, nostack, preserves_flags));
+        // send_nmi 和下面的空转都不碰 GS
+        crate::apic::send_nmi(me);
+        for _ in 0..200_000 {
+            if w.load(Ordering::Relaxed) != before {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        asm!("swapgs", options(nomem, nostack, preserves_flags));
+    }
+    crate::sync::irq_restore(irq);
+    w.load(Ordering::Relaxed) - before
+}
+
+/// 测试钩子：第 `c` 个 CPU 的下一次 NMI 做一次嵌套
+pub fn request_nest(c: usize) {
+    NEST_REQ[c].store(true, Ordering::Release);
+}
+
+// ------------------------------------------------------------------ 一致性检查
+
+/// `Process::enter` 从用户态回来以后（还关着中断）：GS 基址必须是这个 CPU 的每 CPU 数据，
+/// 每 CPU 数据里的编号和现场指针必须是这个 CPU、这个进程的（进程可能上一次在别的 CPU 上跑）。
+pub fn after_user(ctx: *const crate::process::UserCtx) {
+    if !CHECKS.load(Ordering::Relaxed) {
+        return;
+    }
+    let c = cpu_by_apic();
+    let me = crate::sched::this_percpu();
+    if gs_base() != kgs(c) || gs0() != kgs(c) || me.user_ctx != ctx as u64 || me.index != c {
+        PERCPU_BAD.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 内核态被中断（idt.rs 的 `ak_irq`）：被打断的栈不应该是这个 CPU 的 IST 栈或中转栈
+/// （那些地方都关着中断跑，离开之前不开中断）。
+pub fn check_irq_stack(rsp: u64) {
+    if !CHECKS.load(Ordering::Relaxed) {
+        return;
+    }
+    let c = crate::sched::this_cpu();
+    let r = unsafe { &(*core::ptr::addr_of!(RANGES))[c] };
+    if r.iter().any(|&(lo, hi)| rsp >= lo && rsp < hi) {
+        IRQ_ON_IST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 一行统计（edgetest 打印）
+pub fn summary() -> alloc::string::String {
+    let n = crate::sched::ncpus();
+    let per: alloc::vec::Vec<alloc::string::String> = (0..n)
+        .map(|c| {
+            alloc::format!(
+                "{}/{}/{}",
+                NMIS[c].load(Ordering::Relaxed),
+                NMIS_USER[c].load(Ordering::Relaxed),
+                NMIS_WINDOW[c].load(Ordering::Relaxed)
+            )
+        })
+        .collect();
+    alloc::format!(
+        "nmis(total/user/in swapgs window) {} nested {} redirected {} repeats {} ist_gs_fixed {} gs_bad {} percpu_bad {} irq_on_ist {} bad_irets {} entry_db {} kernel_bp {} mce_user {}",
+        per.join(" "),
+        AK_NMI_NESTED.load(Ordering::Relaxed),
+        AK_NMI_REDIRECTS.load(Ordering::Relaxed),
+        AK_NMI_REPEATS.load(Ordering::Relaxed),
+        AK_IST_GS_WINDOW.load(Ordering::Relaxed),
+        GS_BAD.load(Ordering::Relaxed),
+        PERCPU_BAD.load(Ordering::Relaxed),
+        IRQ_ON_IST.load(Ordering::Relaxed),
+        BAD_IRETS.load(Ordering::Relaxed),
+        ENTRY_DB.load(Ordering::Relaxed),
+        KERNEL_BP.load(Ordering::Relaxed),
+        MCE_USER.load(Ordering::Relaxed),
+    )
+}

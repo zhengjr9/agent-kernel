@@ -618,7 +618,7 @@ fn overflow(n: u64) -> u64 {
     overflow(n + 1) + pad[7]
 }
 
-/// `crashtest=panic|null|stack`：故意让内核崩溃（测崩溃转储和崩溃记录）。
+/// `crashtest=panic|null|stack|kstack|dfault`：故意让内核崩溃（测崩溃转储和崩溃记录）。
 pub fn crash_test(kind: &str) -> ! {
     crate::println!("[crashtest] crashing the kernel on purpose: {kind}");
     match kind {
@@ -628,6 +628,8 @@ pub fn crash_test(kind: &str) -> ! {
         "stack" => {
             crate::println!("{}", overflow(0));
         }
+        // 内核线程的栈溢出、双重错误（见 edgetest.rs）
+        "kstack" | "dfault" => crate::edgetest::crash(kind),
         _ => {}
     }
     panic!("crash test requested on the kernel command line ({kind})")
