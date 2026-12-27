@@ -118,6 +118,34 @@ jobs:
           name: kernel-test-logs
           path: target/kernel-test/
 
+  kernel-edges:
+    # 进出内核的边界：NMI 风暴和嵌套、IST 上的偏执入口（swapgs 窗口）、iretq 出错、用户态 int3 / ud2 / 单步、
+    # 机器检查注入、内核栈溢出经双重错误报告（QEMU TCG；KVM 上的那一遍在 nested-virt 里）
+    name: kernel entry edges (NMI, IST, #MC, #DF; QEMU TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            kernel -> target
+            kernel/user -> target
+      - name: install qemu
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - name: kernel entry edge cases (1/2/4 cpus, xAPIC; x2APIC only under KVM)
+        run: ./scripts/kernel-edge-test.sh
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-edge-logs
+          path: target/kernel-edge-test/
+
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)
     runs-on: ubuntu-24.04
@@ -191,6 +219,10 @@ jobs:
         run: ./scripts/nested-test.sh
       - name: build akd and akctl
         run: cargo build --release --locked
+      - name: kernel entry edges under KVM (x2APIC and xAPIC, the host CPU's own iretq / SYSCALL+TF / #MC behaviour)
+        env:
+          AK_EDGE_REQUIRE_KVM: "1"
+        run: ./scripts/kernel-edge-test.sh
       - name: multi-core kernel nodes under KVM (2 vCPUs must give at least 1.5x the throughput)
         env:
           AK_SMP_STRICT: "1"
@@ -203,6 +235,7 @@ jobs:
           path: |
             target/*.log
             target/smp-nodes/
+            target/kernel-edge-test/
 
   images:
     name: image (${{ matrix.target }})

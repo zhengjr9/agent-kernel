@@ -11,7 +11,8 @@
 //!   回到进入用户态的那个内核调用点（`process::Process::enter` 返回）。用户进程跑在调度器的内核线程里，
 //!   所以时钟中断打断用户程序以后，那个线程回到内核再决定让不让出 CPU（见 process.rs）。
 //!
-//! 双重错误、NMI 用 IST1，缺页用 IST2（内核栈溢出时还有栈可用），每个 CPU 的 TSS 各有一套，见 gdt.rs。
+//! 双重错误 IST1、NMI IST2、机器检查 IST3、#DB IST4（偏执入口，见 entry.rs），每个 CPU 的 TSS 各有一套，
+//! 见 gdt.rs。缺页不走 IST：内核栈溢出时缺页的帧压不上去，变成双重错误，在 IST1 上报告。
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,17 +29,31 @@ global_asm!(
         push \n
         jmp isr_common
     .endm
+    // IST 上的异常：偏执入口（按 MSR_GS_BASE 的值判断要不要 swapgs，见 entry.rs）
+    .macro PARANOID_NOERR n
+    isr_\n:
+        push 0
+        push \n
+        jmp ak_paranoid_entry
+    .endm
+    .macro PARANOID_ERR n
+    isr_\n:
+        push \n
+        jmp ak_paranoid_entry
+    .endm
 
     .section .text
     ISR_NOERR 0
-    ISR_NOERR 1
-    ISR_NOERR 2
+    PARANOID_NOERR 1
+    // NMI：自己的入口（嵌套处理，见 entry.rs）
+isr_2:
+    jmp ak_nmi_entry
     ISR_NOERR 3
     ISR_NOERR 4
     ISR_NOERR 5
     ISR_NOERR 6
     ISR_NOERR 7
-    ISR_ERR 8
+    PARANOID_ERR 8
     ISR_NOERR 9
     ISR_ERR 10
     ISR_ERR 11
@@ -48,7 +63,7 @@ global_asm!(
     ISR_NOERR 15
     ISR_NOERR 16
     ISR_ERR 17
-    ISR_NOERR 18
+    PARANOID_NOERR 18
     ISR_NOERR 19
     ISR_NOERR 20
     ISR_ERR 21
@@ -135,7 +150,36 @@ irq_common:
 
 isr_common:
     test qword ptr [rsp + 24], 3
-    jz 1f
+    jnz 3f
+    // 内核态：出错的是不是回用户态的那条 iretq（ak_user_iret）？是的话 GS 已经是用户的，
+    // 按用户态陷入处理（见 entry.rs 的 ak_bad_iret）
+    push rax
+    lea rax, [rip + ak_user_iret]
+    cmp [rsp + 8 + 16], rax
+    pop rax
+    jne 1f
+    swapgs
+    cld
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    and rsp, -16
+    call ak_bad_iret
+    ud2
+3:
     swapgs
 1:
     cld
@@ -158,15 +202,33 @@ isr_common:
     // 从用户态来的：交给进程运行时（不返回，直接回到 enter 的调用者）
     test qword ptr [rsp + 18*8], 3
     jnz 5f
+    // 内核态：预期中的（测试用的 int3）处理完返回，其余的崩溃停机（entry.rs 的 ak_kernel_trap）
     mov rbx, rsp
     and rsp, -16
-    call ak_exception
-4:
-    hlt
-    jmp 4b
+    call ak_kernel_trap
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
 5:
     and rsp, -16
     call ak_user_trap
+4:
+    hlt
     jmp 4b
 
     .section .rodata
@@ -274,12 +336,6 @@ pub fn pf_reason(error: u64) -> &'static str {
     }
 }
 
-/// 内核态的 CPU 异常：打印、写崩溃记录、停机（见 crash.rs）。
-#[no_mangle]
-extern "C" fn ak_exception(f: &Frame) -> ! {
-    crate::crash::exception(f)
-}
-
 #[repr(C, align(16))]
 struct Idt([u64; 512]);
 static mut IDT: Idt = Idt([0; 512]);
@@ -338,6 +394,7 @@ fn dispatch(v: u8) {
 
 #[no_mangle]
 extern "C" fn ak_irq(f: &mut Frame) {
+    crate::entry::check_irq_stack(f.rsp);
     dispatch(f.vector as u8);
     // 从中断返回前看要不要换线程（时间片用完、更高优先级的线程醒了）
     crate::sched::preempt();
@@ -361,21 +418,35 @@ pub fn init() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         for (v, &h) in ak_isr_table.iter().enumerate() {
+            use crate::entry::{IST_DB, IST_DF, IST_MC, IST_NMI};
             let ist: u64 = match v {
-                2 | 8 => 1,
-                14 => 2,
+                1 => IST_DB,
+                2 => IST_NMI,
+                8 => IST_DF,
+                18 => IST_MC,
                 _ => 0,
             };
-            // 中断门：present, DPL0, type 0xE；选择子 0x08；IST 在 bit 32..34
+            // 中断门：present, type 0xE，DPL 0（int3 是 DPL 3：用户态的 int3 得到 #BP 而不是 #GP）；
+            // 选择子 0x08；IST 在 bit 32..34
+            let attr: u64 = if v == 3 { 0xee } else { 0x8e };
             idt.0[v * 2] = (h & 0xffff)
                 | ((crate::gdt::KCODE as u64) << 16)
                 | (ist << 32)
-                | (0x8e << 40)
+                | (attr << 40)
                 | ((h >> 16) & 0xffff) << 48;
             idt.0[v * 2 + 1] = h >> 32;
         }
     }
     load();
+}
+
+/// 测试钩子（`crashtest=dfault`）：把一个向量的门设成不存在。之后这个向量的异常在投递时
+/// 再出 #NP，两个“contributory”异常叠在一起就是双重错误（IST1）。
+pub fn clear_present(v: u8) {
+    unsafe {
+        let idt = &mut *core::ptr::addr_of_mut!(IDT);
+        idt.0[v as usize * 2] &= !(1 << 47);
+    }
 }
 
 /// 装载 IDT（每个 CPU 各装一次，表是共用的）。

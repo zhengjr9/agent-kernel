@@ -262,6 +262,60 @@ pub fn send_ipi(dest: u32, vector: u8) {
     }
 }
 
+fn icr_idle() {
+    if MODE.load(Ordering::Relaxed) != 2 {
+        let mut spins = 0u32;
+        while read(ICR_LO) & (1 << 12) != 0 && spins < 1_000_000 {
+            spins += 1;
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// 给 APIC ID 为 `dest` 的 CPU（可以是自己）发 NMI。NMI 处理函数里也能调：xAPIC 的目标在 ICR 的高半部分，
+/// 被打断的代码可能刚写完高半部分、还没写低半部分，所以先存下来、发完再写回去。
+pub fn send_nmi(dest: u32) {
+    if !enabled() {
+        return;
+    }
+    if MODE.load(Ordering::Relaxed) == 2 {
+        unsafe {
+            wrmsr(
+                X2APIC_MSR + ICR_LO / 16,
+                (dest as u64) << 32 | 0x400 | 1 << 14,
+            )
+        };
+    } else {
+        icr_idle();
+        let hi = read(ICR_HI);
+        write(ICR_HI, dest << 24);
+        write(ICR_LO, 0x400 | 1 << 14);
+        icr_idle();
+        write(ICR_HI, hi);
+    }
+}
+
+/// 给除自己以外的所有 CPU 发 NMI（目标简写 11，不用 ICR 的高半部分）：崩溃时让其余 CPU 停下。
+pub fn send_nmi_others() {
+    if !enabled() {
+        return;
+    }
+    if MODE.load(Ordering::Relaxed) == 2 {
+        unsafe { wrmsr(X2APIC_MSR + ICR_LO / 16, 3 << 18 | 0x400 | 1 << 14) };
+    } else {
+        icr_idle();
+        write(ICR_LO, 3 << 18 | 0x400 | 1 << 14);
+        icr_idle();
+    }
+}
+
+/// 停掉这个 CPU 的 APIC 定时器（edgetest 的机器检查测试要用户程序一直待在用户态；
+/// 之后用 [`timer_periodic`] 重新打开）。
+pub fn timer_stop() {
+    write(LVT_TIMER, MASKED);
+    write(TIMER_INIT, 0);
+}
+
 /// INIT（AP 启动第一步），电平有效。
 pub fn send_init(dest: u32) {
     icr(dest, 0x500 | 1 << 14 | 1 << 15);

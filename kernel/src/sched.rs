@@ -78,7 +78,8 @@ pub struct Thread {
     pub id: Tid,
     pub name: String,
     rsp: u64,
-    stack: Option<Box<[u8]>>,
+    /// 线程栈（带保护页，见 kstack.rs）
+    stack: Option<crate::kstack::Stack>,
     pub state: State,
     pub prio: u8,
     /// 优先级继承：比它优先级高的线程在等它拿着的睡眠锁时，临时升到那个优先级（LEVELS 表示没有）
@@ -349,8 +350,8 @@ fn prepare_stack(s: &mut Sched, id: Tid, f: fn()) {
     if t.entry.is_none() {
         t.entry = Some(Box::new(f));
     }
-    let stack = alloc::vec![0u8; STACK_SIZE].into_boxed_slice();
-    let top = (stack.as_ptr() as u64 + STACK_SIZE as u64) & !15;
+    let stack = crate::kstack::alloc(STACK_SIZE);
+    let top = stack.top();
     unsafe {
         let mut sp = top as *mut u64;
         let mut push = |v: u64| {

@@ -94,8 +94,12 @@ ak_enter_user:
     mov r14, [rdi + 104]
     mov r15, [rdi + 112]
     mov rdi, [rdi + 40]
-    // 用户态的 GS 基址是用户的（KERNEL_GS_BASE 里一直是 0），内核的每 CPU 数据换进 KERNEL_GS_BASE
+    // 用户态的 GS 基址是用户的（KERNEL_GS_BASE 里一直是 0），内核的每 CPU 数据换进 KERNEL_GS_BASE。
+    // 从这里到 iretq 完成之间 CPU 还在 ring 0、GS 已经是用户的：NMI / #MC / #DB 走偏执入口，
+    // iretq 本身出错由 idt.rs 按地址 ak_user_iret 认出来（见 entry.rs）
     swapgs
+    .global ak_user_iret
+ak_user_iret:
     iretq
 
     // SYSCALL 入口（LSTAR）：rcx = 用户 rip，r11 = 用户 rflags，rsp 还是用户栈，中断已被 FMASK 关掉。
@@ -151,10 +155,18 @@ ak_return_to_kernel:
     scratch = const crate::sched::OFF_USER_SCRATCH,
 );
 
+/// 进入用户态的汇编（`ak_enter_user`；edgetest 换成故意出错的版本）
+pub type EnterFn = unsafe extern "C" fn(ctx: *mut UserCtx) -> u64;
+
 extern "C" {
     fn ak_enter_user(ctx: *mut UserCtx) -> u64;
     fn ak_return_to_kernel(code: u64) -> !;
     fn ak_syscall_entry();
+}
+
+/// 平时进用户态用的汇编（`ak_enter_user`）
+pub fn default_enter() -> EnterFn {
+    ak_enter_user
 }
 
 /// 用户态陷入（idt.rs 的汇编桩在 CS 的 RPL = 3 时调过来，GS 已经换回内核的）：
@@ -186,7 +198,9 @@ pub fn user_trap(f: &crate::idt::Frame) -> ! {
         } else {
             0
         };
-        ak_return_to_kernel(f.vector)
+        // #MC：银行状态和地址放进错误码和 cr2（不是这个 CPU 的机器检查：进程接着跑）；#DB：清 DR6
+        let code = crate::entry::user_trap_fixup(f, &mut c.error, &mut c.cr2);
+        ak_return_to_kernel(code)
     }
 }
 
@@ -344,6 +358,21 @@ impl Process {
 
     /// 进用户态跑，直到陷入。`slice_ms` 是这次的时间片（0 表示不设计时器）。
     pub fn enter(&mut self, slice_ms: u64) -> Trap {
+        self.enter_via(slice_ms, ak_enter_user, true)
+    }
+
+    /// [`Process::enter`] 的实现：`entry` 是进用户态的汇编，`check_rip` 时先检查返回地址是规范地址
+    /// （不是的话不进用户态，直接按 #GP 杀进程：Intel 上 iretq 到非规范地址在 ring 0 出 #GP）。
+    /// edgetest 用别的 `entry` / 关掉检查来测 iretq 出错时的修复（entry.rs）。
+    pub fn enter_via(&mut self, slice_ms: u64, entry: EnterFn, check_rip: bool) -> Trap {
+        if check_rip && !crate::entry::canonical(self.ctx.rip) {
+            return Trap::Fault {
+                vector: 13,
+                error: crate::entry::BAD_RIP,
+                cr2: 0,
+                rip: self.ctx.rip,
+            };
+        }
         // 只保留用户能改的标志位，强制 IF=1、IOPL=0
         self.ctx.rflags = (self.ctx.rflags & 0xCD5) | 0x202;
         let fx = self.fx.0.as_mut_ptr();
@@ -356,7 +385,8 @@ impl Process {
             crate::utimer::arm(slice_ms);
         }
         let t0 = crate::clock::rdtsc();
-        let code = unsafe { ak_enter_user(&mut *self.ctx) };
+        let code = unsafe { entry(&mut *self.ctx) };
+        crate::entry::after_user(&*self.ctx);
         self.cpu_tsc += crate::clock::rdtsc().wrapping_sub(t0);
         crate::utimer::disarm();
         unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx, options(nostack)) };
