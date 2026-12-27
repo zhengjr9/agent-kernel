@@ -275,8 +275,15 @@ fn basic_tests(t: &mut Tally) {
         Ok(mut p) => {
             let t1 = p.enter_via(0, crate::entry::ak_edge_enter_bad_ss, true);
             let gs_ok = gs_is_kernel();
-            // 同一个进程之后还能正常进用户态（hello 第一件事是 write）
-            let t2 = p.enter(0);
+            // 同一个进程之后还能正常进用户态（hello 第一件事是 write）；
+            // 第一条系统调用之前来了时钟中断或 NMI 是正常的抢占，接着进就是
+            let mut t2 = p.enter(0);
+            for _ in 0..100 {
+                if t2 != Trap::Preempt {
+                    break;
+                }
+                t2 = p.enter(0);
+            }
             (
                 format!("{t1:?} then {t2:?}"),
                 matches!(

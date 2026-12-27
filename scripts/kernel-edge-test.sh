@@ -201,7 +201,8 @@ if grep -q "does not support MCA broadcast" "$log.mon"; then
   BCAST=0
   mon "$sock" "mce 1 1 $MCI_USER 0x3 0x12345000 0" >>"$log.mon" 2>&1 || true
 fi
-waitlog "\[edgetest\] mce: " 60 && grep -q "user process killed by the machine check" "$log" \
+# 等那一行写完：前面“inject now”那行也以“[edgetest] mce: ”开头，只等这个前缀会读到写了一半的行
+waitlog "user process killed by the machine check, the kernel keeps running" 60 \
   && pass "#MC in user mode: $(grep -o 'process [0-9]* killed: machine check[^)]*)' "$log" | head -1), exit 135, kernel keeps running" \
   || { cat "$log" "$log.mon"; fail "mce from user mode"; }
 waitlog "all cpus idle in the kernel; inject now" 120 && grep -q "all cpus still answer NMIs: true" "$log" \
