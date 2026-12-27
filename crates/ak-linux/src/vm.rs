@@ -148,18 +148,27 @@ mod tests {
 }
 
 #[cfg(test)]
-mod dbg_tests {
+mod stack_tests {
     use super::*;
+
+    /// glibc 的 pthread 栈：PROT_NONE 映射一大块，再把除了最低一页的部分 mprotect 成可读写
     #[test]
-    fn stack_like() {
-        let top = 0x7fff_ffff_0000u64 - (24 << 20);
+    fn find_free_then_protect() {
+        let stack_top = 0x7fff_ffff_0000u64;
+        let top = stack_top - (24 << 20);
         let mut v = Vmas::new();
-        v.insert(0x7fff_ffff_0000 - (8 << 20), 0x7fff_ffff_0000, 3);
+        v.insert(stack_top - (8 << 20), stack_top, PROT_READ | PROT_WRITE);
         let p = v.find_free(2101248, 0x1000_0000_0000, top).unwrap();
-        std::println!("p={p:#x}");
+        assert_eq!(p + 2101248, top);
         v.insert(p, p + 2101248, 0);
-        assert!(v.protect(p + 4096, p + 4096 + 2097152, 3));
-        std::println!("{:?}", v.iter().collect::<Vec<_>>());
-        assert_eq!(v.find(top - 0x32a8).map(|x| x.prot), Some(3));
+        assert!(v.protect(p + 4096, p + 4096 + 2097152, PROT_READ | PROT_WRITE));
+        assert_eq!(v.find(p).map(|x| x.prot), Some(0));
+        assert_eq!(
+            v.find(top - 0x32a8).map(|x| x.prot),
+            Some(PROT_READ | PROT_WRITE)
+        );
+        // 下一块放在它下面，不重叠
+        let q = v.find_free(8192, 0x1000_0000_0000, top).unwrap();
+        assert_eq!(q + 8192, p);
     }
 }

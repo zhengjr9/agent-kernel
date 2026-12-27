@@ -14,7 +14,7 @@
 # fork/execve/wait4、卷（ConfigMap、Secret、emptyDir、节点磁盘上的 hostPath）、Bearer 认证 + imagePullSecrets
 # （kubectl create secret docker-registry）、认证失败、摘要不对、tag 不存在、ErrImagePull / ImagePullBackOff、
 # imagePullPolicy（Never / IfNotPresent 用缓存 / Always 重新解析清单）、restartPolicy（OnFailure / Always 的
-# CrashLoopBackOff、restartCount、lastState）、kubectl run --image、kubectl create deployment --image（扩缩容）、
+# CrashLoopBackOff、restartCount、lastState）、kubectl run --image、kubectl create job --image、kubectl create deployment --image（扩缩容）、
 # 调度器只把镜像 Pod 放到声明了 feat.oci 的节点（模拟节点没有）。
 #
 # 端口：仓库 13150，akd HTTPS 13143 / HTTP 13180，节点网关 13100。
@@ -364,6 +364,8 @@ kubectl delete pod always-restart --wait=false >/dev/null
 echo "== kubectl run --image and kubectl create deployment --image"
 kubectl run runner --image=$REG/oci-test/box:1.0 --restart=Never --command -- echo from kubectl run >/dev/null
 wait_for "kubectl run --image --restart=Never --command" 90 has "^from kubectl run$" kubectl logs runner
+kubectl create job oci-job --image=$REG/oci-test/box:1.0 -- echo job done >/dev/null
+wait_for "kubectl create job --image: the Job completes" 90 has "^1$" kubectl get job oci-job -o jsonpath='{.status.succeeded}'
 kubectl create deployment web --image=$REG/oci-test/box:1.0 -- sh -c 'echo web started; sleep 3600' >/dev/null
 wait_for "kubectl create deployment --image: the Pod is Running" 120 bash -c "kubectl get pods -l app=web -o jsonpath='{.items[*].status.phase}' | grep -qx Running"
 P=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
@@ -378,9 +380,10 @@ wait_for "deleting the Deployment stops its containers" 60 bash -c "[[ -z \$(kub
 
 echo "== the scheduler respects image support"
 pod pinned "    image: $REG/oci-test/box:1.0" "  nodeSelector: {kubernetes.io/hostname: oci-sim}"
-wait_for "a Pod pinned to the simulated node stays Pending" 30 bash -c "kubectl get pod pinned -o jsonpath='{.status.conditions}' | grep -q 'cannot run container images'"
-has "cannot run container images \(no feat.oci\)" kubectl get events --field-selector involvedObject.name=pinned \
-  && pass "FailedScheduling says the node cannot run container images" || fail "pinned: $(kubectl get events --field-selector involvedObject.name=pinned 2>&1)"
+wait_for "a Pod pinned to the simulated node is not scheduled: FailedScheduling says the node cannot run container images" 30 \
+  has "FailedScheduling +.*cannot run container images \(no feat.oci\)" kubectl get events --field-selector involvedObject.name=pinned
+phase_is pinned Pending && [[ $(jp pinned '{.status.conditions[?(@.type=="PodScheduled")].reason}') == Unschedulable ]] \
+  && pass "it stays Pending (PodScheduled: Unschedulable)" || fail "pinned: $(jp pinned '{.status}')"
 pod agentscript-ok "    image: agentscript" "  program: '\"still schedulable on \" emit node emit'
   nodeSelector: {kubernetes.io/hostname: oci-sim}"
 wait_for "AgentScript Pods still run on the simulated node" 60 has "still schedulable on oci-sim" kubectl logs agentscript-ok

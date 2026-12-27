@@ -4288,7 +4288,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             }
         }
         ("GET", Some(name), Some("log")) if t.kind == Kind::Pod => match s.find_pod(&ns, name) {
-            Some(id) => Resp::text(s.tasks[&id].output.clone()),
+            Some(id) => {
+                let t = &s.tasks[&id];
+                // 镜像容器还在跑：到现在为止的输出（节点实时送上来的）
+                match crate::stdio::live(&s, id) {
+                    Some(l) if t.phase == crate::state::Phase::Running && t.spec.image.is_some() => {
+                        Resp::text(l.to_string())
+                    }
+                    _ => Resp::text(t.output.clone()),
+                }
+            }
             None => not_found(t.kind, name),
         },
         ("PATCH", Some(name), None) if req.ctype.contains("apply-patch") => {

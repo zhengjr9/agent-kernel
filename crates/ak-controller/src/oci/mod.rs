@@ -1308,6 +1308,267 @@ mod tests {
         assert_eq!(creds_from_dockerconfig(&cfg, "ghcr.io"), None);
     }
 
+    /// 进程内的小仓库：Bearer 令牌（/token 要 Basic alice:pw）、清单按 tag 和摘要、blob 按摘要；
+    /// `bad` 里的摘要给出改坏了的内容
+    fn registry(
+        blobs: Vec<(String, Vec<u8>)>,
+        manifests: Vec<(String, String, Vec<u8>)>,
+        bad: Vec<String>,
+    ) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let a2 = addr.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let auth = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Authorization: "))
+                    .unwrap_or("")
+                    .to_string();
+                let (code, ctype, body, extra): (u16, String, Vec<u8>, String) = if path
+                    .starts_with("/token")
+                {
+                    if auth == format!("Basic {}", json::b64_encode(b"alice:pw")) {
+                        (
+                            200,
+                            "application/json".into(),
+                            br#"{"token":"t0k"}"#.to_vec(),
+                            String::new(),
+                        )
+                    } else {
+                        (
+                            401,
+                            "application/json".into(),
+                            b"{}".to_vec(),
+                            String::new(),
+                        )
+                    }
+                } else if auth != "Bearer t0k" {
+                    (
+                        401,
+                        "application/json".into(),
+                        br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#.to_vec(),
+                        format!("WWW-Authenticate: Bearer realm=\"http://{a2}/token\",service=\"t\"\r\n"),
+                    )
+                } else if let Some(r) = path.strip_prefix("/v2/app/manifests/") {
+                    match manifests.iter().find(|(k, _, _)| k == r) {
+                        Some((_, mt, b)) => (200, mt.clone(), b.clone(), String::new()),
+                        None => (
+                            404,
+                            "application/json".into(),
+                            br#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"no"}]}"#.to_vec(),
+                            String::new(),
+                        ),
+                    }
+                } else if let Some(d) = path.strip_prefix("/v2/app/blobs/") {
+                    match blobs.iter().find(|(k, _)| k == d) {
+                        Some((_, b)) if bad.iter().any(|x| x == d) => {
+                            let mut b = b.clone();
+                            b.push(0);
+                            (200, "application/octet-stream".into(), b, String::new())
+                        }
+                        Some((_, b)) => (
+                            200,
+                            "application/octet-stream".into(),
+                            b.clone(),
+                            String::new(),
+                        ),
+                        None => (
+                            404,
+                            "application/json".into(),
+                            b"{}".to_vec(),
+                            String::new(),
+                        ),
+                    }
+                } else {
+                    (404, "text/plain".into(), Vec::new(), String::new())
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(&body);
+            }
+        });
+        addr
+    }
+
+    fn dg(b: &[u8]) -> String {
+        format!("sha256:{}", sha256_hex(b))
+    }
+
+    #[test]
+    fn pull_index_layers_auth_and_integrity() {
+        use layer::tests::{gzip_stored, tar};
+        configure(
+            Some(std::env::temp_dir().join(format!("akd-oci-unit-{}", std::process::id()))),
+            Vec::new(),
+        );
+        // 两层：gzip 的 tar（bin/app、etc/old、var/x/a），不压缩的 tar（删 etc/old、var/x 不透明、新 var/x/b）
+        let l1 = gzip_stored(&tar(&[
+            ("bin/app", b'0', "", b"\x7fELF..."),
+            ("etc/old", b'0', "", b"old"),
+            ("var/x/a", b'0', "", b"a"),
+        ]));
+        let l2 = tar(&[
+            ("etc/.wh.old", b'0', "", b""),
+            ("var/x/.wh..wh..opq", b'0', "", b""),
+            ("var/x/b", b'0', "", b"b"),
+        ]);
+        let cfg = br#"{"architecture":"amd64","os":"linux","config":{"Entrypoint":["/bin/app"],"Cmd":["x"],"Env":["A=1"],"WorkingDir":"/w","User":"7:8"}}"#.to_vec();
+        let man = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{OCI_MANIFEST}","config":{{"digest":"{}"}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{}"}},{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{}"}}]}}"#,
+            dg(&cfg),
+            dg(&l1),
+            dg(&l2)
+        )
+        .into_bytes();
+        let arm = br#"{"schemaVersion":2,"config":{"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"},"layers":[]}"#.to_vec();
+        let idx = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{OCI_INDEX}","manifests":[{{"digest":"{}","platform":{{"os":"linux","architecture":"arm64"}}}},{{"digest":"{}","platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#,
+            dg(&arm),
+            dg(&man)
+        )
+        .into_bytes();
+        let addr = registry(
+            vec![
+                (dg(&cfg), cfg.clone()),
+                (dg(&l1), l1.clone()),
+                (dg(&l2), l2.clone()),
+            ],
+            vec![
+                ("1".into(), OCI_INDEX.into(), idx.clone()),
+                (dg(&idx), OCI_INDEX.into(), idx.clone()),
+                (dg(&man), OCI_MANIFEST.into(), man.clone()),
+                (dg(&arm), OCI_MANIFEST.into(), arm.clone()),
+            ],
+            Vec::new(),
+        );
+        let r = ImageRef::parse(&format!("{addr}/app:1")).unwrap();
+        let creds = || {
+            Some(Creds {
+                user: "alice".into(),
+                pass: "pw".into(),
+            })
+        };
+        let p = pull(&r, creds()).unwrap();
+        assert_eq!(p.manifest_digest, dg(&idx), "imageID is the index digest");
+        assert_eq!(p.entrypoint, vec!["/bin/app".to_string()]);
+        assert_eq!(p.cmd, vec!["x".to_string()]);
+        assert_eq!(p.env, vec![("A".to_string(), "1".to_string())]);
+        assert_eq!(
+            (p.workdir.as_str(), p.user, p.layers),
+            ("/w", Some((7, 8)), 2)
+        );
+        let ar = std::fs::read(blob_path(&p.rootfs).unwrap()).unwrap();
+        assert_eq!(dg(&ar), p.rootfs);
+        let paths: Vec<String> = ak_linux::archive::entries(&ar)
+            .unwrap()
+            .iter()
+            .map(|e| e.path.to_string())
+            .collect();
+        assert!(paths.contains(&"bin/app".to_string()), "{paths:?}");
+        assert!(paths.contains(&"var/x/b".to_string()), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p == "etc/old" || p == "var/x/a"),
+            "{paths:?}"
+        );
+        // 没有凭据、密码不对：认证失败
+        assert!(pull(&r, None)
+            .unwrap_err()
+            .contains("refused anonymous access"));
+        let e = pull(
+            &r,
+            Some(Creds {
+                user: "alice".into(),
+                pass: "no".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(e.contains("refused the credentials"), "{e}");
+        // tag 不存在
+        let r2 = ImageRef::parse(&format!("{addr}/app:2")).unwrap();
+        assert!(pull(&r2, creds()).unwrap_err().contains("not found"));
+        // 内容和摘要对不上（另一个仓库、另一份缓存里没有的层）
+        let l3 = gzip_stored(&tar(&[("only", b'0', "", b"z")]));
+        let man3 = format!(
+            r#"{{"schemaVersion":2,"config":{{"digest":"{}"}},"layers":[{{"digest":"{}"}}]}}"#,
+            dg(&cfg),
+            dg(&l3)
+        )
+        .into_bytes();
+        let addr3 = registry(
+            vec![(dg(&cfg), cfg.clone()), (dg(&l3), l3.clone())],
+            vec![("1".into(), OCI_MANIFEST.into(), man3)],
+            vec![dg(&l3)],
+        );
+        let r3 = ImageRef::parse(&format!("{addr3}/app:1")).unwrap();
+        let e = pull(&r3, creds()).unwrap_err();
+        assert!(e.contains("layer digest mismatch"), "{e}");
+    }
+
+    #[test]
+    fn restart_policy() {
+        let j = Json::parse(r#"{"containers":[{"image":"127.0.0.1:5000/a:1"}]}"#).unwrap();
+        assert_eq!(parse_pod(&j).unwrap().unwrap().restart_policy, "Always");
+        let j =
+            Json::parse(r#"{"restartPolicy":"Sometimes","containers":[{"image":"a"}]}"#).unwrap();
+        assert!(parse_pod(&j).unwrap_err().contains("restartPolicy"));
+        let mut s = State::default();
+        let spec = crate::k8s::parse_pod_spec(
+            &Json::parse(r#"{"restartPolicy":"OnFailure","containers":[{"name":"c","image":"127.0.0.1:5000/a:1"}]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec.fuel, 10_000_000, "image pods default to the fuel cap");
+        let id = s.submit(spec.clone());
+        // 成功退出：OnFailure 不重启
+        s.tasks.get_mut(&id).unwrap().phase = crate::state::Phase::Succeeded;
+        assert!(!after_exit(&mut s, id));
+        // 失败：回到 Pending，CrashLoopBackOff，记下上一次的退出码
+        let t = s.tasks.get_mut(&id).unwrap();
+        t.phase = crate::state::Phase::Failed;
+        t.exit_code = Some(3);
+        assert!(after_exit(&mut s, id));
+        let t = &s.tasks[&id];
+        assert_eq!(t.phase, crate::state::Phase::Pending);
+        assert!(
+            t.reason.starts_with("CrashLoopBackOff: back-off 10s"),
+            "{}",
+            t.reason
+        );
+        assert_eq!(restarts(id), 1);
+        assert_eq!(
+            last_state(id).map(|l| (l.0, l.1)),
+            Some((3, "Error".to_string()))
+        );
+        let e = prepare(&mut s, id).unwrap_err();
+        assert!(e.starts_with("CrashLoopBackOff"), "{e}");
+        // 第二次：退避翻倍
+        s.tasks.get_mut(&id).unwrap().phase = crate::state::Phase::Failed;
+        assert!(after_exit(&mut s, id));
+        assert!(s.tasks[&id].reason.contains("back-off 20s"));
+        // Never：不重启
+        let mut never = spec;
+        never.image.as_mut().unwrap().restart_policy = "Never".into();
+        let id2 = s.submit(never);
+        s.tasks.get_mut(&id2).unwrap().phase = crate::state::Phase::Failed;
+        assert!(!after_exit(&mut s, id2));
+    }
+
     #[test]
     fn backoff_grows() {
         assert_eq!(backoff(1), Duration::from_secs(5));

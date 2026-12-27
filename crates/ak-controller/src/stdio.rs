@@ -148,7 +148,11 @@ pub fn wants_input(s: &State, id: u64) -> bool {
 
 /// RUN 要不要带 `stream=1`。
 pub fn run_streams(s: &State, id: u64) -> bool {
-    s.stdio.get(&id).is_some_and(|x| x.streaming) || s.tasks.get(&id).is_some_and(|t| t.spec.stdin)
+    // OCI 镜像的容器总是实时送输出（长期跑的服务，kubectl logs 要看得到跑到现在的输出）
+    s.stdio.get(&id).is_some_and(|x| x.streaming)
+        || s.tasks
+            .get(&id)
+            .is_some_and(|t| t.spec.stdin || t.spec.image.is_some())
 }
 
 /// 任务（重新）开始跑：上一次的输出和输入不要了，是否实时发留着。
@@ -157,6 +161,11 @@ pub fn reset(s: &mut State, id: u64) {
         x.live.clear();
         x.waiting = false;
     }
+}
+
+/// 正在跑的任务到现在为止的实时输出（镜像容器的 `kubectl logs`）。
+pub fn live(s: &State, id: u64) -> Option<&str> {
+    s.stdio.get(&id).map(|x| x.live.as_str())
 }
 
 /// 节点送上来的一段输出（`OUT`）。
