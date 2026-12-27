@@ -1528,6 +1528,8 @@ mod tests {
             Json::parse(r#"{"restartPolicy":"Sometimes","containers":[{"image":"a"}]}"#).unwrap();
         assert!(parse_pod(&j).unwrap_err().contains("restartPolicy"));
         let mut s = State::default();
+        // 重启记录是进程里的全局表：用别的测试碰不到的任务号
+        s.next_task = 7_000_000;
         let spec = crate::k8s::parse_pod_spec(
             &Json::parse(r#"{"restartPolicy":"OnFailure","containers":[{"name":"c","image":"127.0.0.1:5000/a:1"}]}"#)
                 .unwrap(),
