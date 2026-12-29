@@ -153,6 +153,31 @@ grep -q "periodic compaction to revision" "$W/akv1.log" && pass "the compaction 
 DB=$(ctl 1 endpoint status -w json | jget 'd[0]["Status"]["dbSize"]')
 [[ "$DB" -ge 24576 ]] && pass "endpoint status reports the data size in bytes ($DB)" || fail "db size $DB"
 
+echo "== lease checkpoints"
+# leaseck 检查点参数…：三个副本 6 7 8，2 秒的检查点间隔，30 秒的租约，6 秒后杀主副本，打印新主副本上的剩余秒数
+leaseck() {
+  local LC="6=http://127.0.0.1:$(pport 6),7=http://127.0.0.1:$(pport 7),8=http://127.0.0.1:$(pport 8)"
+  local LCC="6=http://127.0.0.1:$(cport 6),7=http://127.0.0.1:$(cport 7),8=http://127.0.0.1:$(cport 8)"
+  # 客户端地址要告诉每个副本：跟随者把 TimeToLive 转给主副本
+  for n in 6 7 8; do rm -rf "$W/d$n"; CLIENTS="$LCC" start "$n" "$LC" "$@"; done
+  for ((i = 0; i < 100; i++)); do has_leader 6 && break; sleep 0.1; done
+  local l id left
+  l=$(leader_of 6)
+  id=$(ctl "$l" lease grant 30 | awk '{print $2}')
+  sleep 6
+  stop "$l"
+  local o=6; [[ $l == 6 ]] && o=7
+  for ((i = 0; i < 100; i++)); do [[ "$(leader_of "$o")" != 0 && "$(leader_of "$o")" != "$l" ]] && break; sleep 0.1; done
+  left=$(ctl "$o" lease timetolive "$id" | sed -n 's/.*remaining(\([0-9-]*\)s).*/\1/p')
+  for n in 6 7 8; do stop "$n"; done
+  echo "$left"
+}
+WITH=$(leaseck --experimental-enable-lease-checkpoint --experimental-lease-checkpoint-interval 1s)
+WITHOUT=$(leaseck)
+echo "    remaining after a leader change: $WITH s with checkpoints, $WITHOUT s without"
+[[ -n "$WITH" && "$WITH" -le 26 && "$WITH" -ge 18 ]] && pass "with lease checkpoints the new leader keeps counting down from the checkpoint" || fail "with checkpoints: $WITH"
+[[ -n "$WITHOUT" && "$WITHOUT" -ge 28 ]] && pass "without checkpoints the new leader restarts the TTL (etcd's default)" || fail "without: $WITHOUT"
+
 echo "== TLS for clients and peers, client certificates"
 for n in 1 2; do stop "$n" 2>/dev/null || true; done
 PKI=$W/pki; mkdir -p "$PKI"
@@ -225,6 +250,50 @@ st_after() { [[ "$(tctl root auth status | head -1)" == "Authentication Status: 
 wait_for "users, roles and auth enable survive the restart (WAL replay)" 10 st_after
 
 if [[ -n "${ETCD_BIN:-}" ]]; then
+  echo "== snapshots in etcd's format: akv -> etcdutl restore -> etcd, etcd -> akv --restore-snapshot"
+  ETCDUTL=$(dirname "$ETCD_BIN")/etcdutl
+  for n in 1 2 3; do stop "$n"; done
+  rm -rf "$W/d1"
+  CLIENTS="" start 1 "$C1"
+  wait_for "a fresh akv" 10 has_leader 1
+  for i in $(seq 1 60); do ctl 1 put "sn/$((i % 9))" "v$i" >/dev/null; done
+  SL=$(ctl 1 lease grant 600 | awk '{print $2}')
+  ctl 1 put sn/leased x --lease="$SL" >/dev/null; ctl 1 del sn/3 >/dev/null; ctl 1 compaction 40 >/dev/null; ctl 1 put sn/after y >/dev/null
+  [[ "$(ctl 1 snapshot save "$W/akv.db")" == *"Snapshot saved at"* ]] && pass "etcdctl snapshot save from akv" || fail "save"
+  [[ "$("$ETCDUTL" snapshot status "$W/akv.db" -w json | jget 'd["revision"]')" == "$(ctl 1 get sn/after -w json | jget 'd["header"]["revision"]')" ]] \
+    && pass "etcdutl snapshot status reads akv's snapshot (bbolt) and sees the revision" || fail "status"
+  rm -rf "$W/er"
+  "$ETCDUTL" snapshot restore "$W/akv.db" --data-dir "$W/er" --name r1 --initial-cluster r1=http://127.0.0.1:14771 \
+    --initial-advertise-peer-urls http://127.0.0.1:14771 >"$W/restore.log" 2>&1 && pass "etcdutl snapshot restore of akv's snapshot" || { cat "$W/restore.log"; fail "restore"; }
+  "$ETCD_BIN" --name r1 --data-dir "$W/er" --listen-client-urls http://127.0.0.1:14770 --advertise-client-urls http://127.0.0.1:14770 \
+    --listen-peer-urls http://127.0.0.1:14771 --initial-advertise-peer-urls http://127.0.0.1:14771 \
+    --initial-cluster r1=http://127.0.0.1:14771 >"$W/er.log" 2>&1 &
+  RPID=$!; PIDS+=($RPID)
+  wait_for "etcd starts on the data restored from akv's snapshot" 20 curl -sf -m 1 http://127.0.0.1:14770/health
+  same() { [[ "$(ctl "$1" "${@:3}")" == "$(ctl "$2" "${@:3}")" ]]; }
+  # -w json 的 kvs（header 里的编号两边不一样）
+  kvs() { ctl "$1" get "${@:2}" -w json | jget '(d["header"]["revision"], d.get("kvs"))'; }
+  same_kvs() { [[ "$(kvs "$1" "${@:3}")" == "$(kvs "$2" "${@:3}")" ]]; }
+  ER=127.0.0.1:14770
+  same_kvs 1 $ER sn/ --prefix && same_kvs 1 $ER sn/1 --rev 41 && same 1 $ER lease list && same 1 $ER get sn/1 --rev 39 \
+    && pass "the restored etcd has the same keys, history after the compaction, compaction point and leases" || fail "restored contents"
+  H1=$(ctl 1 endpoint hashkv -w json | jget 'd[0]["HashKV"]["hash"]'); H2=$(ctl $ER endpoint hashkv -w json | jget 'd[0]["HashKV"]["hash"]')
+  [[ "$H1" == "$H2" ]] && pass "and the same endpoint hashkv ($H1)" || fail "hash $H1 / $H2"
+  for i in $(seq 1 20); do ctl $ER put "sn/e$((i % 4))" "w$i" >/dev/null; done
+  ctl $ER compaction "$(ctl $ER get sn/e1 -w json | jget 'd["header"]["revision"] - 5')" >/dev/null
+  ctl $ER snapshot save "$W/etcd.db" >/dev/null
+  stop 1
+  RC="1=http://127.0.0.1:$(pport 1),2=http://127.0.0.1:$(pport 2),3=http://127.0.0.1:$(pport 3)"
+  for n in 1 2 3; do rm -rf "$W/d$n"; CLIENTS="" start "$n" "$RC" --restore-snapshot "$W/etcd.db"; done
+  wait_for "three akv members restored from etcd's snapshot elect a leader" 15 has_leader 1
+  same_kvs $ER 2 sn/ --prefix && same_kvs $ER 3 sn/e1 --rev "$(ctl $ER get sn/e1 -w json | jget 'd["header"]["revision"] - 3')" \
+    && pass "akv restored from etcd's snapshot has the same keys and history" || fail "akv restored contents"
+  H3=$(ctl $ER endpoint hashkv -w json | jget 'd[0]["HashKV"]["hash"]'); H4=$(ctl 3 endpoint hashkv -w json | jget 'd[0]["HashKV"]["hash"]')
+  [[ "$H3" == "$H4" ]] && pass "and the same endpoint hashkv as etcd ($H3)" || fail "hash $H3 / $H4"
+  [[ "$(ctl 2 put sn/new z)" == OK && "$(ctl 3 get sn/new --print-value-only)" == z ]] && pass "the restored akv cluster takes writes" || fail "write after restore"
+  kill $RPID 2>/dev/null || true
+  for n in 1 2 3; do stop "$n"; done
+
   echo "== etcdctl user / role / auth against etcd and akv"
   for n in 1 2 3; do stop "$n"; done
   rm -rf "$W/d1" "$W/etcd2"

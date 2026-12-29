@@ -390,14 +390,18 @@ pub fn lease_revoke(sh: &Shared, id: i64) -> Res<i64> {
 /// 返回 TTL 和修订号；租约不存在时报 lease not found。
 pub fn lease_keepalive(sh: &Shared, id: i64) -> Res<(i64, i64)> {
     sh.read_barrier()?;
-    let (ttl, rev) = {
+    let (ttl, rev, checkpointed) = {
         let m = sh.mvcc.read().unwrap();
         let l = m
             .leases
             .get(&id)
             .ok_or("etcdserver: requested lease not found")?;
-        (l.ttl, m.rev)
+        (l.ttl, m.rev, l.remaining > 0)
     };
+    // 续期了：主副本清掉这个租约的检查点（和 etcd 一样），换主副本以后从整个 TTL 起算
+    if checkpointed && sh.status().leader == sh.id {
+        let _ = sh.propose_async(Op::LeaseCheckpoint(vec![(id, 0)]));
+    }
     sh.lease_expiry
         .lock()
         .unwrap()
@@ -414,8 +418,47 @@ pub struct LeaseInfo {
     pub keys: Vec<Vec<u8>>,
 }
 
-/// 租约还剩多久；不存在时是 None。第二个值是当前修订号。
+/// 租约还剩多久；不存在时是 None。第二个值是当前修订号。到期时间只有主副本的准（它撤销过期的租约，
+/// 续期也都转给它），所以跟随者把请求转给主副本（etcd 也这样）；转不过去时答本地的。
 pub fn lease_ttl(sh: &Shared, id: i64, keys: bool) -> (Option<LeaseInfo>, i64) {
+    let st = sh.status();
+    if st.leader != 0 && st.leader != sh.id {
+        let body = format!("{{\"ID\":\"{id}\",\"keys\":{keys}}}");
+        if let Ok(r) =
+            crate::server::forward_to_leader(sh, &AuthCtx::default(), "/v3/lease/timetolive", &body)
+        {
+            if let Ok(j) = crate::json::Json::parse(&r) {
+                let num = |k: &str| -> i64 {
+                    j.get(k)
+                        .and_then(|v| match v {
+                            crate::json::Json::Str(s) => s.parse().ok(),
+                            crate::json::Json::Num(n) => Some(*n as i64),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                };
+                let rev = sh.mvcc.read().unwrap().rev;
+                if num("TTL") < 0 || j.get("TTL").is_none() {
+                    return (None, rev);
+                }
+                let ks = j
+                    .get("keys")
+                    .and_then(|k| k.arr())
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|k| k.str().and_then(|s| crate::codec::unb64(s).ok()))
+                    .collect();
+                return (
+                    Some(LeaseInfo {
+                        ttl: num("TTL"),
+                        granted: num("grantedTTL"),
+                        keys: ks,
+                    }),
+                    rev,
+                );
+            }
+        }
+    }
     let m = sh.mvcc.read().unwrap();
     let Some(l) = m.leases.get(&id) else {
         return (None, m.rev);

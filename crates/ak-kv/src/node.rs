@@ -212,6 +212,8 @@ pub struct Ext {
     pub max_request_bytes: std::sync::atomic::AtomicUsize,
     /// 客户端接口是 https 时，转给主副本的请求用的 TLS 客户端配置
     pub client_tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
+    /// 租约检查点的间隔（etcd 的 --experimental-enable-lease-checkpoint，间隔默认 5 分钟）；None 不做
+    pub lease_checkpoint: Mutex<Option<Duration>>,
     /// 认证发的令牌（经日志发到每个副本，不存进快照）：令牌 → (用户, 发令牌时认证的修订号, 过期时间)
     pub tokens: Mutex<HashMap<String, (String, u64, Instant)>>,
 }
@@ -457,6 +459,8 @@ pub struct Node {
     last_compact: Instant,
     /// 自动提升：上次为某个 learner 提议提升的时刻（不重复提）
     promoting: HashMap<Id, Instant>,
+    /// 下一次租约检查点
+    next_checkpoint: Instant,
 }
 
 #[derive(Default)]
@@ -559,9 +563,10 @@ impl Node {
         {
             let mut e = shared.lease_expiry.lock().unwrap();
             for l in shared.mvcc.read().unwrap().leases.values() {
+                let left = if l.remaining > 0 { l.remaining } else { l.ttl };
                 e.insert(
                     l.id,
-                    Instant::now() + Duration::from_secs(l.ttl.max(1) as u64),
+                    Instant::now() + Duration::from_secs(left.max(1) as u64),
                 );
             }
         }
@@ -590,6 +595,7 @@ impl Node {
             next_sample: Instant::now(),
             last_compact: Instant::now(),
             promoting: HashMap::new(),
+            next_checkpoint: Instant::now(),
             cfg,
         };
         Ok((node, shared))
@@ -810,15 +816,7 @@ impl Node {
         });
         // 主副本：刚上任时把所有租约从现在起重新计时（和 etcd 一样，旧主副本那里的倒计时不算）
         let is_leader = self.raft.role == Role::Leader;
-        if is_leader && !self.was_leader {
-            let m = self.shared.mvcc.read().unwrap();
-            let mut e = self.shared.lease_expiry.lock().unwrap();
-            for l in m.leases.values() {
-                e.insert(l.id, now + Duration::from_secs(l.ttl.max(1) as u64));
-            }
-            self.revoking.clear();
-        }
-        self.was_leader = is_leader;
+        self.check_leadership();
         if is_leader {
             // 过期的租约：提交撤销
             let expired: Vec<i64> = self
@@ -849,6 +847,7 @@ impl Node {
         if is_leader {
             self.periodic_compact(now);
             self.auto_promote(now);
+            self.lease_checkpoints(now);
         } else {
             self.compact_samples.clear();
         }
@@ -867,6 +866,25 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// 刚当上主副本：所有租约从现在起重新计时（和 etcd 一样，旧主副本那里的倒计时不算），有检查点的
+    /// 租约从检查点记的剩余时间接着倒数（etcd 的 remainingTTL）。选上以后马上做（不等下一个 tick），
+    /// 免得刚选上的时候 TimeToLive 回旧的数。
+    fn check_leadership(&mut self) {
+        let is_leader = self.raft.role == Role::Leader;
+        if is_leader && !self.was_leader {
+            let now = Instant::now();
+            let m = self.shared.mvcc.read().unwrap();
+            let mut e = self.shared.lease_expiry.lock().unwrap();
+            for l in m.leases.values() {
+                let left = if l.remaining > 0 { l.remaining } else { l.ttl };
+                e.insert(l.id, now + Duration::from_secs(left.max(1) as u64));
+            }
+            self.revoking.clear();
+            self.next_checkpoint = now;
+        }
+        self.was_leader = is_leader;
     }
 
     /// 提一条 Normal 的操作（不等回答）
@@ -911,6 +929,34 @@ impl Node {
         if rev > cur {
             eprintln!("[akv] periodic compaction to revision {rev} (retention {period:?})");
             self.propose_op(Op::Compact(rev));
+        }
+    }
+
+    /// 租约检查点：每个间隔把每个租约还剩几秒提交进日志（只提交比 TTL 短了的），换了主副本以后新的
+    /// 主副本从这里接着倒数，不再从头计时。
+    fn lease_checkpoints(&mut self, now: Instant) {
+        let Some(every) = *self.shared.ext.lease_checkpoint.lock().unwrap() else {
+            return;
+        };
+        if now < self.next_checkpoint {
+            return;
+        }
+        self.next_checkpoint = now + every;
+        let cps: Vec<(i64, i64)> = {
+            let m = self.shared.mvcc.read().unwrap();
+            let e = self.shared.lease_expiry.lock().unwrap();
+            m.leases
+                .values()
+                .filter_map(|l| {
+                    let left = e.get(&l.id)?.saturating_duration_since(now);
+                    let secs = left.as_secs_f64().ceil() as i64;
+                    (secs > 0 && secs < l.ttl && secs != l.remaining).then_some((l.id, secs))
+                })
+                .take(1000)
+                .collect()
+        };
+        if !cps.is_empty() {
+            self.propose_op(Op::LeaseCheckpoint(cps));
         }
     }
 
@@ -1021,6 +1067,7 @@ impl Node {
         {
             self.snapshot();
         }
+        self.check_leadership();
         self.update_status();
         Ok(())
     }
@@ -1244,6 +1291,45 @@ fn propose_err(e: &ProposeError) -> String {
             "etcdserver: unhealthy cluster (a membership change is pending)".into()
         }
     }
+}
+
+/// 从快照恢复（`akv --restore-snapshot`，和 `etcdutl snapshot restore` 一样每个成员各做一次）：
+/// 在空的数据目录里写一个位置 1 的 Raft 快照，内容是恢复出来的状态机，成员是 `--initial-cluster`。
+pub fn restore_data_dir(cfg: &NodeConfig, m: &Mvcc) -> std::io::Result<()> {
+    for sub in ["snap", "wal"] {
+        if let Ok(mut d) = std::fs::read_dir(cfg.data_dir.join(sub)) {
+            if d.next().is_some() {
+                return Err(std::io::Error::other(format!(
+                    "data dir {} is not empty",
+                    cfg.data_dir.display()
+                )));
+            }
+        }
+    }
+    std::fs::create_dir_all(cfg.data_dir.join("snap"))?;
+    std::fs::create_dir_all(cfg.data_dir.join("wal"))?;
+    let mut members = BTreeMap::new();
+    let mut conf = ConfState::default();
+    for (id, (peer, client)) in &cfg.initial {
+        conf.voters.insert(*id);
+        members.insert(
+            *id,
+            Member {
+                id: *id,
+                name: format!("m{id}"),
+                peer: peer.clone(),
+                client: client.clone(),
+                learner: false,
+            },
+        );
+    }
+    let s = Snapshot {
+        index: 1,
+        term: 1,
+        conf,
+        data: encode_state(m, &members),
+    };
+    crate::wal::write_snapshot_file(&cfg.data_dir, &s, cfg.no_sync)
 }
 
 /// 快照里的状态机：MVCC 和成员表。

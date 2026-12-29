@@ -1492,9 +1492,8 @@ fn keepalive_stream(
 
 // ------------------------------------------------------------------ Snapshot
 
-/// 快照：akv 自己的状态机格式（不是 boltdb 文件，etcdutl 不能用它恢复），按 etcd 的样子补到 512 字节的
-/// 整数倍、最后加 32 字节的 SHA-256，所以 `etcdctl snapshot save` 能存下来。
-/// 文件 = `AKVSNAP1` + 长度（8 字节小端）+ 状态机快照 + 补的 0 + SHA-256（前面所有字节的）。
+/// akv 以前的快照格式（`bolt::restore_file` 还认它）：`AKVSNAP1` + 长度（8 字节小端）+ 状态机快照 +
+/// 补到 512 字节整数倍的 0 + SHA-256。现在 `Snapshot` 发的是 bbolt 的格式（见 bolt.rs）。
 pub fn snapshot_file(state: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(state.len() + 600);
     b.extend_from_slice(b"AKVSNAP1");
@@ -1528,12 +1527,18 @@ fn snapshot_stream(
             Ok(In::Reset) | Err(_) => return,
         }
     }
-    let (state, rev) = {
+    // etcd 的格式：bbolt 的数据库文件，最后加 32 字节的 SHA-256（etcdutl snapshot restore 能用）
+    let st = sh.status();
+    let members: Vec<_> = st.members.values().cloned().collect();
+    let (mut file, rev) = {
         let m = sh.mvcc.read().unwrap();
-        (m.snapshot(), m.rev)
+        (
+            crate::bolt::etcd_db(&m, &members, st.applied, st.term),
+            m.rev,
+        )
     };
-    let file = snapshot_file(&state);
-    drop(state);
+    let sum = sha256(&file);
+    file.extend_from_slice(&sum);
     out.headers(sid, resp_headers(), false);
     let h = hdr(&sh, rev);
     let mut sent = 0;

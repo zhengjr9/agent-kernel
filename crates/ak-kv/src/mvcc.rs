@@ -168,6 +168,8 @@ pub enum Op {
     },
     /// 认证和 RBAC 的改动（见 auth.rs）
     Auth(crate::auth::AuthOp),
+    /// 租约的检查点：(编号, 剩余秒数)，剩余是 0 时清掉检查点（续期以后）
+    LeaseCheckpoint(Vec<(i64, i64)>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -250,6 +252,9 @@ pub struct Lease {
     pub id: i64,
     pub ttl: i64,
     pub keys: BTreeSet<Vec<u8>>,
+    /// 租约的检查点（etcd 的 remainingTTL）：主副本定期提交的剩余秒数，换主副本以后从它接着倒数；
+    /// 0 是没有检查点（从 ttl 起算）
+    pub remaining: i64,
 }
 
 #[derive(Debug, Default)]
@@ -716,6 +721,7 @@ impl Mvcc {
                             id: *id,
                             ttl: *ttl,
                             keys: BTreeSet::new(),
+                            remaining: 0,
                         },
                     );
                     Ok(ApplyResp::Lease { id: *id, ttl: *ttl })
@@ -741,6 +747,14 @@ impl Mvcc {
                 .apply(a)
                 .map(|_| ApplyResp::None)
                 .map_err(KvError::Invalid),
+            Op::LeaseCheckpoint(cps) => {
+                for (id, rem) in cps {
+                    if let Some(l) = self.leases.get_mut(id) {
+                        l.remaining = (*rem).clamp(0, l.ttl);
+                    }
+                }
+                Ok(ApplyResp::None)
+            }
         };
         if r.is_err() {
             // precheck 漏掉的失败：撤回这个事务写的东西
@@ -798,6 +812,69 @@ impl Mvcc {
         });
         self.compact_rev = to;
         Ok(())
+    }
+
+    /// 从 etcd 的 `key` 桶的内容重建历史（快照恢复用）：(主修订号, 子修订号, 删除标记, 值)，按修订号排好。
+    pub fn load_history(
+        &mut self,
+        hist: Vec<(i64, i64, bool, KeyValue)>,
+        compact: i64,
+        leases: &[(i64, i64)],
+    ) {
+        self.keys.clear();
+        let mut rev = compact.max(1);
+        for (main, sub, tomb, kv) in hist {
+            rev = rev.max(main);
+            let h = self.keys.entry(kv.key.clone()).or_default();
+            h.vers.push(Ver {
+                rev: main,
+                sub: sub as u32,
+                create: kv.create_revision,
+                version: kv.version,
+                lease: kv.lease,
+                value: kv.value,
+                tomb,
+            });
+        }
+        // 压缩点上的删除标记 etcd 会留着，akv 不留
+        self.keys.retain(|_, h| {
+            if let Some(i) = h.vers.iter().position(|v| v.rev > compact) {
+                if i > 0 && h.vers[i - 1].tomb {
+                    h.vers.drain(..i);
+                }
+            } else if h.vers.last().is_some_and(|v| v.tomb && v.rev <= compact) {
+                h.vers.clear();
+            }
+            !h.vers.is_empty()
+        });
+        self.rev = rev;
+        self.compact_rev = compact;
+        self.leases.clear();
+        for &(id, ttl) in leases {
+            self.leases.insert(
+                id,
+                Lease {
+                    id,
+                    ttl,
+                    keys: BTreeSet::new(),
+                    remaining: 0,
+                },
+            );
+        }
+        let attached: Vec<(i64, Vec<u8>)> = self
+            .keys
+            .iter()
+            .filter_map(|(k, h)| {
+                h.latest()
+                    .filter(|v| v.lease != 0)
+                    .map(|v| (v.lease, k.clone()))
+            })
+            .collect();
+        for (l, k) in attached {
+            if let Some(x) = self.leases.get_mut(&l) {
+                x.keys.insert(k);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ etcd 的 HashKV
@@ -950,8 +1027,13 @@ impl Mvcc {
         for l in self.leases.values() {
             w.i(l.id).i(l.ttl);
         }
-        // 后来加的：认证的数据（老的快照里没有）
+        // 后来加的：认证的数据、租约的检查点（老的快照里没有）
         self.auth.encode(&mut w);
+        let cps: Vec<&Lease> = self.leases.values().filter(|l| l.remaining > 0).collect();
+        w.u(cps.len() as u64);
+        for l in cps {
+            w.i(l.id).i(l.remaining);
+        }
         w.b
     }
 
@@ -992,11 +1074,20 @@ impl Mvcc {
                     id,
                     ttl,
                     keys: BTreeSet::new(),
+                    remaining: 0,
                 },
             );
         }
         if !r.done() {
             m.auth = crate::auth::AuthStore::decode(&mut r)?;
+        }
+        if !r.done() {
+            for _ in 0..r.u()? {
+                let (id, rem) = (r.i()?, r.i()?);
+                if let Some(l) = m.leases.get_mut(&id) {
+                    l.remaining = rem;
+                }
+            }
         }
         // 租约上的键从键的当前版本算出来
         let attached: Vec<(i64, Vec<u8>)> = m
@@ -1244,6 +1335,12 @@ impl Op {
                 w.u(8);
                 a.encode(w);
             }
+            Op::LeaseCheckpoint(cps) => {
+                w.u(9).u(cps.len() as u64);
+                for (id, rem) in cps {
+                    w.i(*id).i(*rem);
+                }
+            }
         }
     }
     pub fn decode(r: &mut R) -> Res<Op> {
@@ -1263,6 +1360,14 @@ impl Op {
                 peer: String::from_utf8_lossy(r.bytes()?).into_owned(),
             },
             8 => Op::Auth(crate::auth::AuthOp::decode(r)?),
+            9 => {
+                let n = r.u()?;
+                let mut v = Vec::new();
+                for _ in 0..n.min(1 << 20) {
+                    v.push((r.i()?, r.i()?));
+                }
+                Op::LeaseCheckpoint(v)
+            }
             x => return Err(format!("unknown op {x}")),
         })
     }

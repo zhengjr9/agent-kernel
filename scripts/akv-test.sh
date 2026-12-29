@@ -162,7 +162,7 @@ if [[ -n "$ETCDCTL" ]]; then
   wait_for "every replica sees the new leader $T" 5 moved
   SN=$(ctl "$G" snapshot save "$W/ctl.snap")
   SZ=$(stat -c %s "$W/ctl.snap" 2>/dev/null || echo 0)
-  [[ "$SN" == *"Snapshot saved at $W/ctl.snap"* && $((SZ % 512)) == 32 ]] && pass "snapshot save (akv's own format, sha256 at the end like etcd's)" || fail "snapshot: $SN"
+  [[ "$SN" == *"Snapshot saved at $W/ctl.snap"* && $((SZ % 512)) == 32 ]] && pass "snapshot save (etcd's bbolt format, sha256 at the end like etcd's)" || fail "snapshot: $SN"
   [[ "$(ctl "$EPS" defrag | grep -c Finished)" == 3 && -z "$(ctl "$EPS" alarm list)" ]] && pass "defrag and alarm list" || fail "defrag/alarm"
   L=$(leader 1)
 fi

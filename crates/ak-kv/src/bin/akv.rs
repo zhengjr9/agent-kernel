@@ -70,7 +70,7 @@ fn main() {
     }
     let get = |k: &str, d: &str| flags.get(k).cloned().unwrap_or_else(|| d.to_string());
     if flags.contains_key("help") || flags.contains_key("h") {
-        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-mode revision|periodic] [--auto-compaction-retention 100000|1h] [--auto-promote-learners] [--max-request-bytes 1572864] [--peer-token TOKEN] [--cert-file F --key-file F [--trusted-ca-file F] [--client-cert-auth]] [--peer-cert-file F --peer-key-file F --peer-trusted-ca-file F [--peer-client-cert-auth]] [--unsafe-no-fsync]");
+        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-mode revision|periodic] [--auto-compaction-retention 100000|1h] [--auto-promote-learners] [--max-request-bytes 1572864] [--peer-token TOKEN] [--cert-file F --key-file F [--trusted-ca-file F] [--client-cert-auth]] [--peer-cert-file F --peer-key-file F --peer-trusted-ca-file F [--peer-client-cert-auth]] [--experimental-enable-lease-checkpoint [--experimental-lease-checkpoint-interval 5m]] [--restore-snapshot FILE] [--unsafe-no-fsync]");
         return;
     }
     let name = get("name", "1");
@@ -165,6 +165,18 @@ fn main() {
     } else {
         None
     };
+    // 从 etcd / akv 的快照文件恢复（数据目录要是空的），然后照常起来
+    if let Some(f) = flags.get("restore-snapshot") {
+        let data = std::fs::read(f).unwrap_or_else(|e| die(format!("read {f}: {e}")));
+        let m = ak_kv::bolt::restore_file(&data).unwrap_or_else(|e| die(format!("{f}: {e}")));
+        eprintln!(
+            "[akv] restoring {f}: revision {}, compacted at {}, {} keys",
+            m.rev,
+            m.compact_rev,
+            m.key_count()
+        );
+        ak_kv::node::restore_data_dir(&cfg, &m).unwrap_or_else(|e| die(e.to_string()));
+    }
     let (node, shared) = match Node::open_tls(cfg, peer_tls) {
         Ok(x) => x,
         Err(e) => {
@@ -187,6 +199,19 @@ fn main() {
         flags.contains_key("auto-promote-learners"),
         Ordering::Relaxed,
     );
+    if flags.contains_key("experimental-enable-lease-checkpoint")
+        || flags.contains_key("enable-lease-checkpoint")
+    {
+        let iv = flags
+            .get("experimental-lease-checkpoint-interval")
+            .or_else(|| flags.get("lease-checkpoint-interval"))
+            .map(|s| {
+                parse_retention(if s.parse::<f64>().is_ok() { "x" } else { s })
+                    .unwrap_or_else(|| die(format!("bad lease checkpoint interval {s}")))
+            })
+            .unwrap_or(Duration::from_secs(300));
+        *shared.ext.lease_checkpoint.lock().unwrap() = Some(iv);
+    }
     if let Some(b) = flags.get("max-request-bytes").and_then(|v| v.parse().ok()) {
         shared.ext.max_request_bytes.store(b, Ordering::Relaxed);
     }
