@@ -1335,14 +1335,17 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "node.rejected" => ("Rejected", true),
         // 外部 CSI 驱动（csi/）的失败事件
         p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
+        p if crate::hpa::WARNING_REASONS.contains(&p) => (p, true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
     let first = crate::k8s::rfc3339(e.first_ts);
-    let mut io = Obj::new()
-        .s("kind", &o.kind)
-        .s("name", &o.name)
-        .s("uid", &o.uid);
+    let mut io = Obj::new().s("kind", &o.kind);
+    // kubectl events --for 按 involvedObject.apiVersion 选
+    if let Some(av) = kind_api_version(&o.kind) {
+        io = io.s("apiVersion", &av);
+    }
+    let mut io = io.s("name", &o.name).s("uid", &o.uid);
     if !o.ns.is_empty() {
         io = io.s("namespace", &o.ns);
     }
@@ -3502,8 +3505,24 @@ fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: 
         .finish()
 }
 
+/// 内置类型和内置扩展资源的 kind → apiVersion（事件的 involvedObject 用）
+fn kind_api_version(kind: &str) -> Option<String> {
+    if let Some(k) = Kind::ALL.iter().find(|k| k.name() == kind) {
+        return Some(k.api().to_string());
+    }
+    crate::extres::all()
+        .iter()
+        .find(|c| c.kind == kind)
+        .map(|c| format!("{}/{}", c.group, c.versions[0].name))
+}
+
 /// scale 子资源的对象（autoscaling/v1 的 Scale）
-fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
+fn scale_json(name: &str, ns: &str, replicas: u64, active: u64, selector: &str) -> String {
+    let mut status = Obj::new().n("replicas", active);
+    // HPA 按它选 Pod（k8s 的 Scale 也有，是模板标签的选择器）
+    if !selector.is_empty() {
+        status = status.s("selector", selector);
+    }
     Obj::new()
         .s("apiVersion", "autoscaling/v1")
         .s("kind", "Scale")
@@ -3512,8 +3531,25 @@ fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
             &Obj::new().s("name", name).s("namespace", ns).finish(),
         )
         .raw("spec", &Obj::new().n("replicas", replicas).finish())
-        .raw("status", &Obj::new().n("replicas", active).finish())
+        .raw("status", &status.finish())
         .finish()
+}
+
+/// 工作负载模板标签的选择器字符串（Scale 的 status.selector）
+fn template_selector(s: &State, kind: Kind, key: &(String, String)) -> String {
+    let labels = if kind != Kind::StatefulSet {
+        crate::k8s::sets(s, kind.name())
+            .get(key)
+            .map(|d| d.template.labels.clone())
+    } else {
+        s.statefulsets.get(key).map(|d| d.template.labels.clone())
+    };
+    labels
+        .unwrap_or_default()
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
@@ -4071,6 +4107,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         Ok(true) if !crate::dryrun::active() => return crate::dryrun::run(req, st, route),
         Ok(_) => {}
     }
+    // 指标 API（metrics.rs）
+    if let Some(r) = crate::metrics::route(req, st) {
+        return r;
+    }
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -4193,7 +4233,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, HorizontalPodAutoscaler, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -4685,8 +4725,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
                 };
                 if let Some((old_r, active)) = cur_replicas {
+                    let sel = template_selector(&s, t.kind, &key);
                     let scale_obj = |n: u64| {
-                        Json::parse(&scale_json(name, &ns, n, active)).unwrap_or(Json::Null)
+                        Json::parse(&scale_json(name, &ns, n, active, &sel)).unwrap_or(Json::Null)
                     };
                     let old = scale_obj(old_r);
                     let mut new = scale_obj(r);
@@ -4742,9 +4783,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
             };
             match cur {
-                Some((replicas, active)) => {
-                    Resp::json(200, scale_json(name, &ns, replicas, active))
-                }
+                Some((replicas, active)) => Resp::json(
+                    200,
+                    scale_json(
+                        name,
+                        &ns,
+                        replicas,
+                        active,
+                        &template_selector(&s, t.kind, &key),
+                    ),
+                ),
                 None => not_found(t.kind, name),
             }
         }

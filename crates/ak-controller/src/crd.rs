@@ -45,6 +45,8 @@ pub struct Version {
     /// (specReplicasPath, statusReplicasPath)
     pub scale: Option<(String, String)>,
     pub columns: Vec<Column>,
+    /// scale 子资源的 labelSelectorPath（HPA 按它选 Pod）
+    pub scale_selector: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +136,8 @@ impl Crd {
             .and_then(Json::str)
             .ok_or("spec.group is required")?
             .to_string();
-        if !group.contains('.') || !group.split('.').all(dns_label) {
+        // 内置的扩展资源可以在没有点的内置组里（autoscaling）
+        if (!builtin && !group.contains('.')) || !group.split('.').all(dns_label) {
             return Err(format!(
                 "spec.group: Invalid value: {group:?}: should be a domain with at least one dot"
             ));
@@ -226,7 +229,12 @@ impl Crd {
                     }
                 })
                 .collect();
+            let scale_selector = sub
+                .and_then(|s| s.at(&["scale", "labelSelectorPath"]))
+                .and_then(Json::str)
+                .map(String::from);
             versions.push(Version {
+                scale_selector,
                 name: vname,
                 served: v.get("served").and_then(Json::bool).unwrap_or(false),
                 storage: v.get("storage").and_then(Json::bool).unwrap_or(false),
@@ -1574,7 +1582,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
             }
         }
         ("GET", Some(name), Some("scale")) => {
-            let Some((spec_p, status_p)) = vdef.and_then(|v| v.scale) else {
+            let Some((spec_p, status_p)) = vdef.clone().and_then(|v| v.scale) else {
                 return status_err(
                     404,
                     "NotFound",
@@ -1582,12 +1590,22 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 );
             };
             match s.custom.get(&crd.name).and_then(|m| m.get(&key)) {
-                Some(o) => Resp::json(200, scale_json(&o.obj, &ns, name, &spec_p, &status_p)),
+                Some(o) => Resp::json(
+                    200,
+                    scale_json_sel(
+                        &o.obj,
+                        &ns,
+                        name,
+                        &spec_p,
+                        &status_p,
+                        vdef.as_ref().and_then(|v| v.scale_selector.as_deref()),
+                    ),
+                ),
                 None => not_found(name),
             }
         }
         ("PUT" | "PATCH", Some(name), Some("scale")) => {
-            let Some((spec_p, status_p)) = vdef.and_then(|v| v.scale) else {
+            let Some((spec_p, status_p)) = vdef.clone().and_then(|v| v.scale) else {
                 return status_err(
                     404,
                     "NotFound",
@@ -1629,7 +1647,14 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 &api,
                 unix_now(),
             );
-            let out = scale_json(&o.obj, &ns, name, &spec_p, &status_p);
+            let out = scale_json_sel(
+                &o.obj,
+                &ns,
+                name,
+                &spec_p,
+                &status_p,
+                vdef.as_ref().and_then(|v| v.scale_selector.as_deref()),
+            );
             Resp::json(200, out)
         }
         ("POST", None, None) => {
@@ -1971,7 +1996,23 @@ impl SetName for Json {
 }
 
 fn scale_json(obj: &Json, ns: &str, name: &str, spec_p: &str, status_p: &str) -> String {
+    scale_json_sel(obj, ns, name, spec_p, status_p, None)
+}
+
+/// 带 labelSelectorPath 的 Scale（status.selector 是那个路径上的字符串）
+fn scale_json_sel(
+    obj: &Json,
+    ns: &str,
+    name: &str,
+    spec_p: &str,
+    status_p: &str,
+    sel_p: Option<&str>,
+) -> String {
     let n = |p: &str| jsonpath(obj, p).and_then(Json::u64).unwrap_or(0);
+    let mut status = Obj::new().n("replicas", n(status_p));
+    if let Some(sel) = sel_p.and_then(|p| jsonpath(obj, p)).and_then(Json::str) {
+        status = status.s("selector", sel);
+    }
     let mut meta = Obj::new().s("name", name);
     if !ns.is_empty() {
         meta = meta.s("namespace", ns);
@@ -1981,7 +2022,7 @@ fn scale_json(obj: &Json, ns: &str, name: &str, spec_p: &str, status_p: &str) ->
         .s("kind", "Scale")
         .raw("metadata", &meta.finish())
         .raw("spec", &Obj::new().n("replicas", n(spec_p)).finish())
-        .raw("status", &Obj::new().n("replicas", n(status_p)).finish())
+        .raw("status", &status.finish())
         .finish()
 }
 
@@ -2245,6 +2286,10 @@ fn resource_entry(
 
 /// `/apis/<g>/<v>` 的 APIResourceList；不是自定义的组版本返回 None。
 pub fn resource_list(s: &State, gv: &str) -> Option<String> {
+    // 指标 API（metrics.rs）：只读、不存储
+    if let Some(l) = crate::metrics::resource_list(gv) {
+        return Some(l);
+    }
     let all = r#"["create","delete","get","list","patch","update","watch"]"#;
     let mut items = Vec::new();
     if gv == "apiextensions.k8s.io/v1" {
@@ -2330,9 +2375,11 @@ pub fn resource_list(s: &State, gv: &str) -> Option<String> {
 pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     out.insert(GROUP.into(), vec!["v1".into()]);
-    let builtin = crate::extres::all()
-        .iter()
-        .filter(|c| !crate::extres::builtin_gv(&format!("{}/v1", c.group)));
+    let builtin = crate::extres::all().iter().filter(|c| {
+        !c.versions
+            .iter()
+            .any(|v| crate::extres::builtin_gv(&format!("{}/{}", c.group, v.name)))
+    });
     for c in s.crds.values().chain(builtin) {
         let e = out.entry(c.group.clone()).or_default();
         for v in c.versions.iter().filter(|v| v.served) {
@@ -2340,6 +2387,10 @@ pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
                 e.push(v.name.clone());
             }
         }
+    }
+    // 指标 API（metrics.rs）
+    for (g, vs) in crate::metrics::groups() {
+        out.insert(g, vs);
     }
     out.into_iter().filter(|(_, v)| !v.is_empty()).collect()
 }
@@ -2353,7 +2404,10 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         for (g, vs) in groups(s) {
             for v in vs {
                 let gv = format!("{g}/{v}");
-                let hash = doc(s, &gv).map(|d| json::fnv(&d)).unwrap_or(0);
+                // 没有文档的组版本（指标 API）不列
+                let Some(hash) = doc(s, &gv).map(|d| json::fnv(&d)) else {
+                    continue;
+                };
                 extra.push((
                     format!("apis/{gv}"),
                     Json::Obj(vec![(

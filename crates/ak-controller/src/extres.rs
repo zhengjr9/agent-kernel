@@ -26,6 +26,8 @@ pub const SNAP_CONTENT: &str = "volumesnapshotcontents.snapshot.storage.k8s.io";
 /// 一种内置资源的定义
 struct Def {
     group: &'static str,
+    /// 版本（只有一个）
+    version: &'static str,
     plural: &'static str,
     kind: &'static str,
     namespaced: bool,
@@ -42,6 +44,7 @@ struct Def {
 const DEFS: &[Def] = &[
     Def {
         group: ADMISSION,
+        version: "v1",
         plural: "mutatingwebhookconfigurations",
         kind: "MutatingWebhookConfiguration",
         namespaced: false,
@@ -53,6 +56,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: ADMISSION,
+        version: "v1",
         plural: "validatingwebhookconfigurations",
         kind: "ValidatingWebhookConfiguration",
         namespaced: false,
@@ -64,6 +68,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: STORAGE,
+        version: "v1",
         plural: "csidrivers",
         kind: "CSIDriver",
         namespaced: false,
@@ -80,6 +85,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: STORAGE,
+        version: "v1",
         plural: "csinodes",
         kind: "CSINode",
         namespaced: false,
@@ -91,6 +97,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: STORAGE,
+        version: "v1",
         plural: "volumeattachments",
         kind: "VolumeAttachment",
         namespaced: false,
@@ -107,6 +114,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: SNAPSHOT,
+        version: "v1",
         plural: "volumesnapshotclasses",
         kind: "VolumeSnapshotClass",
         namespaced: false,
@@ -125,6 +133,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: SNAPSHOT,
+        version: "v1",
         plural: "volumesnapshots",
         kind: "VolumeSnapshot",
         namespaced: true,
@@ -156,6 +165,7 @@ const DEFS: &[Def] = &[
     },
     Def {
         group: SNAPSHOT,
+        version: "v1",
         plural: "volumesnapshotcontents",
         kind: "VolumeSnapshotContent",
         namespaced: false,
@@ -179,6 +189,28 @@ const DEFS: &[Def] = &[
                 "string",
                 ".spec.volumeSnapshotRef.namespace",
             ),
+        ],
+    },
+    Def {
+        group: "autoscaling",
+        version: "v2",
+        plural: "horizontalpodautoscalers",
+        kind: "HorizontalPodAutoscaler",
+        namespaced: true,
+        short: &["hpa"],
+        categories: &["all"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Reference", "string", ".spec.scaleTargetRef.name"),
+            (
+                "CPU%",
+                "integer",
+                ".status.currentMetrics[0].resource.current.averageUtilization",
+            ),
+            ("MinPods", "integer", ".spec.minReplicas"),
+            ("MaxPods", "integer", ".spec.maxReplicas"),
+            ("Replicas", "integer", ".status.currentReplicas"),
         ],
     },
 ];
@@ -213,7 +245,7 @@ fn crd_json(d: &Def) -> String {
         );
     }
     let mut version = Obj::new()
-        .s("name", "v1")
+        .s("name", d.version)
         .b("served", true)
         .b("storage", true)
         .raw(
@@ -317,6 +349,7 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         SNAP_CLASS => snap_class(j, old).map(|_| vec![]),
         SNAPSHOT_RES => snapshot(j, old).map(|_| vec![]),
         SNAP_CONTENT => content(j, old).map(|_| vec![]),
+        crate::hpa::CRD => crate::hpa::check(j).map(|_| vec![]),
         _ => Ok(vec![]),
     }
 }

@@ -91,6 +91,9 @@ pub mod webhook;
 pub mod workloads;
 pub mod x509;
 pub mod yaml;
+// HorizontalPodAutoscaler 和指标 API（metrics.k8s.io、custom.metrics.k8s.io）
+pub mod hpa;
+pub mod metrics;
 
 use std::sync::{Arc, Mutex};
 

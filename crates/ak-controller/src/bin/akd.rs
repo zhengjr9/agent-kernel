@@ -60,6 +60,7 @@ const HELP: &str = "akd [选项]
                       几个集群的模拟节点在同一台机器上时给每个集群不重叠的起点
   --fed-gateway ADDR  成员集群：联邦网关监听地址（比如 0.0.0.0:7443）。别的成员经这里访问本集群导出的 Service
                       （双向 TLS，证书由联邦签发、写在 Secret fed-system/fed-gateway 里，加入联邦之前拒绝所有连接）
+  --hpa-sync-period SECS HorizontalPodAutoscaler 控制器一轮的间隔（默认 15）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
   AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
@@ -220,6 +221,15 @@ fn main() {
                     "[akd] egress trusts {n} extra CA certificate(s) from {}",
                     f.display()
                 );
+            }
+            "--hpa-sync-period" => {
+                ak_controller::hpa::set_sync_period(std::time::Duration::from_secs(
+                    val("--hpa-sync-period")
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .unwrap_or_else(|| die("--hpa-sync-period needs a number of seconds")),
+                ))
             }
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -445,8 +455,13 @@ fn main() {
         {
             ak_controller::csi::set_dir(d);
         }
+        {
+            let st = st.clone();
+            thread::spawn(move || ak_controller::csi::run(st));
+        }
+        // HorizontalPodAutoscaler 和指标采样（见 hpa.rs、metrics.rs）
         let st = st.clone();
-        thread::spawn(move || ak_controller::csi::run(st));
+        thread::spawn(move || ak_controller::hpa::run(st));
     }
     if let Some(dir) = data_dir {
         let st = st.clone();
