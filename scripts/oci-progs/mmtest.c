@@ -1,0 +1,188 @@
+/* linux-kernel-test.sh 用的内存测试（glibc）：gcc -O2 -pthread -static-pie mmtest.c
+ *   mmtest cow MiB     分配 MiB 大小的缓冲区写满，fork：子进程先读到父进程的内容，再改掉自己的那份，
+ *                      父进程的内容不变；Pod 的 limits.memory 小于两份缓冲区时整个复制的 fork 会失败
+ *   mmtest shared      MAP_SHARED|MAP_ANONYMOUS：fork 以后父子看到对方写的；/dev/zero 的共享映射也一样
+ *   mmtest file PATH   MAP_SHARED 的文件映射：两个进程映射同一个文件，子进程写、父进程马上看到；
+ *                      munmap 以后 read() 读到映射里写的；write() 写的映射里马上看到；MAP_PRIVATE 的看不到
+ *   mmtest thrfork     有线程的进程 fork（父进程的页变成写时复制），之后线程结束、pthread_join 照样返回
+ *   mmtest forkloop N  连着 fork N 次（每次子进程改一页就退出），看 fork 快不快 */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf(" (errno %d)\n", errno); exit(1); } } while (0)
+
+static long ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int wait_ok(pid_t p) {
+  int st;
+  CHECK(waitpid(p, &st, 0) == p, "waitpid");
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static int cow(int mib) {
+  size_t n = (size_t)mib << 20;
+  unsigned char *b = malloc(n);
+  CHECK(b, "malloc %d MiB", mib);
+  for (size_t i = 0; i < n; i++) b[i] = (unsigned char)(i * 7);
+  long t0 = ms();
+  int fds[2];
+  CHECK(pipe(fds) == 0, "pipe");
+  pid_t p = fork();
+  CHECK(p >= 0, "fork with a %d MiB buffer", mib);
+  if (p == 0) {
+    long t1 = ms();
+    for (size_t i = 0; i < n; i += 4096) CHECK(b[i] == (unsigned char)(i * 7), "child sees the parent's data");
+    /* 改一半：一半的页被复制 */
+    for (size_t i = 0; i < n / 2; i++) b[i] = 0xAA;
+    for (size_t i = 0; i < n / 2; i += 4096) CHECK(b[i] == 0xAA, "child sees its own write");
+    char c = 'x';
+    CHECK(write(fds[1], &c, 1) == 1, "pipe write");
+    printf("cow child: read the parent's %d MiB, rewrote half (fork returned in the child after %ld ms)\n", mib, t1 - t0);
+    _exit(0);
+  }
+  char c;
+  CHECK(read(fds[0], &c, 1) == 1, "pipe read");
+  CHECK(wait_ok(p) == 0, "child status");
+  for (size_t i = 0; i < n; i++)
+    if (b[i] != (unsigned char)(i * 7)) { printf("FAIL parent's byte %zu changed to %d\n", i, b[i]); return 1; }
+  /* 父进程自己写：页只剩它一个引用了 */
+  memset(b, 0x55, n);
+  CHECK(b[n - 1] == 0x55, "parent write");
+  printf("cow: fork with %d MiB ok, the child's writes are private, parent intact\n", mib);
+  return 0;
+}
+
+static int shared(void) {
+  volatile int *s = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(s != MAP_FAILED, "mmap shared anon");
+  s[0] = 1;
+  int z = open("/dev/zero", O_RDWR);
+  CHECK(z >= 0, "open /dev/zero");
+  volatile int *d = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, z, 0);
+  CHECK(d != MAP_FAILED, "mmap /dev/zero shared");
+  volatile int *priv = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  priv[0] = 5;
+  pid_t p = fork();
+  if (p == 0) {
+    CHECK(s[0] == 1, "child sees 1");
+    s[0] = 42;
+    s[1024 + 7] = 99; /* 第二页：子进程第一次碰 */
+    d[3] = 7;
+    priv[0] = 6;
+    while (s[2] != 1) usleep(1000);
+    s[3] = s[2] + 1;
+    _exit(0);
+  }
+  while (s[0] != 42) usleep(1000);
+  s[2] = 1;
+  CHECK(wait_ok(p) == 0, "child");
+  CHECK(s[3] == 2 && s[1024 + 7] == 99, "both directions: %d %d", s[3], s[1024 + 7]);
+  CHECK(d[3] == 7, "/dev/zero shared: %d", d[3]);
+  CHECK(priv[0] == 5, "MAP_PRIVATE stays private: %d", priv[0]);
+  printf("shared: MAP_SHARED|MAP_ANONYMOUS and /dev/zero are shared across fork both ways, MAP_PRIVATE is not\n");
+  return 0;
+}
+
+static int file(const char *path) {
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "open %s", path);
+  char buf[8192];
+  memset(buf, 'a', sizeof buf);
+  CHECK(write(fd, buf, sizeof buf) == (ssize_t)sizeof buf, "write");
+  char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(m != MAP_FAILED, "mmap MAP_SHARED file");
+  char *pv = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  CHECK(pv != MAP_FAILED, "mmap MAP_PRIVATE file");
+  pid_t p = fork();
+  if (p == 0) {
+    /* 子进程自己再映射一次（独立的 mmap，不是继承来的） */
+    int f2 = open(path, O_RDWR);
+    char *m2 = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, f2, 0);
+    CHECK(m2 != MAP_FAILED, "child mmap");
+    memcpy(m2 + 100, "written-by-child", 16);
+    memcpy(m + 5000, "inherited-map", 13);
+    CHECK(msync(m2, 8192, MS_SYNC) == 0, "msync");
+    _exit(0);
+  }
+  CHECK(wait_ok(p) == 0, "child");
+  CHECK(memcmp(m + 100, "written-by-child", 16) == 0, "parent's mapping sees the child's write: %.16s", m + 100);
+  CHECK(memcmp(m + 5000, "inherited-map", 13) == 0, "inherited mapping");
+  CHECK(pv[100] == 'a', "MAP_PRIVATE copy does not see it");
+  memcpy(m + 200, "parent-wrote", 12);
+  CHECK(munmap(m, 8192) == 0, "munmap");
+  char r[16] = {0};
+  CHECK(pread(fd, r, 12, 200) == 12, "pread");
+  CHECK(memcmp(r, "parent-wrote", 12) == 0, "read() after munmap sees the mapping's write: %s", r);
+  CHECK(pread(fd, r, 16, 100) == 16 && memcmp(r, "written-by-child", 16) == 0, "read() sees the child's write");
+  /* 再映射一次，然后用 write() 改文件：映射里马上看到 */
+  m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(m != MAP_FAILED, "mmap again");
+  CHECK(pwrite(fd, "via-write", 9, 300) == 9, "pwrite");
+  CHECK(memcmp(m + 300, "via-write", 9) == 0, "the mapping sees write(): %.9s", m + 300);
+  memcpy(m + 400, "both-ways", 9);
+  CHECK(pread(fd, r, 9, 400) == 9 && memcmp(r, "both-ways", 9) == 0, "read() sees the mapping without munmap");
+  close(fd);
+  printf("file: MAP_SHARED file mappings are shared between processes and coherent with read()/write()\n");
+  return 0;
+}
+
+static volatile int go;
+static void *thr(void *a) {
+  while (!go) usleep(1000);
+  return a;
+}
+
+static int thrfork(void) {
+  pthread_t t;
+  CHECK(pthread_create(&t, 0, thr, (void *)7) == 0, "pthread_create");
+  pid_t p = fork();
+  if (p == 0) _exit(3);
+  CHECK(wait_ok(p) == 3, "child");
+  go = 1;
+  void *r;
+  CHECK(pthread_join(t, &r) == 0 && r == (void *)7, "join after fork");
+  printf("thrfork: a thread that exits after fork is joined (clear_tid on a copy-on-write page)\n");
+  return 0;
+}
+
+static int forkloop(int n) {
+  size_t sz = 8 << 20;
+  char *b = malloc(sz);
+  memset(b, 1, sz);
+  long t0 = ms();
+  for (int i = 0; i < n; i++) {
+    pid_t p = fork();
+    CHECK(p >= 0, "fork %d", i);
+    if (p == 0) {
+      b[i * 4096] = 2;
+      _exit(0);
+    }
+    CHECK(wait_ok(p) == 0, "child %d", i);
+  }
+  printf("forkloop: %d forks of an 8 MiB process in %ld ms\n", n, ms() - t0);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IONBF, 0);
+  if (argc < 2) return 2;
+  if (!strcmp(argv[1], "cow")) return cow(argc > 2 ? atoi(argv[2]) : 16);
+  if (!strcmp(argv[1], "shared")) return shared();
+  if (!strcmp(argv[1], "file")) return file(argc > 2 ? argv[2] : "/tmp/mapped");
+  if (!strcmp(argv[1], "thrfork")) return thrfork();
+  if (!strcmp(argv[1], "forkloop")) return forkloop(argc > 2 ? atoi(argv[2]) : 20);
+  return 2;
+}

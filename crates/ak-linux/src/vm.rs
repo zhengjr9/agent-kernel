@@ -14,6 +14,27 @@ pub struct Vma {
     pub start: u64,
     pub end: u64,
     pub prot: u32,
+    /// MAP_SHARED：fork 以后父子共用（不做写时复制）
+    pub shared: bool,
+    /// 共享映射背后的对象（内核的页缓存里的编号，0 是没有）
+    pub obj: u64,
+    /// `start` 对应对象里的第几页
+    pub pgoff: u64,
+}
+
+impl Vma {
+    /// 从 `at` 开始的那一段（切开区域时用：页号跟着挪）
+    fn from(self, at: u64) -> Vma {
+        Vma {
+            start: at,
+            pgoff: self.pgoff + (at - self.start) / PAGE,
+            ..self
+        }
+    }
+    /// `addr` 在对象里是第几页
+    pub fn page_of(&self, addr: u64) -> u64 {
+        self.pgoff + (addr - self.start) / PAGE
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,7 +74,7 @@ impl Vmas {
                 self.map.insert(v.start, Vma { end: start, ..v });
             }
             if end < v.end {
-                self.map.insert(end, Vma { start: end, ..v });
+                self.map.insert(end, v.from(end));
             }
             out.push((v.start.max(start), v.end.min(end)));
         }
@@ -62,8 +83,31 @@ impl Vmas {
 
     /// 加一段（和已有的重叠时先去掉重叠的部分，相当于 MAP_FIXED）。
     pub fn insert(&mut self, start: u64, end: u64, prot: u32) -> Vec<(u64, u64)> {
+        self.insert_ext(start, end, prot, false, 0, 0)
+    }
+
+    /// 同 [`insert`](Self::insert)：`shared` 是 MAP_SHARED，`obj` / `pgoff` 是背后的共享对象和起始页号
+    pub fn insert_ext(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u32,
+        shared: bool,
+        obj: u64,
+        pgoff: u64,
+    ) -> Vec<(u64, u64)> {
         let gone = self.remove(start, end);
-        self.map.insert(start, Vma { start, end, prot });
+        self.map.insert(
+            start,
+            Vma {
+                start,
+                end,
+                prot,
+                shared,
+                obj,
+                pgoff,
+            },
+        );
         gone
     }
 
@@ -88,15 +132,15 @@ impl Vmas {
                 self.map.insert(v.start, Vma { end: start, ..v });
             }
             if end < v.end {
-                self.map.insert(end, Vma { start: end, ..v });
+                self.map.insert(end, v.from(end));
             }
             let (s, e) = (v.start.max(start), v.end.min(end));
             self.map.insert(
                 s,
                 Vma {
-                    start: s,
                     end: e,
                     prot,
+                    ..v.from(s)
                 },
             );
         }
@@ -170,5 +214,22 @@ mod stack_tests {
         // 下一块放在它下面，不重叠
         let q = v.find_free(8192, 0x1000_0000_0000, top).unwrap();
         assert_eq!(q + 8192, p);
+    }
+
+    #[test]
+    fn shared_survives_protect_and_split() {
+        let mut v = Vmas::new();
+        v.insert_ext(0x10000, 0x20000, PROT_READ | PROT_WRITE, true, 9, 100);
+        assert!(v.protect(0x12000, 0x13000, PROT_READ));
+        assert!(v.find(0x12000).unwrap().shared);
+        assert!(v.find(0x1f000).unwrap().shared);
+        assert_eq!(v.find(0x12800).unwrap().page_of(0x12800), 102);
+        v.remove(0x14000, 0x15000);
+        assert!(v.find(0x15000).unwrap().shared);
+        assert_eq!(v.find(0x15000).unwrap().pgoff, 105);
+        assert_eq!(v.find(0x1f000).unwrap().page_of(0x1f000), 115);
+        assert_eq!(v.find(0x1f000).unwrap().obj, 9);
+        v.insert(0x14000, 0x15000, PROT_READ);
+        assert!(!v.find(0x14000).unwrap().shared);
     }
 }

@@ -38,6 +38,13 @@ pub const PCD: u64 = 1 << 4;
 pub const PS: u64 = 1 << 7;
 pub const G: u64 = 1 << 8;
 pub const NX: u64 = 1 << 63;
+/// 软件位（CPU 不看的第 9、10 位）：写时复制的页（fork 以后父子共用、都只读，第一次写时复制一份）
+pub const COW: u64 = 1 << 9;
+/// 软件位：共享映射的页（MAP_SHARED），fork 以后父子仍然共用、可写，不做写时复制
+pub const SHR: u64 = 1 << 10;
+/// 软件位：这一页是“借来的”——fork 时从父进程那里共用过来、还没写过的页，或者页缓存里的页；
+/// 内存上限不算在这个地址空间头上（父进程、页缓存已经算过了），见 [`AddressSpace::charged`]
+pub const BORROW: u64 = 1 << 11;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// 用户地址空间的范围：64 KiB 到 128 TiB（整个低半区；最低的 64 KiB 不映射，和 Linux 的 mmap_min_addr 一样）
@@ -371,6 +378,8 @@ pub struct AddressSpace {
     pub pages: u64,
     /// 页表占了多少页（也算进内存上限）
     pub tables: u64,
+    /// 带 [`BORROW`] 的页数（映射着、但不算在这个地址空间头上）
+    pub borrowed: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -391,6 +400,7 @@ impl AddressSpace {
             pml4,
             pages: 0,
             tables: 1,
+            borrowed: 0,
         })
     }
 
@@ -507,6 +517,9 @@ impl AddressSpace {
         let p = self.leaf(va)?;
         let pa = unsafe {
             let pa = *p & ADDR;
+            if *p & BORROW != 0 {
+                self.borrowed = self.borrowed.saturating_sub(1);
+            }
             *p = 0;
             pa
         };
@@ -521,7 +534,11 @@ impl AddressSpace {
             return false;
         };
         unsafe {
-            *p = (*p & (ADDR | P)) | (flags & (W | nx())) | if user { U } else { 0 };
+            // 写时复制的页先不给 W：第一次写时缺页，由 [`break_cow`](Self::break_cow) 复制一份再给
+            let w = if *p & COW != 0 { 0 } else { W };
+            *p = (*p & (ADDR | P | COW | SHR | BORROW))
+                | (flags & (w | nx()))
+                | if user { U } else { 0 };
         }
         true
     }
@@ -532,14 +549,83 @@ impl AddressSpace {
             return false;
         };
         unsafe {
-            *p = (*p & (ADDR | P | U)) | (flags & (W | nx()));
+            let w = if *p & COW != 0 { 0 } else { W };
+            *p = (*p & (ADDR | P | U | COW | SHR | BORROW)) | (flags & (w | nx()));
         }
         true
     }
 
-    /// fork：复制出一个新的地址空间，每个用户页都复制一份（没有写时复制）。
-    pub fn clone_user(&self) -> Option<AddressSpace> {
+    /// 内存上限要算的页数：映射的页去掉借来的，加上页表
+    pub fn charged(&self) -> u64 {
+        self.pages.saturating_sub(self.borrowed) + self.tables
+    }
+
+    /// 叶子表项的全部标志位（没映射时 None），带软件位 [`COW`] / [`SHR`]。
+    pub fn entry_flags(&self, va: u64) -> Option<u64> {
+        self.leaf(va & !(PAGE - 1)).map(|p| unsafe { *p & !ADDR })
+    }
+
+    /// 把一页已有的物理页（页缓存、共享内存）映射到 `va`，多加一个引用（[`mm::share`]），带 [`SHR`] 位。
+    pub fn map_shared(&mut self, va: u64, pa: u64, flags: u64, user: bool) -> Result<(), MapErr> {
+        self.map(va, pa, flags)?;
+        mm::share(pa);
+        self.borrowed += 1;
+        if let Some(p) = self.leaf(va) {
+            unsafe {
+                *p |= SHR | BORROW;
+                if !user {
+                    *p &= !U;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 给一页打上 [`SHR`] 位（MAP_SHARED 的匿名映射：缺页补上的页在 fork 以后仍然共用）。
+    pub fn mark_shared(&mut self, va: u64) {
+        if let Some(p) = self.leaf(va & !(PAGE - 1)) {
+            unsafe { *p |= SHR };
+        }
+    }
+
+    /// 写时复制的页第一次写：只剩这一个引用时直接给 W，否则复制一份换上去、放掉旧页的一个引用。
+    /// `writable` 是这一页现在该不该可写（VMA 的权限）。返回 Ok(false) 表示这一页不是写时复制的。
+    /// 调用方负责刷 TLB（这个 CPU 下次进用户态换 CR3 时会刷；别的 CPU 要击落）。
+    pub fn break_cow(&mut self, va: u64, writable: bool) -> Result<bool, MapErr> {
+        let Some(p) = self.leaf(va & !(PAGE - 1)) else {
+            return Ok(false);
+        };
+        unsafe {
+            let e = *p;
+            if e & COW == 0 {
+                return Ok(false);
+            }
+            let old = e & ADDR;
+            let w = if writable { W } else { 0 };
+            if mm::refs(old) <= 1 {
+                if e & BORROW != 0 {
+                    self.borrowed = self.borrowed.saturating_sub(1);
+                }
+                *p = (e & !(COW | BORROW)) | w;
+                return Ok(true);
+            }
+            let n = mm::alloc().ok_or(MapErr::NoMemory)?;
+            core::ptr::copy_nonoverlapping(old as *const u8, n as *mut u8, PAGE as usize);
+            if e & BORROW != 0 {
+                self.borrowed = self.borrowed.saturating_sub(1);
+            }
+            *p = (e & !(COW | BORROW | ADDR)) | n | w;
+            mm::free(old);
+        }
+        Ok(true)
+    }
+
+    /// 写时复制的 fork：新的地址空间和这个共用所有的页。可写的私有页在两边都改成只读、打上 [`COW`]，
+    /// 谁先写谁复制；只读的页直接共用（以后 mprotect 成可写时同样按写时复制处理）；[`SHR`] 的页两边都可写、
+    /// 一直共用。每个被共用的页多一个引用。返回新的地址空间和这边有没有页从可写改成了只读（要刷 TLB）。
+    pub fn clone_cow(&mut self) -> Option<(AddressSpace, bool)> {
         let mut n = AddressSpace::new()?;
+        let mut downgraded = false;
         unsafe {
             for i in 0..256 {
                 let e3 = table(self.pml4)[i];
@@ -557,7 +643,8 @@ impl AddressSpace {
                             continue;
                         }
                         for l in 0..512 {
-                            let e0 = table(e1 & ADDR)[l];
+                            let pe = &mut table(e1 & ADDR)[l];
+                            let e0 = *pe;
                             if e0 & P == 0 {
                                 continue;
                             }
@@ -565,17 +652,30 @@ impl AddressSpace {
                                 | (j as u64) << 30
                                 | (k as u64) << 21
                                 | (l as u64) << 12;
-                            let pa = n.map_new(va, e0 & (W | NX)).ok()?;
-                            core::ptr::copy_nonoverlapping(
-                                (e0 & ADDR) as *const u8,
-                                pa as *mut u8,
-                                PAGE as usize,
-                            );
+                            let child = if e0 & SHR != 0 {
+                                e0 | BORROW
+                            } else {
+                                if e0 & W != 0 {
+                                    downgraded = true;
+                                }
+                                let c = (e0 & !W) | COW;
+                                *pe = c;
+                                c | BORROW
+                            };
+                            let pa = e0 & ADDR;
+                            if n.map(va, pa, 0).is_err() {
+                                return None;
+                            }
+                            mm::share(pa);
+                            n.borrowed += 1;
+                            if let Some(cp) = n.leaf(va) {
+                                *cp = child;
+                            }
                         }
                     }
                 }
             }
         }
-        Some(n)
+        Some((n, downgraded))
     }
 }

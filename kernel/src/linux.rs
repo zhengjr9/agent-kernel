@@ -295,6 +295,8 @@ struct Pod<'a> {
     fwds: Vec<net::Fwd>,
     /// AF_UNIX 的名字（抽象名字和路径名字），整个 Pod 一份
     unix: unixsock::Names,
+    /// MAP_SHARED 的文件映射的页缓存（linuxmm.rs）
+    pcache: mmx::Cache,
 }
 
 type Sh = *mut Pod<'static>;
@@ -357,12 +359,14 @@ impl Pod<'_> {
             self.rt.notify();
         }
     }
-    /// 所有地址空间加起来的页数（映射的页 + 页表）
+    /// 所有地址空间加起来的页数（映射的页 + 页表；fork 以后父子共用、还没写过的页只算一次，
+    /// 共享文件映射的页算在页缓存上）
     fn mem_pages(&self) -> u64 {
         self.mms
             .iter()
-            .map(|m| unsafe { (**m).asp.pages + (**m).asp.tables })
-            .sum()
+            .map(|m| unsafe { (**m).asp.charged() })
+            .sum::<u64>()
+            + self.pcache.pages()
     }
     fn limit_pages(&self) -> u64 {
         self.limit / 4096
@@ -688,13 +692,21 @@ impl LProc {
         let m = self.m();
         let page = va & !4095;
         if let Some((_, f)) = m.asp.translate(page) {
-            return Ok(!(write && f & W == 0) && !(exec && f & NX != 0));
+            if write && f & W == 0 {
+                // 写时复制的页（fork 以后）：复制一份
+                return mmx::break_cow(*self, page).map(|done| done && !(exec && f & NX != 0));
+            }
+            return Ok(!(exec && f & NX != 0));
         }
         let Some(v) = m.vmas.find(va) else {
             return Ok(false);
         };
         if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) || (exec && v.prot & PROT_EXEC == 0) {
             return Ok(false);
+        }
+        if v.obj != 0 {
+            // 共享映射（文件或者 MAP_SHARED 的匿名映射）：页缓存里的页
+            return mmx::fault(*self, &v, page);
         }
         let p = pod(self.sh);
         if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
@@ -1259,6 +1271,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         strace: spec.env.get("AK_STRACE").is_some_and(|v| v == "1"),
         fwds: Vec::new(),
         unix: Default::default(),
+        pcache: Default::default(),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1386,6 +1399,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
     for m in p.mms.drain(..) {
         drop(unsafe { Box::from_raw(m) });
     }
+    mmx::drop_all(sh);
     host(sh).flush(&p.io.out);
     Ok(done(core::mem::take(&mut p.io.out), result, cpu / 10, code))
 }
@@ -1701,7 +1715,15 @@ fn exit_thread(sh: Sh, tid: u32) {
     if t.clear_tid != 0 {
         let m = unsafe { &mut *mm };
         if m.refs > 1 {
-            let _ = asp_write(&m.asp, t.clear_tid, &0u32.to_le_bytes());
+            if let Some(g) = p.groups.get_mut(&pid) {
+                let lp = LProc {
+                    sh,
+                    t: core::ptr::null_mut(),
+                    g: &mut **g,
+                    m: mm,
+                };
+                let _ = mmx::write_user(lp, t.clear_tid, &0u32.to_le_bytes());
+            }
             p.futex.wake(mm as u64, t.clear_tid, 1, u32::MAX);
         }
     }
@@ -1729,6 +1751,8 @@ fn release_mm(sh: Sh, m: *mut Mm) {
         p.futex.drop_space(m as u64);
         p.mms.retain(|&x| x != m);
         drop(unsafe { Box::from_raw(m) });
+        // 没人映射的共享文件页写回、释放
+        mmx::sync_all(sh, true);
     }
 }
 
@@ -2180,13 +2204,17 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
         lp.m().refs += 1;
         lp.m() as *mut Mm
     } else {
-        // 新的地址空间：整个复制（没有写时复制）
+        // 新的地址空间：写时复制（父子共用所有的页，私有页两边都只读，谁先写谁复制一份）
         let pm = lp.m();
-        let used = pm.asp.pages + pm.asp.tables;
+        let used = pm.asp.tables;
         if p.limit_pages() > 0 && p.mem_pages() + used > p.limit_pages() {
             return Err(ENOMEM);
         }
-        let asp = pm.asp.clone_user().ok_or(ENOMEM)?;
+        let (asp, downgraded) = pm.asp.clone_cow().ok_or(ENOMEM)?;
+        // 父进程别的线程在别的 CPU 上可能还缓存着可写的映射
+        if downgraded && pm.refs > 1 {
+            crate::process::shootdown(pm.asp.cr3());
+        }
         let m = Box::into_raw(Box::new(Mm {
             asp,
             vmas: pm.vmas.clone(),
@@ -2865,6 +2893,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             if n == nr::READ && fd == 0 {
                 host.flush(&pod.io.out);
             }
+            mmx::before_io(lp, fd);
             let data = tryr!(read_blocking(lp, fd, d as usize, at));
             tryr!(lp.wr(b, &data));
             data.len() as i64
@@ -2878,7 +2907,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             if let Some(x) = lfd::of(&lp.g().files, fd) {
                 return Ok(lfd::write(lp, fd, &x, &data).map(|k| k as i64));
             }
-            tryr!(write_blocking(lp, fd, &data, at)) as i64
+            let k = mmx::before_io(lp, fd);
+            let r = write_blocking(lp, fd, &data, at);
+            mmx::after_write(lp.sh, k);
+            tryr!(r) as i64
         }
         nr::READV | nr::WRITEV => {
             if d > 1024 {
@@ -2909,12 +2941,18 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 if let Some(s) = sock {
                     return Ok(net::send(lp, fd, &s, &all).map(|k| k as i64));
                 }
-                tryr!(write_blocking(lp, fd, &all, None)) as i64
+                let k = mmx::before_io(lp, fd);
+                let r = write_blocking(lp, fd, &all, None);
+                mmx::after_write(lp.sh, k);
+                tryr!(r) as i64
             } else {
                 if fd == 0 {
                     host.flush(&pod.io.out);
                 }
                 let want: usize = parts.iter().map(|p| p.1).sum::<usize>().min(16 << 20);
+                if sock.is_none() {
+                    mmx::before_io(lp, fd);
+                }
                 let data = match &sock {
                     Some(s) => tryr!(net::recv(lp, fd, s, want)),
                     None => tryr!(read_blocking(lp, fd, want, None)),
@@ -3221,6 +3259,14 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             for (s, e) in lp.m().vmas.remove(a, end) {
                 lp.unmap_range(s, e);
             }
+            mmx::sync_all(lp.sh, true);
+            0
+        }
+        nr::MSYNC => {
+            if a % 4096 != 0 {
+                return Ok(Err(EINVAL));
+            }
+            mmx::sync_all(lp.sh, false);
             0
         }
         nr::MPROTECT => {
@@ -3756,7 +3802,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             0
         }
         nr::FTRUNCATE => {
-            tryr!(pod.fs.truncate_fd(br!(), &lp.g().files, fd, b));
+            let k = mmx::before_io(lp, fd);
+            let r = pod.fs.truncate_fd(br!(), &lp.g().files, fd, b);
+            mmx::after_write(lp.sh, k);
+            tryr!(r);
             0
         }
         nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::FLOCK => 0,
@@ -4082,7 +4131,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
     Ok(Ok(v))
 }
 
-/// mmap：匿名映射只记下区域（第一次访问时缺页补页），文件映射马上把文件内容复制进去（MAP_SHARED 也是私有的副本）
+/// mmap：匿名映射只记下区域（第一次访问时缺页补页），私有的文件映射马上把文件内容复制进去，
+/// 共享的文件映射映射页缓存里的页（linuxmm.rs）；MAP_SHARED 的匿名映射 fork 以后父子共用
 fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     let [addr, len, prot, flags, fd, off] = x;
     const MAP_FIXED: u64 = 0x10;
@@ -4127,6 +4177,37 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
                 .ok_or(ENOMEM)?
         }
     };
+    const MAP_SHARED: u64 = 0x01;
+    // MAP_SHARED 或者 MAP_SHARED_VALIDATE
+    let shared = flags & MAP_SHARED != 0;
+    if shared && flags & MAP_ANONYMOUS == 0 {
+        // 共享的文件映射：映射页缓存里的页（几个进程映射同一个文件看到的是同一页）
+        let p = pod(sh);
+        let key = p.fs.file_key(&lp.g().files, fd as i32);
+        let Some(key) = key else {
+            // 设备（/dev/zero）之类：当作共享的匿名映射
+            return mmap(lp, [addr, len, prot as u64, flags | MAP_ANONYMOUS, fd, off]);
+        };
+        // 可写的共享映射要求描述符是可写打开的
+        let writable_fd = lp
+            .g()
+            .files
+            .get(fd as i32)
+            .map(|f| f.borrow().flags & lfs::O_ACCMODE != lfs::O_RDONLY)
+            .unwrap_or(false);
+        if prot & PROT_WRITE != 0 && !writable_fd {
+            return Err(EACCES);
+        }
+        mmx::before_io(lp, fd as i32);
+        let obj = p.pcache.new_obj(Some(key));
+        for (s, e) in m
+            .vmas
+            .insert_ext(start, start + size, prot, true, obj, off / 4096)
+        {
+            lp.unmap_range(s, e);
+        }
+        return Ok(start as i64);
+    }
     let data = if flags & MAP_ANONYMOUS == 0 {
         let p = pod(sh);
         Some(p.fs.file_bytes(
@@ -4142,7 +4223,13 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     } else {
         None
     };
-    for (s, e) in m.vmas.insert(start, start + size, prot) {
+    // 共享的匿名映射：背后是页缓存里的一个匿名对象（fork 以后谁先碰的页另一边也看得到）
+    let obj = if shared && data.is_none() {
+        pod(sh).pcache.new_obj(None)
+    } else {
+        0
+    };
+    for (s, e) in m.vmas.insert_ext(start, start + size, prot, shared, obj, 0) {
         lp.unmap_range(s, e);
     }
     if let Some(data) = data {
@@ -4167,6 +4254,8 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
 
 #[path = "linuxfd.rs"]
 mod lfd;
+#[path = "linuxmm.rs"]
+mod mmx;
 #[path = "linuxnet.rs"]
 mod net;
 #[path = "linuxunix.rs"]

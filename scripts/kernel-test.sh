@@ -71,8 +71,8 @@ for mem in 512M 1G; do
   grep -q "\[mem\]  ram $mib MiB" "$OUT/selftest-$mem.log" && pass "-m $mem: the kernel finds $mib MiB in the PVH memory map" \
     || fail "-m $mem memory size: $(grep '\[mem\]' "$OUT/selftest-$mem.log")"
   n=$(grep -c "\[selftest\] ok  " "$OUT/selftest-$mem.log" || true)
-  if [[ $rc -eq 33 ]] && grep -q "\[selftest\] memory + user mode: 27/27 pass" "$OUT/selftest-$mem.log"; then
-    pass "-m $mem: selftest $n/27 (frames, W^X paging, guard pages, heap growth, ring 3, syscalls, limits, isolation, every cpu)"
+  if [[ $rc -eq 33 ]] && grep -q "\[selftest\] memory + user mode: 28/28 pass" "$OUT/selftest-$mem.log"; then
+    pass "-m $mem: selftest $n/28 (frames, W^X paging, copy-on-write, guard pages, heap growth, ring 3, syscalls, limits, isolation, every cpu)"
   else
     grep "\[selftest\]" "$OUT/selftest-$mem.log" | grep -v "ok  " || true
     fail "-m $mem selftest (qemu exit $rc)"

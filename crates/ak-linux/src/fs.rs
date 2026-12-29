@@ -97,6 +97,15 @@ pub struct Mount {
     pub ro: bool,
 }
 
+/// 一个普通文件是哪一个（内存文件系统的 inode，或者卷上的相对路径）：共享映射的页缓存的键
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKey {
+    Mem(u32),
+    Vol(usize, String),
+    /// MAP_SHARED 的匿名映射（没有文件：页一开始是零，不写回）
+    Anon(u64),
+}
+
 /// 路径解析到的位置
 #[derive(Debug, Clone, PartialEq)]
 pub enum Loc {
@@ -1585,6 +1594,79 @@ impl Fs {
     }
 
     /// 文件描述符的文件内容（mmap 一个文件时用）
+    /// 描述符背后的普通文件（MAP_SHARED 的页缓存按它找页）；不是普通文件时 None
+    pub fn file_key(&self, files: &Files, fd: i32) -> Option<FileKey> {
+        let f = files.get(fd).ok()?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Mem(ino) => match &self.mem.get(*ino)?.node {
+                Node::File(_) => Some(FileKey::Mem(*ino)),
+                _ => None,
+            },
+            Obj::Vol(m, rel) => Some(FileKey::Vol(*m, rel.clone())),
+            _ => None,
+        }
+    }
+
+    /// 按 [`FileKey`] 读：`[off, off + len)` 里文件有的部分（文件末尾以后没有）
+    pub fn key_read(
+        &self,
+        h: &mut dyn Host,
+        k: &FileKey,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        match k {
+            FileKey::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
+                Node::File(d) => {
+                    let s = (off as usize).min(d.len());
+                    Ok(d[s..(s + len).min(d.len())].to_vec())
+                }
+                _ => Err(EACCES),
+            },
+            FileKey::Vol(m, rel) => h.vread(self.mounts[*m].id, rel, off, len),
+            FileKey::Anon(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// 按 [`FileKey`] 写回（不改文件长度：写到文件末尾为止）
+    pub fn key_write(
+        &mut self,
+        h: &mut dyn Host,
+        k: &FileKey,
+        off: u64,
+        data: &[u8],
+    ) -> Result<(), i32> {
+        let size = self.key_size(h, k)?;
+        if off >= size {
+            return Ok(());
+        }
+        let data = &data[..data.len().min((size - off) as usize)];
+        match k {
+            FileKey::Mem(ino) => {
+                let now = h.now();
+                self.mem.write_at(*ino, off, data, now)?;
+            }
+            FileKey::Vol(m, rel) => {
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vwrite(self.mounts[*m].id, rel, off, data, 0, 0o644)?;
+            }
+            FileKey::Anon(_) => {}
+        }
+        Ok(())
+    }
+
+    /// 文件现在的长度
+    pub fn key_size(&self, h: &mut dyn Host, k: &FileKey) -> Result<u64, i32> {
+        match k {
+            FileKey::Mem(ino) => Ok(self.mem.get(*ino).ok_or(EBADF)?.size()),
+            FileKey::Vol(m, rel) => Ok(h.vstat(self.mounts[*m].id, rel)?.size),
+            FileKey::Anon(_) => Ok(0),
+        }
+    }
+
     pub fn file_bytes(
         &self,
         h: &mut dyn Host,

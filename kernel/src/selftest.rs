@@ -252,6 +252,52 @@ fn paging_tests(t: &mut Tally) {
         ok && crate::mm::free_bytes() == before,
         "",
     );
+    cow_test(t);
+}
+
+/// 写时复制：fork 以后父子共用页、都只读；一边写时复制一份，另一边看不到；共享页（SHR）一直共用；
+/// 两边都销毁以后帧全部还回去。
+fn cow_test(t: &mut Tally) {
+    use crate::paging::{AddressSpace, COW, NX, SHR, USER_BASE, W};
+    let before = crate::mm::free_bytes();
+    let shared0 = crate::mm::shared_pages();
+    let ok = (|| {
+        let mut a = AddressSpace::new()?;
+        let pa = a.map_new(USER_BASE, W | NX).ok()?;
+        let sa = a.map_new(USER_BASE + 4096, W | NX).ok()?;
+        a.mark_shared(USER_BASE + 4096);
+        unsafe { *(pa as *mut u64) = 0x1111 };
+        let (mut b, down) = a.clone_cow()?;
+        let (pb, fb) = b.translate(USER_BASE)?;
+        let (_, fa) = a.translate(USER_BASE)?;
+        let same = pb == pa && fa & W == 0 && fb & W == 0 && crate::mm::refs(pa) == 2;
+        let cow_bits = a.entry_flags(USER_BASE)? & COW != 0 && b.entry_flags(USER_BASE)? & COW != 0;
+        let shr = b.translate(USER_BASE + 4096)?.0 == sa
+            && b.translate(USER_BASE + 4096)?.1 & W != 0
+            && b.entry_flags(USER_BASE + 4096)? & SHR != 0
+            && b.charged() == b.tables;
+        // 子进程写：复制一份
+        b.break_cow(USER_BASE, true).ok()?;
+        let (pb2, fb2) = b.translate(USER_BASE)?;
+        unsafe { *(pb2 as *mut u64) = 0x2222 };
+        let split = pb2 != pa
+            && fb2 & W != 0
+            && unsafe { *(pa as *const u64) } == 0x1111
+            && crate::mm::refs(pa) == 1;
+        // 父进程写：只剩一个引用，直接改回可写
+        a.break_cow(USER_BASE, true).ok()?;
+        let (pa2, fa2) = a.translate(USER_BASE)?;
+        let back = pa2 == pa && fa2 & W != 0;
+        drop(b);
+        let shr_left = crate::mm::refs(sa) == 1;
+        Some(down && same && cow_bits && shr && split && back && shr_left)
+    })()
+    .unwrap_or(false);
+    t.check(
+        "paging: copy-on-write fork shares pages read-only, copies on the first write and frees everything",
+        ok && crate::mm::free_bytes() == before && crate::mm::shared_pages() == shared0,
+        "",
+    );
 }
 
 /// 两个进程同时存在：B 读 A 映射了秘密数据的地址，B 被杀，A 的内存不受影响。
