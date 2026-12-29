@@ -2726,6 +2726,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                     "spec.clusterIP: Invalid value: \"None\": may not be set to 'None' for LoadBalancer services",
                 ));
             }
+            let aff = crate::svcaff::parse(j).map_err(|e| fail(422, "Invalid", e))?;
             s.services.insert(
                 key,
                 Service {
@@ -2741,6 +2742,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                     calls_failed: 0,
                     net,
                     lb,
+                    aff,
                 },
             );
         }
@@ -3209,6 +3211,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             let net = crate::dualstack::update(s, &key, j).map_err(|e| fail(422, "Invalid", e))?;
             let lb =
                 crate::lb::parse_spec(j, old_lb.as_ref()).map_err(|e| fail(422, "Invalid", e))?;
+            let aff = crate::svcaff::parse(j).map_err(|e| fail(422, "Invalid", e))?;
             if lb.is_some() && headless {
                 return Err(fail(
                     422,
@@ -3223,6 +3226,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             sv.meta.labels = labels;
             sv.net = net;
             sv.lb = lb;
+            sv.aff = aff;
         }
         Kind::Role | Kind::ClusterRole => {
             let rules = crate::auth::parse_rules(j).map_err(e400)?;

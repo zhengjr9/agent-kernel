@@ -104,6 +104,8 @@ pub mod oidc;
 pub mod jobx;
 // 探针、preStop / postStart、优雅终止
 pub mod lifecycle;
+// Service 的 sessionAffinity: ClientIP、NodePort 的 externalTrafficPolicy
+pub mod svcaff;
 
 use std::sync::{Arc, Mutex};
 

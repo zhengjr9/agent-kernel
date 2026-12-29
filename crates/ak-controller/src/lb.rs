@@ -406,16 +406,19 @@ pub fn pick(
     is_local: &dyn Fn(&str) -> bool,
 ) -> Option<(u64, String, u16, &'static str)> {
     let svc = s.services.get(&(ns.to_string(), name.to_string()))?.clone();
-    let eps: Vec<_> = crate::netsvc::endpoints(s, ns, &svc)
+    let mut eps: Vec<_> = crate::netsvc::endpoints(s, ns, &svc)
         .into_iter()
         .filter(|e| !local || is_local(&e.1))
         .collect();
+    // sessionAffinity: ClientIP（客户端地址由 admit 放进 svcaff::with_client）
+    let sticky = crate::svcaff::choose(s, ns, name, &mut eps, |e| e.0, |e| e.1.clone());
     if eps.is_empty() {
         return None;
     }
     let sv = s.services.get_mut(&(ns.to_string(), name.to_string()))?;
     sv.seq += 1;
-    let (pod, node, _, port) = eps[(sv.seq as usize) % eps.len()].clone();
+    let (pod, node, _, port) = eps[sticky.unwrap_or((sv.seq as usize) % eps.len())].clone();
+    crate::svcaff::remember(s, ns, name, pod);
     let proto = s
         .tasks
         .get(&pod)
@@ -643,7 +646,9 @@ fn admit(
     } else {
         String::new()
     };
-    let picked = pick(&mut s, ns, name, local, &node_is_local);
+    let picked = crate::svcaff::with_client(Some(client), false, || {
+        pick(&mut s, ns, name, local, &node_is_local)
+    });
     Ok(picked.map(|(p, n, port, proto)| (p, n, port, proto, peer)))
 }
 
@@ -856,6 +861,7 @@ mod tests {
                 calls_failed: 0,
                 net: Default::default(),
                 lb,
+                aff: Default::default(),
             },
         );
     }

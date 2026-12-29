@@ -1066,6 +1066,7 @@ fn service_json(_: &(String, String), v: &Service) -> String {
         .n("calls_ok", v.calls_ok)
         .n("calls_failed", v.calls_failed)
         .raw("net", &crate::dualstack::persist_json(&v.net))
+        .raw("aff", &crate::svcaff::persist_json(&v.aff))
         .raw(
             "lb",
             &v.lb
@@ -1104,6 +1105,7 @@ fn restore_service(s: &mut State, x: &Json) -> Result<(), String> {
         calls_failed: u(x, "calls_failed"),
         net: crate::dualstack::persist_from(x.get("net")),
         lb: crate::lb::persist_from(x.get("lb")),
+        aff: crate::svcaff::persist_from(x.get("aff")),
     };
     s.services.insert(key, svc);
     Ok(())

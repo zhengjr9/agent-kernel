@@ -642,9 +642,16 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                         crate::netpol::check_service(s, id, &ns, &svc)?;
                         // 后端有服务型 Pod：选一个端点（kube-proxy）。调用方和端点在同一个 Pod 网络上就让
                         // 节点直连，否则经控制面转过去；没有服务型 Pod 时按请求起一个后端 Pod（和 call 一样）。
-                        if let Some((pod, ep_node, ep_ip, ep_port)) =
+                        // sessionAffinity: ClientIP 按发起方 Pod 的地址
+                        let client = s
+                            .tasks
+                            .get(&id)
+                            .and_then(|t| t.pod_ip.as_deref())
+                            .and_then(|ip| ip.parse().ok());
+                        let picked = crate::svcaff::with_client(client, false, || {
                             crate::netsvc::pick_endpoint(s, &ns, &svc)
-                        {
+                        });
+                        if let Some((pod, ep_node, ep_ip, ep_port)) = picked {
                             crate::netpol::check_endpoint(s, id, pod, ep_port)
                                 .map_err(|e| format!("service {ns}/{svc}: {e}"))?;
                             let net = |n: &str| s.nodes.get(n).and_then(|x| x.podnet.clone());

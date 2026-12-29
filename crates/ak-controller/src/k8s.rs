@@ -263,6 +263,8 @@ pub struct Service {
     pub net: crate::dualstack::Families,
     /// `type: LoadBalancer`：设置和分到的外部地址（见 `lb.rs`）；别的类型是 None
     pub lb: Option<crate::lb::Lb>,
+    /// `sessionAffinity`、NodePort 的 `externalTrafficPolicy`（见 `svcaff.rs`）
+    pub aff: crate::svcaff::Ext,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1879,8 +1881,9 @@ pub fn service_json(s: &State, svc: &Service) -> String {
             "clusterIPs",
             &json::str_arr(&crate::dualstack::cluster_ips(svc)),
         )
-        .raw("ports", &service_ports_json(&svc.ports))
-        .s("sessionAffinity", "None");
+        .raw("ports", &service_ports_json(&svc.ports));
+    let spec = crate::svcaff::spec_fields(spec, &svc.aff);
+    let spec = crate::svcaff::node_port_fields(spec, &svc.aff, svc.node_port, svc.lb.is_some());
     let spec = crate::dualstack::spec_fields(spec, svc);
     let spec = match &svc.lb {
         Some(l) => crate::lb::spec_fields(spec, l),
