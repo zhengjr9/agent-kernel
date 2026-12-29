@@ -310,7 +310,9 @@ impl Mvcc {
                 n += 17 + 64 + k.len() as u64 + v.value.len() as u64;
             }
         }
-        n + self.leases.len() as u64 * 48
+        // 按 4 KiB 的页向上取整，再加上 boltdb 固定的几页（两个 meta、freelist、根和各个桶）
+        let n = n + self.leases.len() as u64 * 48;
+        (n.div_ceil(4096) + 6) * 4096
     }
 
     pub fn key_count(&self) -> usize {
