@@ -76,7 +76,8 @@ start_akd() {
   for _ in $(seq 1 50); do curl -s "http://$API/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 }
 start_node() {
-  ./target/release/ak-node-sim --name "$1" --server $GW 2>>"$OUT/$1.log" &
+  # 多 Agent 那几节要几个 Pod 同时跑：给模拟节点 8 个任务槽
+  ./target/release/ak-node-sim --name "$1" --server $GW --slots 8 2>>"$OUT/$1.log" &
   eval "PID_${1//-/_}=$!"
   PIDS+=($!)
 }
@@ -251,6 +252,86 @@ assert "judge score 0.50 >= 0.80" in t["half"]["failedChecks"][0], t["half"]
 assert d["passed"]==1 and d["total"]==2' "$ev" && pass "akctl eval scores with the judge model and reports sample statistics" || fail "eval: $ev"
 u=$($A usage)
 expect_re "the judge's calls are charged to the namespace (pod eval-judge)" "eval-judge" "$u"
+
+echo "== multi-agent: message bus, discovery by skill, hand-off and delegation"
+mkns team
+start_bg() { # 命名空间 名字 caps 程序 [注解 JSON]：不等它跑完
+  python3 -c 'import json,sys
+print(json.dumps({"apiVersion":"v1","kind":"Pod","metadata":{"name":sys.argv[1],"annotations":json.loads(sys.argv[4])},"spec":{"program":sys.argv[2],"caps":[c for c in sys.argv[3].split(",") if c],"fuel":2000000}}))' \
+    "$2" "$4" "$3" "${5:-{\}}" >$OUT/pod.json
+  curl -sf -XPOST "http://$API/api/v1/namespaces/$1/pods" --data-binary @$OUT/pod.json >/dev/null || fail "create pod $1/$2"
+}
+# 两个会 summarize 的工人：工作队列 skill/summarize 上一条只给一个
+worker='"skill/summarize" sub
+begin "skill/summarize" 600000 recv dup "data" get "summary(" swap cat ")" cat node " by " swap cat cat reply 0 until'
+start_bg team w1 bus "$worker" '{"agent.ak.dev/skills":"summarize, translate","agent.ak.dev/description":"summarizes text"}'
+start_bg team w2 bus "$worker" '{"agent.ak.dev/skills":"summarize"}'
+wait_for "both workers are discoverable by skill" 20 has '"pod":"w1".*"pod":"w2"|"pod":"w2".*"pod":"w1"' curl -s "http://$API/agents?namespace=team&skill=summarize"
+wait_for "w1 is running" 30 has ' w1 +Running' $A -n team agents
+wait_for "w2 is running" 30 has ' w2 +Running' $A -n team agents
+ag=$($A -n team agents --skill translate)
+expect_re "akctl agents --skill lists the agent with its description" "team +w1 +Running .*summarize,translate +summarizes text" "$ag"
+expect_not "akctl agents --skill filters by skill" " w2 " "$ag"
+prog='"summarize" agents len . "nobody" agents len .
+"summarize" "doc one" handoff emit cr
+"skill/summarize" "doc two" 20000 request emit cr
+"summarize" "doc three" handoff emit'
+out=$(run_pod team boss bus "$prog")
+expect "agents finds two summarizers and none for an unknown skill" "2 0 " "$out"
+expect "handoff goes to a summarizer and returns its reply" "summary(doc one) by sim-" "$out"
+expect "request with a reply address on the work queue" "summary(doc two) by sim-" "$out"
+expect "a third job is answered too" "summary(doc three) by sim-" "$out"
+out=$(run_pod team noskill bus '"cooking" "x" handoff emit')
+expect "handoff to a skill nobody offers fails at once" 'no running agent in namespace team offers skill "cooking"' "$out"
+out=$(run_pod team nocap "" '"t" "x" pub')
+expect "the bus needs cap bus" "capability denied: 'pub' needs cap 'bus'" "$out"
+for w in w1 w2; do curl -s -XDELETE "http://$API/api/v1/namespaces/team/pods/$w" >/dev/null; done
+q=$(curl -s "http://$API/bus/team/skill/summarize")
+n=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$q")
+[[ $n == 3 ]] && pass "the work queue kept the 3 jobs (each handled once)" || fail "queue has $n messages: $q"
+# 发布 / 订阅：两个订阅者各收一份，集群外也能发
+sub='"news" sub "ready" emit cr "news" 30000 recv dup "from" get emit " " emit "data" get emit cr "news" 30000 recv "data" get emit'
+start_bg team s1 bus "$sub"
+start_bg team s2 bus "$sub"
+# 运行中的 Pod 的输出要有人跟着看才送出来：按总线上登记的订阅者等
+wait_for "both subscribers are registered on the topic" 20 has '"subscribers":\["s1","s2"\]' curl -s "http://$API/bus/team"
+out=$(run_pod team pub1 bus '"news" "hello all" pub "published" emit')
+expect "pub returns" "published" "$out"
+$A -n team bus publish news "from outside" >/dev/null || fail "akctl bus publish"
+for p in s1 s2; do
+  o=$(wait_pod team $p)
+  expect "$p got the pod's message with its sender" "pub1 hello all" "$o"
+  expect "$p got the message published from outside the cluster" "from outside" "$o"
+done
+t=$($A -n team bus)
+expect_re "akctl bus lists the topics" '"topic":"news","messages":2' "$t"
+out=$(run_pod team waiter bus '"quiet" 300 recv emit')
+expect "recv times out with an error" "timeout: no message on quiet within 300 ms" "$out"
+
+echo "== delegation: a child agent with a budget carved from the parent's"
+cm team ak-model '{"budgets":"pod/total/calls=50"}'
+prog='"summarize the report" "{\"budgetTokens\":500,\"maxSteps\":3}" delegate emit cr
+"second goal" "{\"caps\":[\"ask\",\"http\"]}" try delegate catch error-msg end emit'
+out=$(run_pod team parent ask,delegate,bus "$prog")
+expect "the child agent ran the goal and the parent got its answer" "[mock-llm] summarize the report" "$out"
+expect "a child cannot get caps the parent does not have" 'the parent pod does not have cap "http"' "$out"
+ev=$(curl -s "http://$API/api/v1/namespaces/team/events")
+expect "the delegation is an event" "team/parent delegated to parent-d" "$ev"
+gone=$(curl -s -o /dev/null -w '%{http_code}' "http://$API/api/v1/namespaces/team/pods/parent-d1")
+[[ $gone == 404 ]] && pass "the finished child pod is removed" || fail "child pod still there ($gone)"
+b=$(curl -s "http://$API/budgets/team/parent")
+expect_re "the child's model calls are charged to the parent's ledger" '"used":[1-9]' "$b"
+out=$(run_pod team nodelegate ask '"x" "{}" delegate emit')
+expect "delegate needs cap delegate" "capability denied: 'delegate' needs cap 'delegate'" "$out"
+# 模型也能发现和交给别的 Agent（工具组 agents）
+start_bg team w3 bus "$worker" '{"agent.ak.dev/skills":"summarize"}'
+wait_for "a worker for the model" 20 has '"pod":"w3"' curl -s "http://$API/agents?namespace=team&skill=summarize"
+prog='"TOOL find_agents {\"skill\":\"summarize\"}
+TOOL handoff {\"skill\":\"summarize\",\"text\":\"from the model\"}" agent .'
+out=$(run_pod team mboss ask,bus "$prog" '{"model.ak.dev/tools":"agents"}')
+expect_re "the model finds agents by skill" 'find_agents=\[\{[^]]*"pod":"w3"' "$out"
+expect "the model hands a task to another agent" "handoff=summary(from the model) by sim-" "$out"
+curl -s -XDELETE "http://$API/api/v1/namespaces/team/pods/w3" >/dev/null
 
 echo "== the pod is rescheduled to another node: the agent loop carries on"
 mkns resched

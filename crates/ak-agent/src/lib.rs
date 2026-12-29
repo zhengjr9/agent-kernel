@@ -542,6 +542,8 @@ pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
 pub const TASK_CAPS: &[&str] = &[
     "kv", "ask", "notify", "call", "api", "http", "tcp", "udp", "ping",
+    // 消息总线 / 发现 / 委派：在控制面做（agentbus.rs），节点只转发
+    "bus", "delegate",
 ];
 
 const HOOK_LIMITS: Limits = Limits {
@@ -4953,8 +4955,8 @@ mod tests {
         a.poll(&mut p, &mut w);
         let hello = p.take();
         assert!(
-            hello.contains("caps=kv,ask,notify,call,api ")
-                || hello.contains("caps=kv,ask,notify,call,api\n"),
+            hello.contains("caps=kv,ask,notify,call,api,bus,delegate ")
+                || hello.contains("caps=kv,ask,notify,call,api,bus,delegate\n"),
             "{hello}"
         );
         a.info.ip = Some("10.0.2.15".into());

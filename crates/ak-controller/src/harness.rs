@@ -1153,6 +1153,11 @@ pub const BUILTIN: &[Builtin] = &[
     ("terminal_read", "stdin@", None, &[], "Read one line typed by the user at the pod's attached terminal (kubectl attach -it / exec -it). Waits until the user presses Enter; an empty string means the input ended."),
     ("terminal_size", "tty@", None, &[], "The size of the pod's terminal as columns x rows, e.g. 120x40."),
     ("terminal_write", "model:write", None, &["text"], "Show text to the user on the pod's live output (kubectl logs -f / attach)."),
+    // 多个 Agent（组 `agents`，见 agentbus.rs）：节点上跑对应的 AgentScript 词
+    ("find_agents", "agents", Some("bus"), &["skill"], "List the running agents in this namespace that advertise a skill (empty skill: all agents that advertise any). Returns a JSON list with pod, skills and description."),
+    ("publish_message", "pub", Some("bus"), &["topic", "text"], "Publish a message on a topic of the namespace's agent message bus."),
+    ("handoff", "handoff", Some("bus"), &["skill", "text"], "Hand a task to an agent that advertises the skill and wait (up to 120 s) for its reply."),
+    ("delegate", "delegate", Some("delegate"), &["goal", "options:object"], "Start a child agent for a sub-goal and wait for its answer. options (optional): caps, budgetUSD, budgetTokens, maxSteps, tools."),
 ];
 
 /// 不在 `all` 里、要单独点名的内置工具
@@ -1163,6 +1168,10 @@ const OPT_IN: &[&str] = &[
     "terminal_read",
     "terminal_size",
     "terminal_write",
+    "find_agents",
+    "publish_message",
+    "handoff",
+    "delegate",
 ];
 
 /// 模型驱动的 Agent 最多嵌套几层（`sub_agent`）
@@ -1188,6 +1197,7 @@ fn expand(sel: &str) -> Vec<&'static str> {
             .collect(),
         "model" => vec!["ask_model", "chat_send", "sub_agent"],
         "terminal" => vec!["terminal_read", "terminal_size", "terminal_write"],
+        "agents" => vec!["find_agents", "publish_message", "handoff", "delegate"],
         "kv" => by(&|n| n.starts_with("kv_")),
         "file" | "files" => by(&|n| n.starts_with("file_")),
         "http" => vec!["http_request"],

@@ -212,7 +212,7 @@ fn waiters() -> std::sync::MutexGuard<'static, Vec<Waiter>> {
             while i < g.len() {
                 if g[i].deadline <= now {
                     let w = g.remove(i);
-                    let what = if w.inbox { "a reply" } else { "a message" };
+                    let what = if w.inbox { "reply" } else { "message" };
                     let _ = w.tx.send(
                         Line::new("ANSWER")
                             .num("task", w.task)
@@ -858,15 +858,32 @@ pub fn route(req: &crate::api::Req, st: &Shared, text: bool) -> Option<crate::ap
                 .memory
                 .get(&scope(ns))
                 .map(|m| {
-                    m.history
-                        .iter()
-                        .filter(|(t, _)| !t.starts_with("_inbox/"))
-                        .map(|(t, v)| {
+                    // 主题：有消息的，加上只有人订阅、还没有消息的
+                    let mut names: std::collections::BTreeSet<&str> =
+                        m.history.keys().map(String::as_str).collect();
+                    for k in m.keys.keys() {
+                        if let Some(rest) = k.strip_prefix("off/") {
+                            names.insert(rest.split('\u{1}').next().unwrap_or(rest));
+                        }
+                    }
+                    names
+                        .into_iter()
+                        .filter(|t| !t.starts_with("_inbox/"))
+                        .map(|t| {
+                            // 订阅者：读到哪里按 Pod 记着的（工作队列是共用的一个位置，没有名单）
+                            let pre = format!("off/{t}\u{1}");
+                            let subs: Vec<String> = m
+                                .keys
+                                .range(pre.clone()..)
+                                .take_while(|(k, _)| k.starts_with(&pre))
+                                .map(|(k, _)| json::esc(&k[pre.len()..]))
+                                .collect();
                             Obj::new()
                                 .s("topic", t)
-                                .n("messages", v.len())
+                                .n("messages", m.history.get(t).map_or(0, Vec::len))
                                 .n("last", last_id(&s, ns, t))
                                 .b("queue", is_queue(t))
+                                .raw("subscribers", &json::arr(subs))
                                 .finish()
                         })
                         .collect()

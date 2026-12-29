@@ -71,6 +71,8 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   transcript rm <pod>                 删掉一个 Pod 的执行记录
   usage                               各命名空间、Pod 和模型的用量（累计，加上当天、当月）
   budgets [pod]                       生效的模型预算：用了多少、还剩多少、什么时候重置
+  agents [--skill S]                  按能力发现：在跑、声明了技能（注解 agent.ak.dev/skills）的 Agent Pod（-A 全部命名空间）
+  bus [topic] | bus publish T MSG     命名空间的消息总线：主题、一个主题里的消息、从集群外发一条
   toolquotas [pod]                    跨 Pod、按时间窗的工具配额（ak-tools ConfigMap）：用了多少、还剩多少
   sessions                            chat 会话（随控制面状态持久化、随高可用复制）
   session <pod> [会话]                一个 Pod 的会话，或一段会话的全部消息
@@ -1253,6 +1255,32 @@ fn main() {
                 print!("{}", get(&format!("/agentruns/{nsv}/{pod}")));
             } else {
                 print!("{}", get(&format!("/agentruns/{nsv}/{pod}?format=text")));
+            }
+        }
+        ["agents", rest @ ..] => {
+            // 按能力发现：声明了技能（注解 agent.ak.dev/skills）的在跑的 Pod
+            let mut q = Vec::new();
+            if !all_ns {
+                q.push(format!("namespace={}", enc(&nsv)));
+            }
+            if let Some(sk) = opt(
+                &rest.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                "--skill",
+            ) {
+                q.push(format!("skill={}", enc(&sk)));
+            }
+            if output.as_deref() != Some("json") {
+                q.push("format=text".into());
+            }
+            print!("{}", get(&format!("/agents?{}", q.join("&"))));
+        }
+        ["bus"] => println!("{}", get(&format!("/bus/{nsv}"))),
+        ["bus", topic] => println!("{}", get(&format!("/bus/{nsv}/{topic}"))),
+        ["bus", "publish", topic, msg] => {
+            match http(&server, "POST", &format!("/bus/{nsv}/{topic}"), msg) {
+                Ok((201, b)) => println!("{b}"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
             }
         }
         ["toolquotas", rest @ ..] if rest.len() <= 1 => {
