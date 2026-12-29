@@ -197,6 +197,24 @@ pub struct Shared {
     pub input: Sender<Input>,
     /// 正在 watch 的数量（没有时状态机不记事件内容）
     pub watchers: std::sync::atomic::AtomicUsize,
+    /// `Node::open` 以后由驱动方设置的选项（不放进 NodeConfig，免得改所有建 NodeConfig 的地方）
+    pub ext: Ext,
+}
+
+/// 可选的行为（默认都关着，和以前一样）。
+#[derive(Default)]
+pub struct Ext {
+    /// 主副本自动提升追上了的 learner（etcd 没有；akv 的扩展）
+    pub auto_promote: std::sync::atomic::AtomicBool,
+    /// `--auto-compaction-mode periodic`：只留这么长时间以内的修订号（主副本按 etcd 的算法提交压缩）
+    pub periodic_compaction: Mutex<Option<Duration>>,
+    /// etcd 的 --max-request-bytes（默认 1.5 MiB）：watch 分片的大小按它算
+    pub max_request_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// etcd 的 readyPercent：learner 复制到的位置至少是主副本的 90% 才算追上
+pub fn learner_ready(learner_match: u64, leader_match: u64) -> bool {
+    learner_match as f64 >= leader_match as f64 * 0.9
 }
 
 // ------------------------------------------------------------------ 副本之间的连接
@@ -376,6 +394,12 @@ pub struct Node {
     prof: Option<Prof>,
     snaps_sent: u64,
     snaps_installed: u64,
+    /// 周期压缩：主副本记下的 (时刻, 修订号)
+    compact_samples: std::collections::VecDeque<(Instant, i64)>,
+    next_sample: Instant,
+    last_compact: Instant,
+    /// 自动提升：上次为某个 learner 提议提升的时刻（不重复提）
+    promoting: HashMap<Id, Instant>,
 }
 
 #[derive(Default)]
@@ -445,6 +469,10 @@ impl Node {
             lease_expiry: Mutex::new(HashMap::new()),
             input: tx.clone(),
             watchers: std::sync::atomic::AtomicUsize::new(0),
+            ext: Ext {
+                max_request_bytes: std::sync::atomic::AtomicUsize::new(1536 * 1024),
+                ..Default::default()
+            },
         });
         let l = TcpListener::bind(&cfg.listen_peer)?;
         let token = cfg.peer_token.clone();
@@ -491,6 +519,10 @@ impl Node {
             prof: std::env::var("AKV_PROF").is_ok().then(Prof::default),
             snaps_sent: 0,
             snaps_installed: 0,
+            compact_samples: Default::default(),
+            next_sample: Instant::now(),
+            last_compact: Instant::now(),
+            promoting: HashMap::new(),
             cfg,
         };
         Ok((node, shared))
@@ -628,6 +660,27 @@ impl Node {
             }
             Input::Read { tx, tag } => reads.push((tx, tag)),
             Input::Conf { cc, tx } => {
+                // 提升 learner：主副本先看它追上了没有（和 etcd 一样，没追上的拒绝）
+                if cc.change == Change::AddVoter
+                    && self.raft.role == Role::Leader
+                    && self.members.get(&cc.id).is_some_and(|m| m.learner)
+                {
+                    let lm = self.raft.prs.get(&cc.id).map(|p| p.matched).unwrap_or(0);
+                    let me = self
+                        .raft
+                        .prs
+                        .get(&self.cfg.id)
+                        .map(|p| p.matched)
+                        .unwrap_or(0)
+                        .max(self.raft.last_index());
+                    if !learner_ready(lm, me) {
+                        let _ = tx.send(Err(
+                            "etcdserver: can only promote a learner member which is in sync with leader"
+                                .into(),
+                        ));
+                        return;
+                    }
+                }
                 self.next_req = self.next_req.wrapping_add(1);
                 let id = self.next_req;
                 let mut cc = cc;
@@ -726,6 +779,12 @@ impl Node {
                 let _ = self.raft.propose(vec![(Kind::Normal, w.b)]);
             }
         }
+        if is_leader {
+            self.periodic_compact(now);
+            self.auto_promote(now);
+        } else {
+            self.compact_samples.clear();
+        }
         // 太久没被应用的读（主副本换了）
         if self.reads.len() > 10_000 {
             for (_, v) in self.reads.drain() {
@@ -740,6 +799,96 @@ impl Node {
                     let _ = tx.send((tag, Err("etcdserver: leader changed".into())));
                 }
             }
+        }
+    }
+
+    /// 提一条 Normal 的操作（不等回答）
+    fn propose_op(&mut self, op: Op) {
+        self.next_req = self.next_req.wrapping_add(1);
+        let mut w = W::new();
+        w.b.extend_from_slice(&self.next_req.to_le_bytes());
+        op.encode(&mut w);
+        let _ = self.raft.propose(vec![(Kind::Normal, w.b)]);
+    }
+
+    /// `--auto-compaction-mode periodic`（etcd 的 Periodic 压缩器）：每 retention/10（最多 6 分钟）记一次
+    /// 当前修订号，留 retention 那么长；每 retention（最多 1 小时）把最早记下的那个修订号压缩掉。
+    fn periodic_compact(&mut self, now: Instant) {
+        let Some(period) = *self.shared.ext.periodic_compaction.lock().unwrap() else {
+            return;
+        };
+        let interval = period.min(Duration::from_secs(3600));
+        let sample = (interval / 10).max(self.cfg.tick);
+        if now >= self.next_sample {
+            let rev = self.shared.mvcc.read().unwrap().rev;
+            self.compact_samples.push_back((now, rev));
+            self.next_sample = now + sample;
+            // 只要 retention 以内的样本，再加一个刚好超过的（那就是要压缩到的修订号）
+            while self.compact_samples.len() > 1
+                && now.duration_since(self.compact_samples[1].0) >= period
+            {
+                self.compact_samples.pop_front();
+            }
+        }
+        if now.duration_since(self.last_compact) < interval {
+            return;
+        }
+        let Some(&(t, rev)) = self.compact_samples.front() else {
+            return;
+        };
+        if now.duration_since(t) < period {
+            return;
+        }
+        self.last_compact = now;
+        let cur = self.shared.mvcc.read().unwrap().compact_rev;
+        if rev > cur {
+            eprintln!("[akv] periodic compaction to revision {rev} (retention {period:?})");
+            self.propose_op(Op::Compact(rev));
+        }
+    }
+
+    /// 自动提升 learner：主副本看到 learner 追上了（etcd 的 90%）就提一个配置变更把它变成投票成员。
+    fn auto_promote(&mut self, now: Instant) {
+        if !self
+            .shared
+            .ext
+            .auto_promote
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self.raft.pending_conf()
+        {
+            return;
+        }
+        let me = self.raft.last_index();
+        let ready: Vec<Id> = self
+            .members
+            .values()
+            .filter(|m| m.learner)
+            .filter(|m| {
+                self.raft
+                    .prs
+                    .get(&m.id)
+                    .is_some_and(|p| p.matched > 0 && learner_ready(p.matched, me))
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in ready {
+            if self
+                .promoting
+                .get(&id)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(5))
+            {
+                continue;
+            }
+            self.promoting.insert(id, now);
+            eprintln!("[akv] learner {id:x} caught up: promoting it to a voter");
+            self.next_req = self.next_req.wrapping_add(1);
+            let cc = ConfChange {
+                change: Change::AddVoter,
+                id,
+                ctx: self.next_req.to_le_bytes().to_vec(),
+            };
+            let _ = self.raft.propose(vec![(Kind::Conf, cc.encode())]);
+            return; // 一次一个
         }
     }
 
@@ -865,6 +1014,15 @@ impl Node {
                                 continue;
                             }
                         };
+                        if let Op::MemberUpdate { id: mid, peer } = &op {
+                            if let Some(mem) = self.members.get_mut(mid) {
+                                mem.peer = peer.clone();
+                                if *mid != self.cfg.id {
+                                    self.transport.remove(*mid);
+                                    self.transport.add(*mid, peer.clone());
+                                }
+                            }
+                        }
                         let (r, events) = m.apply(&op);
                         match (&op, &r) {
                             (Op::LeaseGrant { id, ttl }, Ok(_)) => {
@@ -987,7 +1145,7 @@ impl Node {
                 .members
                 .iter()
                 .zip(self.members.iter())
-                .any(|((a, x), (b, y))| a != b || x.learner != y.learner)
+                .any(|((a, x), (b, y))| a != b || x.learner != y.learner || x.peer != y.peer)
         {
             st.members = self.members.clone();
         }

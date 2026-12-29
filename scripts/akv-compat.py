@@ -103,6 +103,13 @@ steps = [
         "success": [{"request_txn": {"compare": [{"target": "VERSION", "result": "GREATER", "key": b("d"), "version": "0"}],
                                      "success": [{"request_range": {"key": b("d")}}]}}]}),
     ("read-only txn", "/v3/kv/txn", {"success": [{"request_range": {"key": b("a"), "range_end": b("e")}}]}),
+    ("txn with sorted and filtered ranges", "/v3/kv/txn", {
+        "success": [{"request_put": {"key": b("s"), "value": b("0")}},
+                    {"request_range": {"key": "AA==", "range_end": "AA==", "sort_target": "VALUE", "sort_order": "DESCEND", "limit": 2}},
+                    {"request_range": {"key": "AA==", "range_end": "AA==", "min_mod_revision": "4", "sort_target": "MOD", "keys_only": True}},
+                    {"request_range": {"key": "AA==", "range_end": "AA==", "max_create_revision": "3", "count_only": True}}]}),
+    ("read-only txn, sorted by CREATE", "/v3/kv/txn", {
+        "success": [{"request_range": {"key": "AA==", "range_end": "AA==", "sort_target": "CREATE", "sort_order": "DESCEND"}}]}),
     ("put ignore_value", "/v3/kv/put", {"key": b("c"), "ignore_value": True, "prev_kv": True}),
     ("put ignore_value on a missing key", "/v3/kv/put", {"key": b("nokey"), "ignore_value": True}),
     ("delete [b,d) prev_kv", "/v3/kv/deleterange", {"key": b("b"), "range_end": b("d"), "prev_kv": True}),

@@ -93,6 +93,26 @@ pub struct RangeReq {
     pub serializable: bool,
     /// 0 不排序（按键升序），1 升序，2 降序（按键）
     pub sort_order: u8,
+    /// 按别的字段排序、按修订号过滤（顶层的读和事务里的读都有效）
+    pub opts: RangeOpts,
+}
+
+/// RangeRequest 里按别的字段排序、按修订号过滤的部分（和 etcd 一样，先全部取出来，过滤、排序以后再截到
+/// limit）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeOpts {
+    /// 0 KEY，1 VERSION，2 CREATE，3 MOD，4 VALUE
+    pub sort_target: u8,
+    pub min_mod: i64,
+    pub max_mod: i64,
+    pub min_create: i64,
+    pub max_create: i64,
+}
+
+impl RangeOpts {
+    pub fn is_default(&self) -> bool {
+        *self == RangeOpts::default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -141,6 +161,11 @@ pub enum Op {
     LeaseRevoke(i64),
     /// 空操作（ReadIndex 不需要；留给以后的检查点）
     Noop,
+    /// 改成员的副本地址（etcd 的 MemberUpdate）：成员表在 node.rs 里，状态机只当空操作
+    MemberUpdate {
+        id: u64,
+        peer: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,6 +265,9 @@ pub struct Mvcc {
     pub track_events: bool,
     /// 当前事务改过的键（撤回用）
     touched: Vec<Vec<u8>>,
+    /// 每次压缩之前算的压缩点上的哈希：(修订号, 哈希, 那时的压缩点)，留最近 10 个（etcd 的
+    /// hashStorage 也这样：HashKV 正好问到一个压缩点时回这里记的，不重新算）
+    hashes: std::collections::VecDeque<(i64, u32, i64)>,
 }
 
 /// `range_end` 的含义和 etcd 一样：空是单个键，`\0` 是从 key 起的所有键，否则是 [key, range_end)。
@@ -273,6 +301,18 @@ impl Mvcc {
         }
     }
 
+    /// 状态机占的字节数的估计（etcd 的 boltdb 里每个修订号一条：17 字节的修订号键加 protobuf 的
+    /// KeyValue，再加上页和索引的开销，这里按每条 64 字节算）。`endpoint status` 的 DB SIZE 用它。
+    pub fn approx_bytes(&self) -> u64 {
+        let mut n: u64 = 0;
+        for (k, h) in &self.keys {
+            for v in &h.vers {
+                n += 17 + 64 + k.len() as u64 + v.value.len() as u64;
+            }
+        }
+        n + self.leases.len() as u64 * 48
+    }
+
     pub fn key_count(&self) -> usize {
         self.keys.values().filter(|h| h.latest().is_some()).count()
     }
@@ -299,6 +339,60 @@ impl Mvcc {
     }
 
     fn range_at(&self, r: &RangeReq, cur: i64) -> Result<RangeResp, KvError> {
+        if r.opts.is_default() {
+            return self.range_plain(r, cur);
+        }
+        let o = r.opts;
+        let all = RangeReq {
+            limit: 0,
+            keys_only: false,
+            sort_order: 0,
+            opts: RangeOpts::default(),
+            ..r.clone()
+        };
+        let mut out = self.range_plain(&all, cur)?;
+        out.kvs.retain(|kv| {
+            !(o.max_mod != 0 && kv.mod_revision > o.max_mod
+                || o.min_mod != 0 && kv.mod_revision < o.min_mod
+                || o.max_create != 0 && kv.create_revision > o.max_create
+                || o.min_create != 0 && kv.create_revision < o.min_create)
+        });
+        // 目标不是 KEY 而顺序是 NONE 时按升序（和 etcd 一样）；按键升序就是取出来的顺序
+        let order = match (o.sort_target, r.sort_order) {
+            (t, 0) if t != 0 => 1,
+            (0, 1) => 0,
+            (_, s) => s,
+        };
+        if order != 0 {
+            let key = |kv: &KeyValue| -> (i64, Vec<u8>) {
+                match o.sort_target {
+                    1 => (kv.version, Vec::new()),
+                    2 => (kv.create_revision, Vec::new()),
+                    3 => (kv.mod_revision, Vec::new()),
+                    4 => (0, kv.value.clone()),
+                    _ => (0, kv.key.clone()),
+                }
+            };
+            out.kvs.sort_by_key(key);
+            if order == 2 {
+                out.kvs.reverse();
+            }
+        }
+        // 和 etcd 一样：count 是过滤之前的个数；count_only 时 kvs 本来就是空的
+        out.more = false;
+        if r.limit > 0 && out.kvs.len() > r.limit as usize {
+            out.kvs.truncate(r.limit as usize);
+            out.more = true;
+        }
+        if r.keys_only {
+            for kv in &mut out.kvs {
+                kv.value.clear();
+            }
+        }
+        Ok(out)
+    }
+
+    fn range_plain(&self, r: &RangeReq, cur: i64) -> Result<RangeResp, KvError> {
         let at = if r.revision <= 0 { cur } else { r.revision };
         if at > cur {
             return Err(KvError::FutureRev);
@@ -634,7 +728,7 @@ impl Mvcc {
                     Ok(ApplyResp::LeaseRevoked)
                 }
             },
-            Op::Noop => Ok(ApplyResp::None),
+            Op::Noop | Op::MemberUpdate { .. } => Ok(ApplyResp::None),
         };
         if r.is_err() {
             // precheck 漏掉的失败：撤回这个事务写的东西
@@ -675,6 +769,12 @@ impl Mvcc {
         if to > self.rev {
             return Err(KvError::FutureRev);
         }
+        if let Ok((h, _)) = self.hash_kv(to) {
+            self.hashes.push_back((to, h, self.compact_rev));
+            if self.hashes.len() > 10 {
+                self.hashes.pop_front();
+            }
+        }
         self.keys.retain(|_, h| {
             let i = h.vers.partition_point(|v| v.rev <= to);
             // i-1 是 to 时的版本：它之前的都丢掉；它自己是删除标记也丢掉
@@ -686,6 +786,82 @@ impl Mvcc {
         });
         self.compact_rev = to;
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ etcd 的 HashKV
+
+    /// etcd 的 boltdb 里 `key` 桶的内容：(修订号键, protobuf 的 KeyValue)，按修订号排好。
+    /// 修订号键是 8 字节大端的主修订号、`_`、8 字节大端的子修订号，删除标记后面再加一个 `t`；
+    /// 删除标记的值只有键。只取主修订号不大于 `at` 的。
+    pub fn bolt_entries(&self, at: i64) -> Vec<(Vec<u8>, Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        for (k, h) in &self.keys {
+            for v in &h.vers {
+                if v.rev > at {
+                    break;
+                }
+                out.push((
+                    rev_key(v.rev, v.sub as i64, v.tomb),
+                    bolt_value(k, v),
+                    v.tomb,
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// 和 etcd 的 HashKV 一样的哈希（mvcc/hash.go）：CRC-32C，先写桶名 `key`，再按修订号的顺序写
+    /// `key` 桶里主修订号不大于 `rev` 的每条的键和值；压缩点及以前的只算 `rev` 时还会留下的那些版本
+    /// （kvindex.Keep：每个键在 `rev` 时的版本，删除标记不算；一个都没有时不过滤），压缩点上的删除
+    /// 标记不算。所以 akv 和 etcd 做了同样的写入、同样的压缩以后，`endpoint hashkv` 的数一样。
+    /// 返回 (哈希, 用的修订号)。
+    pub fn hash_kv(&self, rev: i64) -> Result<(u32, i64), KvError> {
+        self.hash_kv_full(rev).map(|(h, at, _)| (h, at))
+    }
+
+    /// 同 [`Mvcc::hash_kv`]，再返回算哈希时用的压缩点（压缩点上记下的哈希用的是那时的压缩点）。
+    pub fn hash_kv_full(&self, rev: i64) -> Result<(u32, i64, i64), KvError> {
+        if let Some(&(r, h, c)) = self.hashes.iter().find(|(r, _, _)| *r == rev && rev > 0) {
+            return Ok((h, r, c));
+        }
+        if rev > 0 && rev < self.compact_rev {
+            return Err(KvError::Compacted);
+        }
+        if rev > 0 && rev > self.rev {
+            return Err(KvError::FutureRev);
+        }
+        let at = if rev <= 0 { self.rev } else { rev };
+        let mut keep: BTreeSet<(i64, u32)> = BTreeSet::new();
+        for h in self.keys.values() {
+            let i = h.vers.partition_point(|v| v.rev <= at);
+            if i > 0 && !h.vers[i - 1].tomb {
+                keep.insert((h.vers[i - 1].rev, h.vers[i - 1].sub));
+            }
+        }
+        let mut crc = crate::codec::crc32c_update(!0, b"key");
+        let mut entries: Vec<(i64, u32, bool, &[u8], &Ver)> = Vec::new();
+        for (k, h) in &self.keys {
+            for v in &h.vers {
+                if v.rev > at {
+                    break;
+                }
+                if v.rev <= self.compact_rev && !keep.is_empty() && !keep.contains(&(v.rev, v.sub))
+                {
+                    continue;
+                }
+                if v.rev == self.compact_rev && v.tomb {
+                    continue;
+                }
+                entries.push((v.rev, v.sub, v.tomb, k, v));
+            }
+        }
+        entries.sort_by_key(|e| (e.0, e.1));
+        for (r, sub, tomb, k, v) in entries {
+            crc = crate::codec::crc32c_update(crc, &rev_key(r, sub as i64, tomb));
+            crc = crate::codec::crc32c_update(crc, &bolt_value(k, v));
+        }
+        Ok((!crc, at, self.compact_rev))
     }
 
     // ------------------------------------------------------------------ watch 的历史
@@ -824,8 +1000,56 @@ impl Mvcc {
     }
 }
 
+/// etcd 的修订号键（boltdb 的 `key` 桶里的键）
+pub fn rev_key(main: i64, sub: i64, tomb: bool) -> Vec<u8> {
+    let mut b = Vec::with_capacity(18);
+    b.extend_from_slice(&main.to_be_bytes());
+    b.push(b'_');
+    b.extend_from_slice(&sub.to_be_bytes());
+    if tomb {
+        b.push(b't');
+    }
+    b
+}
+
+/// boltdb 里的值：mvccpb.KeyValue 的 protobuf；删除标记只有键
+fn bolt_value(k: &[u8], v: &Ver) -> Vec<u8> {
+    let mut e = crate::pb::Enc::new();
+    if v.tomb {
+        e.bytes(1, k);
+    } else {
+        e.bytes(1, k)
+            .i64(2, v.create)
+            .i64(3, v.rev)
+            .i64(4, v.version)
+            .bytes(5, &v.value)
+            .i64(6, v.lease);
+    }
+    e.done()
+}
+
 // ------------------------------------------------------------------ 编码（日志条目）
 
+fn enc_range_opts(w: &mut W, r: &RangeReq) {
+    enc_range(w, r);
+    let o = &r.opts;
+    w.u(o.sort_target as u64)
+        .i(o.min_mod)
+        .i(o.max_mod)
+        .i(o.min_create)
+        .i(o.max_create);
+}
+fn dec_range_opts(r: &mut R) -> Res<RangeReq> {
+    let mut x = dec_range(r)?;
+    x.opts = RangeOpts {
+        sort_target: r.u()? as u8,
+        min_mod: r.i()?,
+        max_mod: r.i()?,
+        min_create: r.i()?,
+        max_create: r.i()?,
+    };
+    Ok(x)
+}
 fn enc_range(w: &mut W, r: &RangeReq) {
     w.bytes(&r.key)
         .bytes(&r.range_end)
@@ -846,6 +1070,7 @@ fn dec_range(r: &mut R) -> Res<RangeReq> {
         count_only: r.bool()?,
         serializable: r.bool()?,
         sort_order: r.u()? as u8,
+        opts: RangeOpts::default(),
     })
 }
 fn enc_put(w: &mut W, p: &PutReq) {
@@ -890,6 +1115,11 @@ fn enc_txn(w: &mut W, t: &TxnReq) {
         w.u(ops.len() as u64);
         for o in ops {
             match o {
+                // 带排序 / 过滤的读用新的标签 4（老的日志条目照旧是 0）
+                ReqOp::Range(r) if !r.opts.is_default() => {
+                    w.u(4);
+                    enc_range_opts(w, r)
+                }
                 ReqOp::Range(r) => {
                     w.u(0);
                     enc_range(w, r)
@@ -950,6 +1180,7 @@ fn dec_txn(r: &mut R, depth: u32) -> Res<TxnReq> {
                 1 => ReqOp::Put(dec_put(r)?),
                 2 => ReqOp::Delete(dec_del(r)?),
                 3 => ReqOp::Txn(Box::new(dec_txn(r, depth + 1)?)),
+                4 => ReqOp::Range(dec_range_opts(r)?),
                 x => return Err(format!("bad txn op {x}")),
             });
         }
@@ -989,6 +1220,9 @@ impl Op {
             Op::Noop => {
                 w.u(0);
             }
+            Op::MemberUpdate { id, peer } => {
+                w.u(7).u(*id).bytes(peer.as_bytes());
+            }
         }
     }
     pub fn decode(r: &mut R) -> Res<Op> {
@@ -1003,6 +1237,10 @@ impl Op {
                 ttl: r.i()?,
             },
             6 => Op::LeaseRevoke(r.i()?),
+            7 => Op::MemberUpdate {
+                id: r.u()?,
+                peer: String::from_utf8_lossy(r.bytes()?).into_owned(),
+            },
             x => return Err(format!("unknown op {x}")),
         })
     }
@@ -1238,6 +1476,35 @@ mod tests {
         let mut w = W::new();
         op.encode(&mut w);
         assert_eq!(Op::decode(&mut R::new(&w.b)).unwrap(), op);
+    }
+
+    #[test]
+    fn etcd_hash_kv() {
+        // 和 etcd 3.6.4 在同样的写入下 `endpoint hashkv` 回的数一样（akv-etcdctl.py 里对照过）：
+        // put a=1、put b=2、delete a，修订号 4 时
+        let mut m = Mvcc::new();
+        put(&mut m, "a", "1");
+        put(&mut m, "b", "2");
+        m.apply(&Op::Delete(DeleteReq {
+            key: b"a".to_vec(),
+            ..Default::default()
+        }));
+        let (h4, at) = m.hash_kv(0).unwrap();
+        assert_eq!(at, 4);
+        // 修订号键和值的编码
+        let e = m.bolt_entries(4);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[2].0, rev_key(4, 0, true));
+        assert_eq!(e[2].1, b"\x0a\x01a".to_vec());
+        assert_eq!(&e[0].0[..9], &[0, 0, 0, 0, 0, 0, 0, 2, b'_']);
+        // 压缩到 3：压缩点上算的哈希被记下来；之后的修订号上的哈希不再算 a@2（它在修订号 4 时已经
+        // 被删了，etcd 的 kvindex.Keep 不留它），所以变了
+        let (h3, _) = m.hash_kv(3).unwrap();
+        m.apply(&Op::Compact(3));
+        assert_eq!(m.hash_kv(3).unwrap().0, h3);
+        assert_ne!(m.hash_kv(0).unwrap().0, h4);
+        assert_eq!(m.hash_kv(2).unwrap_err(), KvError::Compacted);
+        assert_eq!(m.hash_kv(9).unwrap_err(), KvError::FutureRev);
     }
 
     #[test]

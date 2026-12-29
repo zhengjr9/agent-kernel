@@ -2,6 +2,7 @@
 pub mod api;
 pub mod codec;
 pub mod grpc;
+pub mod gzip;
 pub mod h2;
 pub mod hpack;
 pub mod json;

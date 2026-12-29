@@ -147,17 +147,7 @@ pub fn http_status(code: u32) -> u16 {
 
 // ------------------------------------------------------------------ KV
 
-/// RangeRequest 里状态机本身不处理的部分：按别的字段排序、按修订号过滤（和 etcd 一样，先全部取出来，
-/// 过滤、排序以后再截到 limit）。只对顶层的读有效，事务里的读不支持。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RangeOpts {
-    /// 0 KEY，1 VERSION，2 CREATE，3 MOD，4 VALUE
-    pub sort_target: u8,
-    pub min_mod: i64,
-    pub max_mod: i64,
-    pub min_create: i64,
-    pub max_create: i64,
-}
+pub use crate::mvcc::RangeOpts;
 
 pub fn check_range(r: &RangeReq, o: &RangeOpts) -> Res<()> {
     if r.key.is_empty() {
@@ -178,65 +168,19 @@ pub fn range(sh: &Shared, r: &RangeReq, o: &RangeOpts) -> Res<(RangeResp, i64)> 
     range_local(sh, r, o)
 }
 
-/// 读本地的状态机（线性一致读在屏障之后调这个）
+/// 读本地的状态机（线性一致读在屏障之后调这个）。排序和过滤由状态机做（事务里的读也一样）。
 pub fn range_local(sh: &Shared, r: &RangeReq, o: &RangeOpts) -> Res<(RangeResp, i64)> {
     let m = sh.mvcc.read().unwrap();
-    let filtered = o.sort_target != 0
-        || o.min_mod != 0
-        || o.max_mod != 0
-        || o.min_create != 0
-        || o.max_create != 0;
-    if !filtered {
-        let out = m.range(r).map_err(|e| e.to_string())?;
-        return Ok((out, m.rev));
+    let out = if o.is_default() || r.opts == *o {
+        m.range(r)
+    } else {
+        m.range(&RangeReq {
+            opts: *o,
+            ..r.clone()
+        })
     }
-    let all = RangeReq {
-        limit: 0,
-        keys_only: false,
-        sort_order: 0,
-        ..r.clone()
-    };
-    let mut out = m.range(&all).map_err(|e| e.to_string())?;
-    let rev = m.rev;
-    drop(m);
-    out.kvs.retain(|kv| {
-        !(o.max_mod != 0 && kv.mod_revision > o.max_mod
-            || o.min_mod != 0 && kv.mod_revision < o.min_mod
-            || o.max_create != 0 && kv.create_revision > o.max_create
-            || o.min_create != 0 && kv.create_revision < o.min_create)
-    });
-    // 目标不是 KEY 而顺序是 NONE 时按升序（和 etcd 一样）；按键升序就是取出来的顺序
-    let order = match (o.sort_target, r.sort_order) {
-        (t, 0) if t != 0 => 1,
-        (0, 1) => 0,
-        (_, s) => s,
-    };
-    if order != 0 {
-        let key = |kv: &KeyValue| -> (i64, Vec<u8>) {
-            match o.sort_target {
-                1 => (kv.version, Vec::new()),
-                2 => (kv.create_revision, Vec::new()),
-                3 => (kv.mod_revision, Vec::new()),
-                4 => (0, kv.value.clone()),
-                _ => (0, kv.key.clone()),
-            }
-        };
-        out.kvs.sort_by_key(key);
-        if order == 2 {
-            out.kvs.reverse();
-        }
-    }
-    out.more = false;
-    if r.limit > 0 && out.kvs.len() > r.limit as usize {
-        out.kvs.truncate(r.limit as usize);
-        out.more = true;
-    }
-    if r.keys_only {
-        for kv in &mut out.kvs {
-            kv.value.clear();
-        }
-    }
-    Ok((out, rev))
+    .map_err(|e| e.to_string())?;
+    Ok((out, m.rev))
 }
 
 pub fn check_put(p: &PutReq) -> Res<()> {
@@ -295,7 +239,7 @@ pub fn delete_result(r: ApplyResp) -> (i64, Vec<KeyValue>) {
 fn check_ops(ops: &[ReqOp]) -> Res<()> {
     for op in ops {
         match op {
-            ReqOp::Range(r) => check_range(r, &RangeOpts::default())?,
+            ReqOp::Range(r) => check_range(r, &r.opts)?,
             ReqOp::Put(p) => check_put(p)?,
             ReqOp::Delete(d) => {
                 if d.key.is_empty() {
@@ -503,14 +447,50 @@ pub fn member_remove(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
     Ok((members(sh), rev))
 }
 
+/// 提升 learner。只有主副本知道 learner 复制到了哪里（etcd 也是这样：跟随者把请求转给主副本），
+/// 所以跟随者把请求转给主副本的客户端地址，由主副本检查它追上了没有（`learner_ready`）。
 pub fn member_promote(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
     let st = sh.status();
     let m = st.members.get(&id).ok_or("etcdserver: member not found")?;
     if !m.learner {
         return Err("etcdserver: can only promote a learner member".into());
     }
-    sh.member_change(Change::AddVoter, id, None)?;
+    if st.leader == 0 {
+        return Err("etcdserver: no leader".into());
+    }
+    if st.leader != sh.id {
+        crate::server::forward_to_leader(
+            sh,
+            "/v3/cluster/member/promote",
+            &format!("{{\"ID\":\"{id}\"}}"),
+        )?;
+        // 等这个副本也应用了这次变更
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && sh.status().members.get(&id).is_some_and(|m| m.learner) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        sh.member_change(Change::AddVoter, id, None)?;
+    }
     let rev = sh.mvcc.read().unwrap().rev;
+    Ok((members(sh), rev))
+}
+
+/// 改成员的副本地址（etcd 的 MemberUpdate）。
+pub fn member_update(sh: &Shared, id: u64, peers: &[String]) -> Res<(Vec<Member>, i64)> {
+    let st = sh.status();
+    if !st.members.contains_key(&id) {
+        return Err("etcdserver: member not found".into());
+    }
+    let peer = peers
+        .first()
+        .map(|p| strip_scheme(p))
+        .filter(|p| !p.is_empty())
+        .ok_or("etcdserver: given member URLs are invalid")?;
+    if st.members.values().any(|m| m.id != id && m.peer == peer) {
+        return Err("etcdserver: Peer URLs already exists".into());
+    }
+    let (_, rev) = sh.write(Op::MemberUpdate { id, peer })?;
     Ok((members(sh), rev))
 }
 
@@ -518,7 +498,7 @@ pub fn member_promote(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
 
 pub struct StatusInfo {
     pub rev: i64,
-    /// 状态机里的键数（状态机在内存里，没有 boltdb 那样的文件大小）
+    /// 状态机的字节数（内存里的状态机按 etcd 的 boltdb 布局估算，见 `Mvcc::approx_bytes`）
     pub db_size: i64,
     pub leader: u64,
     pub raft_index: u64,
@@ -531,7 +511,7 @@ pub fn status(sh: &Shared) -> StatusInfo {
     let st = sh.status();
     let (rev, db) = {
         let m = sh.mvcc.read().unwrap();
-        (m.rev, m.key_count())
+        (m.rev, m.approx_bytes())
     };
     StatusInfo {
         rev,

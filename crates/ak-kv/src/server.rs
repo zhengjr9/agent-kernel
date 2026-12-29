@@ -285,6 +285,7 @@ fn range_req(j: &Json) -> Result<RangeReq, String> {
         count_only: boolean(j, "count_only"),
         serializable: boolean(j, "serializable"),
         sort_order: enum_of(j, "sort_order", &["NONE", "ASCEND", "DESCEND"]) as u8,
+        opts: range_opts(j),
     })
 }
 
@@ -608,6 +609,20 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
                 .raw("members", &arr(ms.iter().map(member_one)))
                 .done())
         }
+        "/v3/cluster/member/update" => {
+            let peers: Vec<String> = field(j, "peer_u_r_ls")
+                .or_else(|| j.get("peerURLs"))
+                .and_then(|p| p.arr())
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|p| p.str().map(|s| s.to_string()))
+                .collect();
+            let (ms, _) = api::member_update(sh, int(j, "ID") as u64, &peers)?;
+            Ok(Out::new()
+                .raw("header", &header(sh, 0))
+                .raw("members", &arr(ms.iter().map(member_one)))
+                .done())
+        }
         "/v3/cluster/member/promote" => {
             let (ms, _) = api::member_promote(sh, int(j, "ID") as u64)?;
             Ok(Out::new()
@@ -639,6 +654,42 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
         Err(e) if e == "NotFound" => err(404, 12, "Not Found"),
         Err(e) => kv_err(&e),
     }
+}
+
+/// 把一个 JSON 网关的请求转给主副本（跟随者不知道的东西，比如 learner 追上了没有），返回主副本的回答。
+pub fn forward_to_leader(sh: &Shared, path: &str, body: &str) -> Result<String, String> {
+    let st = sh.status();
+    let addr = st
+        .members
+        .get(&st.leader)
+        .map(|m| m.client.clone())
+        .filter(|a| !a.is_empty())
+        .ok_or("etcdserver: no leader")?;
+    let mut s = TcpStream::connect(&addr).map_err(|_| "etcdserver: request timed out")?;
+    let _ = s.set_read_timeout(Some(crate::node::REQUEST_TIMEOUT));
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Akv-Forwarded: 1\r\n\r\n{body}",
+        body.len()
+    )
+    .map_err(|_| "etcdserver: request timed out")?;
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let resp = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body) = resp
+        .split_once("\r\n\r\n")
+        .ok_or("etcdserver: request timed out")?;
+    if head.starts_with("HTTP/1.1 200") {
+        return Ok(body.to_string());
+    }
+    // 主副本的错误原样交回（{"error","code","message"}）
+    Err(Json::parse(body)
+        .ok()
+        .and_then(|j| {
+            j.get("message")
+                .and_then(|m| m.str().map(|s| s.to_string()))
+        })
+        .unwrap_or_else(|| "etcdserver: request timed out".into()))
 }
 
 /// 续期只在主副本上算数（它撤销过期的租约）：不是主副本时把请求转给主副本的客户端地址。
