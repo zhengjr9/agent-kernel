@@ -131,7 +131,7 @@ ok_run() { # ok_run <名字> <命令> <期待的日志行（正则）> <说明> 
 }
 
 # LK_ONLY=名字 只跑那一节（调试用）
-section() { echo "== $2"; [[ -z ${LK_ONLY:-} || ${LK_ONLY} == "$1" ]]; }
+section() { echo "== $2"; [[ -z ${LK_ONLY:-} || ",${LK_ONLY}," == *",$1,"* ]]; }
 
 if section cow "copy-on-write fork"; then
 ok_run cow '[mmtest, cow, "40"]' "^cow: fork with 40 MiB ok" \
@@ -171,6 +171,13 @@ if section inotify "inotify"; then
 ok_run inotify '[ktest, inotify, /tmp/watched]' "^inotify: " "inotify in the container filesystem: create / modify / close_write / moves with a cookie / attrib / delete / delete_self / rm_watch"
 ok_run inotifyvol '[ktest, inotify, /data/watched]' "^inotify: " "inotify on a hostPath volume on the node's disk" \
   "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-inotify, type: DirectoryOrCreate}}]"
+fi
+
+if section fsops "file system: links, rename, socket files"; then
+ok_run fsops '[ktest, fsops, /tmp/fs]' "^fsops: " "the container file system: hard links, symlinks, rename, AF_UNIX socket files"
+ok_run fsopsvol '[ktest, fsops, /data/fs, /tmp]' "^fsops: " \
+  "akfs v2 on the node's disk (hostPath): hard links, symlinks (followed by path lookup), atomic rename, socket files, EXDEV to the container file system" \
+  "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-fsops, type: DirectoryOrCreate}}]"
 fi
 
 echo "linux-kernel-test: $NPASS checks passed"

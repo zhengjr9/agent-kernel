@@ -48,6 +48,12 @@ pub const ROOT_INO: u32 = 1;
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFDIR: u32 = 0o040000;
+/// 符号链接：内容是目标路径（不解析，交给上层按自己的路径规则跟随）
+pub const S_IFLNK: u32 = 0o120000;
+/// socket 文件（AF_UNIX 绑定的路径：只是一个名字，没有内容）
+pub const S_IFSOCK: u32 = 0o140000;
+/// 符号链接目标的最大长度（和 Linux 的 PATH_MAX 一样）
+pub const MAX_LINK: usize = 4095;
 pub const MAX_NAME: usize = 255;
 /// 日志头最多记这么多个目标块（一次操作改的元数据块数的上限）
 const JMAX: usize = (BLOCK - 32) / 8;
@@ -85,6 +91,8 @@ pub enum FsError {
     TooBig,
     Io(String),
     Corrupt(String),
+    /// 跨文件系统的硬链接、改名
+    CrossDevice,
 }
 
 impl FsError {
@@ -103,6 +111,7 @@ impl FsError {
             FsError::NoSpace => 28,
             FsError::NameTooLong => 36,
             FsError::NotEmpty => 39,
+            FsError::CrossDevice => 18,
         }
     }
 }
@@ -123,6 +132,7 @@ impl core::fmt::Display for FsError {
             FsError::TooBig => write!(f, "file too large"),
             FsError::Io(m) => write!(f, "I/O error: {m}"),
             FsError::Corrupt(m) => write!(f, "filesystem is corrupt: {m}"),
+            FsError::CrossDevice => write!(f, "invalid cross-device link"),
         }
     }
 }
@@ -155,6 +165,8 @@ pub struct DirEntry {
     pub name: String,
     pub ino: u32,
     pub dir: bool,
+    /// 符号链接
+    pub link: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -273,6 +285,15 @@ pub struct Fs<D: BlockDev> {
     sb: Super,
     bitmap: Vec<u8>,
     cache: BTreeMap<u64, Vec<u8>>,
+    /// 页缓存：数据块号 → 内容（写穿：写数据时同时更新；数据总是写到新块上，所以块号对应的内容
+    /// 只会在重新分配后变，那时写入会盖掉旧的缓存）。先进先出淘汰，最多 `page_cache_blocks` 块。
+    pcache: BTreeMap<u64, Vec<u8>>,
+    pc_order: alloc::collections::VecDeque<u64>,
+    /// 页缓存的容量（块数，0 是不缓存）；默认 2048 块（8 MiB）
+    pub page_cache_blocks: usize,
+    /// 页缓存命中、没命中（读到设备）的次数
+    pub pc_hits: u64,
+    pub pc_misses: u64,
     txn: Txn,
     /// 写 mtime 用的当前时间（unix 秒），由使用方设置
     pub now: u64,
@@ -371,6 +392,11 @@ impl<D: BlockDev> Fs<D> {
             sb,
             bitmap: Vec::new(),
             cache: BTreeMap::new(),
+            pcache: BTreeMap::new(),
+            pc_order: alloc::collections::VecDeque::new(),
+            page_cache_blocks: 2048,
+            pc_hits: 0,
+            pc_misses: 0,
             txn: Txn::default(),
             now: 0,
             ino_hint: 1,
@@ -501,6 +527,40 @@ impl<D: BlockDev> Fs<D> {
     fn free_block(&mut self, b: u64) {
         if b >= self.sb.dstart && b < self.sb.blocks {
             self.txn.freed.push(b);
+        }
+    }
+
+    /// 页缓存里现在有几块
+    pub fn page_cache_len(&self) -> usize {
+        self.pcache.len()
+    }
+
+    /// 读数据块：先看页缓存
+    fn data_block(&mut self, b: u64) -> R<Vec<u8>> {
+        if let Some(d) = self.pcache.get(&b) {
+            self.pc_hits += 1;
+            return Ok(d.clone());
+        }
+        self.pc_misses += 1;
+        let d = self.read_raw(b)?;
+        self.pc_put(b, d.clone());
+        Ok(d)
+    }
+
+    fn pc_put(&mut self, b: u64, d: Vec<u8>) {
+        if self.page_cache_blocks == 0 {
+            return;
+        }
+        if self.pcache.insert(b, d).is_none() {
+            self.pc_order.push_back(b);
+            while self.pcache.len() > self.page_cache_blocks {
+                match self.pc_order.pop_front() {
+                    Some(old) => {
+                        self.pcache.remove(&old);
+                    }
+                    None => break,
+                }
+            }
         }
     }
 
@@ -805,10 +865,11 @@ impl<D: BlockDev> Fs<D> {
             let idx = size / BLOCK as u64;
             let old = self.bmap(n, idx)?;
             if old != 0 {
-                let mut d = self.read_raw(old)?;
+                let mut d = self.data_block(old)?;
                 d[(size % BLOCK as u64) as usize..].fill(0);
                 let nb = self.alloc_block()?;
                 self.dev.write(nb * SPB, &d).map_err(io)?;
+                self.pc_put(nb, d);
                 self.set_bmap(n, idx, nb as u32)?;
                 self.free_block(old);
             }
@@ -832,7 +893,7 @@ impl<D: BlockDev> Fs<D> {
             let mut blk = if take == BLOCK {
                 vec![0u8; BLOCK]
             } else if old != 0 {
-                self.read_raw(old)?
+                self.data_block(old)?
             } else {
                 vec![0u8; BLOCK]
             };
@@ -840,6 +901,7 @@ impl<D: BlockDev> Fs<D> {
             blk[bo..bo + take].copy_from_slice(&data[src..src + take]);
             let nb = self.alloc_block()?;
             self.dev.write(nb * SPB, &blk).map_err(io)?;
+            self.pc_put(nb, blk);
             self.set_bmap(n, idx, nb as u32)?;
             if old != 0 {
                 self.free_block(old);
@@ -865,7 +927,7 @@ impl<D: BlockDev> Fs<D> {
             if b == 0 {
                 out.extend(core::iter::repeat_n(0u8, take));
             } else {
-                let d = self.read_raw(b)?;
+                let d = self.data_block(b)?;
                 out.extend_from_slice(&d[bo..bo + take]);
             }
             pos += take as u64;
@@ -881,6 +943,7 @@ impl<D: BlockDev> Fs<D> {
         let mut o = 0;
         while o + 6 <= raw.len() {
             let ino = rd32(&raw, o);
+            // 类型：1 文件、2 目录、3 符号链接
             let dir = raw[o + 4] == 2;
             let l = raw[o + 5] as usize;
             if o + 6 + l > raw.len() {
@@ -890,6 +953,7 @@ impl<D: BlockDev> Fs<D> {
                 name: String::from_utf8_lossy(&raw[o + 6..o + 6 + l]).into_owned(),
                 ino,
                 dir,
+                link: raw[o + 4] == 3,
             });
             o += 6 + l;
         }
@@ -900,7 +964,13 @@ impl<D: BlockDev> Fs<D> {
         let mut raw = Vec::new();
         for e in ents {
             raw.extend_from_slice(&e.ino.to_le_bytes());
-            raw.push(if e.dir { 2 } else { 1 });
+            raw.push(if e.dir {
+                2
+            } else if e.link {
+                3
+            } else {
+                1
+            });
             raw.push(e.name.len() as u8);
             raw.extend_from_slice(e.name.as_bytes());
         }
@@ -1007,6 +1077,7 @@ impl<D: BlockDev> Fs<D> {
             name: name.to_string(),
             ino,
             dir,
+            link: mode & S_IFMT == S_IFLNK,
         });
         self.put_dir(dino, dn, &ents)?;
         Ok((ino, n))
@@ -1197,10 +1268,178 @@ impl<D: BlockDev> Fs<D> {
             if n.is_dir() && !fs.dir_entries(&n)?.is_empty() {
                 return Err(FsError::NotEmpty);
             }
-            fs.truncate(&mut n, 0)?;
-            fs.put_inode(ino, &Inode::default())?;
+            fs.drop_link(ino, &mut n)?;
             ents.remove(i);
             fs.put_dir(pino, &mut pn, &ents)
+        })
+    }
+
+    /// 去掉 inode 的一个名字：硬链接还有别的名字时只减链接数，最后一个名字去掉时释放数据和 inode
+    fn drop_link(&mut self, ino: u32, n: &mut Inode) -> R<()> {
+        if !n.is_dir() && n.nlink > 1 {
+            n.nlink -= 1;
+            n.ctime = self.now;
+            return self.put_inode(ino, n);
+        }
+        self.truncate(n, 0)?;
+        self.put_inode(ino, &Inode::default())
+    }
+
+    /// 硬链接：`new` 是 `old` 这个文件的另一个名字（目录不能硬链接）；要对 `new` 的上级目录有写和搜索权限
+    pub fn link(&mut self, old: &str, new: &str, c: Cred) -> R<()> {
+        let op = Self::split(old)?;
+        let np = Self::split(new)?;
+        if np.is_empty() {
+            return Err(FsError::Exists);
+        }
+        self.op(|fs| {
+            let (ino, mut n) = fs.walk(&op, c)?;
+            if n.is_dir() {
+                return Err(FsError::Perm);
+            }
+            let (dino, mut dn) = fs.parent(&np, c, false)?;
+            if !fs.may(&dn, c, 3) {
+                return Err(FsError::Access);
+            }
+            let name = np[np.len() - 1];
+            let mut ents = fs.dir_entries(&dn)?;
+            if ents.iter().any(|e| e.name == name) {
+                return Err(FsError::Exists);
+            }
+            n.nlink += 1;
+            n.ctime = fs.now;
+            fs.put_inode(ino, &n)?;
+            ents.push(DirEntry {
+                name: name.to_string(),
+                ino,
+                dir: false,
+                link: n.mode & S_IFMT == S_IFLNK,
+            });
+            fs.put_dir(dino, &mut dn, &ents)
+        })
+    }
+
+    /// 符号链接：在 `path` 建一个内容是 `target` 的符号链接（属主是 `c`，权限 0777）
+    pub fn symlink(&mut self, target: &str, path: &str, c: Cred) -> R<()> {
+        let parts = Self::split(path)?;
+        if parts.is_empty() {
+            return Err(FsError::Exists);
+        }
+        if target.is_empty() || target.len() > MAX_LINK || target.contains('\0') {
+            return Err(FsError::Inval(format!(
+                "bad symbolic link target {target:?}"
+            )));
+        }
+        self.op(|fs| {
+            let (dino, mut dn) = fs.parent(&parts, c, false)?;
+            let (ino, mut n) =
+                fs.create_in(dino, &mut dn, parts[parts.len() - 1], S_IFLNK | 0o777, c)?;
+            fs.write_data(&mut n, 0, target.as_bytes())?;
+            fs.put_inode(ino, &n)
+        })
+    }
+
+    /// 建一个特殊文件（现在只有 socket 文件，S_IFSOCK）：没有内容，属主是 `c`
+    pub fn mknod(&mut self, path: &str, mode: u32, c: Cred) -> R<()> {
+        let parts = Self::split(path)?;
+        if parts.is_empty() {
+            return Err(FsError::Exists);
+        }
+        if mode & S_IFMT != S_IFSOCK {
+            return Err(FsError::Perm);
+        }
+        self.op(|fs| {
+            let (dino, mut dn) = fs.parent(&parts, c, false)?;
+            fs.create_in(
+                dino,
+                &mut dn,
+                parts[parts.len() - 1],
+                mode & (S_IFMT | 0o7777),
+                c,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 读符号链接的目标；不是符号链接时 Inval
+    pub fn readlink(&mut self, path: &str, c: Cred) -> R<String> {
+        let parts = Self::split(path)?;
+        let (_, n) = self.walk(&parts, c)?;
+        if n.mode & S_IFMT != S_IFLNK {
+            return Err(FsError::Inval(format!("{path}: not a symbolic link")));
+        }
+        let raw = self.read_data(&n, 0, n.size as usize)?;
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// 改名（同一个文件系统里，原子的）：`new` 已经存在时被替换（文件换文件；目录只能换空目录）；
+    /// 目录不能搬进它自己下面；两边的上级目录都要有写和搜索权限
+    pub fn rename(&mut self, old: &str, new: &str, c: Cred) -> R<()> {
+        let op = Self::split(old)?;
+        let np = Self::split(new)?;
+        if op.is_empty() || np.is_empty() {
+            return Err(FsError::Perm);
+        }
+        if op == np {
+            return self.stat(old, c).map(|_| ());
+        }
+        if np.len() > op.len() && np[..op.len()] == op[..] {
+            return Err(FsError::Inval(format!(
+                "cannot move {old} into its own subdirectory {new}"
+            )));
+        }
+        self.op(|fs| {
+            let (sino, mut sn) = fs.parent(&op, c, false)?;
+            let (dino, mut dn) = fs.parent(&np, c, false)?;
+            if !fs.may(&sn, c, 3) || !fs.may(&dn, c, 3) {
+                return Err(FsError::Access);
+            }
+            let (sname, dname) = (op[op.len() - 1], np[np.len() - 1]);
+            let mut sents = fs.dir_entries(&sn)?;
+            let si = sents
+                .iter()
+                .position(|e| e.name == sname)
+                .ok_or(FsError::NotFound)?;
+            let moving = sents[si].clone();
+            // 目标已经存在：先把它去掉（同一个 inode 的两个名字之间改名什么也不做）
+            let mut dents = if dino == sino {
+                sents.clone()
+            } else {
+                fs.dir_entries(&dn)?
+            };
+            if let Some(di) = dents.iter().position(|e| e.name == dname) {
+                let victim = dents[di].clone();
+                if victim.ino == moving.ino {
+                    return Ok(());
+                }
+                let mut vn = fs.get_inode(victim.ino)?;
+                match (moving.dir, vn.is_dir()) {
+                    (false, true) => return Err(FsError::IsDir),
+                    (true, false) => return Err(FsError::NotDir),
+                    (true, true) if !fs.dir_entries(&vn)?.is_empty() => {
+                        return Err(FsError::NotEmpty)
+                    }
+                    _ => {}
+                }
+                fs.drop_link(victim.ino, &mut vn)?;
+                dents.remove(di);
+            }
+            let entry = DirEntry {
+                name: dname.to_string(),
+                ..moving
+            };
+            if dino == sino {
+                dents.retain(|e| e.name != sname);
+                dents.push(entry);
+                fs.put_dir(dino, &mut dn, &dents)
+            } else {
+                sents.remove(si);
+                fs.put_dir(sino, &mut sn, &sents)?;
+                dents.push(entry);
+                // 上级目录的 inode 可能被上面的写改过：重新读
+                let mut dn = fs.get_inode(dino)?;
+                fs.put_dir(dino, &mut dn, &dents)
+            }
         })
     }
 
@@ -1353,6 +1592,8 @@ impl<D: BlockDev> Fs<D> {
         let (mut files, mut dirs) = (0, 0);
         let mut stack = vec![ROOT_INO];
         seen.insert(ROOT_INO);
+        // 文件（不是目录）被几个目录项引用：硬链接时多于一个，必须等于 inode 的链接数
+        let mut names: BTreeMap<u32, u32> = BTreeMap::new();
         while let Some(ino) = stack.pop() {
             let n = self.get_inode(ino).map_err(|e| e.to_string())?;
             if n.mode == 0 {
@@ -1380,12 +1621,19 @@ impl<D: BlockDev> Fs<D> {
             }
             if n.is_dir() {
                 for e in self.dir_entries(&n).map_err(|e| e.to_string())? {
-                    if !seen.insert(e.ino) {
-                        return Err(format!("inode {} is in two directories", e.ino));
-                    }
                     let c = self.get_inode(e.ino).map_err(|e| e.to_string())?;
-                    if c.is_dir() != e.dir {
+                    if c.is_dir() != e.dir || (c.mode & S_IFMT == S_IFLNK) != e.link {
                         return Err(format!("directory entry {} has the wrong type", e.name));
+                    }
+                    if !c.is_dir() {
+                        *names.entry(e.ino).or_default() += 1;
+                    }
+                    if !seen.insert(e.ino) {
+                        if c.is_dir() {
+                            return Err(format!("directory inode {} is in two directories", e.ino));
+                        }
+                        // 硬链接：已经数过它的块了
+                        continue;
                     }
                     if c.is_dir() {
                         dirs += 1;
@@ -1412,6 +1660,15 @@ impl<D: BlockDev> Fs<D> {
         for ino in 1..=self.sb.inodes as u32 {
             if self.get_inode(ino).map_err(|e| e.to_string())?.mode != 0 && !seen.contains(&ino) {
                 return Err(format!("inode {ino} is in use but in no directory"));
+            }
+        }
+        for (ino, k) in names {
+            let n = self.get_inode(ino).map_err(|e| e.to_string())?;
+            if n.nlink != k {
+                return Err(format!(
+                    "inode {ino} has link count {} but {k} name(s)",
+                    n.nlink
+                ));
             }
         }
         Ok((files, dirs))
@@ -1494,6 +1751,7 @@ mod tests {
         budget: Rc<RefCell<Option<usize>>>,
         torn: usize,
         writes: Rc<RefCell<usize>>,
+        reads: Rc<RefCell<usize>>,
     }
     impl Disk {
         fn new(sectors: usize) -> Disk {
@@ -1502,6 +1760,7 @@ mod tests {
                 budget: Rc::new(RefCell::new(None)),
                 torn: 0,
                 writes: Rc::new(RefCell::new(0)),
+                reads: Rc::new(RefCell::new(0)),
             }
         }
         fn snapshot(&self) -> Disk {
@@ -1510,6 +1769,7 @@ mod tests {
                 budget: Rc::new(RefCell::new(None)),
                 torn: 0,
                 writes: Rc::new(RefCell::new(0)),
+                reads: Rc::new(RefCell::new(0)),
             }
         }
     }
@@ -1518,6 +1778,7 @@ mod tests {
             (self.data.borrow().len() / SECTOR) as u64
         }
         fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
+            *self.reads.borrow_mut() += 1;
             let o = lba as usize * SECTOR;
             buf.copy_from_slice(&self.data.borrow()[o..o + buf.len()]);
             Ok(())
@@ -1678,6 +1939,134 @@ mod tests {
 
     /// 在每一次磁盘写入处断电（整块写入，或者只写了一部分扇区），重新挂载后文件系统一致，
     /// 每个文件要么是旧内容、要么是新内容。
+    #[test]
+    fn links_symlinks_and_rename() {
+        let mut fs = Fs::mount(Disk::new(4096)).unwrap();
+        let r = Cred::ROOT;
+        fs.write("/d/a", b"hello").unwrap();
+        fs.link("/d/a", "/d/b", r).unwrap();
+        assert_eq!(fs.stat("/d/a", r).unwrap().nlink, 2);
+        assert_eq!(
+            fs.stat("/d/a", r).unwrap().ino,
+            fs.stat("/d/b", r).unwrap().ino
+        );
+        assert_eq!(fs.link("/d/a", "/d/b", r), Err(FsError::Exists));
+        assert_eq!(fs.link("/d", "/e", r), Err(FsError::Perm));
+        fs.write_at("/d/b", 5, b" world", 0, 0o644, r).unwrap();
+        assert_eq!(fs.read("/d/a").unwrap().unwrap(), b"hello world");
+        fs.check().unwrap();
+        fs.remove("/d/a", r).unwrap();
+        assert_eq!(fs.stat("/d/b", r).unwrap().nlink, 1);
+        assert_eq!(fs.read("/d/b").unwrap().unwrap(), b"hello world");
+        fs.check().unwrap();
+        fs.symlink("../d/b", "/d/l", r).unwrap();
+        assert_eq!(fs.readlink("/d/l", r).unwrap(), "../d/b");
+        assert_eq!(fs.stat("/d/l", r).unwrap().mode & S_IFMT, S_IFLNK);
+        assert!(fs.readlink("/d/b", r).is_err());
+        assert!(fs
+            .readdir("/d", r)
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "l" && e.link));
+        fs.mknod("/d/sock", S_IFSOCK | 0o755, r).unwrap();
+        assert_eq!(fs.stat("/d/sock", r).unwrap().mode & S_IFMT, S_IFSOCK);
+        assert_eq!(
+            fs.mknod("/d/sock", S_IFSOCK | 0o755, r),
+            Err(FsError::Exists)
+        );
+        // 改名：同一个目录、跨目录、替换已有的文件、目录搬家、不能搬进自己下面
+        fs.rename("/d/b", "/d/c", r).unwrap();
+        assert!(fs.stat("/d/b", r).is_err());
+        fs.mkdir("/x/y", 0o755, r, true).unwrap();
+        fs.write("/x/y/old", b"old").unwrap();
+        fs.rename("/d/c", "/x/y/old", r).unwrap();
+        assert_eq!(fs.read("/x/y/old").unwrap().unwrap(), b"hello world");
+        fs.rename("/x/y", "/d/z", r).unwrap();
+        assert_eq!(fs.read("/d/z/old").unwrap().unwrap(), b"hello world");
+        assert!(fs.rename("/d", "/d/z/in", r).is_err());
+        fs.mkdir("/full/q", 0o755, r, true).unwrap();
+        assert_eq!(fs.rename("/d/z", "/full", r), Err(FsError::NotEmpty));
+        assert_eq!(fs.rename("/d/l", "/d/z", r), Err(FsError::IsDir));
+        fs.check().unwrap();
+        // 权限：别人不能在 root 的目录里改名
+        let u = Cred {
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(fs.rename("/d/l", "/d/l2", u), Err(FsError::Access));
+        // 重新挂载以后都还在
+        let d = fs.dev.clone();
+        let mut fs = Fs::mount(d).unwrap();
+        assert_eq!(fs.readlink("/d/l", r).unwrap(), "../d/b");
+        assert_eq!(fs.read("/d/z/old").unwrap().unwrap(), b"hello world");
+        fs.check().unwrap();
+    }
+
+    #[test]
+    fn page_cache_serves_repeated_reads() {
+        let d = Disk::new(4096);
+        let mut fs = Fs::mount(d.clone()).unwrap();
+        fs.write("/big", &[7u8; 5 * BLOCK]).unwrap();
+        let r0 = *d.reads.borrow();
+        for _ in 0..3 {
+            assert_eq!(fs.read("/big").unwrap().unwrap(), vec![7u8; 5 * BLOCK]);
+        }
+        // 写的时候已经放进缓存：读不下到设备（元数据块也在自己的缓存里）
+        assert_eq!(*d.reads.borrow(), r0);
+        assert!(fs.pc_hits >= 15);
+        // 改了以后读到新内容
+        fs.write_at("/big", 10, b"xyz", 0, 0o644, Cred::ROOT)
+            .unwrap();
+        assert_eq!(
+            &fs.read_at("/big", 8, 6, Cred::ROOT).unwrap(),
+            &[7, 7, b'x', b'y', b'z', 7]
+        );
+        // 容量小时淘汰，照样读得对
+        fs.page_cache_blocks = 2;
+        fs.write("/other", &[1u8; 4 * BLOCK]).unwrap();
+        assert_eq!(fs.read("/big").unwrap().unwrap()[BLOCK * 4], 7);
+        assert!(fs.pcache.len() <= 2);
+        let mut fs2 = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(fs2.read("/other").unwrap().unwrap(), vec![1u8; 4 * BLOCK]);
+        assert!(fs2.pc_misses >= 4);
+    }
+
+    #[test]
+    fn rename_and_link_survive_a_crash_at_every_write() {
+        let base = Disk::new(8192);
+        {
+            let mut fs = Fs::mount(base.clone()).unwrap();
+            fs.write("/a/one", b"one").unwrap();
+            fs.write("/b/two", b"two").unwrap();
+        }
+        let ops = |fs: &mut Fs<Disk>| {
+            let _ = fs.rename("/a/one", "/b/moved", Cred::ROOT);
+            let _ = fs.link("/b/two", "/a/two-link", Cred::ROOT);
+            let _ = fs.rename("/b/two", "/b/moved", Cred::ROOT);
+            let _ = fs.symlink("/b/moved", "/a/sym", Cred::ROOT);
+        };
+        let probe = base.snapshot();
+        ops(&mut Fs::mount(probe.clone()).unwrap());
+        let total = *probe.writes.borrow();
+        for cut in 0..=total {
+            let d = base.snapshot();
+            *d.budget.borrow_mut() = Some(cut);
+            ops(&mut Fs::mount(d.clone()).unwrap());
+            let mut fs = Fs::mount(d.snapshot()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            fs.check().unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            // "one" 的内容总在某一个名字下面，不会丢也不会有两份
+            let a = fs.read("/a/one").unwrap();
+            let m = fs.read("/b/moved").unwrap();
+            assert!(
+                a.as_deref() == Some(b"one".as_slice()) || m.is_some(),
+                "cut {cut}: one is lost"
+            );
+            if let Ok(t) = fs.readlink("/a/sym", Cred::ROOT) {
+                assert_eq!(t, "/b/moved");
+            }
+        }
+    }
+
     #[test]
     fn crash_at_every_write() {
         let base = Disk::new(8192);

@@ -7,7 +7,10 @@
  *                     SIGTSTP 的默认动作是停、装了处理函数就调处理函数、kill(-pgid) 发给整个进程组、
  *                     停着的进程收到 SIGKILL 照样结束
  *   ktest inotify DIR inotify：IN_CREATE、IN_MODIFY、IN_CLOSE_WRITE、IN_MOVED_FROM / IN_MOVED_TO（同一个 cookie）、
- *                     IN_DELETE、IN_ATTRIB、IN_DELETE_SELF + IN_IGNORED，poll / epoll / 非阻塞读，inotify_rm_watch */
+ *                     IN_DELETE、IN_ATTRIB、IN_DELETE_SELF + IN_IGNORED，poll / epoll / 非阻塞读，inotify_rm_watch
+ *   ktest fsops DIR [OTHER]  DIR 里的硬链接（链接数、共用内容、删一个名字另一个还在）、符号链接（相对和绝对、
+ *                     readlink、lstat、跟随、悬空的 ENOENT）、改名（替换已有的文件、目录搬家、搬进自己下面 EINVAL）、
+ *                     AF_UNIX 的 socket 文件；OTHER 是另一个文件系统里的目录（跨文件系统改名 EXDEV） */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +24,9 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -246,11 +251,115 @@ static int inotify(const char *dir) {
   return 0;
 }
 
+static void put(const char *p, const char *s) {
+  int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "create %s", p);
+  CHECK(write(fd, s, strlen(s)) == (ssize_t)strlen(s), "write %s", p);
+  close(fd);
+}
+static char *get(const char *p) {
+  static char buf[256];
+  int fd = open(p, O_RDONLY);
+  if (fd < 0) return 0;
+  ssize_t k = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  buf[k < 0 ? 0 : k] = 0;
+  return buf;
+}
+
+static int fsops(const char *dir, const char *other) {
+  char a[300], b[300], c[300], l[300], abs[300], d1[300], d2[300], x[300], sk[300];
+  mkdir(dir, 0755);
+  snprintf(a, sizeof a, "%s/a", dir);
+  snprintf(b, sizeof b, "%s/b", dir);
+  snprintf(c, sizeof c, "%s/c", dir);
+  snprintf(l, sizeof l, "%s/l", dir);
+  snprintf(abs, sizeof abs, "%s/abs", dir);
+  snprintf(d1, sizeof d1, "%s/d1", dir);
+  snprintf(d2, sizeof d2, "%s/d2", dir);
+  snprintf(sk, sizeof sk, "%s/s.sock", dir);
+  /* 硬链接 */
+  put(a, "one");
+  CHECK(link(a, b) == 0, "link");
+  struct stat sa, sb;
+  CHECK(stat(a, &sa) == 0 && stat(b, &sb) == 0, "stat");
+  CHECK(sa.st_nlink == 2 && sb.st_nlink == 2 && sa.st_ino == sb.st_ino, "nlink %lu %lu ino %lu %lu",
+        (unsigned long)sa.st_nlink, (unsigned long)sb.st_nlink, (unsigned long)sa.st_ino, (unsigned long)sb.st_ino);
+  int fd = open(b, O_WRONLY | O_APPEND);
+  CHECK(fd >= 0 && write(fd, "+two", 4) == 4, "append via the second name");
+  close(fd);
+  CHECK(!strcmp(get(a), "one+two"), "both names share the content: %s", get(a));
+  CHECK(link(a, b) < 0 && errno == EEXIST, "link onto an existing name: EEXIST");
+  CHECK(unlink(a) == 0, "unlink one name");
+  CHECK(stat(b, &sb) == 0 && sb.st_nlink == 1 && !strcmp(get(b), "one+two"), "the other name keeps the data");
+  /* 符号链接 */
+  CHECK(symlink("b", l) == 0, "symlink relative");
+  char t[256] = {0};
+  CHECK(readlink(l, t, sizeof t) == 1 && t[0] == 'b', "readlink: %s", t);
+  struct stat sl;
+  CHECK(lstat(l, &sl) == 0 && S_ISLNK(sl.st_mode), "lstat says S_IFLNK (%o)", sl.st_mode);
+  CHECK(stat(l, &sl) == 0 && S_ISREG(sl.st_mode), "stat follows the link");
+  CHECK(get(l) && !strcmp(get(l), "one+two"), "open follows the link");
+  CHECK(symlink("/etc/hostname", abs) == 0, "symlink absolute");
+  CHECK(get(abs) && strlen(get(abs)) > 0, "an absolute target is resolved from the container root");
+  snprintf(x, sizeof x, "%s/dangling", dir);
+  CHECK(symlink("nowhere", x) == 0, "dangling symlink");
+  CHECK(open(x, O_RDONLY) < 0 && errno == ENOENT, "a dangling link gives ENOENT");
+  CHECK(unlink(x) == 0 && unlink(abs) == 0, "unlink links");
+  /* 改名 */
+  CHECK(rename(b, c) == 0, "rename");
+  CHECK(access(b, F_OK) < 0 && !strcmp(get(c), "one+two"), "renamed");
+  put(b, "replaced");
+  CHECK(rename(c, b) == 0 && !strcmp(get(b), "one+two") && access(c, F_OK) < 0, "rename replaces an existing file");
+  CHECK(get(l) && !strcmp(get(l), "one+two"), "the relative link points at the new file");
+  mkdir(d1, 0755);
+  snprintf(x, sizeof x, "%s/x", d1);
+  put(x, "in d1");
+  CHECK(rename(d1, d2) == 0, "rename a directory");
+  snprintf(x, sizeof x, "%s/x", d2);
+  CHECK(get(x) && !strcmp(get(x), "in d1"), "its contents moved with it");
+  snprintf(x, sizeof x, "%s/inner", d2);
+  CHECK(rename(d2, x) < 0 && errno == EINVAL, "moving a directory into itself: EINVAL");
+  if (other) {
+    char o[300];
+    snprintf(o, sizeof o, "%s/moved", other);
+    CHECK(rename(b, o) < 0 && errno == EXDEV, "rename to another file system: EXDEV (%d)", errno);
+  }
+  /* AF_UNIX 的 socket 文件 */
+  unlink(sk);
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un un = {.sun_family = AF_UNIX};
+  snprintf(un.sun_path, sizeof un.sun_path, "%s", sk);
+  CHECK(bind(s, (struct sockaddr *)&un, sizeof un) == 0, "bind %s", sk);
+  CHECK(listen(s, 4) == 0, "listen");
+  struct stat ss;
+  CHECK(stat(sk, &ss) == 0 && S_ISSOCK(ss.st_mode), "the socket file is S_IFSOCK (%o)", ss.st_mode);
+  pid_t p = fork();
+  if (p == 0) {
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (connect(cfd, (struct sockaddr *)&un, sizeof un) != 0) _exit(1);
+    if (write(cfd, "ping", 4) != 4) _exit(2);
+    _exit(0);
+  }
+  int cfd = accept(s, 0, 0);
+  CHECK(cfd >= 0, "accept");
+  char buf[8] = {0};
+  CHECK(read(cfd, buf, 4) == 4 && !strcmp(buf, "ping"), "data over the socket file: %s", buf);
+  int st;
+  CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0, "client: %#x", st);
+  close(cfd);
+  close(s);
+  CHECK(unlink(sk) == 0, "unlink the socket file");
+  printf("fsops: hard links, symlinks, rename and AF_UNIX socket files in %s ok\n", dir);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "vdso")) return vdso(argc > 2 ? atoi(argv[2]) : 1000);
   if (!strcmp(argv[1], "jobctl")) return jobctl();
   if (!strcmp(argv[1], "inotify")) return inotify(argc > 2 ? argv[2] : "/tmp/watched");
+  if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;
 }

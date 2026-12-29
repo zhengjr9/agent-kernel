@@ -495,6 +495,42 @@ impl Br<'_, '_> {
 }
 
 impl lfs::Host for Br<'_, '_> {
+    fn vrename(&mut self, m: usize, from: &str, to: &str) -> Result<(), i32> {
+        match (self.local_full(m, from), self.local_full(m, to)) {
+            (Some(a), Some(b)) => crate::vfs::rename(&a, &b, self.io.cred).map_err(|e| fs_err(&e)),
+            // 控制面的卷：没有改名
+            _ => Err(EXDEV),
+        }
+    }
+    fn vlink(&mut self, m: usize, from: &str, to: &str) -> Result<(), i32> {
+        match (self.local_full(m, from), self.local_full(m, to)) {
+            (Some(a), Some(b)) => crate::vfs::link(&a, &b, self.io.cred).map_err(|e| fs_err(&e)),
+            _ => Err(EPERM),
+        }
+    }
+    fn vsymlink(&mut self, m: usize, target: &str, rel: &str) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::symlink(target, &p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Err(EPERM),
+        }
+    }
+    fn vmksock(&mut self, m: usize, rel: &str, mode: u32) -> Result<u64, i32> {
+        let p = self.local_full(m, rel).ok_or(EOPNOTSUPP)?;
+        crate::vfs::mknod(
+            &p,
+            ak_proto::akfs2::S_IFSOCK | (mode & 0o7777),
+            self.io.cred,
+        )
+        .map_err(|e| fs_err(&e))?;
+        let st = crate::vfs::stat(&p, self.io.cred).map_err(|e| fs_err(&e))?;
+        Ok(st.ino as u64 + 0x1_0000_0000)
+    }
+    fn vreadlink(&mut self, m: usize, rel: &str) -> Result<String, i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::readlink(&p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Err(EINVAL),
+        }
+    }
     fn vstat(&mut self, m: usize, rel: &str) -> Result<VStat, i32> {
         if let Some(full) = self.local_full(m, rel) {
             let st = crate::vfs::stat(&full, self.io.cred).map_err(|e| fs_err(&e))?;
@@ -506,6 +542,9 @@ impl lfs::Host for Br<'_, '_> {
                 gid: st.gid,
                 mtime: st.mtime,
                 ino: st.ino as u64 + 0x1_0000_0000,
+                link: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFLNK,
+                nlink: st.nlink,
+                sock: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFSOCK,
             });
         }
         // 控制面的卷：文件按整个读出来看大小；读不出来再看是不是目录（列得出东西的才算）
@@ -1110,8 +1149,11 @@ fn proc_files(fs: &mut Fs, limit: u64) {
     }
     let kb = limit >> 10;
     let free = (crate::mm::free_bytes() >> 10).min(kb);
+    // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
+    let cached = crate::vfs::page_cache().2 as u64 * 4;
+    let shmem = crate::mm::shared_pages() * 4;
     let meminfo = format!(
-        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
     );
     let now = crate::rtc::unix_now();
     for (path, body) in [
@@ -1233,6 +1275,27 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         });
     }
     let mut fs = Fs::new(mem, mounts, spec.uid, spec.gid);
+    // 节点磁盘上的卷（hostPath / local）里的符号链接：路径解析时跟随（akfs v2 有符号链接）
+    if !spec.mounts.is_empty() {
+        let prefixes: Vec<String> = spec
+            .mounts
+            .iter()
+            .map(|m| m.prefix.trim_end_matches('/').to_string())
+            .collect();
+        let cred = Cred {
+            uid: spec.uid,
+            gid: spec.gid,
+        };
+        fs.vol_links = Some(Box::new(move |m, rel| {
+            let pre = prefixes.get(m)?;
+            let full = if rel.is_empty() {
+                pre.clone()
+            } else {
+                format!("{pre}/{rel}")
+            };
+            crate::vfs::readlink(&full, cred).ok()
+        }));
+    }
     let limit = if spec.mem > 0 {
         spec.mem as u64
     } else {
@@ -3845,7 +3908,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             };
             let from = tryr!(lp.cstr(op));
             let to = tryr!(lp.cstr(np));
-            tryr!(pod.fs.renameat(&lp.g().files, od, &from, nd, &to));
+            tryr!(pod.fs.renameat(br!(), &lp.g().files, od, &from, nd, &to));
             0
         }
         nr::LINK | nr::LINKAT => {
@@ -3856,7 +3919,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             };
             let from = tryr!(lp.cstr(op));
             let to = tryr!(lp.cstr(np));
-            tryr!(pod.fs.linkat(&lp.g().files, od, &from, nd, &to));
+            tryr!(pod.fs.linkat(br!(), &lp.g().files, od, &from, nd, &to));
             0
         }
         nr::SYMLINK | nr::SYMLINKAT => {
@@ -3882,7 +3945,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             let target = if path == "/proc/self/exe" {
                 lp.g().exe.clone()
             } else {
-                tryr!(pod.fs.readlinkat(&lp.g().files, dirfd, &path))
+                tryr!(pod.fs.readlinkat(br!(), &lp.g().files, dirfd, &path))
             };
             let k = target.len().min(cap as usize);
             tryr!(lp.wr(buf, &target.as_bytes()[..k]));

@@ -133,7 +133,14 @@ fn lookup(lp: LProc, a: &Addr) -> Result<EpRef<FileRef>, i32> {
         Addr::Unnamed => Err(EINVAL),
         Addr::Abstract(n) => p.unix.lookup_abstract(n).ok_or(ECONNREFUSED),
         Addr::Path(path) => {
-            let id = p.fs.sock_at(&lp.g().files, &path_str(path))?;
+            let id = p.fs.sock_at(
+                &mut super::Br {
+                    host: super::host(lp.sh),
+                    io: &mut p.io,
+                },
+                &lp.g().files,
+                &path_str(path),
+            )?;
             p.unix.lookup_path(id).ok_or(ECONNREFUSED)
         }
     }
@@ -153,6 +160,10 @@ fn bind(lp: LProc, e: &EpRef<FileRef>, a: Addr) -> Result<(), i32> {
         Addr::Path(path) => {
             let id = p.unix.bind_path(e);
             p.fs.mksock(
+                &mut super::Br {
+                    host: super::host(lp.sh),
+                    io: &mut p.io,
+                },
                 &lp.g().files,
                 &path_str(&path),
                 id,
