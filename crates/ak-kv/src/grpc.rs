@@ -26,10 +26,12 @@ use std::time::{Duration, Instant};
 const MAX_MSG: usize = 64 << 20;
 
 pub fn serve_conn(r: BufReader<Sock>, w: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
+    // 客户端证书的 CN（开了认证、请求没带令牌时当用户名）
+    let cn = w.peer_cn();
     let pool = Rc::new(Pool::new());
     let fast: Rc<Fast> = Rc::new(Fast::new(sh.clone()));
     h2::serve(r, w, move |sid, headers, out| {
-        open_stream(&sh, &pool, &fast, sid, headers, out)
+        open_stream(&sh, &pool, &fast, sid, headers, out, &cn)
     })
 }
 
@@ -248,7 +250,16 @@ fn open_stream(
     sid: u32,
     headers: Vec<(String, String)>,
     out: &Out,
+    cn: &Option<String>,
 ) -> Sink {
+    let ctx = api::AuthCtx {
+        token: headers
+            .iter()
+            .find(|(n, _)| n == "token")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default(),
+        cn: cn.clone(),
+    };
     let path = headers
         .iter()
         .find(|(n, _)| n == ":path")
@@ -259,12 +270,24 @@ fn open_stream(
         .iter()
         .any(|(n, v)| n == "content-type" && v.starts_with("application/grpc"));
     if !grpc {
-        return gateway_stream(sh, pool, sid, &headers, out);
+        let mut ctx = ctx;
+        ctx.token = headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        return gateway_stream(sh, pool, sid, &headers, out, ctx);
     }
     match path.as_str() {
-        "/etcdserverpb.Watch/Watch" => {
-            stream_thread(sh, sid, out, encoding_of(&headers), "watch", watch_stream)
-        }
+        "/etcdserverpb.Watch/Watch" => stream_thread(
+            sh,
+            sid,
+            out,
+            encoding_of(&headers),
+            "watch",
+            watch_stream,
+            ctx,
+        ),
         "/etcdserverpb.Lease/LeaseKeepAlive" => stream_thread(
             sh,
             sid,
@@ -272,6 +295,7 @@ fn open_stream(
             encoding_of(&headers),
             "keepalive",
             keepalive_stream,
+            ctx,
         ),
         "/etcdserverpb.Maintenance/Snapshot" => stream_thread(
             sh,
@@ -280,6 +304,7 @@ fn open_stream(
             encoding_of(&headers),
             "snapshot",
             snapshot_stream,
+            ctx,
         ),
         _ => {
             // 一元调用：收完一条消息，等 END_STREAM 再处理
@@ -315,14 +340,17 @@ fn open_stream(
                             )
                         }
                     };
+                    if let Err(e) = check_rpc(&sh, &ctx, &path, &m) {
+                        return reply(&out, sid, gz, Err(e));
+                    }
                     match fast.try_start(&out, sid, gz, &path, &m) {
                         Start::Done(r) => return reply(&out, sid, gz, r),
                         Start::Pending => return,
                         Start::Pool => {}
                     }
-                    let (sh, out, path) = (sh.clone(), out.clone(), path.clone());
+                    let (sh, out, path, ctx) = (sh.clone(), out.clone(), path.clone(), ctx.clone());
                     pool.submit(Box::new(move || {
-                        reply(&out, sid, gz, unary(&sh, &path, &m));
+                        reply(&out, sid, gz, unary(&sh, &ctx, &path, &m));
                     }));
                 }
                 _ => {}
@@ -338,6 +366,7 @@ fn gateway_stream(
     sid: u32,
     headers: &[(String, String)],
     out: Out,
+    ctx: api::AuthCtx,
 ) -> Sink {
     let get = |k: &str| {
         headers
@@ -357,12 +386,13 @@ fn gateway_stream(
             }
         }
         Event::End => {
-            let (sh, out, method, path, body) = (
+            let (sh, out, method, path, body, ctx) = (
                 sh.clone(),
                 out.clone(),
                 method.clone(),
                 path.clone(),
                 std::mem::take(&mut body),
+                ctx.clone(),
             );
             pool.submit(Box::new(move || {
                 let (code, text) = if path == "/v3/watch" {
@@ -371,7 +401,7 @@ fn gateway_stream(
                         "{\"error\":\"akv: /v3/watch needs HTTP/1.1\",\"code\":12}".to_string(),
                     )
                 } else {
-                    crate::server::route(&sh, &method, &path, &body)
+                    crate::server::route(&sh, &ctx, &method, &path, &body)
                 };
                 out.headers(
                     sid,
@@ -655,7 +685,7 @@ enum In {
     Events(i64, WatchMsg),
 }
 
-type StreamFn = fn(Arc<Shared>, u32, Out, Receiver<In>, Sender<In>);
+type StreamFn = fn(Arc<Shared>, u32, Out, Receiver<In>, Sender<In>, api::AuthCtx);
 
 fn stream_thread(
     sh: &Arc<Shared>,
@@ -664,12 +694,13 @@ fn stream_thread(
     encoding: String,
     name: &str,
     f: StreamFn,
+    ctx: api::AuthCtx,
 ) -> Sink {
     let (tx, rx) = mpsc::channel();
     let (sh2, out2, tx2) = (sh.clone(), out.clone(), tx.clone());
     if std::thread::Builder::new()
         .name(format!("grpc-{name}"))
-        .spawn(move || f(sh2, sid, out2, rx, tx2))
+        .spawn(move || f(sh2, sid, out2, rx, tx2, ctx))
         .is_err()
     {
         send_err(&out, sid, code::UNAVAILABLE, "akv: cannot start a thread");
@@ -707,7 +738,168 @@ fn cur_rev(sh: &Shared) -> i64 {
     sh.mvcc.read().unwrap().rev
 }
 
-fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
+/// 开了认证时，一元调用要的权限（和 etcd 一样；见 `api::authorize`）
+fn check_rpc(sh: &Shared, ctx: &api::AuthCtx, path: &str, b: &[u8]) -> Result<(), Fail> {
+    if !api::auth_enabled(sh) {
+        return Ok(());
+    }
+    let (svc, method) = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .unwrap_or(("", ""));
+    use api::Need;
+    let needs: Vec<Need> = match (svc, method) {
+        ("etcdserverpb.KV", "Range") => api::needs_range(&pb::range_req(b).map_err(bad)?.0),
+        ("etcdserverpb.KV", "Put") => api::needs_put(&pb::put_req(b).map_err(bad)?),
+        ("etcdserverpb.KV", "DeleteRange") => api::needs_delete(&pb::delete_req(b).map_err(bad)?),
+        ("etcdserverpb.KV", "Txn") => match pb::txn_req(b) {
+            Ok(t) => api::needs_txn(&t),
+            Err(_) => return Ok(()), // 请求本身的错由后面报
+        },
+        ("etcdserverpb.Lease", "LeaseRevoke") => {
+            vec![Need::LeaseRevoke(pb::ints::<1>(b).map_err(bad)?[0])]
+        }
+        ("etcdserverpb.Lease", "LeaseTimeToLive") => {
+            let [id, keys] = pb::ints::<2>(b).map_err(bad)?;
+            if keys != 0 {
+                vec![Need::LeaseKeys(id)]
+            } else {
+                Vec::new()
+            }
+        }
+        (
+            "etcdserverpb.Cluster",
+            "MemberAdd" | "MemberRemove" | "MemberUpdate" | "MemberPromote",
+        ) => {
+            vec![Need::Admin]
+        }
+        (
+            "etcdserverpb.Maintenance",
+            "Defragment" | "Snapshot" | "Hash" | "HashKV" | "MoveLeader" | "Downgrade",
+        ) => vec![Need::Admin],
+        // 和 etcd 一样，开了认证以后 AuthStatus 也只有 root 能看
+        ("etcdserverpb.Auth", "Authenticate" | "UserGet" | "RoleGet") => Vec::new(),
+        ("etcdserverpb.Auth", _) => vec![Need::Admin],
+        _ => Vec::new(),
+    };
+    api::authorize(sh, ctx, &needs).map_err(fail)
+}
+
+/// 认证接口的请求里的字符串字段
+fn auth_fields(b: &[u8]) -> Result<HashMap<u32, Vec<u8>>, Fail> {
+    let mut m = HashMap::new();
+    pb::each(b, |n, v| {
+        m.insert(n, v.bytes().to_vec());
+        Ok(())
+    })
+    .map_err(bad)?;
+    Ok(m)
+}
+
+fn auth_unary(sh: &Shared, ctx: &api::AuthCtx, method: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
+    let f = auth_fields(b)?;
+    let s = |n: u32| {
+        String::from_utf8_lossy(f.get(&n).map(|v| v.as_slice()).unwrap_or(&[])).into_owned()
+    };
+    let bs = |n: u32| f.get(&n).cloned().unwrap_or_default();
+    let done = |rev: i64| Ok(pb::header_only(&hdr(sh, rev)));
+    let list = |items: Vec<String>, rev: i64| {
+        let mut e = Enc::new();
+        pb::header(&mut e, 1, &hdr(sh, rev));
+        for x in items {
+            e.raw(2, x.as_bytes());
+        }
+        Ok(e.done())
+    };
+    match method {
+        "AuthStatus" => {
+            let (on, arev, rev) = api::auth_status(sh);
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            e.bool(2, on).u64(3, arev);
+            Ok(e.done())
+        }
+        "Authenticate" => {
+            let (token, rev) = api::authenticate(sh, &s(1), &s(2)).map_err(fail)?;
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            e.str(2, &token);
+            Ok(e.done())
+        }
+        "AuthEnable" => done(api::auth_enable(sh).map_err(fail)?),
+        "AuthDisable" => done(api::auth_disable(sh).map_err(fail)?),
+        "UserAdd" => {
+            // options（字段 3）里的 no_password（字段 1）
+            let mut no_pw = false;
+            if let Some(o) = f.get(&3) {
+                pb::each(o, |n, v| {
+                    if n == 1 {
+                        no_pw = v.bool();
+                    }
+                    Ok(())
+                })
+                .map_err(bad)?;
+            }
+            done(api::user_add(sh, &s(1), &s(2), no_pw).map_err(fail)?)
+        }
+        "UserDelete" => done(api::user_delete(sh, &s(1)).map_err(fail)?),
+        "UserChangePassword" => done(api::user_change_password(sh, &s(1), &s(2)).map_err(fail)?),
+        "UserGrantRole" => done(api::user_grant_role(sh, &s(1), &s(2)).map_err(fail)?),
+        "UserRevokeRole" => done(api::user_revoke_role(sh, &s(1), &s(2)).map_err(fail)?),
+        "RoleAdd" => done(api::role_add(sh, &s(1)).map_err(fail)?),
+        "RoleDelete" => done(api::role_delete(sh, &s(1)).map_err(fail)?),
+        "UserGet" => {
+            let (roles, rev) = api::user_get(sh, ctx, &s(1)).map_err(fail)?;
+            list(roles, rev)
+        }
+        "UserList" => {
+            let (users, rev) = api::user_list(sh).map_err(fail)?;
+            list(users, rev)
+        }
+        "RoleList" => {
+            let (roles, rev) = api::role_list(sh).map_err(fail)?;
+            list(roles, rev)
+        }
+        "RoleGet" => {
+            let (perms, rev) = api::role_get(sh, ctx, &s(1)).map_err(fail)?;
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            for p in perms {
+                e.msg(2, |e| {
+                    e.u64(1, p.typ as u64)
+                        .bytes(2, &p.key)
+                        .bytes(3, &p.range_end);
+                });
+            }
+            Ok(e.done())
+        }
+        "RoleGrantPermission" => {
+            let mut perm = crate::auth::Perm {
+                typ: 0,
+                key: Vec::new(),
+                range_end: Vec::new(),
+            };
+            pb::each(&bs(2), |n, v| {
+                match n {
+                    1 => perm.typ = v.u64().min(2) as u8,
+                    2 => perm.key = v.bytes().to_vec(),
+                    3 => perm.range_end = v.bytes().to_vec(),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(bad)?;
+            done(api::role_grant(sh, &s(1), perm).map_err(fail)?)
+        }
+        "RoleRevokePermission" => done(api::role_revoke(sh, &s(1), &bs(2), &bs(3)).map_err(fail)?),
+        m => Err((
+            code::UNIMPLEMENTED,
+            format!("unknown method {m} for service etcdserverpb.Auth"),
+        )),
+    }
+}
+
+fn unary(sh: &Shared, ctx: &api::AuthCtx, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
     let (svc, method) = path
         .trim_start_matches('/')
         .split_once('/')
@@ -810,7 +1002,7 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
         }
         ("etcdserverpb.Cluster", "MemberPromote") => {
             let [id] = pb::ints::<1>(b).map_err(bad)?;
-            let (ms, _) = api::member_promote(sh, id as u64).map_err(fail)?;
+            let (ms, _) = api::member_promote(sh, ctx, id as u64).map_err(fail)?;
             Ok(pb::members_resp(&hdr(sh, 0), None, &ms))
         }
         ("etcdserverpb.Maintenance", "Status") => {
@@ -860,33 +1052,17 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
             e.u64(2, h as u64);
             Ok(e.done())
         }
-        ("etcdserverpb.Auth", "AuthStatus") => {
-            // 没有认证：enabled 是 false，authRevision 和新的 etcd 一样是 1
-            let mut e = Enc::new();
-            pb::header(&mut e, 1, &hdr(sh, cur_rev(sh)));
-            e.u64(3, 1);
-            Ok(e.done())
-        }
-        ("etcdserverpb.Auth", "Authenticate") => Err((
-            code::FAILED_PRECONDITION,
-            "etcdserver: authentication is not enabled".into(),
-        )),
+        ("etcdserverpb.Auth", m) => auth_unary(sh, ctx, m, b),
         // grpc.health.v1：SERVING（有主副本时）
         ("grpc.health.v1.Health", "Check") => {
             let mut e = Enc::new();
             e.u64(1, if sh.status().leader != 0 { 1 } else { 2 });
             Ok(e.done())
         }
-        ("etcdserverpb.Cluster", m)
-        | ("etcdserverpb.Maintenance", m)
-        | ("etcdserverpb.Auth", m)
-            if !m.is_empty() =>
-        {
-            Err((
-                code::UNIMPLEMENTED,
-                format!("akv: {svc}/{m} is not supported"),
-            ))
-        }
+        ("etcdserverpb.Cluster", m) | ("etcdserverpb.Maintenance", m) if !m.is_empty() => Err((
+            code::UNIMPLEMENTED,
+            format!("akv: {svc}/{m} is not supported"),
+        )),
         ("etcdserverpb.KV" | "etcdserverpb.Lease" | "etcdserverpb.Watch", m) => Err((
             code::UNIMPLEMENTED,
             format!("unknown method {m} for service {svc}"),
@@ -1014,7 +1190,14 @@ fn unregister(sh: &Shared, hub: i64) {
     }
 }
 
-fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sender<In>) {
+fn watch_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    tx: Sender<In>,
+    ctx: api::AuthCtx,
+) {
     out.headers(sid, resp_headers(), false);
     let mut ws: HashMap<i64, WatchState> = HashMap::new();
     let mut by_hub: HashMap<i64, i64> = HashMap::new();
@@ -1070,6 +1253,25 @@ fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sende
                 Ok(WatchReq::Create(mut c)) => {
                     if c.key.is_empty() {
                         c.key = vec![0];
+                    }
+                    if api::authorize(
+                        &sh,
+                        &ctx,
+                        &[api::Need::Read(c.key.clone(), c.range_end.clone())],
+                    )
+                    .is_err()
+                    {
+                        // 和 etcd 一样：watch_id 是 -1，created 和 canceled 一起送
+                        let r = WatchResp {
+                            watch_id: -1,
+                            created: true,
+                            canceled: true,
+                            cancel_reason:
+                                "rpc error: code = PermissionDenied desc = etcdserver: permission denied",
+                            ..Default::default()
+                        };
+                        send_msg(&out, sid, &pb::watch_resp(&hdr(&sh, cur_rev(&sh)), &r));
+                        continue;
                     }
                     let id = if c.watch_id != 0 {
                         c.watch_id
@@ -1236,7 +1438,14 @@ fn create_watch(
 
 // ------------------------------------------------------------------ LeaseKeepAlive
 
-fn keepalive_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: Sender<In>) {
+fn keepalive_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    _tx: Sender<In>,
+    _ctx: api::AuthCtx,
+) {
     out.headers(sid, resp_headers(), false);
     while let Ok(m) = rx.recv() {
         match m {
@@ -1299,7 +1508,17 @@ pub fn snapshot_file(state: &[u8]) -> Vec<u8> {
     b
 }
 
-fn snapshot_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: Sender<In>) {
+fn snapshot_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    _tx: Sender<In>,
+    ctx: api::AuthCtx,
+) {
+    if let Err(e) = api::authorize(&sh, &ctx, &[api::Need::Admin]) {
+        return send_err(&out, sid, api::grpc_code(&e), &e);
+    }
     // 请求是空的：等它发完
     loop {
         match rx.recv() {

@@ -27,6 +27,7 @@ dependencies = [
 name = "ak-kv"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustls",
 ]
 

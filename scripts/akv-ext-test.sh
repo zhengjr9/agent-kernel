@@ -82,8 +82,9 @@ fi
 
 echo "== member update"
 # 改一个跟随者的副本地址（改主副本的话，别的副本的回答送不到它那里，它要等重启以后才收得到）
+L=$(leader_of 1); F=$(( L % 3 + 1 )); G=$(( F % 3 + 1 ))
 U=$G; UX=$(printf '%x' "$U")
-UP=$(ctl "$L" member update "$UX" --peer-urls=http://127.0.0.1:14699)
+UP=$(ctl "$L" member update "$UX" --peer-urls=http://127.0.0.1:14699 || true)
 [[ "$UP" =~ ^Member\ +$UX\ updated\ in\ cluster ]] && pass "member update prints what etcdctl prints for etcd" || fail "member update: $UP"
 ctl "$L" member list -w json | jget '[m for m in d["members"] if m["ID"] == '"$U"'][0]["peerURLs"]' | grep -q 14699 \
   && pass "member list shows the new peer URL" || fail "member list after update"
@@ -199,5 +200,46 @@ TKA=$!
 sleep 4
 [[ "$(tctl alice get tls/leased --print-value-only)" == x ]] && pass "a lease kept alive through a follower over TLS (renewal forwarded to the leader over https)" || fail "tls keepalive"
 kill $TKA 2>/dev/null || true; wait $TKA 2>/dev/null || true
+
+echo "== auth and RBAC over TLS: client certificate CNs as users, restarts"
+tctl root user add root:rootpw >/dev/null
+tctl root user add alice --no-password >/dev/null
+tctl root role add tlsread >/dev/null
+tctl root role grant-permission tlsread read tls/ --prefix >/dev/null
+tctl root user grant-role alice tlsread >/dev/null
+[[ "$(tctl root auth enable)" == "Authentication Enabled" ]] && pass "auth enable (etcdctl adds the root role)" || fail "auth enable"
+[[ "$(tctl alice get tls/k --print-value-only)" == v ]] && pass "the certificate CN alice reads with its role, without a password" || fail "cn read"
+[[ "$(tctl alice put tls/k x)" == "Error: etcdserver: permission denied" ]] && pass "alice may not write" || fail "cn write"
+[[ "$(tctl bob get tls/k)" == "Error: etcdserver: permission denied" ]] && pass "a certificate whose CN is no user is denied" || fail "bob"
+[[ "$(tctl root put tls/k2 y)" == OK ]] && pass "the CN root writes" || fail "root"
+[[ "$(tctl alice --user root:rootpw put tls/k3 z)" == OK ]] && pass "a password token beats the certificate CN" || fail "token"
+for n in 1 2 3; do stop "$n"; done
+for n in 1 2 3; do
+  "$AKV" --name "$n" --data-dir "$W/d$n" --listen-client-urls "https://127.0.0.1:$(cport "$n")" \
+    --listen-peer-urls "https://127.0.0.1:$(pport "$n")" --initial-cluster "$ST" --initial-cluster-clients "$SC" \
+    "${TLSARGS[@]}" 2>>"$W/tls$n.log" &
+  PIDN[$n]=$!; PIDS+=($!)
+done
+wait_for "the TLS cluster comes back after all three restart" 15 tls_up
+st_after() { [[ "$(tctl root auth status | head -1)" == "Authentication Status: true" && "$(tctl alice put tls/k x)" == "Error: etcdserver: permission denied" ]]; }
+wait_for "users, roles and auth enable survive the restart (WAL replay)" 10 st_after
+
+if [[ -n "${ETCD_BIN:-}" ]]; then
+  echo "== etcdctl user / role / auth against etcd and akv"
+  for n in 1 2 3; do stop "$n"; done
+  rm -rf "$W/d1" "$W/etcd2"
+  CLIENTS="" start 1 "$C1"
+  "$ETCD_BIN" --name e2 --data-dir "$W/etcd2" --listen-client-urls http://127.0.0.1:14780 --advertise-client-urls http://127.0.0.1:14780 \
+    --listen-peer-urls http://127.0.0.1:14781 --initial-advertise-peer-urls http://127.0.0.1:14781 \
+    --initial-cluster e2=http://127.0.0.1:14781 >"$W/etcd2.log" 2>&1 &
+  PIDS+=($!)
+  wait_for "a fresh etcd" 20 curl -sf -m 1 http://127.0.0.1:14780/health
+  wait_for "a fresh akv" 10 has_leader 1
+  if python3 scripts/akv-auth.py "$ETCDCTL" 127.0.0.1:14780 "127.0.0.1:$(cport 1)" >"$W/auth-compat.out" 2>&1; then
+    pass "etcd and akv print $(tail -1 "$W/auth-compat.out") (users, roles, permissions, tokens, denials)"
+  else
+    cat "$W/auth-compat.out"; fail "auth compat"
+  fi
+fi
 
 echo "akv ext test passed ($PASS checks)"

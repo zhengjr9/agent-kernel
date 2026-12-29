@@ -47,6 +47,8 @@ struct Req {
     path: String,
     body: Vec<u8>,
     keep_alive: bool,
+    /// Authorization 头（etcd 网关的令牌）
+    token: String,
 }
 
 fn read_req(r: &mut BufReader<Sock>) -> std::io::Result<Option<Req>> {
@@ -60,6 +62,7 @@ fn read_req(r: &mut BufReader<Sock>) -> std::io::Result<Option<Req>> {
     let http10 = parts.next().is_some_and(|v| v == "HTTP/1.0");
     let mut len = 0usize;
     let mut keep_alive = !http10;
+    let mut token = String::new();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 {
@@ -75,6 +78,8 @@ fn read_req(r: &mut BufReader<Sock>) -> std::io::Result<Option<Req>> {
                 len = v.parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("connection") {
                 keep_alive = !v.eq_ignore_ascii_case("close");
+            } else if k.eq_ignore_ascii_case("authorization") {
+                token = v.to_string();
             }
         }
     }
@@ -88,6 +93,7 @@ fn read_req(r: &mut BufReader<Sock>) -> std::io::Result<Option<Req>> {
         path,
         body,
         keep_alive,
+        token,
     }))
 }
 
@@ -95,6 +101,7 @@ fn conn(s: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
     // HTTP/2：明文时看连接序言（事先知道对方说 HTTP/2，gRPC 的 h2c 就是这样），TLS 时看 ALPN
     // （没商定 ALPN 的再看序言）
     let mut w = s.try_clone()?;
+    let cn = s.peer_cn();
     let h2 = match &s {
         Sock::Plain(t) => crate::h2::is_preface(t)?,
         Sock::Tls(_) => s.alpn().as_deref() == Some(b"h2"),
@@ -109,11 +116,15 @@ fn conn(s: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
     }
     while let Some(req) = read_req(&mut r)? {
         let path = req.path.split('?').next().unwrap_or("").to_string();
+        let ctx = api::AuthCtx {
+            token: req.token.clone(),
+            cn: cn.clone(),
+        };
         // 流式的接口自己写回答
         if path == "/v3/watch" {
-            return watch(&mut w, &sh, &req.body);
+            return watch(&mut w, &sh, &ctx, &req.body);
         }
-        let (code, body) = route(&sh, &req.method, &path, &req.body);
+        let (code, body) = route(&sh, &ctx, &req.method, &path, &req.body);
         let reason = match code {
             200 => "OK",
             400 => "Bad Request",
@@ -462,7 +473,13 @@ fn parse_body(body: &[u8]) -> Result<Json, (u16, String)> {
     Json::parse(s).map_err(|e| err(400, 3, &format!("invalid JSON: {e}")))
 }
 
-pub fn route(sh: &Shared, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+pub fn route(
+    sh: &Shared,
+    ctx: &api::AuthCtx,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, String) {
     match (method, path) {
         ("GET", "/health") | ("GET", "/readyz") | ("GET", "/livez") => {
             let st = sh.status();
@@ -499,14 +516,167 @@ pub fn route(sh: &Shared, method: &str, path: &str, body: &[u8]) -> (u16, String
                 Ok(j) => j,
                 Err(e) => return e,
             };
-            post(sh, p, &j)
+            if let Err(e) = check_json(sh, ctx, p, &j) {
+                return kv_err(&e);
+            }
+            post(sh, ctx, p, &j)
         }
         _ => err(404, 12, "Not Found"),
     }
 }
 
-fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
+/// 开了认证时 JSON 网关的请求要的权限（和 gRPC 的 check_rpc 一样）
+fn check_json(sh: &Shared, ctx: &api::AuthCtx, path: &str, j: &Json) -> Result<(), String> {
+    if !api::auth_enabled(sh) {
+        return Ok(());
+    }
+    use api::Need;
+    let needs: Vec<Need> = match path {
+        "/v3/kv/range" => api::needs_range(&range_req(j)?),
+        "/v3/kv/put" => api::needs_put(&put_req(j)?),
+        "/v3/kv/deleterange" => api::needs_delete(&del_req(j)?),
+        "/v3/kv/txn" => match txn_req(j, 0) {
+            Ok(t) => api::needs_txn(&t),
+            Err(_) => Vec::new(),
+        },
+        "/v3/lease/revoke" | "/v3/kv/lease/revoke" => vec![Need::LeaseRevoke(int(j, "ID"))],
+        "/v3/lease/timetolive" | "/v3/kv/lease/timetolive" if boolean(j, "keys") => {
+            vec![Need::LeaseKeys(int(j, "ID"))]
+        }
+        "/v3/cluster/member/add"
+        | "/v3/cluster/member/remove"
+        | "/v3/cluster/member/update"
+        | "/v3/cluster/member/promote"
+        | "/v3/maintenance/transfer-leadership"
+        | "/v3/maintenance/defragment"
+        | "/v3/maintenance/hash" => vec![Need::Admin],
+        "/v3/auth/authenticate" | "/v3/auth/user/get" | "/v3/auth/role/get" => Vec::new(),
+        p if p.starts_with("/v3/auth/") => vec![Need::Admin],
+        _ => Vec::new(),
+    };
+    api::authorize(sh, ctx, &needs)
+}
+
+fn str_of(j: &Json, k: &str) -> String {
+    j.get(k)
+        .and_then(|v| v.str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn perm_json(p: &crate::auth::Perm) -> String {
+    let mut o = Out::new();
+    if p.typ != 0 {
+        o = o.s(
+            "permType",
+            ["READ", "WRITE", "READWRITE"][p.typ.min(2) as usize],
+        );
+    }
+    o.bytes("key", &p.key)
+        .bytes("range_end", &p.range_end)
+        .done()
+}
+
+/// JSON 网关的 /v3/auth/…
+fn auth_post(sh: &Shared, ctx: &api::AuthCtx, path: &str, j: &Json) -> Result<String, String> {
+    let hdr = |rev: i64| Out::new().raw("header", &header(sh, rev)).done();
+    let names = |k: &str, items: Vec<String>, rev: i64| {
+        let mut o = Out::new().raw("header", &header(sh, rev));
+        if !items.is_empty() {
+            o = o.raw(k, &crate::json::str_arr(items.iter()));
+        }
+        o.done()
+    };
+    Ok(match path {
+        "/v3/auth/status" => {
+            let (on, arev, rev) = api::auth_status(sh);
+            Out::new()
+                .raw("header", &header(sh, rev))
+                .tru("enabled", on)
+                .uint("authRevision", arev)
+                .done()
+        }
+        "/v3/auth/authenticate" => {
+            let (token, rev) = api::authenticate(sh, &str_of(j, "name"), &str_of(j, "password"))?;
+            Out::new()
+                .raw("header", &header(sh, rev))
+                .s("token", &token)
+                .done()
+        }
+        "/v3/auth/enable" => hdr(api::auth_enable(sh)?),
+        "/v3/auth/disable" => hdr(api::auth_disable(sh)?),
+        "/v3/auth/user/add" => {
+            let no_pw = j
+                .get("options")
+                .map(|o| boolean(o, "no_password"))
+                .unwrap_or(false);
+            hdr(api::user_add(
+                sh,
+                &str_of(j, "name"),
+                &str_of(j, "password"),
+                no_pw,
+            )?)
+        }
+        "/v3/auth/user/delete" => hdr(api::user_delete(sh, &str_of(j, "name"))?),
+        "/v3/auth/user/changepw" => hdr(api::user_change_password(
+            sh,
+            &str_of(j, "name"),
+            &str_of(j, "password"),
+        )?),
+        "/v3/auth/user/grant" => hdr(api::user_grant_role(
+            sh,
+            &str_of(j, "user"),
+            &str_of(j, "role"),
+        )?),
+        "/v3/auth/user/revoke" => hdr(api::user_revoke_role(
+            sh,
+            &str_of(j, "name"),
+            &str_of(j, "role"),
+        )?),
+        "/v3/auth/user/get" => {
+            let (roles, rev) = api::user_get(sh, ctx, &str_of(j, "name"))?;
+            names("roles", roles, rev)
+        }
+        "/v3/auth/user/list" => {
+            let (users, rev) = api::user_list(sh)?;
+            names("users", users, rev)
+        }
+        "/v3/auth/role/add" => hdr(api::role_add(sh, &str_of(j, "name"))?),
+        "/v3/auth/role/delete" => hdr(api::role_delete(sh, &str_of(j, "role"))?),
+        "/v3/auth/role/list" => {
+            let (roles, rev) = api::role_list(sh)?;
+            names("roles", roles, rev)
+        }
+        "/v3/auth/role/get" => {
+            let (perms, rev) = api::role_get(sh, ctx, &str_of(j, "role"))?;
+            let mut o = Out::new().raw("header", &header(sh, rev));
+            if !perms.is_empty() {
+                o = o.raw("perm", &arr(perms.iter().map(perm_json)));
+            }
+            o.done()
+        }
+        "/v3/auth/role/grant" => {
+            let p = j.get("perm").cloned().unwrap_or(Json::Obj(Vec::new()));
+            let perm = crate::auth::Perm {
+                typ: enum_of(&p, "permType", &["READ", "WRITE", "READWRITE"]) as u8,
+                key: bytes(&p, "key")?,
+                range_end: bytes(&p, "range_end")?,
+            };
+            hdr(api::role_grant(sh, &str_of(j, "name"), perm)?)
+        }
+        "/v3/auth/role/revoke" => hdr(api::role_revoke(
+            sh,
+            &str_of(j, "role"),
+            &bytes(j, "key")?,
+            &bytes(j, "range_end")?,
+        )?),
+        _ => return Err("NotFound".into()),
+    })
+}
+
+fn post(sh: &Shared, ctx: &api::AuthCtx, path: &str, j: &Json) -> (u16, String) {
     let res: Result<String, String> = (|| match path {
+        p if p.starts_with("/v3/auth/") => auth_post(sh, ctx, p, j),
         "/v3/kv/range" => {
             let (out, rev) = api::range(sh, &range_req(j)?, &range_opts(j))?;
             Ok(range_json(sh, &out, rev, true))
@@ -647,7 +817,7 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
                 .done())
         }
         "/v3/cluster/member/promote" => {
-            let (ms, _) = api::member_promote(sh, int(j, "ID") as u64)?;
+            let (ms, _) = api::member_promote(sh, ctx, int(j, "ID") as u64)?;
             Ok(Out::new()
                 .raw("header", &header(sh, 0))
                 .raw("members", &arr(ms.iter().map(member_one)))
@@ -712,7 +882,12 @@ impl AsClientTls for ClientTls {
 }
 
 /// 把一个 JSON 网关的请求转给主副本（跟随者不知道的东西，比如 learner 追上了没有），返回主副本的回答。
-pub fn forward_to_leader(sh: &Shared, path: &str, body: &str) -> Result<String, String> {
+pub fn forward_to_leader(
+    sh: &Shared,
+    ctx: &api::AuthCtx,
+    path: &str,
+    body: &str,
+) -> Result<String, String> {
     let st = sh.status();
     let addr = st
         .members
@@ -723,8 +898,14 @@ pub fn forward_to_leader(sh: &Shared, path: &str, body: &str) -> Result<String, 
     let mut s = member_conn(sh, &addr).map_err(|_| "etcdserver: request timed out")?;
     write!(
         s,
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Akv-Forwarded: 1\r\n\r\n{body}",
-        body.len()
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Akv-Forwarded: 1\r\n{}\r\n{body}",
+        body.len(),
+        // 开了认证时带上请求的令牌，主副本再查一遍权限
+        if ctx.token.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: {}\r\n", ctx.token)
+        }
     )
     .map_err(|_| "etcdserver: request timed out")?;
     let mut resp = Vec::new();
@@ -821,7 +1002,7 @@ fn chunk(w: &mut Sock, s: &str) -> std::io::Result<()> {
 
 /// `POST /v3/watch`：分块传输，一行一个 `{"result":{…}}`（和 etcd 网关一样）。先送 created，
 /// 再送从 start_revision 起的历史，然后实时送新的事件，直到客户端断开。
-fn watch(w: &mut Sock, sh: &Arc<Shared>, body: &[u8]) -> std::io::Result<()> {
+fn watch(w: &mut Sock, sh: &Arc<Shared>, ctx: &api::AuthCtx, body: &[u8]) -> std::io::Result<()> {
     let j = match parse_body(body) {
         Ok(j) => j,
         Err((c, b)) => {
@@ -858,6 +1039,21 @@ fn watch(w: &mut Sock, sh: &Arc<Shared>, body: &[u8]) -> std::io::Result<()> {
         w,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
     )?;
+    if api::authorize(sh, ctx, &[api::Need::Read(key.clone(), end.clone())]).is_err() {
+        // 和 etcd 一样：没有读权限时 created 和 canceled 一起送
+        let r = Out::new()
+            .raw("header", &header(sh, sh.mvcc.read().unwrap().rev))
+            .int("watch_id", -1)
+            .tru("created", true)
+            .tru("canceled", true)
+            .s(
+                "cancel_reason",
+                "rpc error: code = PermissionDenied desc = etcdserver: permission denied",
+            )
+            .done();
+        chunk(w, &Out::new().raw("result", &r).done())?;
+        return w.write_all(b"0\r\n\r\n");
+    }
     let (tx, rx) = mpsc::channel();
     // 注册和取历史要在同一个修订号上：拿着状态机的读锁做
     let (wid, history, cur) = {

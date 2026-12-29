@@ -212,7 +212,12 @@ pub struct Ext {
     pub max_request_bytes: std::sync::atomic::AtomicUsize,
     /// 客户端接口是 https 时，转给主副本的请求用的 TLS 客户端配置
     pub client_tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
+    /// 认证发的令牌（经日志发到每个副本，不存进快照）：令牌 → (用户, 发令牌时认证的修订号, 过期时间)
+    pub tokens: Mutex<HashMap<String, (String, u64, Instant)>>,
 }
+
+/// 令牌多久不用就过期（etcd 的 --auth-token-ttl 默认 300 秒）
+pub const TOKEN_TTL: Duration = Duration::from_secs(300);
 
 /// 副本之间的 TLS：监听用的服务端配置和连别的副本用的客户端配置
 #[derive(Clone)]
@@ -1086,6 +1091,23 @@ impl Node {
                             }
                         }
                         let (r, events) = m.apply(&op);
+                        if let (Op::Auth(a), Ok(_)) = (&op, &r) {
+                            let mut t = self.shared.ext.tokens.lock().unwrap();
+                            match a {
+                                crate::auth::AuthOp::Authenticate { name, token } => {
+                                    t.insert(
+                                        token.clone(),
+                                        (name.clone(), m.auth.revision, Instant::now() + TOKEN_TTL),
+                                    );
+                                }
+                                crate::auth::AuthOp::Disable => t.clear(),
+                                crate::auth::AuthOp::UserDelete(n)
+                                | crate::auth::AuthOp::UserChangePassword { name: n, .. } => {
+                                    t.retain(|_, (u, _, _)| u != n)
+                                }
+                                _ => {}
+                            }
+                        }
                         match (&op, &r) {
                             (Op::LeaseGrant { id, ttl }, Ok(_)) => {
                                 lease_updates.push((*id, Some(*ttl)))

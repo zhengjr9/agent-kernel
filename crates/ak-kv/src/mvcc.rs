@@ -166,6 +166,8 @@ pub enum Op {
         id: u64,
         peer: String,
     },
+    /// 认证和 RBAC 的改动（见 auth.rs）
+    Auth(crate::auth::AuthOp),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -268,6 +270,8 @@ pub struct Mvcc {
     /// 每次压缩之前算的压缩点上的哈希：(修订号, 哈希, 那时的压缩点)，留最近 10 个（etcd 的
     /// hashStorage 也这样：HashKV 正好问到一个压缩点时回这里记的，不重新算）
     hashes: std::collections::VecDeque<(i64, u32, i64)>,
+    /// 认证的用户、角色和权限（随状态机复制、存进快照）
+    pub auth: crate::auth::AuthStore,
 }
 
 /// `range_end` 的含义和 etcd 一样：空是单个键，`\0` 是从 key 起的所有键，否则是 [key, range_end)。
@@ -297,6 +301,7 @@ impl Mvcc {
             rev: 1,
             retention: 100_000,
             track_events: true,
+            auth: crate::auth::AuthStore::new(),
             ..Default::default()
         }
     }
@@ -731,6 +736,11 @@ impl Mvcc {
                 }
             },
             Op::Noop | Op::MemberUpdate { .. } => Ok(ApplyResp::None),
+            Op::Auth(a) => self
+                .auth
+                .apply(a)
+                .map(|_| ApplyResp::None)
+                .map_err(KvError::Invalid),
         };
         if r.is_err() {
             // precheck 漏掉的失败：撤回这个事务写的东西
@@ -940,6 +950,8 @@ impl Mvcc {
         for l in self.leases.values() {
             w.i(l.id).i(l.ttl);
         }
+        // 后来加的：认证的数据（老的快照里没有）
+        self.auth.encode(&mut w);
         w.b
     }
 
@@ -982,6 +994,9 @@ impl Mvcc {
                     keys: BTreeSet::new(),
                 },
             );
+        }
+        if !r.done() {
+            m.auth = crate::auth::AuthStore::decode(&mut r)?;
         }
         // 租约上的键从键的当前版本算出来
         let attached: Vec<(i64, Vec<u8>)> = m
@@ -1225,6 +1240,10 @@ impl Op {
             Op::MemberUpdate { id, peer } => {
                 w.u(7).u(*id).bytes(peer.as_bytes());
             }
+            Op::Auth(a) => {
+                w.u(8);
+                a.encode(w);
+            }
         }
     }
     pub fn decode(r: &mut R) -> Res<Op> {
@@ -1243,6 +1262,7 @@ impl Op {
                 id: r.u()?,
                 peer: String::from_utf8_lossy(r.bytes()?).into_owned(),
             },
+            8 => Op::Auth(crate::auth::AuthOp::decode(r)?),
             x => return Err(format!("unknown op {x}")),
         })
     }
