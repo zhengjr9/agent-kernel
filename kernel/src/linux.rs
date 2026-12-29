@@ -27,7 +27,11 @@
 //! `sa_restorer`，`rt_sigreturn` 把现场恢复回来。被信号打断的阻塞系统调用返回 EINTR，处理函数带
 //! SA_RESTART 时重新执行。SIGCHLD（子进程结束）、SIGPIPE（写没有读端的管道）、SIGALRM（alarm）、
 //! CPU 异常（SIGSEGV / SIGILL / SIGFPE / SIGTRAP，可以有处理函数）都有。Pod 的 1 号进程和 Linux 容器的
-//! init 一样：别人发来的、它没装处理函数的信号（包括 SIGTERM）不起作用。
+//! init 一样：别人发来的、它没装处理函数的信号（包括 SIGTERM）不起作用（屏蔽着的照样挂起，signalfd 用）。
+//!
+//! **socket 和别的描述符**：AF_INET / AF_INET6（`linuxnet.rs`，Pod 的网络命名空间，回环，发给节点本地名字服务器
+//! 的 DNS 查询经控制面交给集群 DNS）、AF_UNIX（`linuxunix.rs`）、eventfd / timerfd / signalfd（`linuxfd.rs`）。
+//! 运行时还写 `/etc/resolv.conf`、`/etc/hosts`（加 hostAliases）和 `/etc/hostname`。
 //!
 //! **结束**：Pod 被删掉（CANCEL）时给 1 号进程发 SIGTERM，宽限期（Pod 的
 //! `terminationGracePeriodSeconds`，默认 30 秒）过了还没结束就整个杀掉（137）；1 号进程结束时
