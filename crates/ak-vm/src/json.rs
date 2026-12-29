@@ -2,7 +2,8 @@
 //!
 //! 对应关系：对象 ↔ 映射，数组 ↔ 列表，字符串 ↔ 字符串，不带小数点和指数的数 ↔ 整数，
 //! 其余的数 ↔ 浮点（浮点输出时总带小数点或指数，所以来回转换类型不变）。
-//! `true` / `false` 读成整数 1 / 0，`null` 读成空串；NaN 和无穷大写成 `null`。
+//! `true` / `false` ↔ 布尔，`null` ↔ null；NaN 和无穷大写成 `null`。执行令牌在 JSON 里是 `"<xt N>"` 这样的字符串，
+//! 只有检查点的编码（[`stringify_snapshot`] / [`parse_snapshot`]）把它原样保存下来。
 use crate::value::{fmt_float, Value};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -14,11 +15,21 @@ pub const MAX_DEPTH: usize = 64;
 
 pub fn stringify(v: &Value) -> String {
     let mut o = String::new();
-    write_value(v, &mut o, 0);
+    write_value(v, &mut o, 0, false);
     o
 }
 
-fn write_value(v: &Value, o: &mut String, depth: usize) {
+/// 检查点里执行令牌的键（NUL 开头，正常的 JSON 文本几乎不会有）
+pub(crate) const XT_KEY: &str = "\u{0}xt";
+
+/// 检查点用的编码：和 [`stringify`] 一样，只是执行令牌写成 `{"\u0000xt":[地址,捕获的值…]}`
+pub fn stringify_snapshot(v: &Value) -> String {
+    let mut o = String::new();
+    write_value(v, &mut o, 0, true);
+    o
+}
+
+fn write_value(v: &Value, o: &mut String, depth: usize, snap: bool) {
     if depth > MAX_DEPTH {
         o.push_str("null");
         return;
@@ -41,7 +52,7 @@ fn write_value(v: &Value, o: &mut String, depth: usize) {
                 if i > 0 {
                     o.push(',');
                 }
-                write_value(x, o, depth + 1);
+                write_value(x, o, depth + 1, snap);
             }
             o.push(']');
         }
@@ -53,9 +64,24 @@ fn write_value(v: &Value, o: &mut String, depth: usize) {
                 }
                 write_str(k, o);
                 o.push(':');
-                write_value(x, o, depth + 1);
+                write_value(x, o, depth + 1, snap);
             }
             o.push('}');
+        }
+        Value::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
+        Value::Null => o.push_str("null"),
+        Value::Xt(x) if snap => {
+            o.push('{');
+            write_str(XT_KEY, o);
+            let _ = write!(o, ":[{}", x.addr);
+            for c in &x.caps {
+                o.push(',');
+                write_value(c, o, depth + 1, snap);
+            }
+            o.push_str("]}");
+        }
+        Value::Xt(x) => {
+            let _ = write!(o, "\"<xt {}>\"", x.addr);
         }
     }
 }
@@ -79,9 +105,19 @@ pub fn write_str(s: &str, o: &mut String) {
 }
 
 pub fn parse(s: &str) -> Result<Value, String> {
+    parse_with(s, false)
+}
+
+/// 检查点的解码：认出 [`stringify_snapshot`] 写的执行令牌（地址由调用方再按程序检查）
+pub fn parse_snapshot(s: &str) -> Result<Value, String> {
+    parse_with(s, true)
+}
+
+fn parse_with(s: &str, snap: bool) -> Result<Value, String> {
     let mut p = P {
         b: s.as_bytes(),
         i: 0,
+        snap,
     };
     p.ws();
     let v = p.value(0)?;
@@ -95,6 +131,7 @@ pub fn parse(s: &str) -> Result<Value, String> {
 struct P<'a> {
     b: &'a [u8],
     i: usize,
+    snap: bool,
 }
 
 impl P<'_> {
@@ -128,6 +165,21 @@ impl P<'_> {
                     self.i += 1;
                     return Ok(Value::map(m));
                 }
+                let done = |m: BTreeMap<String, Value>, snap: bool| -> Result<Value, String> {
+                    if snap && m.len() == 1 {
+                        if let Some(Value::List(l)) = m.get(XT_KEY) {
+                            let (Some(Value::Int(a)), rest) = (l.items().first(), &l.items()[1..])
+                            else {
+                                return Err("json: bad execution token".into());
+                            };
+                            return Ok(Value::Xt(alloc::sync::Arc::new(crate::value::Xt {
+                                addr: (*a).max(0) as usize,
+                                caps: rest.to_vec(),
+                            })));
+                        }
+                    }
+                    Ok(Value::map(m))
+                };
                 loop {
                     self.ws();
                     if self.b.get(self.i) != Some(&b'"') {
@@ -147,7 +199,7 @@ impl P<'_> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
-                            return Ok(Value::map(m));
+                            return done(m, self.snap);
                         }
                         _ => return Err(self.err("expected ',' or '}'")),
                     }
@@ -176,9 +228,9 @@ impl P<'_> {
                 }
             }
             Some(b'"') => self.string().map(Value::Str),
-            Some(b't') => self.lit("true", Value::Int(1)),
-            Some(b'f') => self.lit("false", Value::Int(0)),
-            Some(b'n') => self.lit("null", Value::Str(String::new())),
+            Some(b't') => self.lit("true", Value::Bool(true)),
+            Some(b'f') => self.lit("false", Value::Bool(false)),
+            Some(b'n') => self.lit("null", Value::Null),
             Some(_) => self.number(),
         }
     }
@@ -281,8 +333,17 @@ mod tests {
         let s = stringify(&v);
         assert_eq!(parse(&s).unwrap(), v);
         assert!(s.contains("\"d\":2.0"), "{s}");
-        assert_eq!(parse("true").unwrap(), Value::Int(1));
-        assert_eq!(parse("null").unwrap(), Value::Str(String::new()));
+        assert_eq!(parse("true").unwrap(), Value::Bool(true));
+        assert_eq!(parse("null").unwrap(), Value::Null);
+        let b = parse(r#"{"a":true,"b":false,"c":null,"d":[null]}"#).unwrap();
+        assert_eq!(stringify(&b), r#"{"a":true,"b":false,"c":null,"d":[null]}"#);
+        let xt = Value::Xt(alloc::sync::Arc::new(crate::value::Xt {
+            addr: 7,
+            caps: alloc::vec![Value::Int(3)],
+        }));
+        let l = Value::list(alloc::vec![xt.clone()]);
+        assert_eq!(parse_snapshot(&stringify_snapshot(&l)).unwrap(), l);
+        assert_eq!(stringify(&l), r#"["<xt 7>"]"#);
         assert_eq!(parse(r#""\ud83d\ude00""#).unwrap(), Value::str("😀"));
         assert!(parse("[1,").is_err());
         assert!(parse("{\"a\" 1}").is_err());

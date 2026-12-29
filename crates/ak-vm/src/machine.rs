@@ -1,5 +1,5 @@
 //! 解释器：栈、调用帧、循环、异常处理和燃料。
-use crate::value::value_size;
+use crate::value::{shared_ref, value_size, REF_SIZE};
 use crate::words;
 use crate::{Exec, Host, Limits, Op, Program, Tool, Value, OOM, TICK_EVERY};
 use alloc::format;
@@ -117,14 +117,68 @@ impl<'a> M<'a> {
     // ------------------------------------------------------------ 栈和内存
 
     pub fn charge(&mut self, n: usize) -> R<()> {
+        self.charge_for(n, None)
+    }
+    /// 一个值要放进栈、命名值或循环里（还没放进去）
+    pub fn charge_value(&mut self, v: &Value) -> R<()> {
+        self.charge_for(value_size(v), Some(v))
+    }
+    fn charge_for(&mut self, n: usize, pending: Option<&Value>) -> R<()> {
         self.mem += n;
         if self.lim.max_mem > 0 && self.mem + self.out.len() > self.lim.max_mem {
-            return Err(Fault::Fatal(OOM.into()));
+            // 平时按每个引用一份估算（偏多）；快超了的时候精确地数一遍：同一个列表 / 映射被几个地方
+            // 引用（`dup`、命名值、`for` 的容器、捕获）只算一份
+            self.mem = match pending {
+                Some(v) => self.exact_mem_with(Some(v)),
+                None => self.exact_mem() + n,
+            };
+            if self.mem + self.out.len() > self.lim.max_mem {
+                return Err(Fault::Fatal(OOM.into()));
+            }
         }
         Ok(())
     }
+    /// 一个值不再被这里引用：它是最后一个引用时内容才真的放掉，否则只少一个引用的开销
     pub fn uncharge(&mut self, v: &Value) {
-        self.mem = self.mem.saturating_sub(value_size(v));
+        let n = if shared_ref(v) {
+            REF_SIZE
+        } else {
+            value_size(v)
+        };
+        self.mem = self.mem.saturating_sub(n);
+    }
+    /// 精确的内存：栈、命名值、`for` 的容器，同一个容器（按地址）只算一次，再引用一次只算引用的开销。
+    /// 嵌套在别的容器里的共享按各自的容器算（偏多，不会少算）
+    pub fn exact_mem(&self) -> usize {
+        self.exact_mem_with(None)
+    }
+    fn exact_mem_with(&self, pending: Option<&Value>) -> usize {
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut total = 0usize;
+        let mut add = |v: &Value| {
+            let ptr = match v {
+                Value::List(l) => Some(alloc::sync::Arc::as_ptr(l) as *const u8 as usize),
+                Value::Map(m) => Some(alloc::sync::Arc::as_ptr(m) as *const u8 as usize),
+                Value::Xt(x) => Some(alloc::sync::Arc::as_ptr(x) as *const u8 as usize),
+                _ => None,
+            };
+            total += match ptr {
+                Some(p) if !seen.insert(p) => REF_SIZE,
+                _ => value_size(v),
+            };
+        };
+        for v in self.stack.iter().chain(&self.locals).chain(&self.globals) {
+            add(v);
+        }
+        for l in &self.loops {
+            if let LoopF::Each { coll, .. } = l {
+                add(coll);
+            }
+        }
+        if let Some(v) = pending {
+            add(v);
+        }
+        total
     }
     /// 新值要满足的上限：字符串长度、容器大小
     pub fn check(&self, v: &Value) -> R<()> {
@@ -140,7 +194,7 @@ impl<'a> M<'a> {
             return Err("stack overflow".into());
         }
         self.check(&v)?;
-        self.charge(value_size(&v))?;
+        self.charge_value(&v)?;
         self.stack.push(v);
         Ok(())
     }
@@ -206,7 +260,7 @@ impl<'a> M<'a> {
     }
 
     fn set_slot(&mut self, global: bool, i: usize, v: Value) -> R<()> {
-        self.charge(value_size(&v))?;
+        self.charge_value(&v)?;
         let slot = if global {
             self.globals.get_mut(i)
         } else {
@@ -273,18 +327,7 @@ impl<'a> M<'a> {
                     }
                 }
                 Op::Jmp(t) => self.pc = *t,
-                Op::Call(t) => {
-                    if self.frames.len() >= self.lim.max_rstack {
-                        return Err("call depth exceeded".into());
-                    }
-                    self.frames.push(Frame {
-                        ret: self.pc,
-                        base: self.locals.len(),
-                        loops: self.loops.len(),
-                        tries: self.tries.len(),
-                    });
-                    self.pc = *t;
-                }
+                Op::Call(t) => self.enter_frame(*t)?,
                 Op::Enter(n) => {
                     self.charge(16 * n)?;
                     for _ in 0..*n {
@@ -375,7 +418,7 @@ impl<'a> M<'a> {
                     if n == 0 {
                         self.pc = *exit;
                     } else {
-                        self.charge(value_size(&coll))?;
+                        self.charge_value(&coll)?;
                         self.loops.push(LoopF::Each { coll, keys, idx: 0 });
                         self.push_item()?;
                     }
@@ -456,8 +499,84 @@ impl<'a> M<'a> {
                 }
                 Op::Tool(t) => self.tool(*t, p, host)?,
                 Op::Halt => return Ok(()),
+                Op::EnterQ(n, caps) => {
+                    // 捕获的值在栈顶（按 caps 的顺序压的）
+                    self.need(caps.len())?;
+                    let vals = self.stack.split_off(self.stack.len() - caps.len());
+                    self.charge(16 * n)?;
+                    let base = self.locals.len();
+                    for _ in 0..*n {
+                        self.locals.push(Value::Int(0));
+                    }
+                    for (slot, v) in caps.iter().zip(vals) {
+                        // 值从栈上挪到命名值里：内存不变（栈上的那份已经算过了），换掉的 0 不算
+                        let old = core::mem::replace(&mut self.locals[base + slot], v);
+                        self.mem = self.mem.saturating_sub(value_size(&old));
+                    }
+                }
+                Op::MkXt(addr, n) => {
+                    self.need(*n)?;
+                    let caps = self.stack.split_off(self.stack.len() - n);
+                    for v in &caps {
+                        self.mem = self.mem.saturating_sub(value_size(v));
+                    }
+                    let xt = crate::value::Xt { addr: *addr, caps };
+                    self.push(Value::Xt(alloc::sync::Arc::new(xt)))?
+                }
+                Op::Exec => {
+                    let xt = match self.pop()? {
+                        Value::Xt(x) => x,
+                        v => {
+                            return Err(format!(
+                                "'execute' needs an execution token ([: … ;] or ' word), got {}",
+                                v.type_name()
+                            )
+                            .into())
+                        }
+                    };
+                    self.call_xt(p, &xt)?
+                }
+                Op::Recurse(start) => {
+                    // 匿名词调自己：把这一层捕获的值（现在的值）再传进去
+                    let Some(Op::EnterQ(_, caps)) = p.code.get(*start) else {
+                        return Err("bad recurse".into());
+                    };
+                    let base = self.frames.last().map(|f| f.base).unwrap_or(0);
+                    for slot in caps {
+                        let v = self.locals.get(base + slot).cloned().ok_or("bad slot")?;
+                        self.push(v)?;
+                    }
+                    self.enter_frame(*start)?
+                }
             }
         }
+    }
+
+    fn enter_frame(&mut self, t: usize) -> R<()> {
+        if self.frames.len() >= self.lim.max_rstack {
+            return Err("call depth exceeded".into());
+        }
+        self.frames.push(Frame {
+            ret: self.pc,
+            base: self.locals.len(),
+            loops: self.loops.len(),
+            tries: self.tries.len(),
+        });
+        self.pc = t;
+        Ok(())
+    }
+
+    /// 调用执行令牌：捕获的值压栈（匿名词开头的 `EnterQ` 取走），然后像普通的词一样进去
+    fn call_xt(&mut self, p: &Program, xt: &crate::value::Xt) -> R<()> {
+        match p.code.get(xt.addr) {
+            Some(Op::EnterQ(_, caps)) if caps.len() == xt.caps.len() => {}
+            Some(Op::Enter(_)) if xt.caps.is_empty() => {}
+            _ => return Err("bad execution token".into()),
+        }
+        for v in &xt.caps {
+            self.push(v.clone())?;
+        }
+        self.enter_frame(xt.addr)
     }
 
     /// `for` 当前这一项压栈：列表是元素，映射是键和值
@@ -486,7 +605,7 @@ impl<'a> M<'a> {
         self.need(n)?;
         let args = self.stack.split_off(self.stack.len() - n);
         for a in &args {
-            self.mem = self.mem.saturating_sub(value_size(a));
+            self.uncharge(a);
         }
         // 工具可能要等（stdin、网络、模型）：先把已有的输出交给宿主
         host.flush(&self.out);

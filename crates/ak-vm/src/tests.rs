@@ -257,7 +257,7 @@ fn strings() {
 fn json_words() {
     assert_eq!(
             out("\"{\\\"a\\\":[1,2.5,\\\"x\\\"],\\\"b\\\":{\\\"c\\\":true}}\" json> dup \"a\" get 1 get . \"b\" get \"c\" get ."),
-            "2.5 1 "
+            "2.5 true "
         );
     assert_eq!(
         out("{ \"n\" 1 \"s\" \"q\\\"\" \"l\" [ 1.0 ] } >json emit"),
@@ -660,4 +660,174 @@ fn approve_writes_example() {
     assert_eq!(e.verdict(), Verdict::Allow);
     let e = eval(src, &[], vec![], &Limits::default(), &mut ev("kv!", "k"));
     assert_eq!(e.verdict(), Verdict::Allow);
+}
+
+#[test]
+fn quotations_and_higher_order() {
+    assert_eq!(out("[ 1 2 3 ] [: dup * ;] map ."), "[1,4,9] ");
+    assert_eq!(out("[ 1 2 3 4 5 ] [: 2 mod 1 = ;] filter ."), "[1,3,5] ");
+    assert_eq!(out("[ 1 2 3 4 ] 0 [: + ;] reduce ."), "10 ");
+    assert_eq!(out("[ 3 1 2 ] [: . ;] each"), "3 1 2 ");
+    assert_eq!(
+        out("[ \"bbb\" \"a\" \"cc\" ] [: len ;] sort-by ."),
+        "[\"a\",\"cc\",\"bbb\"] "
+    );
+    assert_eq!(out("3 [: \"x\" emit ;] times"), "xxx");
+    assert_eq!(
+        out("[ 1 5 ] [: 4 > ;] any? . [ 1 5 ] [: 4 > ;] all? ."),
+        "1 0 "
+    );
+    // 映射：按值处理，键不变
+    assert_eq!(
+        out("{ \"a\" 1 \"b\" 2 } [: 10 * ;] map ."),
+        "{\"a\":10,\"b\":20} "
+    );
+    assert_eq!(out("{ \"a\" 1 \"b\" 2 } [: 1 > ;] filter ."), "{\"b\":2} ");
+    assert_eq!(out("{ \"a\" 1 \"b\" 2 } 0 [: + ;] reduce ."), "3 ");
+    assert_eq!(out("{ \"a\" 1 } [: swap emit emit ;] each"), "a1");
+    // ' 取词：自己定义的、标准库的、内置的
+    assert_eq!(out(": sq dup * ; [ 2 3 ] ' sq map ."), "[4,9] ");
+    assert_eq!(out("[ -2 3 ] ' abs map . 5 ' 1+ execute ."), "[2,3] 6 ");
+    assert_eq!(out("[ \"a\" \"b\" ] ' upper map ."), "[\"A\",\"B\"] ");
+    assert_eq!(out("2 3 ' + execute ."), "5 ");
+    // 闭包：按值捕获外层词的命名值
+    assert_eq!(
+        out(": scale -> k [: k * ;] map ; [ 1 2 ] 10 scale ."),
+        "[10,20] "
+    );
+    assert_eq!(
+        out(": adder -> n [: n + ;] ; 5 adder -> add5 1 add5 execute ."),
+        "6 "
+    );
+    assert_eq!(
+        out(": nest -> a [: -> b [: a b + + ;] ;] ; 1 nest 2 swap execute 3 swap execute ."),
+        "6 "
+    );
+    // 捕获的是一份值：匿名词里改它不影响外面
+    assert_eq!(out(": f 1 -> x [: 99 -> x x ;] execute . x . ; f"), "99 1 ");
+    // 顶层的命名值直接用（不捕获）
+    assert_eq!(out("100 -> base [ 1 ] [: base + ;] map ."), "[101] ");
+    // 匿名词里的 recurse 和 exit
+    assert_eq!(
+        out("5 [: dup 1 > if dup 1 - recurse * then ;] execute ."),
+        "120 "
+    );
+    assert_eq!(
+        out(": g -> k 4 [: dup 0 = if exit then dup k * . 1 - recurse ;] execute drop ; 3 g"),
+        "12 9 6 3 "
+    );
+    assert_eq!(out("[: ;] type ."), "xt ");
+    // 编译错误
+    assert!(err("[: 1").contains("unterminated '[:'"));
+    assert!(err("1 ;]").contains("without '[:'"));
+    assert!(err("[: 1 ; ;]").contains("';]'"));
+    assert!(err("' nosuch").contains("needs the name of a word"));
+    assert!(err("1 execute").contains("execution token"));
+    // 权限：' 取工具也查
+    assert!(compile("' ask", &[]).is_err());
+    assert!(compile("' ask", &["ask"]).is_ok());
+}
+
+#[test]
+fn booleans_and_null() {
+    assert_eq!(out("true . false . null ."), "true false null ");
+    assert_eq!(out("true type . null type ."), "bool null ");
+    assert_eq!(
+        out("\"[true,false,null]\" json> dup >json emit cr for type . next"),
+        "[true,false,null]\nbool bool null "
+    );
+    // 老程序：和 1 / 0、空串比较照常相等
+    assert_eq!(out("\"{\\\"ok\\\":true}\" json> \"ok\" get 1 = ."), "1 ");
+    assert_eq!(out("\"{\\\"x\\\":null}\" json> \"x\" get \"\" = ."), "1 ");
+    assert_eq!(
+        out("true if 1 . then false if 2 . then null if 3 . then"),
+        "1 "
+    );
+    assert_eq!(
+        out("{ \"a\" true \"b\" null } >json emit"),
+        "{\"a\":true,\"b\":null}"
+    );
+    assert_eq!(out("true bool? . 1 bool? . null null? ."), "1 0 1 ");
+}
+
+#[test]
+fn math_functions() {
+    assert_eq!(
+        out("0 sin . 0 cos . 1 exp 2.718281828459045 = ."),
+        "0.0 1.0 1 "
+    );
+    assert_eq!(out("100 log10 . 8 log2 . 1 ln ."), "2.0 3.0 0.0 ");
+    assert_eq!(out("pi 2 / sin ."), "1.0 ");
+    assert_eq!(out("1 1 atan2 4 * pi = ."), "1 ");
+    assert_eq!(
+        out("2 0.5 pow 2 sqrt = . 27 1.0 3 / pow 3 - abs 1e-12 < ."),
+        "1 1 "
+    );
+    assert_eq!(
+        out("2 10 pow . 2 -1 pow . 2.5 trunc . -2.5 round ."),
+        "1024 0.5 2.0 -3 "
+    );
+    assert!(err("0 ln").contains("not positive"));
+    assert!(err("2 asin").contains("between -1 and 1"));
+    assert_eq!(out("-8 0.5 pow ."), "nan ");
+}
+
+#[test]
+fn shared_values_counted_once() {
+    // 一个大约 40 KiB 的列表被引用 8 次：按引用算会超过 64 KiB，精确地算不会
+    let src = "4000 range -> big big big big big big big big depth .";
+    let lim = Limits {
+        max_mem: 96 * 1024,
+        ..Limits::default()
+    };
+    let e = eval(src, &[], vec![], &lim, &mut NoHost);
+    assert!(e.result.is_ok(), "{:?}", e.result);
+    assert_eq!(e.out, "7 ");
+    // 真的有 8 份不同的列表时还是超
+    let src = "8 0 do 4000 range i push loop";
+    let e = eval(src, &[], vec![], &lim, &mut NoHost);
+    assert_eq!(e.result, Err(OOM.into()));
+    // dup 以后改一份：复制出来的那份是真的新内存
+    let src = "4000 range dup 0 push swap 1 push";
+    let lim = Limits {
+        max_mem: 100 * 1024,
+        ..Limits::default()
+    };
+    assert_eq!(
+        eval(src, &[], vec![], &lim, &mut NoHost).result,
+        Err(OOM.into())
+    );
+    // for 的容器和命名值是同一个列表
+    let src = "4000 range -> big big for drop next big for drop next";
+    let lim = Limits {
+        max_mem: 72 * 1024,
+        ..Limits::default()
+    };
+    assert!(eval(src, &[], vec![], &lim, &mut NoHost).result.is_ok());
+}
+
+#[test]
+fn checkpoint_with_quotations() {
+    // 匿名词（带捕获的值）在检查点里原样保存，恢复以后接着用
+    let src = ": mk -> k [: k * ;] ; 3 mk -> f \"x\" ask drop [ 1 2 ] f map . \"y\" ask drop 5 f execute .";
+    let p = compile(src, &["ask"]).unwrap();
+    let rec = || Recorder {
+        answers: vec!["a"],
+        calls: 0,
+        snaps: vec![],
+        fail_at: None,
+    };
+    let mut h = rec();
+    let e = run(&p, vec![], &Limits::default(), &mut h);
+    assert!(e.result.is_ok(), "{:?}", e.result);
+    assert_eq!(e.out, "[3,6] 15 ");
+    let first = h.snaps[0].clone();
+    assert!(first.contains("xt"), "{first}");
+    let mut h2 = rec();
+    let e = resume(&p, &first, &Limits::default(), &mut h2).unwrap();
+    assert!(e.result.is_ok(), "{:?}", e.result);
+    assert_eq!(e.out, "[3,6] 15 ");
+    // 伪造的执行令牌（地址不是词的开头）不认
+    let bad = first.replacen("\\u0000xt\":[", "\\u0000xt\":[1,", 1);
+    assert!(resume(&p, &bad, &Limits::default(), &mut h2).is_err());
 }

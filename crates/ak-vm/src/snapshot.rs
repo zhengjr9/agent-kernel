@@ -6,8 +6,8 @@
 //!   "tries":[[handler,sp,frames,loops,marks,locals]…],"marks":[[位置,0或1]…]}`
 //! 值用 [`crate::json`] 编码（整数、浮点、字符串、列表、映射来回转换类型不变）。
 use crate::machine::{Frame, LoopF, TryF, M};
-use crate::value::{value_size, Value};
-use crate::{json, Limits, Program, OOM};
+use crate::value::Value;
+use crate::{json, Limits, Op, Program, OOM};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -76,7 +76,7 @@ pub(crate) fn save(p: &Program, m: &M) -> String {
     o.insert("loops".to_string(), Value::list(loops));
     o.insert("tries".to_string(), Value::list(tries));
     o.insert("marks".to_string(), Value::list(marks));
-    json::stringify(&Value::map(o))
+    json::stringify_snapshot(&Value::map(o))
 }
 
 fn items<'v>(o: &'v crate::Map, k: &str) -> Result<&'v [Value], String> {
@@ -100,8 +100,27 @@ fn row(v: &Value, n: usize) -> Result<&[Value], String> {
         .ok_or_else(|| "checkpoint: bad row".into())
 }
 
+fn xts_ok(p: &Program, v: &Value, depth: usize) -> bool {
+    if depth > json::MAX_DEPTH {
+        return false;
+    }
+    match v {
+        Value::Xt(x) => {
+            let ok = match p.code.get(x.addr) {
+                Some(Op::EnterQ(_, caps)) => caps.len() == x.caps.len(),
+                Some(Op::Enter(_)) => x.caps.is_empty(),
+                _ => false,
+            };
+            ok && x.caps.iter().all(|c| xts_ok(p, c, depth + 1))
+        }
+        Value::List(l) => l.items().iter().all(|c| xts_ok(p, c, depth + 1)),
+        Value::Map(m) => m.items().values().all(|c| xts_ok(p, c, depth + 1)),
+        _ => true,
+    }
+}
+
 pub(crate) fn restore<'a>(p: &Program, state: &str, lim: &'a Limits) -> Result<M<'a>, String> {
-    let v = json::parse(state).map_err(|e| format!("checkpoint: {e}"))?;
+    let v = json::parse_snapshot(state).map_err(|e| format!("checkpoint: {e}"))?;
     let o = v.as_map().ok_or("checkpoint: not an object")?;
     if o.get("v") != Some(&Value::Int(1)) {
         return Err("checkpoint: unsupported version".into());
@@ -192,17 +211,21 @@ pub(crate) fn restore<'a>(p: &Program, state: &str, lim: &'a Limits) -> Result<M
     if bad {
         return Err("checkpoint: inconsistent state".into());
     }
+    // 执行令牌只能指向这个程序里词的开头，捕获的个数要对得上
+    for v in m.stack.iter().chain(&m.locals).chain(&m.globals) {
+        if !xts_ok(p, v, 0) {
+            return Err("checkpoint: bad execution token".into());
+        }
+    }
+    for l in &m.loops {
+        if let LoopF::Each { coll, .. } = l {
+            if !xts_ok(p, coll, 0) {
+                return Err("checkpoint: bad execution token".into());
+            }
+        }
+    }
     // 内存按这次的上限重新算
-    m.mem = m.stack.iter().map(value_size).sum::<usize>()
-        + m.locals.iter().map(value_size).sum::<usize>()
-        + m.globals.iter().map(value_size).sum::<usize>()
-        + m.loops
-            .iter()
-            .map(|l| match l {
-                LoopF::Each { coll, .. } => value_size(coll),
-                _ => 0,
-            })
-            .sum::<usize>();
+    m.mem = m.exact_mem();
     if lim.max_mem > 0 && m.mem + m.out.len() > lim.max_mem {
         return Err(OOM.into());
     }
