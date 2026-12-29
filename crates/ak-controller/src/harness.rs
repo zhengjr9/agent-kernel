@@ -796,6 +796,54 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
 
 // ------------------------------------------------------------------ ask / chat
 
+/// 评测的模型打分（`POST /judge/<ns>`）：用命名空间的模型配置，记进命名空间的账本（Pod 账本是
+/// `eval-judge`），预算、限速照常。返回（0–1 的分数，理由，模型的原话，输入 token，输出 token）
+pub fn judge(
+    st: &Shared,
+    ns: &str,
+    task: &str,
+    rubric: &str,
+    output: &str,
+) -> Result<(f64, String, String, u64, u64), String> {
+    let (cfg, epoch) = {
+        let s = st.lock().unwrap();
+        (crate::modelcfg::resolve_ns(&s, ns)?, hstore::epoch(&s))
+    };
+    let pod = Pod {
+        id: 0,
+        ns: ns.into(),
+        name: "eval-judge".into(),
+        node: String::new(),
+        caps: vec!["ask".into()],
+        egress: None,
+        epoch,
+    };
+    let trace = trace_id();
+    let msgs = [Message::user(&crate::eval::judge_prompt(
+        task, rubric, output,
+    ))];
+    let mut cfg = cfg;
+    // 打分不要流式（Pod 的实时输出里没有它的位置）
+    cfg.ep.stream = false;
+    let r = model_call(
+        st,
+        &pod,
+        &cfg,
+        &trace,
+        "judge",
+        Some(crate::eval::JUDGE_SYSTEM),
+        &msgs,
+        &[],
+    )?;
+    let (score, reason) = crate::eval::parse_judgement(&r.text).ok_or_else(|| {
+        format!(
+            "the judge model gave no score: {}",
+            model::clip(&r.text, 200)
+        )
+    })?;
+    Ok((score, reason, r.text, r.input_tokens, r.output_tokens))
+}
+
 fn run_ask(
     st: &Shared,
     pod: &Pod,

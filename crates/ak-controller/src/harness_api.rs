@@ -9,8 +9,10 @@
 //! | `GET /agentruns[?namespace=N]` | 进行中（和刚做完）的 ask / chat / agent 请求，Agent 循环到了第几步 |
 //! | `GET /agentruns/<ns>/<pod>` | 一个 Pod 的请求，带循环的消息和这一轮的工具调用 |
 //! | `GET /budgets/<ns>[/<pod>]` | 生效的预算、用了多少、还剩多少、什么时候重置 |
+//! | `POST /judge/<ns>` | 评测的模型打分：`{"task","rubric","output"}` → `{"score","reason","raw","inputTokens","outputTokens"}` |
 //!
-//! RBAC 的 API 组是 `ak.agent`，资源是 `sessions`、`agentruns`，预算按 `usage` 授权，都按路径里的命名空间检查。
+//! RBAC 的 API 组是 `ak.agent`，资源是 `sessions`、`agentruns`，预算按 `usage` 授权，模型打分是 `evaluations`
+//! 的 `create`，都按路径里的命名空间检查。
 use crate::api::{Req, Resp};
 use crate::hstore;
 use crate::json::{self, Obj};
@@ -25,6 +27,7 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
         Some(&"sessions") => "sessions",
         Some(&"agentruns") => "agentruns",
         Some(&"budgets") => "usage",
+        Some(&"judge") => "evaluations",
         _ => return None,
     };
     let ns = segs
@@ -35,6 +38,7 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
         ("GET", 1) => "list",
         ("GET", _) => "get",
         ("DELETE", _) => "delete",
+        ("POST", _) if resource == "evaluations" => "create",
         _ => "unknown",
     };
     Some((resource, ns, verb))
@@ -172,6 +176,34 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
         .collect();
     let q = |k: &str| req.query.get(k).map(String::as_str);
     Some(match (req.method.as_str(), segs.as_slice()) {
+        ("POST", ["judge", ns]) => {
+            let Ok(j) = crate::json::Json::parse(&req.body) else {
+                return Some(Resp::err(400, "judge: the body must be a JSON object"));
+            };
+            let get = |k: &str| {
+                j.get(k)
+                    .and_then(crate::json::Json::str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let rubric = get("rubric");
+            if rubric.trim().is_empty() {
+                return Some(Resp::err(400, "judge: rubric is required"));
+            }
+            match crate::harness::judge(st, ns, &get("task"), &rubric, &get("output")) {
+                Ok((score, reason, raw, i, o)) => Resp::json(
+                    200,
+                    Obj::new()
+                        .raw("score", &crate::json::Json::Num(score).to_string())
+                        .s("reason", &reason)
+                        .s("raw", &raw)
+                        .n("inputTokens", i)
+                        .n("outputTokens", o)
+                        .finish(),
+                ),
+                Err(e) => Resp::err(502, &e),
+            }
+        }
         ("GET", ["sessions"]) => {
             let s = st.lock().unwrap();
             let items = s

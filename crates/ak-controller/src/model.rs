@@ -1321,6 +1321,12 @@ pub fn mock(req: &Request) -> Reply {
         stop: "end_turn".into(),
         ..Reply::default()
     };
+    // 评测的模型打分（见 eval.rs）
+    if req.system.is_some_and(|s| s == crate::eval::JUDGE_SYSTEM) {
+        r.text = crate::eval::mock_judgement(&last.map(Message::text).unwrap_or_default());
+        r.output_tokens = estimate_tokens(r.text.len());
+        return r;
+    }
     if let Some(m) = last.filter(|m| m.has_tool_results()) {
         let mut names = std::collections::BTreeMap::new();
         for msg in req.messages {

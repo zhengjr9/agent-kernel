@@ -1678,94 +1678,198 @@ fn eval_cmd(server: &str, file: &str, ns: &str, rest: &[String]) {
             "TASK", "RESULT", "STEPS", "TOKENS", "COST(USD)", "SECONDS"
         );
     }
+    let coll = format!("/api/v1/namespaces/{ns}/pods");
     for t in &tasks {
-        let pod = eval::pod_name(&t.name, &suffix);
-        let coll = format!("/api/v1/namespaces/{ns}/pods");
+        // samples 次：Pod 一起建，一起等
         let start = std::time::Instant::now();
-        let mut o = eval::Outcome::default();
-        match http(server, "POST", &coll, &eval::manifest(t, &pod)) {
-            Ok((201, _)) => {}
-            Ok((c, b)) => die(&format!("create pod {pod}: HTTP {c}: {b}")),
-            Err(e) => die(&e),
+        let n = t.samples.max(1) as usize;
+        let pods: Vec<String> = (0..n)
+            .map(|i| {
+                if n == 1 {
+                    eval::pod_name(&t.name, &suffix)
+                } else {
+                    eval::pod_name(&t.name, &format!("{suffix}-{i}"))
+                }
+            })
+            .collect();
+        for pod in &pods {
+            match http(server, "POST", &coll, &eval::manifest(t, pod)) {
+                Ok((201, _)) => {}
+                Ok((c, b)) => die(&format!("create pod {pod}: HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
         }
         let deadline = start + std::time::Duration::from_secs(t.timeout);
+        let mut outs: Vec<eval::Outcome> = vec![eval::Outcome::default(); n];
         loop {
-            let phase = http(server, "GET", &format!("{coll}/{pod}"), "")
-                .ok()
-                .and_then(|(_, b)| Json::parse(&b).ok())
-                .and_then(|j| {
-                    j.at(&["status", "phase"])
-                        .and_then(Json::str)
-                        .map(String::from)
-                })
-                .unwrap_or_default();
-            if phase == "Succeeded" || phase == "Failed" {
-                o.phase = phase;
-                break;
+            let mut waiting = false;
+            for (i, pod) in pods.iter().enumerate() {
+                if !outs[i].phase.is_empty() {
+                    continue;
+                }
+                let phase = http(server, "GET", &format!("{coll}/{pod}"), "")
+                    .ok()
+                    .and_then(|(_, b)| Json::parse(&b).ok())
+                    .and_then(|j| {
+                        j.at(&["status", "phase"])
+                            .and_then(Json::str)
+                            .map(String::from)
+                    })
+                    .unwrap_or_default();
+                if phase == "Succeeded" || phase == "Failed" {
+                    outs[i].phase = phase;
+                    outs[i].secs = start.elapsed().as_secs_f64();
+                } else if std::time::Instant::now() > deadline {
+                    outs[i].phase = format!("Timeout({phase})");
+                    outs[i].secs = start.elapsed().as_secs_f64();
+                } else {
+                    waiting = true;
+                }
             }
-            if std::time::Instant::now() > deadline {
-                o.phase = format!("Timeout({phase})");
+            if !waiting {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        o.secs = start.elapsed().as_secs_f64();
-        o.log = http(server, "GET", &format!("{coll}/{pod}/log"), "")
-            .map(|(_, b)| b)
-            .unwrap_or_default();
-        if let Ok((200, b)) = http(server, "GET", &format!("/transcripts/{ns}/{pod}"), "") {
-            o.add_transcript(&b);
+        let mut samples = Vec::new();
+        let mut first_failed: Vec<String> = Vec::new();
+        let (mut steps, mut ttok, mut tcost) = (0u64, 0u64, 0f64);
+        for (i, pod) in pods.iter().enumerate() {
+            let o = &mut outs[i];
+            o.log = http(server, "GET", &format!("{coll}/{pod}/log"), "")
+                .map(|(_, b)| b)
+                .unwrap_or_default();
+            if let Ok((200, b)) = http(server, "GET", &format!("/transcripts/{ns}/{pod}"), "") {
+                o.add_transcript(&b);
+            }
+            if !keep {
+                let _ = http(server, "DELETE", &format!("{coll}/{pod}"), "");
+            }
+            // 模型打分
+            if let Some(rubric) = &t.judge {
+                let body = json::Obj::new()
+                    .s("task", &t.program)
+                    .s("rubric", rubric)
+                    .s("output", &o.log)
+                    .finish();
+                match http(server, "POST", &format!("/judge/{ns}"), &body) {
+                    Ok((200, b)) => {
+                        if let Ok(j) = Json::parse(&b) {
+                            if let Some(Json::Num(x)) = j.get("score") {
+                                o.judge = Some(*x);
+                            }
+                            o.judge_reason = j
+                                .get("reason")
+                                .and_then(Json::str)
+                                .unwrap_or("")
+                                .to_string();
+                            o.tokens += j.get("inputTokens").and_then(Json::u64).unwrap_or(0)
+                                + j.get("outputTokens").and_then(Json::u64).unwrap_or(0);
+                        }
+                    }
+                    Ok((c, b)) => o.judge_reason = format!("judge failed: HTTP {c}: {b}"),
+                    Err(e) => o.judge_reason = format!("judge failed: {e}"),
+                }
+            }
+            let c = eval::checks(t, o);
+            let ok = c.iter().all(|x| x.1);
+            checks_ok += c.iter().filter(|x| x.1).count();
+            checks_all += c.len();
+            if !ok && first_failed.is_empty() {
+                first_failed = c.iter().filter(|x| !x.1).map(|x| x.0.clone()).collect();
+                if !o.judge_reason.is_empty() {
+                    first_failed.push(format!("judge: {}", o.judge_reason));
+                }
+            }
+            samples.push((ok, o.judge));
+            steps += o.steps;
+            ttok += o.tokens;
+            tcost += o.cost;
         }
-        if !keep {
-            let _ = http(server, "DELETE", &format!("{coll}/{pod}"), "");
-        }
-        let c = eval::checks(t, &o);
-        let ok = c.iter().all(|x| x.1);
+        let stats = eval::summarize(&samples);
+        let ok = stats.rate >= t.pass_rate;
         passed += ok as usize;
-        checks_ok += c.iter().filter(|x| x.1).count();
-        checks_all += c.len();
-        tokens += o.tokens;
-        cost += o.cost;
-        let failed: Vec<&str> = c.iter().filter(|x| !x.1).map(|x| x.0.as_str()).collect();
+        tokens += ttok;
+        cost += tcost;
+        let secs = start.elapsed().as_secs_f64();
+        let o0 = &outs[0];
         if as_json {
-            rows.push(
-                json::Obj::new()
-                    .s("task", &t.name)
-                    .s("pod", &pod)
-                    .b("passed", ok)
-                    .s("phase", &o.phase)
-                    .n("steps", o.steps)
-                    .n("tokens", o.tokens)
-                    .raw("costUSD", &Json::Num(o.cost).to_string())
+            let mut row = json::Obj::new()
+                .s("task", &t.name)
+                .s("pod", &pods[0])
+                .b("passed", ok)
+                .s("phase", &o0.phase)
+                .n("steps", steps)
+                .n("tokens", ttok)
+                .raw("costUSD", &Json::Num(tcost).to_string())
+                .raw(
+                    "seconds",
+                    &Json::Num((secs * 1000.0).round() / 1000.0).to_string(),
+                )
+                .raw(
+                    "failedChecks",
+                    &json::arr(first_failed.iter().map(|f| json::esc(f))),
+                )
+                .s("output", o0.log.trim_end())
+                .n("samples", stats.n)
+                .n("samplesPassed", stats.passed)
+                .raw("passRate", &Json::Num(stats.rate).to_string())
+                .raw(
+                    "passRateCI95",
+                    &format!(
+                        "[{},{}]",
+                        Json::Num((stats.ci_low * 1000.0).round() / 1000.0),
+                        Json::Num((stats.ci_high * 1000.0).round() / 1000.0)
+                    ),
+                );
+            if let (Some(m), Some(sd)) = (stats.judge_mean, stats.judge_std) {
+                row = row
                     .raw(
-                        "seconds",
-                        &Json::Num((o.secs * 1000.0).round() / 1000.0).to_string(),
+                        "judgeMean",
+                        &Json::Num((m * 1000.0).round() / 1000.0).to_string(),
                     )
                     .raw(
-                        "failedChecks",
-                        &json::arr(failed.iter().map(|f| json::esc(f))),
+                        "judgeStd",
+                        &Json::Num((sd * 1000.0).round() / 1000.0).to_string(),
                     )
-                    .s("output", o.log.trim_end())
-                    .finish(),
-            );
+                    .s("judgeReason", &o0.judge_reason);
+            }
+            rows.push(row.finish());
         } else {
+            let mut notes = Vec::new();
+            if n > 1 {
+                notes.push(format!(
+                    "{}/{} samples passed ({:.0}%, 95% CI {:.0}–{:.0}%)",
+                    stats.passed,
+                    stats.n,
+                    stats.rate * 100.0,
+                    stats.ci_low * 100.0,
+                    stats.ci_high * 100.0
+                ));
+            }
+            if let (Some(m), Some(sd)) = (stats.judge_mean, stats.judge_std) {
+                notes.push(if n > 1 {
+                    format!("judge {m:.2}±{sd:.2}")
+                } else {
+                    format!("judge {m:.2}")
+                });
+            }
+            if !first_failed.is_empty() {
+                notes.push(format!(
+                    "failed: {}; output: {:?}",
+                    first_failed.join(", "),
+                    o0.log.trim_end().chars().take(160).collect::<String>()
+                ));
+            }
             println!(
                 "{:<24} {:<6} {:>6} {:>8} {:>10.6} {:>8.2}  {}",
                 t.name,
                 if ok { "PASS" } else { "FAIL" },
-                o.steps,
-                o.tokens,
-                o.cost,
-                o.secs,
-                if ok {
-                    String::new()
-                } else {
-                    format!(
-                        "failed: {}; output: {:?}",
-                        failed.join(", "),
-                        o.log.trim_end().chars().take(160).collect::<String>()
-                    )
-                }
+                steps,
+                ttok,
+                tcost,
+                secs,
+                notes.join("; ")
             );
         }
     }
