@@ -429,6 +429,9 @@ impl Host for Released<'_, '_> {
     fn pod_ip(&self) -> Option<String> {
         self.host.pod_ip()
     }
+    fn egress_policy(&self) -> Option<String> {
+        self.host.egress_policy()
+    }
     fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
         self.rt.lock();
         let r = self.host.take_invoke();

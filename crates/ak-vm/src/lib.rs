@@ -299,6 +299,11 @@ pub trait Host {
     fn image(&mut self, _digest: &str, _off: u64) -> Result<(u64, Vec<u8>), String> {
         Err("this host cannot fetch container images".into())
     }
+    /// 这个 Pod 的出站白名单（NetworkPolicy 的 egress，`ak_proto::policy` 的格式）；None 是不受出站策略约束。
+    /// Linux 镜像容器连集群外的地址时，节点的地址转换按它放行
+    fn egress_policy(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 控制面转来的一个请求（见 [`Host::take_invoke`]）

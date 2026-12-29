@@ -46,8 +46,14 @@ impl Device for Dev {
     type RxToken<'a> = Rx;
     type TxToken<'a> = Tx<'a>;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx<'_>)> {
-        let frame = self.0.recv(|f| f.to_vec())?;
-        Some((Rx(frame), Tx(&mut self.0)))
+        loop {
+            let frame = self.0.recv(|f| f.to_vec())?;
+            // Pod 出站流量（nat.rs）的回包：改回 Pod 的地址交给它的命名空间，不给节点自己的协议栈
+            if crate::nat::inbound(&frame) {
+                continue;
+            }
+            return Some((Rx(frame), Tx(&mut self.0)));
+        }
     }
     fn transmit(&mut self, _t: Instant) -> Option<Tx<'_>> {
         self.0.can_send().then(|| Tx(&mut self.0))
@@ -144,11 +150,16 @@ impl Net {
                     }
                     self.ip = Some(c.address.address());
                     self.dhcp_dns = c.dns_servers.first().copied();
+                    crate::nat::set_uplink(
+                        Some(c.address.address().octets()),
+                        c.router.map(|r| r.octets()),
+                    );
                     println!("[net]  dhcp: {} via {:?}", c.address, c.router);
                 }
                 dhcpv4::Event::Deconfigured => {
                     self.iface.update_ip_addrs(|a| a.clear());
                     self.iface.routes_mut().remove_default_ipv4_route();
+                    crate::nat::set_uplink(None, None);
                     // 刚启动时 DHCP 也会先报一次 Deconfigured，那时本来就没有地址
                     if self.ip.take().is_some() {
                         println!("[net]  dhcp: lease lost");
@@ -156,6 +167,15 @@ impl Net {
                 }
             }
         }
+    }
+
+    /// 原样发一帧（nat.rs 转发 Pod 的出站包）；网卡没空位时丢掉
+    pub fn send_raw(&mut self, f: &[u8]) -> bool {
+        if !self.dev.0.can_send() {
+            return false;
+        }
+        self.dev.0.send(f.len(), |b| b.copy_from_slice(f));
+        true
     }
 
     fn port(&mut self) -> u16 {

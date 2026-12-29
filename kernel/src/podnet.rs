@@ -371,6 +371,8 @@ impl PodNet {
         let a6 = parse_ip6(ip6)
             .or_else(|| ak_proto::ipv6::pod6_of_v4(a.octets()).map(Ipv6Address::from));
         let mut n = Ns::new(a, a6, ak_proto::ipv6::pod_mac(a.octets()), false);
+        // 集群外的地址：默认路由指向节点在 Pod 网络上的地址，网桥把这些包交给 nat.rs 从上联网卡转出去
+        let _ = n.iface.routes_mut().add_default_ipv4_route(node);
         n.refs = 1;
         self.ns.push(n);
         println!(
@@ -381,6 +383,16 @@ impl PodNet {
         );
         self.poll();
         Ok(())
+    }
+
+    /// nat.rs 转回来的包：交给 Pod 地址是 `ip` 的命名空间
+    pub fn inject(&mut self, ip: [u8; 4], f: Vec<u8>) {
+        let a = Ipv4Address::from(ip);
+        if let Some(i) = self.find(a) {
+            if self.ns[i].dev.rx.len() < QUEUE_MAX {
+                self.ns[i].dev.rx.push_back(f);
+            }
+        }
     }
 
     /// 去掉一次引用；没人用了就拆掉（它的监听、连接一起没了）。
@@ -523,6 +535,10 @@ impl PodNet {
                             self.ns[i].dev.rx.push_back(f);
                         }
                         internal = true;
+                        continue;
+                    }
+                    // Pod 发往集群外的包（经默认路由交给网关）：做源地址转换，从上联网卡出去
+                    if !self.ns[i].node && crate::nat::outbound(&f) {
                         continue;
                     }
                     let group = is_group(&f[0..6]);

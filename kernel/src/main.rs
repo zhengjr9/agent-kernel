@@ -28,6 +28,7 @@ mod kstack;
 mod l2;
 mod linux;
 mod mm;
+mod nat;
 mod net;
 mod paging;
 mod pci;

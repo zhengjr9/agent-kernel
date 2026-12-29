@@ -3004,6 +3004,10 @@ impl Host for TaskHost<'_> {
         self.own4.map(String::from)
     }
 
+    fn egress_policy(&self) -> Option<String> {
+        self.egress.map(String::from)
+    }
+
     fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
         self.invokes.pop_front()
     }

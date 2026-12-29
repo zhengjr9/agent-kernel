@@ -1355,7 +1355,18 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
+    // 集群外的出站流量（nat.rs）按 Pod 的 NetworkPolicy egress 放行
+    let pod_ip = self::host(sh).pod_ip().and_then(|a| {
+        let v: Vec<u8> = a.split('.').filter_map(|x| x.parse().ok()).collect();
+        <[u8; 4]>::try_from(v).ok()
+    });
+    if let Some(ip) = pod_ip {
+        crate::nat::set_policy(ip, self::host(sh).egress_policy());
+    }
     let r = run_pod(sh, spec, img);
+    if let Some(ip) = pod_ip {
+        crate::nat::set_policy(ip, None);
+    }
     if spec.rt.is_none() {
         FALLBACK.unlock();
     }

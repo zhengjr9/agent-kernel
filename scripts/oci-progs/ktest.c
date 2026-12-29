@@ -12,7 +12,8 @@
  *                     readlink、lstat、跟随、悬空的 ENOENT）、改名（替换已有的文件、目录搬家、搬进自己下面 EINVAL）、
  *                     AF_UNIX 的 socket 文件；OTHER 是另一个文件系统里的目录（跨文件系统改名 EXDEV）
  *   ktest spin ALIGN SECS THREADS  THREADS 个线程空转 SECS 秒（ALIGN 不是 0 时先等到墙上时间是 ALIGN 的倍数，
- *                     几个 Pod 同时开始），打印这段时间里进程用了多少 CPU 毫秒（测 CPU 份额和 limits.cpu） */
+ *                     几个 Pod 同时开始），打印这段时间里进程用了多少 CPU 毫秒（测 CPU 份额和 limits.cpu）
+ *   ktest tcp IP PORT / ktest udp IP PORT  连集群外的地址（节点做源地址转换）：发一行，读回显，打印结果或者 errno */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -392,12 +393,46 @@ static int spin(int align, int secs, int threads) {
   return 0;
 }
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+static int egress(int tcp, const char *ip, int port) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+  inet_pton(AF_INET, ip, &a.sin_addr);
+  int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+  struct timeval tv = {.tv_sec = 3};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+    printf("%s %s:%d: connect error %d (%s)\n", tcp ? "tcp" : "udp", ip, port, errno, strerror(errno));
+    return 3;
+  }
+  const char *msg = "hello from a pod\n";
+  if (send(s, msg, strlen(msg), 0) < 0) {
+    printf("%s %s:%d: send error %d\n", tcp ? "tcp" : "udp", ip, port, errno);
+    return 3;
+  }
+  char buf[256] = {0};
+  ssize_t k = recv(s, buf, sizeof buf - 1, 0);
+  if (k <= 0) {
+    printf("%s %s:%d: no answer (errno %d)\n", tcp ? "tcp" : "udp", ip, port, errno);
+    return 4;
+  }
+  buf[strcspn(buf, "\n")] = 0;
+  struct sockaddr_in me;
+  socklen_t ml = sizeof me;
+  getsockname(s, (struct sockaddr *)&me, &ml);
+  char mine[32];
+  inet_ntop(AF_INET, &me.sin_addr, mine, sizeof mine);
+  printf("%s %s:%d: answer \"%s\" (local address %s)\n", tcp ? "tcp" : "udp", ip, port, buf, mine);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "vdso")) return vdso(argc > 2 ? atoi(argv[2]) : 1000);
   if (!strcmp(argv[1], "jobctl")) return jobctl();
   if (!strcmp(argv[1], "inotify")) return inotify(argc > 2 ? argv[2] : "/tmp/watched");
+  if (!strcmp(argv[1], "tcp") || !strcmp(argv[1], "udp")) return egress(argv[1][0] == 't', argv[2], atoi(argv[3]));
   if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;

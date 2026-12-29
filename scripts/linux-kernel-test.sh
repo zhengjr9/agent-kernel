@@ -202,4 +202,64 @@ grep -qE "cpu weight 307, quota 30 ms per 100 ms, throttled [1-9][0-9]* times" "
   || fail "throttle log: $(grep 'quota' "$OUT/lk-node.log" | tail -2)"
 fi
 
+if section egress "egress to networks outside the cluster (NAT through the node uplink)"; then
+# 宿主机上的回显服务（QEMU user 网络里是 10.0.2.2）：TCP 14290、14292，UDP 14291
+python3 - 14290 14291 14292 <<'PY' 2>"$OUT/echo.log" &
+import socket, sys, threading
+def tcp(port):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port)); s.listen(8)
+    while True:
+        c, a = s.accept()
+        d = c.recv(4096)
+        c.sendall(b"echo:" + d.strip() + b" from " + str(a[0]).encode() + b"\n"); c.close()
+def udp(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", port))
+    while True:
+        d, a = s.recvfrom(4096); s.sendto(b"echo:" + d.strip() + b"\n", a)
+for p in (int(sys.argv[1]), int(sys.argv[3])):
+    threading.Thread(target=tcp, args=(p,), daemon=True).start()
+udp(int(sys.argv[2]))
+PY
+PIDS+=($!)
+sleep 0.5
+ok_run egr-tcp '[ktest, tcp, 10.0.2.2, "14290"]' '^tcp 10.0.2.2:14290: answer "echo:hello from a pod from 127.0.0.1" \(local address 10\.244\.' \
+  "a container connects over TCP to a host outside the cluster (source NAT through the node's uplink; the program sees its Pod IP)"
+grep -qE "\[nat\]  pod 10\.244\.[0-9.]+:[0-9]+ -> 10\.0\.2\.2:14290 tcp via 10\.0\.2\.15:3[0-9]{4}" "$OUT/lk-node.log" \
+  && pass "the node log shows the NAT mapping (pod address -> node uplink address)" || fail "nat log: $(grep '\[nat\]' "$OUT/lk-node.log" | tail -3)"
+ok_run egr-udp '[ktest, udp, 10.0.2.2, "14291"]' '^udp 10.0.2.2:14291: answer "echo:hello from a pod"' "UDP to an outside address and back"
+# NetworkPolicy 的出站规则：只放 10.0.2.2/32 的 TCP 14290
+apply "apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: egress-limited}
+spec:
+  podSelector: {matchLabels: {app: egr}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{ipBlock: {cidr: 10.0.2.2/32}}]
+    ports: [{protocol: TCP, port: 14290}]"
+pol() { # pol <名字> <命令>：带 app=egr 标签的 Pod
+  apply "apiVersion: v1
+kind: Pod
+metadata: {name: $1, labels: {app: egr}}
+spec:
+  restartPolicy: Never
+  containers:
+  - name: app
+    image: $IMG
+    command: $2"
+  for _ in $(seq 1 600); do finished "$1" && break; sleep 0.2; done
+}
+pol egp-ok '[ktest, tcp, 10.0.2.2, "14290"]'
+has '^tcp 10.0.2.2:14290: answer' kubectl logs egp-ok && pass "NetworkPolicy egress: the allowed ipBlock and port still work" || fail "egp-ok: $(kubectl logs egp-ok)"
+pol egp-port '[ktest, tcp, 10.0.2.2, "14292"]'
+has '^tcp 10.0.2.2:14292: connect error 111' kubectl logs egp-port && pass "NetworkPolicy egress: another port on the same host is refused at once (ECONNREFUSED from a TCP reset)" \
+  || fail "egp-port: $(kubectl logs egp-port)"
+pol egp-udp '[ktest, udp, 10.0.2.2, "14291"]'
+has '^udp 10.0.2.2:14291: no answer' kubectl logs egp-udp && pass "NetworkPolicy egress: UDP not in the policy is dropped" || fail "egp-udp: $(kubectl logs egp-udp)"
+grep -q "denied by NetworkPolicy egress" "$OUT/lk-node.log" && pass "the node log shows the denied flows" || fail "denied log"
+ok_run egr-other '[ktest, tcp, 10.0.2.2, "14292"]' '^tcp 10.0.2.2:14292: answer' "Pods the policy does not select are not restricted"
+kubectl delete networkpolicy egress-limited >/dev/null
+fi
+
 echo "linux-kernel-test: $NPASS checks passed"

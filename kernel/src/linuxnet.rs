@@ -511,7 +511,15 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
             Ok(0)
         }
         nr::SETSOCKOPT => {
-            let v = if e != 0 && f >= 4 { lp.u32_at(e)? } else { 0 };
+            let mut v = if e != 0 && f >= 4 { lp.u32_at(e)? } else { 0 };
+            // SO_RCVTIMEO / SO_SNDTIMEO（老的 20 / 21 和新的 66 / 67）：struct timeval，记成毫秒
+            if b == 1 && matches!(d, 20 | 21 | 66 | 67) && e != 0 && f >= 16 {
+                let (sec, usec) = (lp.u64_at(e)?, lp.u64_at(e + 8)?);
+                v = sec
+                    .saturating_mul(1000)
+                    .saturating_add(usec / 1000)
+                    .min(u32::MAX as u64) as u32;
+            }
             let mut x = st(&s).borrow_mut();
             x.opts.retain(|o| !(o.0 == b as u32 && o.1 == d as u32));
             x.opts.push((b as u32, d as u32, v));
@@ -1209,7 +1217,16 @@ fn recv_from(
             return Ok((d, Some(from)));
         }
     }
-    let r = block(lp, None, true, |_| {
+    // SO_RCVTIMEO：过了时间还没有数据就 EAGAIN
+    let timeo = st(s)
+        .borrow()
+        .opts
+        .iter()
+        .find(|o| o.0 == 1 && (o.1 == 20 || o.1 == 66))
+        .map(|o| o.2 as u64)
+        .filter(|&ms| ms > 0);
+    let deadline = timeo.map(|ms| crate::clock::millis() + ms);
+    let r = block(lp, deadline, true, |_| {
         if tcp_sock && st(s).borrow().st == St::Connecting {
             match check_connect(s)? {
                 Ok(()) => {}
@@ -1266,6 +1283,7 @@ fn recv_from(
             lp.t().restart = Some(nr::RECVFROM);
             Err(EINTR)
         }
+        Err(ETIMEDOUT) => Err(EAGAIN),
         r => r?,
     }
 }
