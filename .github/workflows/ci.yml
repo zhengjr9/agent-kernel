@@ -43,6 +43,8 @@ jobs:
         run: ./scripts/agent-harness-test.sh
       - name: model harness state survives akd restarts and HA failover (fake model and tool servers)
         run: ./scripts/harness-persist-test.sh
+      - name: agent runtime, harness and multi-agent features (stdio / SSE MCP, judge evals, approvals, bus, replay)
+        run: ./scripts/agent-multi-test.sh
       - name: admission webhooks (HTTPS AdmissionReview server with a test CA)
         run: ./scripts/webhook-test.sh
       - name: external CSI drivers (fake gRPC driver over h2c and unix sockets)

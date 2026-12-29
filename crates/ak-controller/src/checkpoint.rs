@@ -123,6 +123,14 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
         ),
         // 同一次运行又问一遍（控制面换了主副本，节点重发）：接着做
         Some(c) if c.run == run => l.text("text", "new"),
+        // 模型的 agent / chat：harness 自己按（任务、编号、内容）认请求，没做完的从持久状态接着做、
+        // 做完的回保存的答案，所以 Pod 重新调度以后再发一遍是安全的（工具调用的“结果未知”在 harness 里判断）
+        Some(c) if harness_run(s, task, seq, &c.tool) => {
+            if let Some(x) = s.journal.get_mut(&task).and_then(|j| j.calls.get_mut(&seq)) {
+                x.run = run;
+            }
+            l.text("text", "new")
+        }
         Some(c) => {
             let obj = s.tasks.get(&task).map(crate::state::ObjRef::pod);
             s.event_for(
@@ -153,6 +161,18 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
         }
     };
     s.send_after_commit(node, answer.finish());
+}
+
+/// harness 里有这个任务这个编号的 agent / chat 请求
+fn harness_run(s: &State, task: u64, seq: u64, tool: &str) -> bool {
+    let verb = match tool {
+        "agent" => "AGENT",
+        "chat" | "chat-sys" | "chat-reset" => "CHAT",
+        _ => return false,
+    };
+    s.model_runs
+        .get(&(task, verb.to_string()))
+        .is_some_and(|r| r.seq == Some(seq))
 }
 
 /// `DONE task= seq= status= text=`
