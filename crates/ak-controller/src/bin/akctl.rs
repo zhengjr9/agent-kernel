@@ -74,6 +74,8 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   agents [--skill S]                  按能力发现：在跑、声明了技能（注解 agent.ak.dev/skills）的 Agent Pod（-A 全部命名空间）
   bus [topic] | bus publish T MSG     命名空间的消息总线：主题、一个主题里的消息、从集群外发一条
   toolquotas [pod]                    跨 Pod、按时间窗的工具配额（ak-tools ConfigMap）：用了多少、还剩多少
+  replay <pod> [--config CM] [--system S] [--trace T] [--loop N] [--steps K]
+                                      决策回放：按执行记录里的决策再问一次模型（不执行工具），和记录下来的比
   sessions                            chat 会话（随控制面状态持久化、随高可用复制）
   session <pod> [会话]                一个 Pod 的会话，或一段会话的全部消息
   session rm <pod> [会话]             删掉一个 Pod 的会话（或其中一段）
@@ -1352,6 +1354,34 @@ fn main() {
         ["usage"] if output.as_deref() == Some("json") => print!("{}", get("/usage")),
         ["usage"] => print!("{}", get("/usage?format=text")),
         ["metrics"] => print!("{}", get("/metrics")),
+        ["replay", pod, rest @ ..] => {
+            // 决策回放：按执行记录里的决策再问一次模型（不执行工具），和记录下来的比
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let mut q = Vec::new();
+            for (flag, key) in [
+                ("--trace", "trace"),
+                ("--loop", "loop"),
+                ("--config", "config"),
+                ("--steps", "steps"),
+            ] {
+                if let Some(v) = opt(&rest, flag) {
+                    q.push(format!("{key}={}", enc(&v)));
+                }
+            }
+            if output.as_deref() != Some("json") {
+                q.push("format=text".into());
+            }
+            let body = match opt(&rest, "--system") {
+                Some(sys) => format!("{{\"system\":{}}}", json::esc(&sys)),
+                None => String::new(),
+            };
+            let path = format!("/replay/{nsv}/{pod}?{}", q.join("&"));
+            match http(&server, "POST", &path, &body) {
+                Ok((200, b)) => print!("{b}"),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
         ["eval", file, rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             eval_cmd(&server, file, &nsv, &rest)

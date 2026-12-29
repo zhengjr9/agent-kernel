@@ -71,6 +71,7 @@ pub mod priority;
 pub mod pty;
 pub mod quota;
 pub mod regex;
+pub mod replay;
 pub mod replicaset;
 pub mod resources;
 pub mod revision;

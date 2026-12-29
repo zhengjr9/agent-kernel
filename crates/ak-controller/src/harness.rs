@@ -895,6 +895,33 @@ pub fn judge(
     Ok((score, reason, r.text, r.input_tokens, r.output_tokens))
 }
 
+/// 决策回放（`replay.rs`）的一次模型调用：用给定的配置，记进命名空间的账本（Pod 账本是 `name`），
+/// 预算、限速照常；不带工具执行。
+#[allow(clippy::too_many_arguments)]
+pub fn replay_call(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    cfg: &Config,
+    trace: &str,
+    kind: &str,
+    system: Option<&str>,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> Result<Reply, String> {
+    let epoch = hstore::epoch(&st.lock().unwrap());
+    let pod = Pod {
+        id: 0,
+        ns: ns.into(),
+        name: name.into(),
+        node: String::new(),
+        caps: vec!["ask".into()],
+        egress: None,
+        epoch,
+    };
+    model_call(st, &pod, cfg, trace, kind, system, messages, tools)
+}
+
 fn run_ask(
     st: &Shared,
     pod: &Pod,
@@ -1780,6 +1807,8 @@ fn run_agent(
         },
     };
     save_loop(st, pod, &lp)?;
+    // 决策记录里最后一次写下的工具定义（变了才再写）
+    let mut recorded_tools: Option<String> = None;
     loop {
         // Pod 被删掉或者重排了：不再调模型
         liveness(st, pod)?;
@@ -1867,10 +1896,35 @@ fn run_agent(
             });
             calls.push(plan_call(&routes, id, name, args));
         }
-        lp.messages.push(Message {
+        let out = Message {
             role: Role::Assistant,
             blocks,
-        });
+        };
+        // 决策记录（决策回放用，见 replay.rs）：这一步模型看到的新消息和它的回答；
+        // 第一步和工具列表变了的时候带上工具定义和系统提示词
+        {
+            let from = lp
+                .messages
+                .iter()
+                .rposition(|m| m.role == Role::Assistant)
+                .map_or(0, |i| i + 1);
+            let tj = crate::json::arr(specs.iter().map(crate::replay::spec_json));
+            let new_tools = recorded_tools.as_deref() != Some(tj.as_str());
+            let detail = crate::replay::decision_detail(
+                n,
+                depth(),
+                &format!("{}/{}", cfg.ep.provider.name(), cfg.ep.model),
+                &lp.messages[from..],
+                &out,
+                new_tools.then_some(&specs[..]),
+                new_tools.then_some(system.as_str()),
+            );
+            if new_tools {
+                recorded_tools = Some(tj);
+            }
+            record(st, pod, step(pod, trace, "decision", "agent", detail));
+        }
+        lp.messages.push(out);
         lp.step = n;
         lp.calls = calls;
         save_loop(st, pod, &lp)?;

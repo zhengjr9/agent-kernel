@@ -333,6 +333,40 @@ expect_re "the model finds agents by skill" 'find_agents=\[\{[^]]*"pod":"w3"' "$
 expect "the model hands a task to another agent" "handoff=summary(from the model) by sim-" "$out"
 curl -s -XDELETE "http://$API/api/v1/namespaces/team/pods/w3" >/dev/null
 
+echo "== decision replay from the transcript"
+mkns rp
+prog='"TOOL kv_get {\"key\":\"k\"}
+TOOL notify {\"text\":\"side effect\"}" agent .'
+out=$(run_pod rp rp1 ask,kv,notify "$prog" '{"model.ak.dev/tools":"kv, notify"}')
+expect "the agent loop ran" "[mock-llm] done: kv_get=" "$out"
+expect_re "each model step is a decision in the transcript" "decision +agent .*\"step\":1" "$(transcript rp rp1)"
+tools_before=$(curl -s "http://$API/events?format=text" | grep -c 'agent.tool' || true)
+r=$($A -n rp replay rp1)
+expect "replaying with the same model makes the same decisions" "2 of 2 step(s) the same" "$r"
+expect_re "the replay shows the recorded tool calls" '1 +same +kv_get\{"key":"k"\} notify' "$r"
+tools_after=$(curl -s "http://$API/events?format=text" | grep -c 'agent.tool' || true)
+[[ $tools_before == "$tools_after" ]] && pass "the replay runs no tools (no new agent.tool events)" || fail "tool events $tools_before -> $tools_after"
+cat > $OUT/replay.sh <<'SH'
+#!/bin/sh
+in=$(cat)
+case "$in" in
+  *"Tool result: "*) echo "final: other answer";;
+  *) echo 'TOOL kv_get {"key":"other"}'; echo 'TOOL notify {"text":"side effect"}';;
+esac
+SH
+chmod +x $OUT/replay.sh
+cm rp replay-b "{\"provider\":\"cmd\",\"command\":\"$ROOT/$OUT/replay.sh\"}"
+j=$($A -n rp replay rp1 --config replay-b -o json)
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=[s["verdict"] for s in d["steps"]]
+assert v==["different-args","different-answer"], v
+assert d["firstDivergence"]==1 and d["matched"]==0 and d["model"].startswith("cmd/") and d["recordedModel"]=="mock/mock", d
+assert d["steps"][0]["replayed"]["calls"][0]["args"]=={"key":"other"}, d' "$j" \
+  && pass "replaying with another configuration finds where the decisions diverge" || fail "replay: $j"
+expect "the replay's model calls are charged to the namespace (pod replay:rp1)" "replay:rp1" "$($A usage)"
+expect "the replay is an event" "replayed 2 step(s) of rp/rp1" "$(curl -s "http://$API/events?format=text")"
+r=$(curl -s -XPOST "http://$API/replay/rp/nobody")
+expect "replaying a pod without decisions says so" "no recorded agent decisions for rp/nobody" "$r"
+
 echo "== the pod is rescheduled to another node: the agent loop carries on"
 mkns resched
 prog="\"start\" \"1\" kv!

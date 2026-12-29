@@ -540,6 +540,15 @@ pub fn resolve_ns(s: &State, ns: &str) -> Result<Config, String> {
     resolve_with(s, ns, &[])
 }
 
+/// 给定注解时的配置（决策回放用：Pod 自己的注解，或者 `model.ak.dev/config` 点名另一个 ConfigMap）
+pub fn resolve_with_annotations(
+    s: &State,
+    ns: &str,
+    ann: &[(String, String)],
+) -> Result<Config, String> {
+    resolve_with(s, ns, ann)
+}
+
 fn resolve_with(s: &State, ns: &str, ann: &[(String, String)]) -> Result<Config, String> {
     let ns = ns.to_string();
     let mut c = Config::default();
