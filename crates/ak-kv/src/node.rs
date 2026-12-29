@@ -210,6 +210,15 @@ pub struct Ext {
     pub periodic_compaction: Mutex<Option<Duration>>,
     /// etcd 的 --max-request-bytes（默认 1.5 MiB）：watch 分片的大小按它算
     pub max_request_bytes: std::sync::atomic::AtomicUsize,
+    /// 客户端接口是 https 时，转给主副本的请求用的 TLS 客户端配置
+    pub client_tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
+}
+
+/// 副本之间的 TLS：监听用的服务端配置和连别的副本用的客户端配置
+#[derive(Clone)]
+pub struct PeerTls {
+    pub server: Arc<rustls::ServerConfig>,
+    pub client: Arc<rustls::ClientConfig>,
 }
 
 /// etcd 的 readyPercent：learner 复制到的位置至少是主副本的 90% 才算追上
@@ -222,6 +231,7 @@ pub fn learner_ready(learner_match: u64, leader_match: u64) -> bool {
 struct Transport {
     peers: BTreeMap<Id, SyncSender<Msg>>,
     token: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Transport {
@@ -232,9 +242,10 @@ impl Transport {
         let (tx, rx) = mpsc::sync_channel::<Msg>(8192);
         self.peers.insert(id, tx);
         let token = self.token.clone();
+        let tls = self.tls.clone();
         std::thread::Builder::new()
             .name(format!("peer-{id}"))
-            .spawn(move || peer_sender(addr, token, rx))
+            .spawn(move || peer_sender(addr, token, tls, rx))
             .ok();
     }
     fn remove(&mut self, id: Id) {
@@ -262,8 +273,34 @@ fn hello(token: &str) -> Vec<u8> {
 
 const HELLO: &[u8] = b"AKV-PEER-TOKEN:";
 
-fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
-    let mut conn: Option<TcpStream> = None;
+/// 副本连接：明文或 TLS
+enum PeerConn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Write for PeerConn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PeerConn::Plain(s) => s.write(b),
+            PeerConn::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PeerConn::Plain(s) => s.flush(),
+            PeerConn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn peer_sender(
+    addr: String,
+    token: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    rx: Receiver<Msg>,
+) {
+    let mut conn: Option<PeerConn> = None;
     let mut buf = Vec::with_capacity(1 << 20);
     let mut backoff = Instant::now();
     loop {
@@ -285,16 +322,22 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
             if Instant::now() < backoff {
                 continue; // 刚连不上：这批丢掉
             }
-            match TcpStream::connect_timeout(
-                &match addr.parse() {
-                    Ok(a) => a,
-                    Err(_) => return,
-                },
-                Duration::from_millis(500),
-            ) {
-                Ok(mut s) => {
+            let Ok(sa) = addr.parse() else { return };
+            let c = match &tls {
+                None => TcpStream::connect_timeout(&sa, Duration::from_millis(500)).map(|s| {
                     let _ = s.set_nodelay(true);
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    PeerConn::Plain(s)
+                }),
+                Some(cfg) => crate::tls::connect(cfg, &addr, Duration::from_millis(1000))
+                    .map(|s| PeerConn::Tls(Box::new(s))),
+            };
+            match c {
+                Ok(mut s) => {
+                    let tcp = match &s {
+                        PeerConn::Plain(t) => t,
+                        PeerConn::Tls(t) => &t.sock,
+                    };
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                     if token.is_empty() || s.write_all(&hello(&token)).is_ok() {
                         conn = Some(s);
                     }
@@ -306,7 +349,7 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
             }
         }
         if let Some(s) = conn.as_mut() {
-            if s.write_all(&buf).is_err() {
+            if s.write_all(&buf).and_then(|_| s.flush()).is_err() {
                 conn = None;
             }
         }
@@ -314,12 +357,25 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
 }
 
 /// 收副本发来的消息，交给事件循环。
-fn peer_listener(l: TcpListener, token: String, input: Sender<Input>) {
+fn peer_listener(
+    l: TcpListener,
+    token: String,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    input: Sender<Input>,
+) {
     for s in l.incoming().flatten() {
         let input = input.clone();
         let token = token.clone();
+        let tls = tls.clone();
         let _ = s.set_nodelay(true);
         std::thread::spawn(move || {
+            let s: Box<dyn Read + Send> = match tls {
+                None => Box::new(s),
+                Some(cfg) => match crate::tls::accept(&cfg, s) {
+                    Ok((c, tcp)) => Box::new(rustls::StreamOwned::new(c, tcp)),
+                    Err(_) => return,
+                },
+            };
             let mut r = BufReader::with_capacity(1 << 20, s);
             let mut len = [0u8; 4];
             let mut body = Vec::new();
@@ -327,15 +383,11 @@ fn peer_listener(l: TcpListener, token: String, input: Sender<Input>) {
                 // 先核对令牌（固定时间比较），对不上就断开
                 let want = hello(&token);
                 let mut got = vec![0u8; want.len()];
-                if r.get_mut()
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .is_err()
-                    || r.read_exact(&mut got).is_err()
+                if r.read_exact(&mut got).is_err()
                     || got.iter().zip(&want).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0
                 {
                     return;
                 }
-                let _ = r.get_mut().set_read_timeout(None);
             }
             loop {
                 if r.read_exact(&mut len).is_err() {
@@ -426,6 +478,14 @@ fn now_nanos() -> u64 {
 impl Node {
     /// 打开数据目录，恢复状态，起副本之间的监听。返回节点（还没开始跑）和共享状态。
     pub fn open(cfg: NodeConfig) -> std::io::Result<(Node, Arc<Shared>)> {
+        Self::open_tls(cfg, None)
+    }
+
+    /// 同 [`Node::open`]，`peer_tls` 有时副本之间走 TLS。
+    pub fn open_tls(
+        cfg: NodeConfig,
+        peer_tls: Option<PeerTls>,
+    ) -> std::io::Result<(Node, Arc<Shared>)> {
         let (mut wal, rec) = Wal::open(&cfg.data_dir)?;
         wal.no_sync = cfg.no_sync;
         let mut members: BTreeMap<Id, Member> = BTreeMap::new();
@@ -476,12 +536,14 @@ impl Node {
         });
         let l = TcpListener::bind(&cfg.listen_peer)?;
         let token = cfg.peer_token.clone();
+        let stls = peer_tls.as_ref().map(|p| p.server.clone());
         std::thread::Builder::new()
             .name("peer-listener".into())
-            .spawn(move || peer_listener(l, token, tx))?;
+            .spawn(move || peer_listener(l, token, stls, tx))?;
         let mut transport = Transport {
             peers: BTreeMap::new(),
             token: cfg.peer_token.clone(),
+            tls: peer_tls.map(|p| p.client),
         };
         for m in members.values() {
             if m.id != cfg.id {

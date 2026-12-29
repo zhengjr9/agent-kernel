@@ -11,4 +11,5 @@ pub mod node;
 pub mod pb;
 pub mod raft;
 pub mod server;
+pub mod tls;
 pub mod wal;

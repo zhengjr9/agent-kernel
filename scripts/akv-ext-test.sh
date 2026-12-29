@@ -59,7 +59,9 @@ if [[ -n "${ETCD_BIN:-}" ]]; then
 fi
 
 echo "== gRPC gzip and watch fragments"
+GO_OK=""
 if command -v go >/dev/null && go version | grep -qE 'go1\.(2[4-9]|[3-9][0-9])'; then
+  GO_OK=1
   go build -o "$W/probe" scripts/akv-grpc-probe.go
   for ep in "127.0.0.1:$(cport "$F")" $ETCD_EP; do
     P=$("$W/probe" put-gzip "$ep" z/k hello); R=$("$W/probe" range-gzip "$ep" z/k)
@@ -79,18 +81,20 @@ else
 fi
 
 echo "== member update"
-ID3=$(printf '%x' 3)
-UP=$(ctl "$L" member update "$ID3" --peer-urls=http://127.0.0.1:14699)
-[[ "$UP" =~ ^Member\ +3\ updated\ in\ cluster ]] && pass "member update prints what etcdctl prints for etcd" || fail "member update: $UP"
-ctl "$F" member list -w json | jget '[m for m in d["members"] if m["ID"] == 3][0]["peerURLs"]' | grep -q 14699 \
+# 改一个跟随者的副本地址（改主副本的话，别的副本的回答送不到它那里，它要等重启以后才收得到）
+U=$G; UX=$(printf '%x' "$U")
+UP=$(ctl "$L" member update "$UX" --peer-urls=http://127.0.0.1:14699)
+[[ "$UP" =~ ^Member\ +$UX\ updated\ in\ cluster ]] && pass "member update prints what etcdctl prints for etcd" || fail "member update: $UP"
+ctl "$L" member list -w json | jget '[m for m in d["members"] if m["ID"] == '"$U"'][0]["peerURLs"]' | grep -q 14699 \
   && pass "member list shows the new peer URL" || fail "member list after update"
-stop 3
-PEER=http://127.0.0.1:14699 start 3 "1=http://127.0.0.1:$(pport 1),2=http://127.0.0.1:$(pport 2),3=http://127.0.0.1:14699"
+stop "$U"
+NEWC=$(sed "s|$U=http://127.0.0.1:$(pport "$U")|$U=http://127.0.0.1:14699|" <<<"$C3")
+PEER=http://127.0.0.1:14699 start "$U" "$NEWC"
 ctl "$L" put mu/after-move yes >/dev/null
-moved() { [[ "$(ctl 3 get mu/after-move --consistency=s --print-value-only)" == yes ]]; }
-wait_for "member 3 restarted on the new peer URL keeps replicating" 10 moved
+moved() { [[ "$(ctl "$U" get mu/after-move --consistency=s --print-value-only)" == yes ]]; }
+wait_for "the member restarted on the new peer URL keeps replicating" 10 moved
 E1=$(ctl "$L" member update 99 --peer-urls=http://127.0.0.1:14698 || true)
-E2=$(ctl "$L" member update "$ID3" --peer-urls=http://127.0.0.1:$(pport 1) || true)
+E2=$(ctl "$L" member update "$UX" --peer-urls=http://127.0.0.1:$(pport "$L") || true)
 [[ "$E1" == "Error: etcdserver: member not found" && "$E2" == "Error: etcdserver: Peer URLs already exists" ]] \
   && pass "member update of a missing member and to a used URL fail as in etcd" || fail "update errors: $E1 / $E2"
 if [[ -n "$ETCD_EP" ]]; then
@@ -99,6 +103,7 @@ if [[ -n "$ETCD_EP" ]]; then
   EE=$(ctl $ETCD_EP member update 99 --peer-urls=http://127.0.0.1:14698 || true)
   [[ "$EU" =~ ^Member\ +$EID\ updated\ in\ cluster && "$EE" == "$E1" ]] && pass "etcd prints the same for member update" || fail "etcd member update: $EU / $EE"
 fi
+C3=$NEWC
 
 echo "== learners"
 P4=http://127.0.0.1:$(pport 4)
@@ -146,5 +151,53 @@ wait_for "revisions older than the retention are compacted by the leader" 15 com
 grep -q "periodic compaction to revision" "$W/akv1.log" && pass "the compaction was the periodic compactor's" || fail "no periodic log"
 DB=$(ctl 1 endpoint status -w json | jget 'd[0]["Status"]["dbSize"]')
 [[ "$DB" -ge 24576 ]] && pass "endpoint status reports the data size in bytes ($DB)" || fail "db size $DB"
+
+echo "== TLS for clients and peers, client certificates"
+for n in 1 2; do stop "$n" 2>/dev/null || true; done
+PKI=$W/pki; mkdir -p "$PKI"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=akv-test-ca" \
+  -keyout "$PKI/ca.key" -out "$PKI/ca.crt" 2>/dev/null
+mkcert() { # mkcert 名字（CN），SAN 127.0.0.1，服务端和客户端都能用
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$1" -keyout "$PKI/$1.key" -out "$PKI/$1.csr" 2>/dev/null
+  printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n' >"$PKI/ext.cnf"
+  openssl x509 -req -in "$PKI/$1.csr" -CA "$PKI/ca.crt" -CAkey "$PKI/ca.key" -CAcreateserial -days 30 \
+    -extfile "$PKI/ext.cnf" -out "$PKI/$1.crt" 2>/dev/null
+}
+mkcert server; mkcert root; mkcert alice; mkcert bob
+# 另一个 CA 签的证书（不该被接受）
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=evil" \
+  -keyout "$PKI/evil.key" -out "$PKI/evil.crt" 2>/dev/null
+TLSARGS=(--cert-file "$PKI/server.crt" --key-file "$PKI/server.key" --trusted-ca-file "$PKI/ca.crt" --client-cert-auth
+  --peer-cert-file "$PKI/server.crt" --peer-key-file "$PKI/server.key" --peer-trusted-ca-file "$PKI/ca.crt" --peer-client-cert-auth)
+ST="1=https://127.0.0.1:$(pport 1),2=https://127.0.0.1:$(pport 2),3=https://127.0.0.1:$(pport 3)"
+SC="1=https://127.0.0.1:$(cport 1),2=https://127.0.0.1:$(cport 2),3=https://127.0.0.1:$(cport 3)"
+for n in 1 2 3; do
+  rm -rf "$W/d$n"
+  "$AKV" --name "$n" --data-dir "$W/d$n" --listen-client-urls "https://127.0.0.1:$(cport "$n")" \
+    --listen-peer-urls "https://127.0.0.1:$(pport "$n")" --initial-cluster "$ST" --initial-cluster-clients "$SC" \
+    "${TLSARGS[@]}" 2>>"$W/tls$n.log" &
+  PIDN[$n]=$!; PIDS+=($!)
+done
+TEP="https://127.0.0.1:$(cport 1),https://127.0.0.1:$(cport 2),https://127.0.0.1:$(cport 3)"
+tctl() { local who=$1; shift; "$ETCDCTL" --endpoints="${TE:-$TEP}" --cacert "$PKI/ca.crt" --cert "$PKI/$who.crt" --key "$PKI/$who.key" --command-timeout=5s "$@" 2>&1 | sed '/^{"level"/d'; }
+tls_up() { [[ "$(tctl alice endpoint status -w json | jget 'len(set(x["Status"].get("leader", 0) for x in d) - {0})')" == 1 ]]; }
+wait_for "three replicas with https client and peer URLs (peer client certificates required) elect a leader" 15 tls_up
+TL=$(tctl alice endpoint status -w json | jget 'd[0]["Status"]["leader"]'); TF=$(( TL % 3 + 1 ))
+[[ "$(TE=https://127.0.0.1:$(cport $TF) tctl alice put tls/k v)" == OK && "$(TE=https://127.0.0.1:$(cport $(( TF % 3 + 1 ))) tctl alice get tls/k --print-value-only)" == v ]] \
+  && pass "etcdctl over TLS with a client certificate: put through a follower, get from another" || fail "tls put/get"
+NOCERT=$("$ETCDCTL" --endpoints="https://127.0.0.1:$(cport 1)" --cacert "$PKI/ca.crt" --dial-timeout=2s --command-timeout=3s get tls/k 2>&1 | tail -1 || true)
+EVIL=$("$ETCDCTL" --endpoints="https://127.0.0.1:$(cport 1)" --cacert "$PKI/ca.crt" --cert "$PKI/evil.crt" --key "$PKI/evil.key" --dial-timeout=2s --command-timeout=3s get tls/k 2>&1 | tail -1 || true)
+[[ "$NOCERT" == Error:* && "$EVIL" == Error:* ]] && pass "--client-cert-auth refuses clients without a certificate or with one from another CA" || fail "no cert: $NOCERT / $EVIL"
+J=$(curl -s --cacert "$PKI/ca.crt" --cert "$PKI/alice.crt" --key "$PKI/alice.key" "https://127.0.0.1:$(cport 2)/v3/kv/range" -d "{\"key\":\"$(printf tls/k | base64)\"}")
+J1=$(curl -s --http1.1 --cacert "$PKI/ca.crt" --cert "$PKI/alice.crt" --key "$PKI/alice.key" "https://127.0.0.1:$(cport 3)/v3/kv/range" -d "{\"key\":\"$(printf tls/k | base64)\"}")
+[[ "$J" == *'"value":"dg=="'* && "$J1" == *'"value":"dg=="'* ]] && pass "the JSON gateway over https (HTTP/2 and HTTP/1.1)" || fail "gateway: $J / $J1"
+[[ "$(tctl alice member list | grep -c 'https://127.0.0.1')" == 3 ]] && pass "member list shows https peer and client URLs" || fail "member list"
+TLID=$(tctl alice lease grant 2 | awk '{print $2}')
+TE=https://127.0.0.1:$(cport $TF) tctl alice put tls/leased x --lease="$TLID" >/dev/null
+( "$ETCDCTL" --endpoints="https://127.0.0.1:$(cport $TF)" --cacert "$PKI/ca.crt" --cert "$PKI/alice.crt" --key "$PKI/alice.key" lease keep-alive "$TLID" >"$W/tls-ka.out" 2>&1 ) &
+TKA=$!
+sleep 4
+[[ "$(tctl alice get tls/leased --print-value-only)" == x ]] && pass "a lease kept alive through a follower over TLS (renewal forwarded to the leader over https)" || fail "tls keepalive"
+kill $TKA 2>/dev/null || true; wait $TKA 2>/dev/null || true
 
 echo "akv ext test passed ($PASS checks)"

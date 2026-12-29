@@ -70,7 +70,7 @@ fn main() {
     }
     let get = |k: &str, d: &str| flags.get(k).cloned().unwrap_or_else(|| d.to_string());
     if flags.contains_key("help") || flags.contains_key("h") {
-        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-mode revision|periodic] [--auto-compaction-retention 100000|1h] [--auto-promote-learners] [--max-request-bytes 1572864] [--peer-token TOKEN] [--unsafe-no-fsync]");
+        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-mode revision|periodic] [--auto-compaction-retention 100000|1h] [--auto-promote-learners] [--max-request-bytes 1572864] [--peer-token TOKEN] [--cert-file F --key-file F [--trusted-ca-file F] [--client-cert-auth]] [--peer-cert-file F --peer-key-file F --peer-trusted-ca-file F [--peer-client-cert-auth]] [--unsafe-no-fsync]");
         return;
     }
     let name = get("name", "1");
@@ -122,7 +122,50 @@ fn main() {
     } else {
         retention_s.parse().unwrap_or(100_000)
     };
-    let (node, shared) = match Node::open(cfg) {
+    // TLS：和 etcd 一样的参数
+    let client_https = get("listen-client-urls", "").starts_with("https://");
+    let peer_https = get("listen-peer-urls", "").starts_with("https://");
+    ak_kv::tls::set_schemes(client_https, peer_https);
+    let die = |e: String| -> ! {
+        eprintln!("akv: {e}");
+        std::process::exit(1)
+    };
+    let peer_tls = if peer_https {
+        let (c, k) = (get("peer-cert-file", ""), get("peer-key-file", ""));
+        let ca = get("peer-trusted-ca-file", "");
+        if c.is_empty() || k.is_empty() || ca.is_empty() {
+            die(
+                "https peer URLs need --peer-cert-file, --peer-key-file and --peer-trusted-ca-file"
+                    .into(),
+            );
+        }
+        let server = ak_kv::tls::server_config(
+            &c,
+            &k,
+            Some(&ca),
+            flags.contains_key("peer-client-cert-auth"),
+        )
+        .unwrap_or_else(|e| die(e));
+        let client = ak_kv::tls::client_config(&ca, Some((&c, &k)), &[]).unwrap_or_else(|e| die(e));
+        Some(ak_kv::node::PeerTls { server, client })
+    } else {
+        None
+    };
+    let client_tls = if client_https {
+        let (c, k) = (get("cert-file", ""), get("key-file", ""));
+        if c.is_empty() || k.is_empty() {
+            die("https client URLs need --cert-file and --key-file".into());
+        }
+        let ca = flags.get("trusted-ca-file").cloned();
+        let require = flags.contains_key("client-cert-auth");
+        if require && ca.is_none() {
+            die("--client-cert-auth needs --trusted-ca-file".into());
+        }
+        Some(ak_kv::tls::server_config(&c, &k, ca.as_deref(), require).unwrap_or_else(|e| die(e)))
+    } else {
+        None
+    };
+    let (node, shared) = match Node::open_tls(cfg, peer_tls) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("akv: {e}");
@@ -155,6 +198,24 @@ fn main() {
         }
     };
     eprintln!("[akv] member {id:x} ({name}) serving clients on {client}, peers on {peer}");
-    std::thread::spawn(move || ak_kv::server::serve(l, shared));
+    if client_https {
+        // 转给主副本的请求：按客户端的 CA 校验对方，带上自己的证书（开了 client-cert-auth 时要）
+        let ca = get("trusted-ca-file", "");
+        let ca = if ca.is_empty() {
+            get("peer-trusted-ca-file", "")
+        } else {
+            ca
+        };
+        if !ca.is_empty() {
+            let cfg = ak_kv::tls::client_config(
+                &ca,
+                Some((&get("cert-file", ""), &get("key-file", ""))),
+                &[],
+            )
+            .unwrap_or_else(|e| die(e));
+            let _ = shared.ext.client_tls.set(cfg);
+        }
+    }
+    std::thread::spawn(move || ak_kv::server::serve_tls(l, shared, client_tls));
     node.run();
 }

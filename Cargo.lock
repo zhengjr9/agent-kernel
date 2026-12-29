@@ -26,6 +26,9 @@ dependencies = [
 [[package]]
 name = "ak-kv"
 version = "0.1.0"
+dependencies = [
+ "rustls",
+]
 
 [[package]]
 name = "ak-linux"

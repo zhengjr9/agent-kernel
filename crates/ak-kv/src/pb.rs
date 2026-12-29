@@ -563,9 +563,15 @@ pub fn header_only(h: &Header) -> Vec<u8> {
 pub fn member(e: &mut Enc, f: u32, m: &Member) {
     e.msg(f, |e| {
         e.u64(1, m.id).str(2, &m.name);
-        e.raw(3, format!("http://{}", m.peer).as_bytes());
+        e.raw(
+            3,
+            format!("{}://{}", crate::tls::peer_scheme(), m.peer).as_bytes(),
+        );
         if !m.client.is_empty() {
-            e.raw(4, format!("http://{}", m.client).as_bytes());
+            e.raw(
+                4,
+                format!("{}://{}", crate::tls::client_scheme(), m.client).as_bytes(),
+            );
         }
         e.bool(5, m.learner);
     });

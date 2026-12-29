@@ -12,10 +12,10 @@ use crate::h2::{self, Event, Headers, Out, Sink};
 use crate::mvcc::{EventType, Op, RangeReq, TxnReq};
 use crate::node::{Input, Reply, Shared, WatchMsg, Watcher, WriteResult, REQUEST_TIMEOUT};
 use crate::pb::{self, Enc, WatchReq, WatchResp};
+use crate::tls::Sock;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::net::TcpStream;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -25,9 +25,7 @@ use std::time::{Duration, Instant};
 /// 一条消息最多多大（和 JSON 网关的请求体上限一样）
 const MAX_MSG: usize = 64 << 20;
 
-pub fn serve_conn(s: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
-    let w = s.try_clone()?;
-    let r = BufReader::with_capacity(64 * 1024, s);
+pub fn serve_conn(r: BufReader<Sock>, w: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
     let pool = Rc::new(Pool::new());
     let fast: Rc<Fast> = Rc::new(Fast::new(sh.clone()));
     h2::serve(r, w, move |sid, headers, out| {
@@ -257,6 +255,12 @@ fn open_stream(
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let out = out.clone();
+    let grpc = headers
+        .iter()
+        .any(|(n, v)| n == "content-type" && v.starts_with("application/grpc"));
+    if !grpc {
+        return gateway_stream(sh, pool, sid, &headers, out);
+    }
     match path.as_str() {
         "/etcdserverpb.Watch/Watch" => {
             stream_thread(sh, sid, out, encoding_of(&headers), "watch", watch_stream)
@@ -325,6 +329,63 @@ fn open_stream(
             })
         }
     }
+}
+
+/// HTTP/2 上不是 gRPC 的请求（TLS 时 curl 之类的客户端商定了 h2）：交给 JSON 网关（watch 的流除外）
+fn gateway_stream(
+    sh: &Arc<Shared>,
+    pool: &Rc<Pool>,
+    sid: u32,
+    headers: &[(String, String)],
+    out: Out,
+) -> Sink {
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let (method, path) = (get(":method"), get(":path"));
+    let path = path.split('?').next().unwrap_or("").to_string();
+    let (sh, pool) = (sh.clone(), pool.clone());
+    let mut body = Vec::new();
+    Box::new(move |e| match e {
+        Event::Data(d) => {
+            if body.len() < MAX_MSG {
+                body.extend_from_slice(d)
+            }
+        }
+        Event::End => {
+            let (sh, out, method, path, body) = (
+                sh.clone(),
+                out.clone(),
+                method.clone(),
+                path.clone(),
+                std::mem::take(&mut body),
+            );
+            pool.submit(Box::new(move || {
+                let (code, text) = if path == "/v3/watch" {
+                    (
+                        501,
+                        "{\"error\":\"akv: /v3/watch needs HTTP/1.1\",\"code\":12}".to_string(),
+                    )
+                } else {
+                    crate::server::route(&sh, &method, &path, &body)
+                };
+                out.headers(
+                    sid,
+                    vec![
+                        (":status", code.to_string()),
+                        ("content-type", "application/json".into()),
+                    ],
+                    false,
+                );
+                out.data(sid, text.into_bytes(), true);
+            }));
+        }
+        Event::Reset => {}
+    })
 }
 
 fn reply(out: &Out, sid: u32, gz: bool, r: Result<Vec<u8>, Fail>) {

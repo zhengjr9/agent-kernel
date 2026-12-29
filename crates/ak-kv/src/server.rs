@@ -13,17 +13,31 @@ use crate::mvcc::{
     Target, TxnReq,
 };
 use crate::node::{Member, Shared, Watcher};
+use crate::tls::Sock;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub fn serve(l: TcpListener, sh: Arc<Shared>) {
+    serve_tls(l, sh, None)
+}
+
+/// 同 [`serve`]，`tls` 有时是 `https://`（每个连接先握手）。
+pub fn serve_tls(l: TcpListener, sh: Arc<Shared>, tls: Option<Arc<rustls::ServerConfig>>) {
     for s in l.incoming().flatten() {
         let sh = sh.clone();
+        let tls = tls.clone();
         let _ = s.set_nodelay(true);
         std::thread::spawn(move || {
-            let _ = conn(s, sh);
+            let sock = match tls {
+                None => Sock::Plain(s),
+                Some(cfg) => match crate::tls::accept(&cfg, s) {
+                    Ok((c, tcp)) => Sock::tls(c, tcp),
+                    Err(_) => return,
+                },
+            };
+            let _ = conn(sock, sh);
         });
     }
 }
@@ -35,7 +49,7 @@ struct Req {
     keep_alive: bool,
 }
 
-fn read_req(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Req>> {
+fn read_req(r: &mut BufReader<Sock>) -> std::io::Result<Option<Req>> {
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -77,13 +91,22 @@ fn read_req(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Req>> {
     }))
 }
 
-fn conn(s: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
-    // HTTP/2 的连接序言（明文、事先知道对方说 HTTP/2，gRPC 的 h2c 就是这样）：交给 gRPC
-    if crate::h2::is_preface(&s)? {
-        return crate::grpc::serve_conn(s, sh);
-    }
+fn conn(s: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
+    // HTTP/2：明文时看连接序言（事先知道对方说 HTTP/2，gRPC 的 h2c 就是这样），TLS 时看 ALPN
+    // （没商定 ALPN 的再看序言）
     let mut w = s.try_clone()?;
+    let h2 = match &s {
+        Sock::Plain(t) => crate::h2::is_preface(t)?,
+        Sock::Tls(_) => s.alpn().as_deref() == Some(b"h2"),
+    };
     let mut r = BufReader::with_capacity(64 * 1024, s);
+    let h2 = h2
+        || (r.get_ref().is_tls()
+            && r.get_ref().alpn().is_none()
+            && r.fill_buf()?.starts_with(b"PRI"));
+    if h2 {
+        return crate::grpc::serve_conn(r, w, sh);
+    }
     while let Some(req) = read_req(&mut r)? {
         let path = req.path.split('?').next().unwrap_or("").to_string();
         // 流式的接口自己写回答
@@ -439,7 +462,7 @@ fn parse_body(body: &[u8]) -> Result<Json, (u16, String)> {
     Json::parse(s).map_err(|e| err(400, 3, &format!("invalid JSON: {e}")))
 }
 
-fn route(sh: &Shared, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+pub fn route(sh: &Shared, method: &str, path: &str, body: &[u8]) -> (u16, String) {
     match (method, path) {
         ("GET", "/health") | ("GET", "/readyz") | ("GET", "/livez") => {
             let st = sh.status();
@@ -656,6 +679,38 @@ fn post(sh: &Shared, path: &str, j: &Json) -> (u16, String) {
     }
 }
 
+/// 连别的成员的客户端地址用的东西（https 时的 TLS 客户端配置）
+pub struct ClientTls(Option<Arc<rustls::ClientConfig>>);
+
+pub trait Conn: Read + Write + Send {}
+impl<T: Read + Write + Send> Conn for T {}
+
+fn member_conn(t: &impl AsClientTls, addr: &str) -> std::io::Result<Box<dyn Conn>> {
+    let to = crate::node::REQUEST_TIMEOUT;
+    match t.client_tls() {
+        Some(cfg) => Ok(Box::new(crate::tls::connect(&cfg, addr, to)?)),
+        None => {
+            let s = TcpStream::connect(addr)?;
+            s.set_read_timeout(Some(to))?;
+            Ok(Box::new(s))
+        }
+    }
+}
+
+pub trait AsClientTls {
+    fn client_tls(&self) -> Option<Arc<rustls::ClientConfig>>;
+}
+impl AsClientTls for Shared {
+    fn client_tls(&self) -> Option<Arc<rustls::ClientConfig>> {
+        self.ext.client_tls.get().cloned()
+    }
+}
+impl AsClientTls for ClientTls {
+    fn client_tls(&self) -> Option<Arc<rustls::ClientConfig>> {
+        self.0.clone()
+    }
+}
+
 /// 把一个 JSON 网关的请求转给主副本（跟随者不知道的东西，比如 learner 追上了没有），返回主副本的回答。
 pub fn forward_to_leader(sh: &Shared, path: &str, body: &str) -> Result<String, String> {
     let st = sh.status();
@@ -665,8 +720,7 @@ pub fn forward_to_leader(sh: &Shared, path: &str, body: &str) -> Result<String, 
         .map(|m| m.client.clone())
         .filter(|a| !a.is_empty())
         .ok_or("etcdserver: no leader")?;
-    let mut s = TcpStream::connect(&addr).map_err(|_| "etcdserver: request timed out")?;
-    let _ = s.set_read_timeout(Some(crate::node::REQUEST_TIMEOUT));
+    let mut s = member_conn(sh, &addr).map_err(|_| "etcdserver: request timed out")?;
     write!(
         s,
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Akv-Forwarded: 1\r\n\r\n{body}",
@@ -707,9 +761,9 @@ pub fn keepalive_on_leader(sh: &Shared, id: i64) {
         return;
     };
     let body = format!("{{\"ID\":\"{id}\"}}");
+    let sh2 = ClientTls(sh.ext.client_tls.get().cloned());
     std::thread::spawn(move || {
-        if let Ok(mut s) = TcpStream::connect(&addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        if let Ok(mut s) = member_conn(&sh2, &addr) {
             let _ = write!(
                 s,
                 "POST /v3/lease/keepalive HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Akv-Forwarded: 1\r\n\r\n{body}",
@@ -728,12 +782,18 @@ fn member_one(m: &Member) -> String {
     }
     o = o.raw(
         "peerURLs",
-        &format!("[{}]", esc(&format!("http://{}", m.peer))),
+        &format!(
+            "[{}]",
+            esc(&format!("{}://{}", crate::tls::peer_scheme(), m.peer))
+        ),
     );
     if !m.client.is_empty() {
         o = o.raw(
             "clientURLs",
-            &format!("[{}]", esc(&format!("http://{}", m.client))),
+            &format!(
+                "[{}]",
+                esc(&format!("{}://{}", crate::tls::client_scheme(), m.client))
+            ),
         );
     }
     o.tru("isLearner", m.learner).done()
@@ -753,7 +813,7 @@ fn event_json(e: &crate::mvcc::Event) -> String {
     o.done()
 }
 
-fn chunk(w: &mut TcpStream, s: &str) -> std::io::Result<()> {
+fn chunk(w: &mut Sock, s: &str) -> std::io::Result<()> {
     let line = format!("{s}\n");
     write!(w, "{:x}\r\n{line}\r\n", line.len())?;
     w.flush()
@@ -761,7 +821,7 @@ fn chunk(w: &mut TcpStream, s: &str) -> std::io::Result<()> {
 
 /// `POST /v3/watch`：分块传输，一行一个 `{"result":{…}}`（和 etcd 网关一样）。先送 created，
 /// 再送从 start_revision 起的历史，然后实时送新的事件，直到客户端断开。
-fn watch(w: &mut TcpStream, sh: &Arc<Shared>, body: &[u8]) -> std::io::Result<()> {
+fn watch(w: &mut Sock, sh: &Arc<Shared>, body: &[u8]) -> std::io::Result<()> {
     let j = match parse_body(body) {
         Ok(j) => j,
         Err((c, b)) => {
