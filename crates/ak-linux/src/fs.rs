@@ -368,6 +368,7 @@ const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
 const DT_CHR: u8 = 2;
+const DT_SOCK: u8 = 12;
 
 impl Fs {
     /// `mounts` 的路径要规整过；挂载点在根文件系统里不存在时补上目录（`ls /` 看得到）。
@@ -679,6 +680,8 @@ impl Fs {
                                 Obj::Mem(ino)
                             }
                             Node::Dev(d) => Obj::Dev(*d),
+                            // socket 文件不能 open（和 Linux 一样 ENXIO）
+                            Node::Sock(_) => return Err(ENXIO),
                             Node::File(_) => {
                                 if flags & O_DIRECTORY != 0 {
                                     return Err(ENOTDIR);
@@ -1101,6 +1104,7 @@ impl Fs {
                             Some(Node::Dir(_)) => DT_DIR,
                             Some(Node::Link(_)) => DT_LNK,
                             Some(Node::Dev(_)) => DT_CHR,
+                            Some(Node::Sock(_)) => DT_SOCK,
                             _ => DT_REG,
                         };
                         ents.push((c as u64 + 1, ty, name.clone()));
@@ -1168,6 +1172,47 @@ impl Fs {
         let p = files.get(fd)?.borrow().path.clone();
         files.cwd = p;
         Ok(())
+    }
+
+    /// AF_UNIX 的 bind 到路径：在内存文件系统里建一个 socket 文件，记着名字表的编号 `id`。
+    /// 已经有这个名字 EADDRINUSE；落在卷上 EOPNOTSUPP（卷的文件在节点磁盘或者控制面上，放不了 socket）。
+    pub fn mksock(
+        &mut self,
+        files: &Files,
+        path: &str,
+        id: u32,
+        mode: u32,
+        now: u64,
+    ) -> Result<(), i32> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let r = self.locate(files, AT_FDCWD, path, false)?;
+        if r.loc.is_some() {
+            return Err(EADDRINUSE);
+        }
+        match &r.parent {
+            Loc::Mem(d) => {
+                let mode = mode & !files.umask & 0o7777;
+                self.mem
+                    .create(*d, &r.name, Node::Sock(id), mode, self.uid, self.gid, now)?;
+                Ok(())
+            }
+            Loc::Vol(..) => Err(EOPNOTSUPP),
+        }
+    }
+
+    /// AF_UNIX 的 connect / sendto 到路径：socket 文件记着的编号。不存在 ENOENT，不是 socket ECONNREFUSED。
+    pub fn sock_at(&self, files: &Files, path: &str) -> Result<u32, i32> {
+        let r = self.locate(files, AT_FDCWD, path, true)?;
+        match r.loc.ok_or(ENOENT)? {
+            Loc::Mem(ino) => match self.mem.get(ino).map(|i| &i.node) {
+                Some(Node::Sock(id)) => Ok(*id),
+                Some(_) => Err(ECONNREFUSED),
+                None => Err(ENOENT),
+            },
+            Loc::Vol(..) => Err(ECONNREFUSED),
+        }
     }
 
     pub fn mkdirat(
@@ -1810,6 +1855,29 @@ mod tests {
         // 关掉的 fd
         f.close(fd).unwrap();
         assert_eq!(fs.read(&mut h, &f, fd, 1, None), Err(EBADF));
+    }
+
+    #[test]
+    fn socket_files() {
+        let mut fs = image();
+        let mut h = H::default();
+        let mut f = Files::stdio();
+        fs.mksock(&f, "/tmp/s.sock", 42, 0o777, 1).unwrap();
+        assert_eq!(fs.mksock(&f, "/tmp/s.sock", 43, 0o777, 1), Err(EADDRINUSE));
+        assert_eq!(fs.sock_at(&f, "/tmp/s.sock"), Ok(42));
+        f.cwd = "/tmp".into();
+        assert_eq!(fs.sock_at(&f, "s.sock"), Ok(42));
+        assert_eq!(fs.sock_at(&f, "/etc/motd"), Err(ECONNREFUSED));
+        assert_eq!(fs.sock_at(&f, "/tmp/none"), Err(ENOENT));
+        let st = fs.statat(&mut h, &f, AT_FDCWD, "/tmp/s.sock", 0).unwrap();
+        assert_eq!(st.mode & S_IFMT, S_IFSOCK);
+        assert_eq!(
+            fs.openat(&mut h, &mut f, AT_FDCWD, "/tmp/s.sock", O_RDONLY, 0),
+            Err(ENXIO)
+        );
+        // 删掉文件以后名字没了
+        fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/s.sock", 0).unwrap();
+        assert_eq!(fs.sock_at(&f, "/tmp/s.sock"), Err(ENOENT));
     }
 
     #[test]

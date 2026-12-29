@@ -39,6 +39,8 @@ pub enum Node {
     File(Vec<u8>),
     Link(String),
     Dev(Dev),
+    /// AF_UNIX socket 文件（bind 到路径时建；编号是 Pod 里名字表的键，见 `unix::Names`）
+    Sock(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ impl Inode {
             Node::File(_) => S_IFREG,
             Node::Link(_) => S_IFLNK,
             Node::Dev(_) => S_IFCHR,
+            Node::Sock(_) => S_IFSOCK,
         }
     }
     pub fn size(&self) -> u64 {
@@ -66,7 +69,7 @@ impl Inode {
             Node::File(d) => d.len() as u64,
             Node::Link(t) => t.len() as u64,
             Node::Dir(m) => 4096.max(m.len() as u64 * 32),
-            Node::Dev(_) => 0,
+            Node::Dev(_) | Node::Sock(_) => 0,
         }
     }
 }

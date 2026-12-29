@@ -7,6 +7,8 @@
 //! - [`vm`]：进程的虚拟内存区域（mmap / brk 的记账）；
 //! - [`signal`]：信号的默认动作、处理函数的信号帧（和 Linux 的 `rt_sigframe` 一样）、等待状态；
 //! - [`futex`]：futex 的等待队列；
+//! - [`unix`]：AF_UNIX socket（流、数据报、seqpacket，SCM_RIGHTS / SCM_CREDENTIALS，抽象名字）；
+//! - [`evfd`]：eventfd 的计数器和 timerfd 的到期计算；
 //! - [`errno`] 和 [`nr`]：Linux x86_64 的错误码和系统调用号。
 //!
 //! 进程、地址空间和系统调用的分发在内核（`kernel/src/linux.rs`）里。
@@ -16,11 +18,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod archive;
+pub mod evfd;
 pub mod fs;
 pub mod futex;
 pub mod memfs;
 pub mod sha256;
 pub mod signal;
+pub mod unix;
 pub mod vm;
 
 /// Linux 的错误码（正数；系统调用返回它的相反数）
@@ -28,6 +32,7 @@ pub mod errno {
     pub const EPERM: i32 = 1;
     pub const ENOENT: i32 = 2;
     pub const ESRCH: i32 = 3;
+    pub const ENXIO: i32 = 6;
     pub const EINTR: i32 = 4;
     pub const EIO: i32 = 5;
     pub const E2BIG: i32 = 7;
@@ -59,6 +64,7 @@ pub mod errno {
     pub const ENOTSOCK: i32 = 88;
     pub const EDESTADDRREQ: i32 = 89;
     pub const EMSGSIZE: i32 = 90;
+    pub const EPROTOTYPE: i32 = 91;
     pub const ENOPROTOOPT: i32 = 92;
     pub const EPROTONOSUPPORT: i32 = 93;
     pub const EOPNOTSUPP: i32 = 95;
@@ -233,11 +239,19 @@ pub mod nr {
     pub const UTIMENSAT: u64 = 280;
     pub const EPOLL_PWAIT: u64 = 281;
     pub const ACCEPT4: u64 = 288;
+    pub const SIGNALFD: u64 = 282;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const EVENTFD: u64 = 284;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
+    pub const SIGNALFD4: u64 = 289;
     pub const EVENTFD2: u64 = 290;
     pub const EPOLL_CREATE1: u64 = 291;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    pub const RECVMMSG: u64 = 299;
     pub const PRLIMIT64: u64 = 302;
+    pub const SENDMMSG: u64 = 307;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
     pub const STATX: u64 = 332;
