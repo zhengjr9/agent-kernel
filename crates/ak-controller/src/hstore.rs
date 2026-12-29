@@ -22,6 +22,7 @@ use crate::json::{self, Json, Obj};
 use crate::model::{Block, Message, Role};
 use crate::state::{unix_now, State};
 use crate::Shared;
+use std::collections::BTreeMap;
 
 /// 执行记录一块多少步：一步改动只重写它所在的块（和被裁掉的最早一块），不重写整个 Pod 的记录
 pub const CHUNK: u64 = 32;
@@ -142,7 +143,12 @@ pub struct Ledger {
     pub month: u64,
     pub monthly: Usage,
     pub updated: u64,
+    /// 按小时的用量（第几个小时 → 用量），留最近 [`HOURS_KEPT`] 个小时：滚动窗口和账单周期按它算
+    pub hours: BTreeMap<u64, Usage>,
 }
+
+/// 按小时的用量留多久（32 天：最长的账单周期 31 天，再多一天）
+pub const HOURS_KEPT: u64 = 32 * 24;
 
 impl Ledger {
     pub fn add(&mut self, u: &Usage, now: u64) {
@@ -160,6 +166,20 @@ impl Ledger {
         self.daily.add(u);
         self.monthly.add(u);
         self.updated = now;
+        let h = now / 3600;
+        self.hours.entry(h).or_default().add(u);
+        let keep = h.saturating_sub(HOURS_KEPT);
+        while self.hours.first_key_value().is_some_and(|(k, _)| *k < keep) {
+            self.hours.pop_first();
+        }
+    }
+    /// 第 `from_hour` 个小时（含）以来的用量
+    pub fn since_hour(&self, from_hour: u64) -> Usage {
+        let mut u = Usage::default();
+        for (_, x) in self.hours.range(from_hour..) {
+            u.add(x);
+        }
+        u
     }
     /// 这个时刻的当天用量（窗口过了是零）
     pub fn daily_at(&self, now: u64) -> Usage {
@@ -217,6 +237,58 @@ pub fn next_month(now: u64) -> u64 {
     let (y, m, _) = civil_days(now / 86400);
     let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     days_from_civil(y as i64, m as i64, 1).max(0) as u64 * 86400
+}
+
+/// 账单周期：每月第 `day` 天（UTC 零点）开始。返回现在这个周期的（开始，下一个开始），Unix 秒
+pub fn billing_cycle(now: u64, day: u32) -> (u64, u64) {
+    let day = day.clamp(1, 28) as i64;
+    let (y, m, d) = civil_days(now / 86400);
+    let (y, m) = (y as i64, m as i64);
+    let (sy, sm) = if d as i64 >= day {
+        (y, m)
+    } else if m == 1 {
+        (y - 1, 12)
+    } else {
+        (y, m - 1)
+    };
+    let (ny, nm) = if sm == 12 { (sy + 1, 1) } else { (sy, sm + 1) };
+    let start = days_from_civil(sy, sm, day).max(0) as u64 * 86400;
+    let next = days_from_civil(ny, nm, day).max(0) as u64 * 86400;
+    (start, next)
+}
+
+/// 一条预算在这个时刻的窗口：（用量，什么时候重置或开始腾出来，给人看的窗口名）
+pub fn window_usage(
+    l: &Ledger,
+    period: crate::modelcfg::Period,
+    now: u64,
+    billing_day: u32,
+) -> (Usage, Option<u64>, String) {
+    use crate::modelcfg::Period;
+    match period {
+        Period::Total => (l.total.clone(), None, String::new()),
+        Period::Daily => (l.daily_at(now), Some(next_day(now)), "daily ".into()),
+        Period::Monthly => (l.monthly_at(now), Some(next_month(now)), "monthly ".into()),
+        Period::Rolling(hours) => {
+            // 最近 hours 个小时（含现在这个小时）：最早的那个小时过了窗口就腾出来
+            let from = (now / 3600 + 1).saturating_sub(hours);
+            let u = l.since_hour(from);
+            let frees = l
+                .hours
+                .range(from..)
+                .next()
+                .map(|(h, _)| (h + hours) * 3600);
+            (u, frees, format!("{} ", period.label()))
+        }
+        Period::Billing => {
+            let (start, next) = billing_cycle(now, billing_day);
+            (
+                l.since_hour(start / 3600),
+                Some(next),
+                "billing-cycle ".into(),
+            )
+        }
+    }
 }
 
 pub fn day_name(day: u64) -> String {
@@ -285,13 +357,15 @@ pub fn check_budget(
             ),
         };
         let l = s.model_usage.get(&key).cloned().unwrap_or_default();
-        let (u, word, reset) = match b.period {
-            Period::Total => (l.total.clone(), "", None),
-            Period::Daily => (l.daily_at(now), "daily ", Some(next_day(now))),
-            Period::Monthly => (l.monthly_at(now), "monthly ", Some(next_month(now))),
+        let (u, reset, word) = window_usage(&l, b.period, now, cfg.billing_day);
+        let word = word.as_str();
+        let verb = if matches!(b.period, Period::Rolling(_)) {
+            "starts to free up at"
+        } else {
+            "resets at"
         };
         let resets = reset
-            .map(|t| format!(" (resets at {})", crate::k8s::rfc3339(t)))
+            .map(|t| format!(" ({verb} {})", crate::k8s::rfc3339(t)))
             .unwrap_or_default();
         let msg = match b.unit {
             Unit::Usd if u.cost >= b.limit => Some(format!(
@@ -362,11 +436,7 @@ pub fn budgets_json(
             (BudgetScope::Model, _) => model_key(ns, provider, model),
         };
         let l = s.model_usage.get(&key).cloned().unwrap_or_default();
-        let (u, reset) = match b.period {
-            Period::Total => (l.total.clone(), None),
-            Period::Daily => (l.daily_at(now), Some(next_day(now))),
-            Period::Monthly => (l.monthly_at(now), Some(next_month(now))),
-        };
+        let (u, reset, _) = window_usage(&l, b.period, now, cfg.billing_day);
         let used = match b.unit {
             Unit::Usd => u.cost,
             Unit::Tokens => u.tokens() as f64,
@@ -374,7 +444,7 @@ pub fn budgets_json(
         };
         let mut o = Obj::new()
             .s("scope", b.scope.name())
-            .s("period", b.period.name())
+            .s("period", &b.period.label())
             .s("unit", b.unit.name())
             .s("key", &key)
             .raw("limit", &Json::Num(b.limit).to_string())
@@ -404,6 +474,8 @@ pub fn budgets_json(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Window {
     pub ms: Vec<u64>,
+    /// 按 token 限速：（时间，token 数）。发请求前按估算的输入记下，回来以后改成实际的输入加输出
+    pub tok: Vec<(u64, u64)>,
 }
 
 pub fn now_ms() -> u64 {
@@ -430,6 +502,50 @@ pub fn rate_take(s: &mut State, ns: &str, per_min: u32, now: u64) -> Option<u64>
         .and_then(|w| w.ms.iter().filter(|t| now < **t + window).min().copied())
         .unwrap_or(now);
     Some((first + window).saturating_sub(now).max(1))
+}
+
+/// 按 token 限速（每个命名空间每分钟最多 `per_min` 个 token）：有空就记下这次估算的 `want` 个 token，
+/// 返回 Ok(None)；满了返回还要等多少毫秒；这一次就比上限还大时报错（等也没用）。
+pub fn token_take(
+    s: &mut State,
+    ns: &str,
+    per_min: u64,
+    want: u64,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let window = 60_000;
+    if want > per_min {
+        return Err(format!(
+            "model rate limit: this request needs about {want} tokens but namespace {ns} is limited to {per_min} tokens per minute"
+        ));
+    }
+    let w = s.model_rate.entry(ns.to_string()).or_default();
+    w.tok.retain(|(t, _)| now < *t + window);
+    let used: u64 = w.tok.iter().map(|(_, n)| *n).sum();
+    if used + want <= per_min {
+        w.tok.push((now, want));
+        return Ok(None);
+    }
+    // 最早的几条过期到腾得出来为止
+    let mut free = per_min.saturating_sub(used);
+    let mut at = now;
+    for (t, n) in &w.tok {
+        free += n;
+        at = t + window;
+        if free >= want {
+            break;
+        }
+    }
+    Ok(Some(at.saturating_sub(now).max(1)))
+}
+
+/// 请求回来以后：把记下的估算改成实际用的 token
+pub fn token_settle(s: &mut State, ns: &str, at: u64, est: u64, actual: u64) {
+    if let Some(w) = s.model_rate.get_mut(ns) {
+        if let Some(e) = w.tok.iter_mut().find(|(t, n)| *t == at && *n == est) {
+            e.1 = actual;
+        }
+    }
 }
 
 // ------------------------------------------------------------------ 执行记录
@@ -1074,6 +1190,14 @@ pub fn ledger_json(k: &String, l: &Ledger) -> String {
         .n("month", l.month)
         .raw("monthly", &usage_json(&l.monthly))
         .n("updated", l.updated)
+        .raw(
+            "hours",
+            &json::arr(
+                l.hours
+                    .iter()
+                    .map(|(h, x)| Obj::new().n("h", *h).raw("u", &usage_json(x)).finish()),
+            ),
+        )
         .finish()
 }
 
@@ -1091,6 +1215,13 @@ pub fn restore_ledger(s: &mut State, j: &Json) -> Result<(), String> {
             month: u(j, "month"),
             monthly: usage_from(j.get("monthly")),
             updated: u(j, "updated"),
+            hours: j
+                .get("hours")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|x| (u(x, "h"), usage_from(x.get("u"))))
+                .collect(),
         },
     );
     Ok(())
@@ -1100,6 +1231,10 @@ pub fn window_json(k: &String, w: &Window) -> String {
     Obj::new()
         .s("name", k)
         .raw("ms", &json::arr(w.ms.iter().map(|t| t.to_string())))
+        .raw(
+            "tok",
+            &json::arr(w.tok.iter().map(|(t, n)| format!("[{t},{n}]"))),
+        )
         .finish()
 }
 
@@ -1112,7 +1247,17 @@ pub fn restore_window(s: &mut State, j: &Json) -> Result<(), String> {
         .iter()
         .filter_map(Json::u64)
         .collect();
-    s.model_rate.insert(k, Window { ms });
+    let tok = j
+        .get("tok")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|p| {
+            let a = p.arr()?;
+            Some((a.first()?.u64()?, a.get(1)?.u64()?))
+        })
+        .collect();
+    s.model_rate.insert(k, Window { ms, tok });
     Ok(())
 }
 
@@ -1377,6 +1522,88 @@ mod tests {
         crate::persist::restore(&mut s2, &snap).unwrap();
         assert_eq!(*s2.model_usage, *s.model_usage);
         assert!(check_budget(&s2, "ns", "p", &cfg).is_err());
+    }
+
+    #[test]
+    fn rolling_windows_and_billing_cycles() {
+        let mut l = Ledger::default();
+        let u1 = Usage {
+            calls: 1,
+            input: 10,
+            cost: 1.0,
+            ..Usage::default()
+        };
+        // 2026-12-10 12:00 UTC 和 2026-12-14 12:00 UTC 各一次
+        let t1 = days_from_civil(2026, 12, 10) as u64 * 86400 + 12 * 3600;
+        let t2 = t1 + 4 * 86400;
+        l.add(&u1, t1);
+        l.add(&u1, t2);
+        // 最近 24 小时只有第二次；最近 7 天两次都有
+        let (u, frees, _) = window_usage(&l, Period::Rolling(24), t2 + 3600, 1);
+        assert_eq!(u.calls, 1);
+        assert_eq!(frees, Some(t2 + 24 * 3600));
+        assert_eq!(window_usage(&l, Period::Rolling(168), t2, 1).0.calls, 2);
+        // 账单周期从 12 号开始：12-14 的那次在周期里，12-10 的那次在上一个周期
+        let (u, next, word) = window_usage(&l, Period::Billing, t2, 12);
+        assert_eq!(u.calls, 1);
+        assert_eq!(next, Some(days_from_civil(2027, 1, 12) as u64 * 86400));
+        assert_eq!(word, "billing-cycle ");
+        assert_eq!(window_usage(&l, Period::Billing, t2, 1).0.calls, 2);
+        // 跨年：1 月 5 号、周期从 20 号开始 → 周期是 12-20 到 1-20
+        let jan5 = days_from_civil(2027, 1, 5) as u64 * 86400;
+        assert_eq!(
+            billing_cycle(jan5, 20),
+            (
+                days_from_civil(2026, 12, 20) as u64 * 86400,
+                days_from_civil(2027, 1, 20) as u64 * 86400
+            )
+        );
+        // 太老的小时丢掉
+        l.add(&u1, t2 + 40 * 86400);
+        assert!(l.hours.len() <= 2 && l.hours.keys().all(|h| *h * 3600 > t2));
+        // 账本带着小时持久化
+        let mut s = State::default();
+        s.model_usage.insert("ns/x".into(), l.clone());
+        let j = Json::parse(&ledger_json(&"ns/x".to_string(), &l)).unwrap();
+        let mut s2 = State::default();
+        restore_ledger(&mut s2, &j).unwrap();
+        assert_eq!(s2.model_usage["ns/x"], l);
+        // 拒绝的消息
+        let mut cfg = Config::default();
+        cfg.budgets = vec![Budget {
+            scope: BudgetScope::Namespace,
+            period: Period::Rolling(24),
+            unit: Unit::Calls,
+            limit: 1.0,
+        }];
+        charge(&mut s, "ns", "p", "mock", "m", &u1);
+        let e = check_budget(&s, "ns", "p", &cfg).unwrap_err();
+        assert!(
+            e.contains("1 of its 1 rolling-1d calls (starts to free up at "),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn token_rate_window() {
+        let mut s = State::default();
+        assert_eq!(token_take(&mut s, "ns", 1000, 600, 1_000).unwrap(), None);
+        // 满了：要等第一条过期
+        assert_eq!(
+            token_take(&mut s, "ns", 1000, 600, 2_000).unwrap(),
+            Some(59_000)
+        );
+        // 回来以后按实际用量改：只用了 300，就又放得下了
+        token_settle(&mut s, "ns", 1_000, 600, 300);
+        assert_eq!(token_take(&mut s, "ns", 1000, 600, 2_000).unwrap(), None);
+        assert!(token_take(&mut s, "ns", 1000, 5000, 2_000).is_err());
+        // 一分钟以后都过期了
+        assert_eq!(token_take(&mut s, "ns", 1000, 900, 70_000).unwrap(), None);
+        let w = s.model_rate["ns"].clone();
+        let j = Json::parse(&window_json(&"ns".to_string(), &w)).unwrap();
+        let mut s2 = State::default();
+        restore_window(&mut s2, &j).unwrap();
+        assert_eq!(s2.model_rate["ns"], w);
     }
 
     #[test]

@@ -205,7 +205,8 @@ pub struct Reply {
     pub attempts: u32,
 }
 
-/// 粗略估算 token 数（约 4 字节一个）。
+/// 粗略估算 token 数（约 4 字节一个）：模拟模型用它（它的“用量”和以前一样）；
+/// 真的估算按模型家族，见 `tokens.rs`。
 pub fn estimate_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
 }
@@ -1298,8 +1299,8 @@ fn cmd(ep: &Endpoint, req: &Request) -> Result<Reply, Failure> {
         return Err(Failure::new(kind, format!("AK_LLM_CMD: {e}")));
     }
     Ok(Reply {
-        input_tokens: estimate_tokens(prompt.len()),
-        output_tokens: estimate_tokens(out.len()),
+        input_tokens: crate::tokens::count_request(&ep.model, req.system, req.messages, req.tools),
+        output_tokens: crate::tokens::count(crate::tokens::family(&ep.model), &out),
         text: out,
         stop: "end_turn".into(),
         ..Reply::default()

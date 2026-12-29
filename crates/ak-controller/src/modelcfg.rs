@@ -53,8 +53,14 @@ pub struct Config {
     pub log_steps: bool,
     /// 配置从哪来（describe / 记录里给人看的）
     pub source: String,
-    /// `budgets` / `model.ak.dev/budgets`：按命名空间、Pod、模型，累计或按天、按月（UTC）的预算
+    /// `budgets` / `model.ak.dev/budgets`：按命名空间、Pod、模型，累计、按天、按月（UTC）、滚动窗口或账单周期的预算
     pub budgets: Vec<Budget>,
+    /// 上下文窗口是配置里写的（否则按模型的上下文长度表定）
+    pub context_explicit: bool,
+    /// 每个命名空间每分钟最多多少 token（0 不限）：发之前按估算的输入占位，回来以后按实际的输入加输出算
+    pub tokens_per_min: u64,
+    /// 账单周期从每月的第几天开始（1–28，UTC），`billing` 窗口的预算按它算
+    pub billing_day: u32,
 }
 
 /// 预算管的是哪个账本
@@ -66,12 +72,16 @@ pub enum BudgetScope {
     Model,
 }
 
-/// 预算的时间窗口（UTC 的自然日、自然月）
+/// 预算的时间窗口（UTC 的自然日、自然月；最近 N 个小时的滚动窗口；从 `billingCycleDay` 开始的账单周期）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Period {
     Total,
     Daily,
     Monthly,
+    /// 最近 N 个小时（按小时计，含现在这个小时；最长 31 天）
+    Rolling(u64),
+    /// 账单周期：每月从第 `billingCycleDay` 天开始
+    Billing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,12 +110,28 @@ impl BudgetScope {
     }
 }
 impl Period {
-    pub fn name(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Period::Total => "total",
-            Period::Daily => "daily",
-            Period::Monthly => "monthly",
+            Period::Total => "total".into(),
+            Period::Daily => "daily".into(),
+            Period::Monthly => "monthly".into(),
+            Period::Rolling(h) if h % 24 == 0 => format!("rolling-{}d", h / 24),
+            Period::Rolling(h) => format!("rolling-{h}h"),
+            Period::Billing => "billing".into(),
         }
+    }
+    /// `rolling-24h` / `rolling-7d`
+    fn rolling(v: &str) -> Option<Period> {
+        let n = v.strip_prefix("rolling-")?;
+        let (num, mul) = if let Some(x) = n.strip_suffix('h') {
+            (x, 1)
+        } else if let Some(x) = n.strip_suffix('d') {
+            (x, 24)
+        } else {
+            return None;
+        };
+        let h = num.parse::<u64>().ok()?.checked_mul(mul)?;
+        (1..=31 * 24).contains(&h).then_some(Period::Rolling(h))
     }
 }
 impl Unit {
@@ -119,7 +145,8 @@ impl Unit {
 }
 
 /// `范围/窗口/单位=上限`，用 `,` `;` 或换行分隔：范围是 namespace（ns）、pod、model，
-/// 窗口是 total、daily（day）、monthly（month），单位是 usd、tokens、calls。
+/// 窗口是 total、daily（day）、monthly（month）、rolling-Nh / rolling-Nd（最近 N 小时 / 天，最长 31 天）、
+/// billing（账单周期，按 `billingCycleDay`），单位是 usd、tokens、calls。
 pub fn parse_budgets(v: &str) -> Result<Vec<Budget>, String> {
     let mut out = Vec::new();
     for item in v
@@ -147,7 +174,8 @@ pub fn parse_budgets(v: &str) -> Result<Vec<Budget>, String> {
             "total" => Period::Total,
             "daily" | "day" => Period::Daily,
             "monthly" | "month" => Period::Monthly,
-            _ => return Err(bad()),
+            "billing" | "cycle" => Period::Billing,
+            p => Period::rolling(p).ok_or_else(bad)?,
         };
         let unit = match *un {
             "usd" | "USD" => Unit::Usd,
@@ -190,6 +218,9 @@ impl Default for Config {
             log_steps: false,
             source: "default".into(),
             budgets: Vec::new(),
+            context_explicit: false,
+            tokens_per_min: 0,
+            billing_day: 1,
         }
     }
 }
@@ -337,7 +368,18 @@ pub fn apply_map(
             }
             "retries" => c.ep.retries = u64_of(k, v)?.min(10) as u32,
             "stream" => c.ep.stream = truthy(v),
-            "contextTokens" => c.context_tokens = u64_of(k, v)?.max(256),
+            "contextTokens" => {
+                c.context_tokens = u64_of(k, v)?.max(256);
+                c.context_explicit = true;
+            }
+            "tokensPerMinute" => c.tokens_per_min = u64_of(k, v)?,
+            "billingCycleDay" => {
+                let d = u64_of(k, v)?;
+                if !(1..=28).contains(&d) {
+                    return Err(format!("{k}: must be between 1 and 28, got {d}"));
+                }
+                c.billing_day = d as u32;
+            }
             "contextStrategy" => c.summarize = v.trim() == "summarize",
             "priceInputPerMTok" => c.price_in = f64_of(k, v)?,
             "priceOutputPerMTok" => c.price_out = f64_of(k, v)?,
@@ -372,7 +414,23 @@ pub fn apply_annotations(c: &mut Config, ann: &[(String, String)]) -> Result<(),
             "temperature" => c.ep.temperature = Some(f64_of(k, v)?),
             "system-prompt" => c.system = Some(v.to_string()).filter(|x| !x.trim().is_empty()),
             "stream" => c.ep.stream = truthy(v),
-            "context-tokens" => c.context_tokens = c.context_tokens.min(u64_of(k, v)?.max(256)),
+            "context-tokens" => {
+                let n = u64_of(k, v)?.max(256);
+                c.context_tokens = if c.context_explicit {
+                    c.context_tokens.min(n)
+                } else {
+                    n
+                };
+                c.context_explicit = true;
+            }
+            "tokens-per-minute" => {
+                let n = u64_of(k, v)?;
+                c.tokens_per_min = if c.tokens_per_min == 0 {
+                    n
+                } else {
+                    c.tokens_per_min.min(n)
+                };
+            }
             "context-strategy" => c.summarize = v.trim() == "summarize",
             "max-steps" => c.max_steps = c.max_steps.min(u64_of(k, v)?.max(1) as u32),
             "tools" => c.tools = list(v),
@@ -458,6 +516,15 @@ fn resolve_with(s: &State, ns: &str, ann: &[(String, String)]) -> Result<Config,
     }
     if !sources.is_empty() {
         c.source = sources.join(" + ");
+    }
+    // 上下文窗口：表里有这个模型时，没写的按它的上下文长度减去回答的 token，写了的不超过它
+    if let Some(w) = crate::tokens::context_window(&c.ep.model) {
+        let usable = w.saturating_sub(c.ep.max_tokens).max(256);
+        c.context_tokens = if c.context_explicit {
+            c.context_tokens.min(usable)
+        } else {
+            usable
+        };
     }
     if c.ep.provider == Provider::Cmd && c.ep.cmd.is_none() {
         return Err(
@@ -594,5 +661,61 @@ mod tests {
         .unwrap();
         assert_eq!(c.budgets.len(), 2);
         assert!(apply_annotations(&mut c, &kv(&[("model.ak.dev/budgets", "bogus")])).is_err());
+        // 滚动窗口和账单周期
+        let b =
+            parse_budgets("ns/rolling-24h/usd=1, pod/rolling-7d/calls=5, model/billing/tokens=9")
+                .unwrap();
+        assert_eq!(b[0].period, Period::Rolling(24));
+        assert_eq!(b[1].period, Period::Rolling(168));
+        assert_eq!(b[1].period.label(), "rolling-7d");
+        assert_eq!(b[2].period, Period::Billing);
+        for bad in [
+            "ns/rolling-0h/usd=1",
+            "ns/rolling-40d/usd=1",
+            "ns/rolling-5/usd=1",
+        ] {
+            assert!(parse_budgets(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn context_window_from_the_model_table() {
+        let mut s = State::default();
+        let cm = |data: &[(&str, &str)]| crate::k8s::ConfigMap {
+            meta: Default::default(),
+            data: kv(data),
+            created: 0,
+        };
+        s.configmaps.insert(
+            ("t".into(), CONFIGMAP.into()),
+            cm(&[
+                ("provider", "openai"),
+                ("model", "gpt-4"),
+                ("maxTokens", "1000"),
+            ]),
+        );
+        let c = resolve_ns(&s, "t").unwrap();
+        assert_eq!(c.context_tokens, 8192 - 1000);
+        // 写了的不超过模型的上下文长度
+        s.configmaps.insert(
+            ("t".into(), CONFIGMAP.into()),
+            cm(&[
+                ("provider", "openai"),
+                ("model", "gpt-4"),
+                ("maxTokens", "1000"),
+                ("contextTokens", "100000"),
+                ("tokensPerMinute", "5000"),
+                ("billingCycleDay", "15"),
+            ]),
+        );
+        let c = resolve_ns(&s, "t").unwrap();
+        assert_eq!(c.context_tokens, 7192);
+        assert_eq!((c.tokens_per_min, c.billing_day), (5000, 15));
+        let mut c2 = c.clone();
+        apply_annotations(&mut c2, &kv(&[("model.ak.dev/tokens-per-minute", "9000")])).unwrap();
+        assert_eq!(c2.tokens_per_min, 5000);
+        assert!(apply_map(&s, &mut c2, "t", &kv(&[("billingCycleDay", "31")])).is_err());
+        // 不认识的模型照旧 8000
+        assert_eq!(resolve_ns(&s, "other").unwrap().context_tokens, 8000);
     }
 }

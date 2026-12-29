@@ -243,6 +243,45 @@ fn rate_limit(st: &Shared, pod: &Pod, per_min: u32, deadline: Instant) -> Result
     }
 }
 
+/// 每个命名空间每分钟最多 `per_min` 个 token：按估算的输入占位，满了就等（最多到 `deadline`）。
+/// 返回占位的时间（回来以后按实际用量改），不限时是 None
+fn token_limit(
+    st: &Shared,
+    pod: &Pod,
+    per_min: u64,
+    want: u64,
+    deadline: Instant,
+) -> Result<Option<u64>, String> {
+    if per_min == 0 {
+        return Ok(None);
+    }
+    let ns = pod.ns.as_str();
+    let mut counted = false;
+    loop {
+        let now = hstore::now_ms();
+        let wait = {
+            let mut s = st.lock().unwrap();
+            if !hstore::writable(&s, pod.epoch) {
+                return Err(LOST.into());
+            }
+            match hstore::token_take(&mut s, ns, per_min, want, now)? {
+                None => return Ok(Some(now)),
+                Some(ms) => Duration::from_millis(ms),
+            }
+        };
+        if !counted {
+            counted = true;
+            *h().metrics.rate_limited.entry(ns.to_string()).or_default() += 1;
+        }
+        if Instant::now() + wait > deadline {
+            return Err(format!(
+                "model rate limit: namespace {ns} is limited to {per_min} tokens per minute"
+            ));
+        }
+        thread::sleep(wait.min(Duration::from_millis(500)));
+    }
+}
+
 fn cost_of(cfg: &Config, r: &Reply) -> f64 {
     (r.input_tokens as f64 * cfg.price_in + r.output_tokens as f64 * cfg.price_out) / 1e6
 }
@@ -309,6 +348,19 @@ fn model_call(
         }
         return Err(e);
     }
+    // 按 token 限速：先按估算的输入占位
+    let est_in = crate::tokens::count_request(&cfg.ep.model, system, messages, tools);
+    let reserved = match token_limit(st, pod, cfg.tokens_per_min, est_in, deadline) {
+        Ok(r) => r,
+        Err(e) => {
+            if e != LOST {
+                let mut s = step(pod, trace, "error", kind, e.clone());
+                s.ok = false;
+                record(st, pod, s);
+            }
+            return Err(e);
+        }
+    };
     let mut ep = cfg.ep.clone();
     ep.node = pod.node.clone();
     ep.task = pod.id;
@@ -353,6 +405,18 @@ fn model_call(
         .entry((prov.clone(), mdl.clone()))
         .or_default()
         .add(secs);
+    if let (Some(at), Ok(reply)) = (reserved, &r) {
+        let mut s = st.lock().unwrap();
+        if hstore::writable(&s, pod.epoch) {
+            hstore::token_settle(
+                &mut s,
+                &pod.ns,
+                at,
+                est_in,
+                reply.input_tokens + reply.output_tokens,
+            );
+        }
+    }
     match r {
         Ok(reply) => {
             let cost = cost_of(cfg, &reply);
@@ -753,16 +817,25 @@ fn run_ask(
     Ok(clip_answer(&r.text))
 }
 
-fn est(system: Option<&str>, msgs: &[Message]) -> u64 {
-    model::estimate_tokens(
-        system.map(str::len).unwrap_or(0) + msgs.iter().map(Message::size).sum::<usize>(),
-    )
+/// 按模型家族估算的 token 数（`tokens.rs`）
+fn est(model: &str, system: Option<&str>, msgs: &[Message]) -> u64 {
+    crate::tokens::count_request(model, system, msgs, &[])
 }
 
 /// 对话太长时从最早的一轮开始丢（一轮 = 用户消息 + 回答），最新的一条用户消息总是留着。返回丢掉的消息。
 pub fn trim_chat(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> Vec<Message> {
+    trim_chat_for("", system, msgs, limit)
+}
+
+/// 同上，按 `model` 的分词方式估算
+pub fn trim_chat_for(
+    model: &str,
+    system: Option<&str>,
+    msgs: &mut Vec<Message>,
+    limit: u64,
+) -> Vec<Message> {
     let mut dropped = Vec::new();
-    while est(system, msgs) > limit && msgs.len() > 1 {
+    while est(model, system, msgs) > limit && msgs.len() > 1 {
         let n = if msgs.len() > 2 && msgs[1].role == Role::Assistant {
             2
         } else {
@@ -775,8 +848,18 @@ pub fn trim_chat(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> V
 
 /// Agent 循环的消息太长时：任务（第一条）留着，从最早的一步（模型的工具调用 + 工具结果）开始丢。
 pub fn trim_agent(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> usize {
+    trim_agent_for("", system, msgs, limit)
+}
+
+/// 同上，按 `model` 的分词方式估算
+pub fn trim_agent_for(
+    model: &str,
+    system: Option<&str>,
+    msgs: &mut Vec<Message>,
+    limit: u64,
+) -> usize {
     let mut n = 0;
-    while est(system, msgs) > limit && msgs.len() > 3 {
+    while est(model, system, msgs) > limit && msgs.len() > 3 {
         msgs.drain(1..3);
         n += 1;
     }
@@ -869,7 +952,7 @@ fn run_chat(
     let base = sys0.or_else(|| cfg.system.clone());
     msgs.push(Message::user(text));
     let sys = system_with_summary(base.as_deref(), summary.as_deref());
-    let dropped = trim_chat(sys.as_deref(), &mut msgs, cfg.context_tokens);
+    let dropped = trim_chat_for(&cfg.ep.model, sys.as_deref(), &mut msgs, cfg.context_tokens);
     if !dropped.is_empty() {
         let mut s = step(
             pod,
@@ -1342,7 +1425,14 @@ fn run_agent(
                 cfg.max_steps
             ));
         }
-        let dropped = trim_agent(Some(&system), &mut lp.messages, cfg.context_tokens);
+        // 工具定义也占上下文
+        let tool_tokens = crate::tokens::count_request(&cfg.ep.model, None, &[], &specs);
+        let dropped = trim_agent_for(
+            &cfg.ep.model,
+            Some(&system),
+            &mut lp.messages,
+            cfg.context_tokens.saturating_sub(tool_tokens).max(256),
+        );
         if dropped > 0 {
             record(
                 st,
@@ -2095,7 +2185,7 @@ mod tests {
         assert_eq!(dropped[0].text().split(' ').nth(1), Some("0"));
         assert_eq!(msgs.last().unwrap().text(), "latest");
         assert_eq!(msgs[0].role, Role::User);
-        assert!(est(Some("sys"), &msgs) <= 600);
+        assert!(est("", Some("sys"), &msgs) <= 600);
         // 只剩最新一条时不再丢
         let mut one = vec![Message::user(&"z".repeat(10_000))];
         assert!(trim_chat(None, &mut one, 256).is_empty());
