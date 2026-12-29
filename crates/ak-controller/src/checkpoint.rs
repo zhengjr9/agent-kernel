@@ -198,6 +198,8 @@ pub fn on_done(s: &mut State, node: &str, m: &Msg) {
 
 /// RUN 里的检查点字段（Pod 开了检查点时）
 pub fn run_fields(s: &State, t: &crate::state::Task, mut line: Line) -> Line {
+    // 跨 Pod、按时间窗的工具配额（toolquota.rs）：节点要先问控制面的工具
+    line = crate::toolquota::run_fields(s, t, line);
     if !t.spec.agent.checkpoint || t.spec.runtime.is_some() || !t.spec.ports.is_empty() {
         return line;
     }

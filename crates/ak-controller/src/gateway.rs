@@ -918,6 +918,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
         }
         "CKPT" => crate::checkpoint::on_ckpt(s, node, m),
         "BEGIN" => crate::checkpoint::on_begin(s, node, m),
+        "QUOTA" => crate::toolquota::on_request(s, node, m),
         "DONE" => crate::checkpoint::on_done(s, node, m),
         "APPROVE" => crate::governance::on_request(s, node, m),
         "AUDIT" => crate::governance::on_audit(s, node, m),

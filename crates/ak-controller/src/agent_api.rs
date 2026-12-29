@@ -31,6 +31,9 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
     if let Some(a) = crate::harness_api::attr(req, segs) {
         return Some(a);
     }
+    if let Some(a) = crate::toolquota::attr(req, segs) {
+        return Some(a);
+    }
     let resource = match segs.first() {
         Some(&"memory") => "memory",
         Some(&"approvals") => "approvals",
@@ -65,6 +68,9 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
         .filter(|s| !s.is_empty())
         .collect();
     if let Some(r) = crate::harness_api::route(req, st, text) {
+        return Some(r);
+    }
+    if let Some(r) = crate::toolquota::route(req, st, text) {
         return Some(r);
     }
     let q = |k: &str| req.query.get(k).map(String::as_str);
@@ -180,14 +186,15 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 .collect();
             if text {
                 let mut o = format!(
-                    "{:<4} {:<9} {:<24} {:<8} {:<10} {:<14} {}\n",
-                    "ID", "STATUS", "POD", "TOOL", "BY", "DECIDED-BY", "REASON / ARGS"
+                    "{:<4} {:<9} {:<24} {:<8} {:<10} {:<14} {:<22} {}\n",
+                    "ID", "STATUS", "POD", "TOOL", "BY", "DECIDED-BY", "WAITING-FOR", "REASON / ARGS"
                 );
                 for (_, a) in list {
                     let args: String = a.args.chars().take(60).collect();
+                    let w = crate::approvals::waiting_for(a);
                     let _ = writeln!(
                         o,
-                        "{:<4} {:<9} {:<24} {:<8} {:<10} {:<14} {}",
+                        "{:<4} {:<9} {:<24} {:<8} {:<10} {:<14} {:<22} {}",
                         a.id,
                         a.status,
                         format!("{}/{}", a.ns, a.pod),
@@ -198,6 +205,7 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                         } else {
                             &a.decided_by
                         },
+                        if w.is_empty() { "-" } else { &w },
                         if a.reason.is_empty() {
                             args
                         } else {
@@ -237,16 +245,19 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 .and_then(|j| j.get("note").and_then(Json::str).map(String::from))
                 .unwrap_or_else(|| req.body.trim().to_string());
             let user = user_of(req);
-            let r = crate::governance::decide(
+            let groups = req.user.as_ref().map(|u| u.groups.clone()).unwrap_or_default();
+            let r = crate::governance::decide_as(
                 &mut st.lock().unwrap(),
                 id,
                 *verb == "approve",
                 &user,
+                &groups,
                 &note,
             );
             match r {
                 Ok(j) => Resp::json(200, j),
                 Err(e) if e.contains("not found") => Resp::err(404, &e),
+                Err(e) if e.starts_with("forbidden") => Resp::err(403, &e),
                 Err(e) => Resp::err(409, &e),
             }
         }

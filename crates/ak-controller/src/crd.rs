@@ -1544,6 +1544,10 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
     let vdef = crd.version(version).cloned();
     let status_sub = vdef.as_ref().is_some_and(|v| v.status);
     let mut s = st.lock().unwrap();
+    // Agent 的批准（approvals.rs）：镜像只能由控制面写；kubectl 的 patch 是做决定
+    if crd.name == crate::extres::APPROVALS && req.method != "GET" {
+        return crate::approvals::cr_write(req, &mut s, &ns, t.name.as_deref(), t.sub.as_deref());
+    }
     match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
         ("GET", None, None) => {
             let (sel, fsel) = match selectors(req) {

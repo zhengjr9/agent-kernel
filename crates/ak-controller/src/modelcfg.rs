@@ -148,6 +148,17 @@ impl Unit {
     }
 }
 
+/// 时间窗口的名字：total、daily（day）、monthly（month）、billing、rolling-Nh / rolling-Nd
+pub fn parse_period(p: &str) -> Option<Period> {
+    match p {
+        "total" => Some(Period::Total),
+        "daily" | "day" => Some(Period::Daily),
+        "monthly" | "month" => Some(Period::Monthly),
+        "billing" | "cycle" => Some(Period::Billing),
+        p => Period::rolling(p),
+    }
+}
+
 /// `范围/窗口/单位=上限`，用 `,` `;` 或换行分隔：范围是 namespace（ns）、pod、model，
 /// 窗口是 total、daily（day）、monthly（month）、rolling-Nh / rolling-Nd（最近 N 小时 / 天，最长 31 天）、
 /// billing（账单周期，按 `billingCycleDay`），单位是 usd、tokens、calls。

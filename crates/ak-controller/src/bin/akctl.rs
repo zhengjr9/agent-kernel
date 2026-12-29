@@ -71,6 +71,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   transcript rm <pod>                 删掉一个 Pod 的执行记录
   usage                               各命名空间、Pod 和模型的用量（累计，加上当天、当月）
   budgets [pod]                       生效的模型预算：用了多少、还剩多少、什么时候重置
+  toolquotas [pod]                    跨 Pod、按时间窗的工具配额（ak-tools ConfigMap）：用了多少、还剩多少
   sessions                            chat 会话（随控制面状态持久化、随高可用复制）
   session <pod> [会话]                一个 Pod 的会话，或一段会话的全部消息
   session rm <pod> [会话]             删掉一个 Pod 的会话（或其中一段）
@@ -1252,6 +1253,17 @@ fn main() {
                 print!("{}", get(&format!("/agentruns/{nsv}/{pod}")));
             } else {
                 print!("{}", get(&format!("/agentruns/{nsv}/{pod}?format=text")));
+            }
+        }
+        ["toolquotas", rest @ ..] if rest.len() <= 1 => {
+            let path = match rest.first() {
+                Some(p) => format!("/toolquotas/{nsv}/{p}"),
+                None => format!("/toolquotas/{nsv}"),
+            };
+            if output.as_deref() == Some("json") {
+                print!("{}", get(&path));
+            } else {
+                print!("{}", get(&format!("{path}?format=text")));
             }
         }
         ["budgets", rest @ ..] if rest.len() <= 1 => {

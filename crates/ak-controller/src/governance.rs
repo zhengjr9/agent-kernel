@@ -383,6 +383,67 @@ pub struct Approval {
     pub created: u64,
     pub deadline: u64,
     pub decided: u64,
+    /// 批准的几级（按顺序；每一级要这么多个不同的人批准）。没有策略时是一级、谁都行、一个人
+    pub levels: Vec<Level>,
+    /// 每个人的决定
+    pub votes: Vec<Vote>,
+    /// 现在在第几级（从 0 开始；全部批准以后等于级数）
+    pub level: usize,
+}
+
+/// 批准的一级：名字、谁能批准（用户名、`group:组名` 或 `*`）、要几个人
+#[derive(Debug, Clone, PartialEq)]
+pub struct Level {
+    pub name: String,
+    pub approvers: Vec<String>,
+    pub required: u32,
+}
+
+/// 一个人的决定
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vote {
+    pub level: usize,
+    pub user: String,
+    pub approve: bool,
+    pub note: String,
+    pub time: u64,
+}
+
+impl Level {
+    pub fn default_level() -> Level {
+        Level {
+            name: "default".into(),
+            approvers: vec!["*".into()],
+            required: 1,
+        }
+    }
+    /// 这个人能不能在这一级做决定
+    pub fn allows(&self, user: &str, groups: &[String]) -> bool {
+        self.approvers.iter().any(|a| {
+            a == "*"
+                || a == user
+                || a.strip_prefix("group:")
+                    .is_some_and(|g| groups.iter().any(|x| x == g))
+        })
+    }
+}
+
+fn level_json(l: &Level) -> String {
+    Obj::new()
+        .s("name", &l.name)
+        .raw("approvers", &json::str_arr(&l.approvers))
+        .n("required", l.required)
+        .finish()
+}
+
+fn vote_json(v: &Vote) -> String {
+    Obj::new()
+        .n("level", v.level)
+        .s("user", &v.user)
+        .b("approve", v.approve)
+        .s("note", &v.note)
+        .n("time", v.time)
+        .finish()
 }
 
 pub fn approval_json(_: &u64, a: &Approval) -> String {
@@ -410,6 +471,9 @@ pub fn approval_json(_: &u64, a: &Approval) -> String {
         .n("created", a.created)
         .n("deadline", a.deadline)
         .n("decided", a.decided)
+        .raw("levels", &json::arr(a.levels.iter().map(level_json)))
+        .raw("votes", &json::arr(a.votes.iter().map(vote_json)))
+        .n("level", a.level)
         .finish()
 }
 
@@ -436,6 +500,45 @@ pub fn restore_approval(s: &mut State, j: &Json) -> Result<(), String> {
             created: n("created"),
             deadline: n("deadline"),
             decided: n("decided"),
+            levels: {
+                let l: Vec<Level> = j
+                    .get("levels")
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|x| Level {
+                        name: x.get("name").and_then(Json::str).unwrap_or("").into(),
+                        approvers: x
+                            .get("approvers")
+                            .and_then(Json::arr)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|a| a.str().map(String::from))
+                            .collect(),
+                        required: x.get("required").and_then(Json::u64).unwrap_or(1) as u32,
+                    })
+                    .collect();
+                // 老的状态文件：一级、谁都行
+                if l.is_empty() {
+                    vec![Level::default_level()]
+                } else {
+                    l
+                }
+            },
+            votes: j
+                .get("votes")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|x| Vote {
+                    level: x.get("level").and_then(Json::u64).unwrap_or(0) as usize,
+                    user: x.get("user").and_then(Json::str).unwrap_or("").into(),
+                    approve: x.get("approve").and_then(Json::bool).unwrap_or(false),
+                    note: x.get("note").and_then(Json::str).unwrap_or("").into(),
+                    time: x.get("time").and_then(Json::u64).unwrap_or(0),
+                })
+                .collect(),
+            level: n("level") as usize,
         },
     );
     s.next_approval = s.next_approval.max(id);
@@ -493,6 +596,8 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
         return;
     }
     let timeout = m.get_u64("timeout").unwrap_or(600).clamp(1, 7 * 86_400);
+    // 几级、谁来批：命名空间的 ak-approval ConfigMap（没有时用 ak-system 的，再没有是一级、谁都行）
+    let policy = crate::approvals::policy(s, &ns);
     s.next_approval += 1;
     let id = s.next_approval;
     let now = unix_now();
@@ -513,6 +618,9 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
         created: now,
         deadline: now + timeout,
         decided: 0,
+        levels: policy.levels.clone(),
+        votes: Vec::new(),
+        level: 0,
     };
     let msg = format!(
         "approval #{id} requested: {} wants to call {} ({}{}); approve with: akctl approval approve {id}",
@@ -527,6 +635,8 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
     );
     let detail = format!("approval #{id}: {}", a.reason);
     let (tool, by) = (a.tool.clone(), a.by.clone());
+    crate::approvals::notify(s, &a, "approval.requested");
+    crate::approvals::sync(s, &a);
     s.approvals.insert(id, a);
     let obj = s.tasks.get(&task).map(ObjRef::pod);
     s.event_for(obj, node, "governance", "approval.requested", &msg);
@@ -546,12 +656,25 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
     );
 }
 
-/// 用户的决定
+/// 用户的决定（没有组信息的老接口）
 pub fn decide(
     s: &mut State,
     id: u64,
     approve: bool,
     user: &str,
+    note: &str,
+) -> Result<String, String> {
+    decide_as(s, id, approve, user, &[], note)
+}
+
+/// 一个人的决定：要是这一级能批的人、没在这条请求上决定过。拒绝马上生效；批准凑够这一级的人数
+/// 就到下一级，最后一级也够了才算批准
+pub fn decide_as(
+    s: &mut State,
+    id: u64,
+    approve: bool,
+    user: &str,
+    groups: &[String],
     note: &str,
 ) -> Result<String, String> {
     let a = s
@@ -561,17 +684,97 @@ pub fn decide(
     if a.status != "pending" {
         return Err(format!("approval {id} is already {}", a.status));
     }
+    let lv = a.level.min(a.levels.len().saturating_sub(1));
+    let level = a.levels.get(lv).cloned().unwrap_or_else(Level::default_level);
+    if !level.allows(user, groups) {
+        return Err(format!(
+            "forbidden: {user} may not decide level {} of approval {id} (approvers: {})",
+            level.name,
+            level.approvers.join(", ")
+        ));
+    }
+    if a.votes.iter().any(|v| v.user == user) {
+        return Err(format!(
+            "forbidden: {user} has already decided on approval {id} (each person decides once)"
+        ));
+    }
+    let now = unix_now();
     let a = s.approvals.get_mut(&id).expect("checked above");
-    a.status = if approve { "approved" } else { "denied" }.into();
-    a.decided_by = user.to_string();
-    a.note = note.to_string();
-    a.decided = unix_now();
+    a.votes.push(Vote {
+        level: lv,
+        user: user.to_string(),
+        approve,
+        note: note.to_string(),
+        time: now,
+    });
+    let yes = a
+        .votes
+        .iter()
+        .filter(|v| v.level == lv && v.approve)
+        .count() as u32;
+    let mut done = false;
+    if !approve {
+        a.status = "denied".into();
+        done = true;
+    } else if yes >= level.required {
+        a.level = lv + 1;
+        if a.level >= a.levels.len() {
+            a.status = "approved".into();
+            done = true;
+        }
+    }
+    if done {
+        a.decided_by = a
+            .votes
+            .iter()
+            .filter(|v| v.approve == approve)
+            .map(|v| v.user.clone())
+            .collect::<Vec<_>>()
+            .join(",");
+        a.note = note.to_string();
+        a.decided = now;
+    }
     let a = a.clone();
-    finish(s, &a);
+    if done {
+        finish(s, &a);
+    } else {
+        // 还要别人：事件、通知
+        let next = a.levels.get(a.level).cloned().unwrap_or_else(Level::default_level);
+        let msg = if a.level > lv {
+            format!(
+                "approval #{id}: level {} approved by {user}; now waiting for level {} ({} of {})",
+                level.name,
+                next.name,
+                next.required,
+                next.approvers.join(", ")
+            )
+        } else {
+            format!(
+                "approval #{id}: {user} approved level {} ({yes} of {} needed)",
+                level.name, level.required
+            )
+        };
+        let obj = s.tasks.get(&a.task).map(ObjRef::pod);
+        s.event_for(obj, &a.node, "governance", "approval.vote", &msg);
+        audit(
+            s,
+            "approval.vote",
+            user,
+            0,
+            &format!("{}/{}", a.ns, a.pod),
+            &a.node,
+            &a.tool,
+            &msg,
+        );
+        crate::approvals::notify(s, &a, "approval.vote");
+        crate::approvals::sync(s, &a);
+    }
     Ok(approval_json(&id, &a))
 }
 
 fn finish(s: &mut State, a: &Approval) {
+    crate::approvals::notify(s, a, &format!("approval.{}", a.status));
+    crate::approvals::sync(s, a);
     let line = answer_for(a).finish();
     let running = s
         .tasks
@@ -644,8 +847,11 @@ pub fn expire(s: &mut State) {
         .map(|a| a.id)
         .collect();
     for id in old {
-        s.approvals.remove(&id);
+        if let Some(a) = s.approvals.remove(&id) {
+            crate::approvals::unsync(s, &a);
+        }
     }
+    crate::approvals::ensure_crd(s);
     while s.approvals.len() > 2000 {
         let Some(id) = s
             .approvals
@@ -655,7 +861,9 @@ pub fn expire(s: &mut State) {
         else {
             break;
         };
-        s.approvals.remove(&id);
+        if let Some(a) = s.approvals.remove(&id) {
+            crate::approvals::unsync(s, &a);
+        }
     }
 }
 

@@ -609,6 +609,8 @@ pub struct TaskOpts {
     /// 留给外层的 `agent`
     pub in_model_tool: bool,
     pub deferred: VecDeque<String>,
+    /// 控制面上数的工具配额管着的工具（RUN 的 `quota=`，`*` 是全部）：调用前先问控制面
+    pub quota: Vec<String>,
 }
 
 /// `a=1,b=2` → 映射
@@ -1294,6 +1296,15 @@ impl Agent {
                     run: m.get_u64("run").unwrap_or(0),
                     in_model_tool: false,
                     deferred: VecDeque::new(),
+                    quota: m
+                        .get_text("quota")
+                        .map(|q| {
+                            q.split(',')
+                                .filter(|x| !x.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 };
                 self.task_uid = m.get_u64("uid").unwrap_or(0) as u32;
                 self.task_gid = m.get_u64("gid").unwrap_or(0) as u32;
@@ -2553,6 +2564,19 @@ impl TaskHost<'_> {
                     return Err(format!("budget exceeded: {max} {what} allowed"));
                 }
             }
+        }
+        // 跨 Pod、按时间窗的配额在控制面上数：这个工具有配额时先问一下（用完了的错误能 try 接住）
+        if self
+            .opts
+            .quota
+            .iter()
+            .any(|q| q == "*" || q == t.name())
+        {
+            let line = Line::new("QUOTA")
+                .num("task", self.task)
+                .kv("tool", t.name())
+                .finish();
+            self.wait_answer(line)?;
         }
         for key in [t.name(), "*"] {
             *self.opts.counts.entry(key.to_string()).or_insert(0) += 1;
