@@ -5,8 +5,10 @@
 //! 路径解析跟符号链接（最多 40 次），`..` 不会越过根，卷里没有符号链接。
 //!
 //! 打开的文件（[`OpenFile`]）用引用计数共享：`dup`、`fork` 后几个描述符共用偏移，和 Linux 一样。
-//! 管道是内存里的缓冲区；因为一个 Pod 里同一时刻只有一个进程在跑（`fork` 出来的子进程先跑完，
-//! 见内核的 linux.rs），读一个空管道时不可能等到数据，直接读到结束（0）。
+//! 管道是内存里的缓冲区：读一个空管道（写端还在）、写一个满了的管道返回 `EAGAIN`，没开 `O_NONBLOCK` 时
+//! 由调用方（内核的 linux.rs）睡下、等别的进程读写以后再试；[`Fs::poll`] 报告就绪状态（poll / epoll 用）。
+//! 内核自己实现的对象（socket、epoll 实例……）是 [`Obj::Ext`]：这里只管描述符和引用计数，读写由内核处理，
+//! 最后一个引用没了时内核对象自己的 `Drop` 收尾（关掉 socket）。
 use crate::errno::*;
 use crate::memfs::{Dev, MemFs, Node, ROOT};
 use alloc::collections::VecDeque;
@@ -181,6 +183,13 @@ pub struct Pipe {
     readers: Weak<()>,
 }
 
+/// 内核实现的文件对象（socket、epoll 实例）：描述符表只拿着它的引用
+pub trait ExtFile: core::any::Any {
+    /// `fstat` 的文件类型（`S_IFSOCK` 之类）
+    fn mode(&self) -> u32;
+    fn as_any(&self) -> &dyn core::any::Any;
+}
+
 /// 打开的文件指向什么
 pub enum Obj {
     Mem(u32),
@@ -188,7 +197,15 @@ pub enum Obj {
     Dev(Dev),
     PipeR(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
     PipeW(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
+    Ext(Rc<dyn ExtFile>),
 }
+
+/// poll 的就绪位（和 Linux 的 POLLIN / POLLOUT / POLLERR / POLLHUP 一样）
+pub const POLLIN: u16 = 0x1;
+pub const POLLOUT: u16 = 0x4;
+pub const POLLERR: u16 = 0x8;
+pub const POLLHUP: u16 = 0x10;
+pub const POLLNVAL: u16 = 0x20;
 
 /// 打开的文件（open file description）：几个描述符可以共用一个（dup、fork）。
 pub struct OpenFile {
@@ -810,12 +827,14 @@ impl Fs {
             Obj::PipeR(p, _) => {
                 let mut p = p.borrow_mut();
                 let k = p.data.len().min(len);
-                if k == 0 && p.writers.strong_count() > 0 && f.flags & O_NONBLOCK != 0 {
+                // 空的、写端还在：EAGAIN（阻塞的描述符由调用方睡下再试）
+                if k == 0 && len > 0 && p.writers.strong_count() > 0 {
                     return Err(EAGAIN);
                 }
                 return Ok(p.data.drain(..k).collect());
             }
             Obj::PipeW(..) => return Err(EBADF),
+            Obj::Ext(_) => return Err(EINVAL),
         };
         if at.is_none() {
             f.off = off + data.len() as u64;
@@ -886,13 +905,17 @@ impl Fs {
                 if p.readers.strong_count() == 0 {
                     return Err(EPIPE);
                 }
-                if p.data.len() + data.len() > PIPE_CAP {
+                let room = PIPE_CAP.saturating_sub(p.data.len());
+                if room == 0 && !data.is_empty() {
                     return Err(EAGAIN);
                 }
-                p.data.extend(data.iter().copied());
-                data.len()
+                // 放得下多少写多少（和 Linux 一样，大于 PIPE_BUF 的写可能只写进去一部分）
+                let k = room.min(data.len());
+                p.data.extend(data[..k].iter().copied());
+                k
             }
             Obj::PipeR(..) => return Err(EBADF),
+            Obj::Ext(_) => return Err(EINVAL),
         };
         Ok(n)
     }
@@ -956,7 +979,58 @@ impl Fs {
                 size: p.borrow().data.len() as u64,
                 ..Stat::default()
             }),
+            Obj::Ext(x) => Ok(Stat {
+                dev: 5,
+                ino: Rc::as_ptr(x) as *const u8 as u64,
+                mode: x.mode() | 0o777,
+                nlink: 1,
+                ..Stat::default()
+            }),
         }
+    }
+
+    /// 一个描述符现在的就绪状态（`POLLIN` / `POLLOUT` / `POLLHUP` / `POLLERR`；`Ext` 的由内核自己算，这里给 0）：
+    /// 普通文件和设备总是可读可写；管道里有数据或者写端都关了是可读（后者再加 `POLLHUP`），
+    /// 读端还在、缓冲区没满是可写，读端都关了是 `POLLERR`。
+    pub fn poll(&self, files: &Files, fd: i32) -> Result<u16, i32> {
+        let f = files.get(fd)?;
+        let f = f.borrow();
+        Ok(match &f.obj {
+            Obj::PipeR(p, _) => {
+                let p = p.borrow();
+                if p.writers.strong_count() == 0 {
+                    POLLIN | POLLHUP
+                } else if !p.data.is_empty() {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+            Obj::PipeW(p, _) => {
+                let p = p.borrow();
+                if p.readers.strong_count() == 0 {
+                    POLLOUT | POLLERR
+                } else if p.data.len() < PIPE_CAP {
+                    POLLOUT
+                } else {
+                    0
+                }
+            }
+            Obj::Ext(_) => 0,
+            _ => POLLIN | POLLOUT,
+        })
+    }
+
+    /// 打开一个内核对象（socket、epoll 实例），放进描述符表
+    pub fn install_ext(
+        &self,
+        files: &mut Files,
+        x: Rc<dyn ExtFile>,
+        flags: u32,
+        cloexec: bool,
+    ) -> Result<i32, i32> {
+        let f = OpenFile::new(Obj::Ext(x), flags, "ext:".into());
+        files.install(Rc::new(RefCell::new(f)), cloexec, 0)
     }
 
     /// `newfstatat` / `statx`：`AT_EMPTY_PATH` 时是 fd 本身
@@ -1691,18 +1765,24 @@ mod tests {
         // 标准输出
         fs.write(&mut h, &f, 1, b"out", None).unwrap();
         assert_eq!(h.out, b"out");
-        // 管道：写端都关了以后读到结束
+        // 管道：空的、写端还在时 EAGAIN；写端都关了以后读到结束
         let (r, wp) = fs.pipe(&mut f, 0).unwrap();
+        assert_eq!(fs.read(&mut h, &f, r, 2, None), Err(EAGAIN));
+        assert_eq!(fs.poll(&f, r).unwrap(), 0);
+        assert_eq!(fs.poll(&f, wp).unwrap(), POLLOUT);
         fs.write(&mut h, &f, wp, b"xyz", None).unwrap();
+        assert_eq!(fs.poll(&f, r).unwrap(), POLLIN);
         let child = f.clone();
         f.close(wp).unwrap();
         assert_eq!(fs.read(&mut h, &f, r, 2, None).unwrap(), b"xy");
         drop(child);
         assert_eq!(fs.read(&mut h, &f, r, 9, None).unwrap(), b"z");
+        assert_eq!(fs.poll(&f, r).unwrap(), POLLIN | POLLHUP);
         assert_eq!(fs.read(&mut h, &f, r, 9, None).unwrap(), b"");
         // 读端关了以后写是 EPIPE
         let (r2, w3) = fs.pipe(&mut f, 0).unwrap();
         f.close(r2).unwrap();
+        assert_eq!(fs.poll(&f, w3).unwrap(), POLLOUT | POLLERR);
         assert_eq!(fs.write(&mut h, &f, w3, b"x", None), Err(EPIPE));
         // 卷
         let v = fs

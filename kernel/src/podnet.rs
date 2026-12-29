@@ -975,6 +975,60 @@ impl PodNet {
     }
 }
 
+// ------------------------------------------------------------------ Linux 程序的 socket（linuxnet.rs）
+
+/// 一个 Pod 的命名空间里给 Linux socket 用的部分：socket 表、接口（连接要它的上下文）、地址
+pub struct Lx<'a> {
+    pub sockets: &'a mut SocketSet<'static>,
+    pub iface: &'a mut Interface,
+    pub ip4: Ipv4Address,
+    pub ip6: Option<Ipv6Address>,
+}
+
+impl PodNet {
+    /// 按 Pod 的 IPv4 地址找它的命名空间
+    pub fn lx(&mut self, key: Ipv4Address) -> Option<Lx<'_>> {
+        let i = self.find(key)?;
+        let n = &mut self.ns[i];
+        Some(Lx {
+            sockets: &mut n.sockets,
+            iface: &mut n.iface,
+            ip4: n.ip4,
+            ip6: n.ip6,
+        })
+    }
+
+    /// 命名空间自己的临时端口
+    pub fn lx_port(&mut self, key: Ipv4Address) -> Option<u16> {
+        let i = self.find(key)?;
+        Some(self.ns[i].port())
+    }
+
+    /// 关掉一个 Linux socket：TCP 发 FIN（smoltcp 发完、对方确认后回收句柄），UDP 马上拿掉
+    pub fn lx_close(&mut self, key: Ipv4Address, h: SocketHandle, tcp_sock: bool, abort: bool) {
+        let Some(i) = self.find(key) else { return };
+        if tcp_sock {
+            let t = self.ns[i].sockets.get_mut::<tcp::Socket>(h);
+            if abort {
+                t.abort();
+            } else {
+                t.close();
+            }
+            self.zombies.push((key, h));
+            self.poll();
+        } else {
+            self.ns[i].sockets.remove(h);
+        }
+    }
+
+    /// 命名空间里这个端口有没有被服务型 Pod 的监听占着
+    pub fn lx_port_taken(&self, key: Ipv4Address, port: u16, udp: bool) -> bool {
+        self.listeners
+            .iter()
+            .any(|l| l.ns == key && l.port == port && (l.kind == Kind::Udp) == udp)
+    }
+}
+
 impl TcpStack for PodNet {
     fn connect(&mut self, to: IpEndpoint, rx: usize, tx: usize) -> Result<SocketHandle, String> {
         let n = self.sel_ns();

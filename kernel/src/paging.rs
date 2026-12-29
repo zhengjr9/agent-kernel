@@ -501,18 +501,28 @@ impl AddressSpace {
         }
     }
 
-    /// 解除一页的映射并释放这一页；没映射时返回 false。调用方保证这个地址空间现在没在用
-    /// （进程在内核里时 CR3 是内核的，下次进用户态装 CR3 会刷掉 TLB）。
-    pub fn unmap(&mut self, va: u64) -> bool {
+    /// 解除一页的映射，但先不释放这一页，返回它的物理地址（别的 CPU 可能还缓存着这个映射：
+    /// 调用方做完 TLB 击落再还给帧分配器）。
+    pub fn unmap_keep(&mut self, va: u64) -> Option<u64> {
+        let p = self.leaf(va)?;
+        let pa = unsafe {
+            let pa = *p & ADDR;
+            *p = 0;
+            pa
+        };
+        self.pages = self.pages.saturating_sub(1);
+        Some(pa)
+    }
+
+    /// 改一页的权限（W / NX），`user` 为 false 时去掉 U 位（PROT_NONE：页和内容留着，用户态不能访问）；
+    /// 没映射时返回 false。
+    pub fn set_prot(&mut self, va: u64, flags: u64, user: bool) -> bool {
         let Some(p) = self.leaf(va) else {
             return false;
         };
         unsafe {
-            let pa = *p & ADDR;
-            *p = 0;
-            mm::free(pa);
+            *p = (*p & (ADDR | P)) | (flags & (W | nx())) | if user { U } else { 0 };
         }
-        self.pages = self.pages.saturating_sub(1);
         true
     }
 

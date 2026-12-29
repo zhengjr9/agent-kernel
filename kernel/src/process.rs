@@ -267,8 +267,172 @@ pub enum Trap {
     },
 }
 
+/// 用户态的 x87/SSE 状态（`fxsave` 的 512 字节）
 #[repr(C, align(16))]
-struct Fx([u8; 512]);
+#[derive(Clone)]
+pub struct Fx(pub [u8; 512]);
+
+impl Fx {
+    /// 初始的 x87/SSE 状态：FCW = 0x37F，MXCSR = 0x1F80
+    pub fn initial() -> Box<Fx> {
+        let mut f = Box::new(Fx([0; 512]));
+        f.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+        f.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        f
+    }
+}
+
+/// 一个用户态线程的现场：寄存器、x87/SSE 状态、FS 基址、用掉的 CPU。几个线程可以共用一个地址空间
+/// （Linux 的 CLONE_VM 线程，见 linux.rs），进用户态时给出那个地址空间的 CR3。
+pub struct UThread {
+    pub ctx: Box<UserCtx>,
+    pub fx: Box<Fx>,
+    pub fs_base: u64,
+    pub cpu_tsc: u64,
+}
+
+impl UThread {
+    pub fn new() -> UThread {
+        UThread {
+            ctx: Box::default(),
+            fx: Fx::initial(),
+            fs_base: 0,
+            cpu_tsc: 0,
+        }
+    }
+
+    /// 复制一份（fork、clone）：寄存器和 FPU 状态照抄，CPU 时间从零算
+    pub fn copy(&self) -> UThread {
+        UThread {
+            ctx: self.ctx.clone(),
+            fx: Box::new((*self.fx).clone()),
+            fs_base: self.fs_base,
+            cpu_tsc: 0,
+        }
+    }
+
+    /// 在地址空间 `cr3` 里进用户态跑，直到陷入
+    pub fn enter(&mut self, cr3: u64, slice_ms: u64) -> Trap {
+        let (t, tsc) = enter_raw(
+            &mut self.ctx,
+            &mut self.fx,
+            self.fs_base,
+            cr3,
+            slice_ms,
+            ak_enter_user,
+            true,
+        );
+        self.cpu_tsc += tsc;
+        t
+    }
+
+    pub fn cpu_us(&self) -> u64 {
+        self.cpu_tsc * 1000 / crate::clock::tsc_per_ms().max(1)
+    }
+}
+
+impl Default for UThread {
+    fn default() -> Self {
+        UThread::new()
+    }
+}
+
+/// 进用户态的实现：返回陷入的原因和这次在用户态的 TSC 周期。`entry` 是进用户态的汇编，`check_rip` 时先检查
+/// 返回地址是规范地址（不是的话不进用户态，直接按 #GP 杀进程：Intel 上 iretq 到非规范地址在 ring 0 出 #GP）。
+pub fn enter_raw(
+    ctx: &mut UserCtx,
+    fx: &mut Fx,
+    fs_base: u64,
+    cr3: u64,
+    slice_ms: u64,
+    entry: EnterFn,
+    check_rip: bool,
+) -> (Trap, u64) {
+    use core::sync::atomic::Ordering;
+    if check_rip && !crate::entry::canonical(ctx.rip) {
+        return (
+            Trap::Fault {
+                vector: 13,
+                error: crate::entry::BAD_RIP,
+                cr2: 0,
+                rip: ctx.rip,
+            },
+            0,
+        );
+    }
+    // 只保留用户能改的标志位，强制 IF=1、IOPL=0
+    ctx.rflags = (ctx.rflags & 0xCD5) | 0x202;
+    let fxp = fx.0.as_mut_ptr();
+    // 从装 CR3 到 iretq、从陷入回来到换回内核的 CR3 都关着中断：这个线程不会在中途被换走
+    //（每 CPU 数据里记的调用点和现场指针都是这个 CPU 的）
+    let irq = crate::sync::irq_save();
+    // 进程的 CR3 由进用户态的汇编最后装上（之前要用的内核数据在进程的页表里没有）
+    let pc = crate::sched::this_percpu();
+    pc.user_cr3 = cr3;
+    // 奇数：这个 CPU 在用户态跑着这个 CR3（TLB 击落看它，见 [`shootdown`]）
+    pc.user_seq.fetch_add(1, Ordering::SeqCst);
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fxp, options(nostack)) };
+    if slice_ms > 0 {
+        crate::utimer::arm(slice_ms);
+    }
+    // IA32_FS_BASE：内核不用 FS，每次都写成这个线程的（别的线程留下的值不会漏过来）
+    unsafe { crate::io::wrmsr(0xC000_0100, fs_base) };
+    let t0 = crate::clock::rdtsc();
+    let code = unsafe { entry(ctx) };
+    crate::entry::after_user(ctx);
+    let used = crate::clock::rdtsc().wrapping_sub(t0);
+    crate::sched::this_percpu()
+        .user_seq
+        .fetch_add(1, Ordering::SeqCst);
+    crate::utimer::disarm();
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fxp, options(nostack)) };
+    // 入口汇编已经换回内核的 CR3；万一没有（不该发生）也在开中断之前换上
+    if crate::paging::read_cr3() != crate::paging::kernel_cr3() {
+        crate::paging::load_kernel_cr3();
+    }
+    crate::sync::irq_restore(irq);
+    let t = match code {
+        TRAP_SYSCALL => Trap::Syscall,
+        // 32 以上是中断（时钟中断、时间片计时器、设备中断）：进程没出错，只是被打断了
+        c if c >= 32 => Trap::Preempt,
+        vector => Trap::Fault {
+            vector,
+            error: ctx.error,
+            cr2: ctx.cr2,
+            rip: ctx.rip,
+        },
+    };
+    (t, used)
+}
+
+/// TLB 击落：地址空间 `cr3` 拆了映射或者降了权限之后（页还没还给帧分配器）调。别的 CPU 正在用户态跑
+/// 这个地址空间的（同一个进程的线程），给它发调度 IPI：它陷入内核时换 CR3、TLB 跟着刷掉；
+/// 等到它离开用户态（每 CPU 的 `user_seq` 变了）才返回。在内核态的 CPU 下次进用户态时装 CR3，本来就会刷。
+pub fn shootdown(cr3: u64) {
+    use core::sync::atomic::Ordering;
+    let me = crate::sched::this_cpu();
+    let n = crate::sched::ncpus();
+    let mut wait: Vec<(usize, u64)> = Vec::new();
+    for c in 0..n {
+        if c == me {
+            continue;
+        }
+        let pc = crate::sched::cpu(c);
+        let seq = pc.user_seq.load(Ordering::SeqCst);
+        if seq & 1 == 1 && pc.user_cr3 == cr3 {
+            crate::apic::send_ipi(pc.apic_id, crate::apic::VEC_RESCHED);
+            wait.push((c, seq));
+        }
+    }
+    let deadline = crate::clock::millis() + 1000;
+    for (c, seq) in wait {
+        while crate::sched::cpu(c).user_seq.load(Ordering::SeqCst) == seq
+            && crate::clock::millis() < deadline
+        {
+            core::hint::spin_loop();
+        }
+    }
+}
 
 /// 栈顶（用户地址空间最高处往下留 64 KiB 空洞）和大小
 pub const STACK_TOP: u64 = USER_TOP - 0x1_0000;
@@ -314,7 +478,7 @@ impl Process {
             pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             asp,
             ctx: Box::default(),
-            fx: Box::new(Fx([0; 512])),
+            fx: Fx::initial(),
             heap_end: HEAP_BASE,
             mem_limit: mem_limit.div_ceil(4096),
             cpu_tsc: 0,
@@ -322,9 +486,6 @@ impl Process {
             gid: 0,
             fs_base: 0,
         };
-        // 初始的 x87/SSE 状态：FCW = 0x37F，MXCSR = 0x1F80
-        p.fx.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
-        p.fx.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
         let img = crate::elf::load(elf, &mut p.asp).map_err(|e| {
             if e.contains("out of memory") {
                 SpawnErr::NoMemory
@@ -379,41 +540,6 @@ impl Process {
         Ok(p)
     }
 
-    /// 空的进程（只有地址空间，没有映射）：Linux 程序的装载在 linux.rs 里做。
-    pub fn blank(mem_limit: u64) -> Option<Process> {
-        let mut p = Process {
-            pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            asp: AddressSpace::new()?,
-            ctx: Box::default(),
-            fx: Box::new(Fx([0; 512])),
-            heap_end: HEAP_BASE,
-            mem_limit: mem_limit.div_ceil(4096),
-            cpu_tsc: 0,
-            uid: 0,
-            gid: 0,
-            fs_base: 0,
-        };
-        p.fx.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
-        p.fx.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
-        Some(p)
-    }
-
-    /// fork：地址空间整个复制一份，寄存器、FPU 状态、FS 基址照抄（CPU 时间从零算）。
-    pub fn fork_copy(&self, mem_limit: u64) -> Option<Process> {
-        Some(Process {
-            pid: NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            asp: self.asp.clone_user()?,
-            ctx: self.ctx.clone(),
-            fx: Box::new(Fx(self.fx.0)),
-            heap_end: self.heap_end,
-            mem_limit: mem_limit.div_ceil(4096),
-            cpu_tsc: 0,
-            uid: self.uid,
-            gid: self.gid,
-            fs_base: self.fs_base,
-        })
-    }
-
     /// 已经用掉的内存（页：映射的页 + 页表）
     pub fn mem_pages(&self) -> u64 {
         self.asp.pages + self.asp.tables
@@ -431,54 +557,21 @@ impl Process {
         self.enter_via(slice_ms, ak_enter_user, true)
     }
 
-    /// [`Process::enter`] 的实现：`entry` 是进用户态的汇编，`check_rip` 时先检查返回地址是规范地址
-    /// （不是的话不进用户态，直接按 #GP 杀进程：Intel 上 iretq 到非规范地址在 ring 0 出 #GP）。
+    /// [`Process::enter`] 的实现：`entry` 是进用户态的汇编，`check_rip` 时先检查返回地址是规范地址。
     /// edgetest 用别的 `entry` / 关掉检查来测 iretq 出错时的修复（entry.rs）。
     pub fn enter_via(&mut self, slice_ms: u64, entry: EnterFn, check_rip: bool) -> Trap {
-        if check_rip && !crate::entry::canonical(self.ctx.rip) {
-            return Trap::Fault {
-                vector: 13,
-                error: crate::entry::BAD_RIP,
-                cr2: 0,
-                rip: self.ctx.rip,
-            };
-        }
-        // 只保留用户能改的标志位，强制 IF=1、IOPL=0
-        self.ctx.rflags = (self.ctx.rflags & 0xCD5) | 0x202;
-        let fx = self.fx.0.as_mut_ptr();
-        // 从装 CR3 到 iretq、从陷入回来到换回内核的 CR3 都关着中断：这个线程不会在中途被换走
-        //（每 CPU 数据里记的调用点和现场指针都是这个 CPU 的）
-        let irq = crate::sync::irq_save();
-        // 进程的 CR3 由进用户态的汇编最后装上（之前要用的内核数据在进程的页表里没有）
-        crate::sched::this_percpu().user_cr3 = self.asp.cr3();
-        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx, options(nostack)) };
-        if slice_ms > 0 {
-            crate::utimer::arm(slice_ms);
-        }
-        // IA32_FS_BASE：内核不用 FS，每次都写成这个进程的（别的进程留下的值不会漏过来）
-        unsafe { crate::io::wrmsr(0xC000_0100, self.fs_base) };
-        let t0 = crate::clock::rdtsc();
-        let code = unsafe { entry(&mut *self.ctx) };
-        crate::entry::after_user(&*self.ctx);
-        self.cpu_tsc += crate::clock::rdtsc().wrapping_sub(t0);
-        crate::utimer::disarm();
-        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx, options(nostack)) };
-        // 入口汇编已经换回内核的 CR3；万一没有（不该发生）也在开中断之前换上
-        if crate::paging::read_cr3() != crate::paging::kernel_cr3() {
-            crate::paging::load_kernel_cr3();
-        }
-        crate::sync::irq_restore(irq);
-        match code {
-            TRAP_SYSCALL => Trap::Syscall,
-            // 32 以上是中断（时钟中断、时间片计时器、设备中断）：进程没出错，只是被打断了
-            c if c >= 32 => Trap::Preempt,
-            vector => Trap::Fault {
-                vector,
-                error: self.ctx.error,
-                cr2: self.ctx.cr2,
-                rip: self.ctx.rip,
-            },
-        }
+        let cr3 = self.asp.cr3();
+        let (t, tsc) = enter_raw(
+            &mut self.ctx,
+            &mut self.fx,
+            self.fs_base,
+            cr3,
+            slice_ms,
+            entry,
+            check_rip,
+        );
+        self.cpu_tsc += tsc;
+        t
     }
 
     pub fn cpu_us(&self) -> u64 {

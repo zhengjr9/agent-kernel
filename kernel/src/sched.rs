@@ -114,6 +114,8 @@ pub struct PerCpu {
     pub user_scratch: u64,
     /// 要进用户态的进程的 CR3（进用户态的汇编最后一步装上）
     pub user_cr3: u64,
+    /// 进用户态前、回来后各加一（奇数表示正在用户态跑 `user_cr3`）：TLB 击落用（process.rs 的 shootdown）
+    pub user_seq: AtomicU64,
     pub index: usize,
     pub apic_id: u32,
     pub online: AtomicBool,
@@ -140,6 +142,7 @@ impl PerCpu {
             user_ctx: 0,
             user_scratch: 0,
             user_cr3: 0,
+            user_seq: AtomicU64::new(0),
             index: 0,
             apic_id: 0,
             online: AtomicBool::new(false),
@@ -597,6 +600,12 @@ pub fn yield_now() {
     }
     poll_timers();
     reschedule();
+}
+
+/// 当前线程的优先级（它新起的线程沿用）。
+pub fn current_prio() -> u8 {
+    let id = current();
+    SCHED.lock().threads.get(&id).map(|t| t.prio).unwrap_or(2)
 }
 
 /// 当前线程号。

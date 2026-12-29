@@ -4,7 +4,8 @@
 //!   处理 `R_X86_64_RELATIVE`（DT_RELA）和 DT_RELR 重定位；别的重定位类型说明它不是静态程序，拒绝；
 //! - `ET_EXEC` 的所有段必须落在用户地址范围里（`[64 KiB, 128 TiB)`，整个低半区归用户，见 paging.rs），
 //!   链接在 0x400000 这种传统地址上的程序照常装；
-//! - 有 `PT_INTERP`（动态链接）的拒绝；段同时可写又可执行的拒绝（W^X）；
+//! - [`load`]（内核自己的用户程序）拒绝有 `PT_INTERP`（动态链接）的；[`load_linux`] 报出解释器的路径，
+//!   由 linux.rs 再装 ld.so；段同时可写又可执行的拒绝（W^X）；
 //! - 段的页按 PF_W / PF_X 设权限，文件里的内容复制进去，`.bss` 部分保持清零。
 use crate::paging::{AddressSpace, MapErr, NX, USER_BASE, USER_TOP, W};
 use alloc::format;
@@ -246,12 +247,14 @@ pub struct LinuxImage {
     /// (起点, 终点, PROT_* 位)，按页对齐
     pub segs: alloc::vec::Vec<(u64, u64, u32)>,
     pub brk: u64,
+    /// 动态链接的程序要的解释器（`PT_INTERP`，比如 `/lib64/ld-linux-x86-64.so.2`）
+    pub interp: Option<String>,
 }
 
-/// 装 Linux 的静态程序（静态 PIE 或者链接在用户地址范围里的 ET_EXEC）。和 [`load`] 不同，
+/// 装 Linux 的程序（ET_EXEC，或者 ET_DYN：PIE 程序和共享库，装在 `dyn_base`）。和 [`load`] 不同，
 /// 这里**不做重定位**：静态 PIE 自己的启动代码（glibc 的 `_dl_relocate_static_pie`、musl 的 rcrt1）会做，
-/// 和 Linux 内核一样。动态链接的程序（有 PT_INTERP）拒绝。
-pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, String> {
+/// 动态链接的程序由它的解释器（`PT_INTERP` 给的 ld.so，调用方另外装上）做，和 Linux 内核一样。
+pub fn load_linux(img: &[u8], asp: &mut AddressSpace, dyn_base: u64) -> Result<LinuxImage, String> {
     if img.len() < 64 || &img[..4] != b"\x7fELF" {
         return Err("not an ELF file".into());
     }
@@ -265,7 +268,7 @@ pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, Stri
     }
     let base = match etype {
         2 => 0,
-        3 => LOAD_BASE,
+        3 => dyn_base,
         t => return Err(format!("ELF type {t} is not an executable")),
     };
     let entry = u64_at(img, 24).ok_or("truncated ELF header")?;
@@ -286,16 +289,18 @@ pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, Stri
             filesz: u64_at(img, o + 32).ok_or("truncated program header")?,
             memsz: u64_at(img, o + 40).ok_or("truncated program header")?,
         };
-        if p.kind == PT_INTERP {
-            let end = (p.off + p.filesz).min(img.len() as u64) as usize;
-            let interp = core::str::from_utf8(img.get(p.off as usize..end).unwrap_or(&[]))
-                .unwrap_or("?")
-                .trim_end_matches('\0');
-            return Err(format!(
-                "dynamically linked programs are not supported (needs the loader {interp}); build it statically (static PIE)"
-            ));
-        }
         ph.push(p);
+    }
+    let mut interp = None;
+    for p in ph.iter().filter(|p| p.kind == PT_INTERP) {
+        let end = (p.off + p.filesz).min(img.len() as u64) as usize;
+        let s = core::str::from_utf8(img.get(p.off as usize..end).unwrap_or(&[]))
+            .map_err(|_| "PT_INTERP is not a path")?
+            .trim_end_matches('\0');
+        if s.is_empty() || s.len() > 4096 {
+            return Err("bad PT_INTERP".into());
+        }
+        interp = Some(String::from(s));
     }
     let mut end = 0;
     let mut segs = alloc::vec::Vec::new();
@@ -365,5 +370,6 @@ pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, Stri
         base,
         segs,
         brk: end.div_ceil(4096) * 4096,
+        interp,
     })
 }
