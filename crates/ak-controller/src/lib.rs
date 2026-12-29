@@ -96,6 +96,10 @@ pub mod hpa;
 pub mod metrics;
 // API 审计日志（audit.k8s.io/v1）
 pub mod audit;
+// 控制面自己发的 HTTPS 请求
+pub mod httpc;
+// OpenID Connect 认证
+pub mod oidc;
 
 use std::sync::{Arc, Mutex};
 

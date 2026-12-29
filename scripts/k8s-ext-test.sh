@@ -60,7 +60,17 @@ rules:
 - level: Metadata
   omitStages: [RequestReceived]
 Y
-./target/release/akd --audit-policy-file $T/audit-policy.yaml --audit-log-path $T/audit.log --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
+# 测试用的 OIDC 身份提供方（HTTPS，自己的 CA）
+OIDC=https://127.0.0.1:14410
+scripts/gen-cert.sh $T/oidc-tls 127.0.0.1 >/dev/null
+openssl genrsa -out $T/oidc-sign.key 2048 2>/dev/null
+openssl genrsa -out $T/rogue-sign.key 2048 2>/dev/null
+python3 scripts/fake-oidc.py serve 14410 $OIDC $T/oidc-tls/server.crt $T/oidc-tls/server.key $T/oidc-sign.key k1 2>$T/oidc.log &
+PIDS+=($!)
+./target/release/akd --audit-policy-file $T/audit-policy.yaml --audit-log-path $T/audit.log \
+  --oidc-issuer-url $OIDC --oidc-client-id akd --oidc-ca-file $T/oidc-tls/ca.crt \
+  --oidc-username-claim email --oidc-groups-claim groups --oidc-groups-prefix oidc: --oidc-required-claim hd=example.com \
+  --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
   --https $API --tls-cert $T/tls/server.crt --tls-key $T/tls/server.key \
   --hpa-sync-period 2 \
   2>$T/akd.log &
@@ -158,6 +168,25 @@ wait_for "a missing target gives AbleToScale=False FailedGetScale" 20 has "Faile
 has '"kind":"MetricValueList"' kubectl get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/requests_per_second' \
   && pass "custom.metrics.k8s.io serves requests_per_second for pods" || fail "custom metrics: $(kubectl get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/requests_per_second' 2>&1)"
 kubectl delete hpa busy rps >/dev/null
+
+echo "== OIDC authentication"
+mint() { python3 scripts/fake-oidc.py mint "$@"; }
+JANE=$(mint $T/oidc-sign.key k1 '{"iss":"'$OIDC'","aud":["akd"],"sub":"1001","email":"jane@example.com","email_verified":true,"groups":["devs","qa"],"hd":"example.com","exp":"+600","iat":"+0"}')
+has "jane@example.com" bash -c "kubectl --token=$JANE auth whoami" && has "oidc:devs" bash -c "kubectl --token=$JANE auth whoami -o jsonpath='{.status.userInfo.groups}'" \
+  && pass "an ID token from the issuer authenticates (email claim, prefixed groups)" || fail "oidc whoami: $(kubectl --token=$JANE auth whoami 2>&1); $(tail -3 $T/akd.log)"
+has "Forbidden" bash -c "kubectl --token=$JANE get pods 2>&1" && pass "RBAC applies to OIDC users (no binding yet)" || fail "oidc rbac deny"
+kubectl create rolebinding oidc-devs --clusterrole=view --group=oidc:devs >/dev/null
+has "No resources found|NAME" bash -c "kubectl --token=$JANE get pods 2>&1" && pass "a RoleBinding to the prefixed group grants access" || fail "oidc rbac allow: $(kubectl --token=$JANE get pods 2>&1)"
+for bad in \
+  "expired:$(mint $T/oidc-sign.key k1 '{"iss":"'$OIDC'","aud":"akd","email":"jane@example.com","hd":"example.com","exp":"-60"}')" \
+  "audience:$(mint $T/oidc-sign.key k1 '{"iss":"'$OIDC'","aud":"other","email":"jane@example.com","hd":"example.com","exp":"+600"}')" \
+  "required claim:$(mint $T/oidc-sign.key k1 '{"iss":"'$OIDC'","aud":"akd","email":"jane@example.com","exp":"+600"}')" \
+  "unverified email:$(mint $T/oidc-sign.key k1 '{"iss":"'$OIDC'","aud":"akd","email":"jane@example.com","email_verified":false,"hd":"example.com","exp":"+600"}')" \
+  "foreign key:$(mint $T/rogue-sign.key k1 '{"iss":"'$OIDC'","aud":"akd","email":"jane@example.com","hd":"example.com","exp":"+600"}')"; do
+  what=${bad%%:*}; tok=${bad#*:}
+  has "Unauthorized|must be logged in" bash -c "kubectl --token=$tok get pods 2>&1" && pass "rejected: $what" || fail "oidc accepted a token with a bad $what"
+done
+grep -q "GET /keys" $T/oidc.log && pass "akd fetched the issuer's JWKS through its discovery document" || fail "jwks fetch"
 
 echo "== audit log (audit.k8s.io/v1)"
 kubectl create configmap audited --from-literal=k=v >/dev/null

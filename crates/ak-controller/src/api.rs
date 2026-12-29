@@ -475,8 +475,14 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     }
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
+        // OIDC 的 ID 令牌（oidc.rs）：可能要取签发者的公钥，在拿状态锁之前验
+        let oidc_user = if crate::oidc::enabled() {
+            crate::oidc::authenticate(req.auth.as_deref())
+        } else {
+            None
+        };
         let s = st.lock().unwrap();
-        // 先认静态令牌，再认 ServiceAccount 令牌，都没有时认客户端证书
+        // 先认静态令牌，再认 ServiceAccount 令牌和 OIDC 令牌，都没有时认客户端证书
         let user = s
             .auth
             .authenticate(req.auth.as_deref())
@@ -486,6 +492,7 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
                     .and_then(|h| h.strip_prefix("Bearer "))
                     .and_then(|t| crate::serviceaccount::verify(&s, t.trim()))
             })
+            .or(oidc_user)
             .or_else(|| req.auth.is_none().then(crate::x509::current).flatten());
         let Some(user) = user else {
             drop(s);
