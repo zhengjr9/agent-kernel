@@ -391,4 +391,22 @@ n=$(curl -s "http://127.0.0.1:$WEB/slow-started")
 start_node sim-1
 wait_for "sim-1 joins again" 15 has "sim-1 +Ready" $A nodes
 
+echo "== schedule hooks score nodes; a veto's output goes to the event stream"
+mkns sched
+hid() { grep -o '[0-9]\+' | head -1; }
+for want in sim-1 sim-2; do
+  h=$(printf '%s' "swap drop \"$want\" = if \"score 500\" else \"score 0\" then" | $A hook add schedule - --owner multi-test | hid)
+  out=$(run_pod sched "on-$want" "" '"x" emit')
+  node=$($A -n sched get pod "on-$want" -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec"]["nodeName"])')
+  [[ $node == "$want" ]] && pass "the hook's score puts the pod on $want" || fail "pod on-$want went to $node"
+  $A hook rm "$h" >/dev/null
+done
+h=$(printf '%s' 'drop drop "no room for agents here" emit 0' | $A hook add schedule - --owner multi-test | hid)
+python3 -c 'import json; print(json.dumps({"apiVersion":"v1","kind":"Pod","metadata":{"name":"vetoed"},"spec":{"program":"1 .","caps":[],"fuel":1000}}))' >$OUT/pod.json
+curl -sf -XPOST "http://$API/api/v1/namespaces/sched/pods" --data-binary @$OUT/pod.json >/dev/null || fail "create vetoed pod"
+wait_for "the vetoed pod's reason names the hook" 15 has "denied by schedule hook #$h" $A -n sched get pod vetoed -o json
+wait_for "the hook's output is in the event stream" 15 has "sched/vetoed on sim-[12]: no room for agents here" curl -s "http://$API/events?format=text"
+$A hook rm "$h" >/dev/null
+wait_for "without the hook the pod runs" 20 has '"phase":"Succeeded"' $A -n sched get pod vetoed -o json
+
 echo "all $PASSED agent multi checks passed"

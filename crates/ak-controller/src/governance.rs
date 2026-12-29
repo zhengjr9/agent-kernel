@@ -1121,9 +1121,69 @@ pub fn admit(
 
 /// 调度：`schedule` Hook 对每个候选节点判定，初始栈 ( Pod 名 节点名 )。拒绝时返回 Hook id。
 pub fn schedule_check(s: &State, t: &Task, node: &str) -> Option<u64> {
+    schedule_eval(s, t, node).veto
+}
+
+/// 一个节点上 `schedule` Hook 的结果：否决的 Hook、打分、各个 Hook 的输出（`notify` 和 `emit`）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchedVerdict {
+    pub veto: Option<u64>,
+    pub score: i64,
+    pub notes: Vec<(u64, String)>,
+}
+
+/// 打分的上下限（每个 Hook）
+pub const MAX_HOOK_SCORE: i64 = 1000;
+
+/// 有 `schedule` Hook 吗（调度器没有 Hook 时不必每个节点跑一遍）
+pub fn has_schedule_hooks(s: &State) -> bool {
+    has_hooks(s, "schedule")
+}
+
+/// `schedule` Hook 对一个节点：栈顶留 `"score N"`（N 在 ±[`MAX_HOOK_SCORE`] 之内）表示放行并给这个节点
+/// 加 N 分（负数是减分），几个 Hook 的分加起来，和节点亲和性的偏好分一起比；别的放行 / 否决的写法不变。
+pub fn schedule_eval(s: &State, t: &Task, node: &str) -> SchedVerdict {
+    let mut v = SchedVerdict::default();
     if !has_hooks(s, "schedule") {
-        return None;
+        return v;
     }
+    let (init, ev) = schedule_input(s, t, node);
+    for h in s.hooks.values().filter(|h| h.point == "schedule") {
+        if h.ns.as_deref().is_some_and(|x| x != t.meta.namespace) {
+            continue;
+        }
+        let Some(p) = &h.prog else { continue };
+        let mut host = CpHost {
+            ev: ev.clone(),
+            notes: Vec::new(),
+        };
+        let e = ak_vm::run(p, init.clone(), &CP_LIMITS, &mut host);
+        let mut text = e.out.clone();
+        for n in host.notes {
+            text.push_str(&n);
+        }
+        if let Err(err) = &e.result {
+            text.push_str(&format!("hook error: {err}"));
+        }
+        if !text.is_empty() {
+            v.notes.push((h.id, text));
+        }
+        if e.verdict() != ak_vm::Verdict::Allow {
+            v.veto = Some(h.id);
+            return v;
+        }
+        if let Some(Value::Str(top)) = e.stack.last() {
+            if let Some(n) = top.strip_prefix("score") {
+                if let Ok(n) = n.trim_start_matches([':', ' ']).trim().parse::<i64>() {
+                    v.score += n.clamp(-MAX_HOOK_SCORE, MAX_HOOK_SCORE);
+                }
+            }
+        }
+    }
+    v
+}
+
+fn schedule_input(s: &State, t: &Task, node: &str) -> (Vec<Value>, Value) {
     let labels = s
         .nodes
         .get(node)
@@ -1148,9 +1208,7 @@ pub fn schedule_check(s: &State, t: &Task, node: &str) -> Option<u64> {
         ("priority", Value::Int(t.spec.priority)),
     ]);
     let init = vec![Value::str(&t.meta.name), Value::str(node)];
-    run_cp(s, "schedule", &t.meta.namespace, init, ev)
-        .0
-        .map(|(id, _)| id)
+    (init, ev)
 }
 
 /// 审计列表的 JSON（`since` 之后的）
@@ -1290,6 +1348,55 @@ mod tests {
         expire(&mut s);
         assert_eq!(s.approvals[&late].status, "expired");
     }
+    #[test]
+    fn schedule_hook_scores_nodes() {
+        let mut s = State::default();
+        let add = |s: &mut State, src: &str| {
+            s.add_hook_full(crate::state::NewHook {
+                point: "schedule".into(),
+                owner: "placement".into(),
+                src: src.into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // 节点名以 fast- 开头的加 50 分，另一个 Hook 给所有节点减 5 分，超过上限的按上限算
+        add(
+            &mut s,
+            r#"swap drop "fast-" starts? if "score 50" else "score 0" then"#,
+        );
+        add(&mut s, r#"drop drop "score: -5""#);
+        add(&mut s, r#"drop drop "score 99999""#);
+        let t = s
+            .create_pod(
+                Meta {
+                    name: "p".into(),
+                    namespace: "default".into(),
+                    ..Meta::default()
+                },
+                TaskSpec {
+                    src: "1".into(),
+                    fuel: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let t = &s.tasks[&t];
+        let fast = schedule_eval(&s, t, "fast-1");
+        assert_eq!((fast.veto, fast.score), (None, 50 - 5 + MAX_HOOK_SCORE));
+        let slow = schedule_eval(&s, t, "slow-1");
+        assert_eq!((slow.veto, slow.score), (None, -5 + MAX_HOOK_SCORE));
+        // 否决的 Hook 的输出带回来（调度器把它记进事件流）
+        let tid = t.id;
+        let v = add(&mut s, r#"drop drop "no capacity here" emit 0"#);
+        let r = schedule_eval(&s, &s.tasks[&tid], "slow-1");
+        assert_eq!(r.veto, Some(v));
+        assert!(r
+            .notes
+            .iter()
+            .any(|(id, t)| *id == v && t.contains("no capacity here")));
+    }
+
     #[test]
     fn schedule_hook_vetoes_nodes() {
         let mut s = State::default();
