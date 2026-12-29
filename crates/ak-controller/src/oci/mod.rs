@@ -199,6 +199,219 @@ pub struct PodImage {
     /// `ports[].containerPort`：(端口, 是不是 UDP)。镜像容器自己在 Pod 网络上监听（内核的 Linux socket），
     /// 不是 AgentScript 那种按请求跑程序的服务型 Pod：Pod 照常跑（RUN），Service 的端点里有它
     pub ports: Vec<(u16, bool)>,
+    /// `spec.dnsPolicy`：ClusterFirst（默认）、ClusterFirstWithHostNet（没有 hostNetwork，同 ClusterFirst）、
+    /// Default、None
+    pub dns_policy: String,
+    /// `spec.dnsConfig`
+    pub dns_config: Option<DnsConfig>,
+    /// `spec.hostAliases`：(IP, 主机名)，写进容器的 `/etc/hosts`
+    pub host_aliases: Vec<(String, Vec<String>)>,
+}
+
+/// `spec.dnsConfig`：和 Kubernetes 一样合进生成的 `/etc/resolv.conf`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DnsConfig {
+    pub nameservers: Vec<String>,
+    pub searches: Vec<String>,
+    /// (名字, 值)：`ndots:2` 是 ("ndots", Some("2"))，`edns0` 是 ("edns0", None)
+    pub options: Vec<(String, Option<String>)>,
+}
+
+fn is_ip(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// 解析 `dnsPolicy` / `dnsConfig` / `hostAliases`（校验和 Kubernetes 的一样）
+fn parse_dns(
+    spec: &Json,
+) -> Result<(String, Option<DnsConfig>, Vec<(String, Vec<String>)>), String> {
+    let policy = match spec.get("dnsPolicy").and_then(Json::str) {
+        None | Some("") => "ClusterFirst".to_string(),
+        Some(p @ ("ClusterFirst" | "ClusterFirstWithHostNet" | "Default" | "None")) => p.to_string(),
+        Some(p) => {
+            return Err(format!(
+                "spec.dnsPolicy: Unsupported value: {p:?}: supported values: \"ClusterFirstWithHostNet\", \"ClusterFirst\", \"Default\", \"None\""
+            ))
+        }
+    };
+    let cfg = match spec.get("dnsConfig") {
+        None | Some(Json::Null) => None,
+        Some(c) => {
+            let list = |k: &str| -> Result<Vec<String>, String> {
+                Ok(str_list(c.get(k), &format!("spec.dnsConfig.{k}"))?.unwrap_or_default())
+            };
+            let nameservers = list("nameservers")?;
+            if nameservers.len() > 3 {
+                return Err("spec.dnsConfig.nameservers: Invalid value: must not have more than 3 nameservers".into());
+            }
+            if let Some(bad) = nameservers.iter().find(|n| !is_ip(n)) {
+                return Err(format!(
+                    "spec.dnsConfig.nameservers: Invalid value: {bad:?}: must be a valid IP address"
+                ));
+            }
+            let searches = list("searches")?;
+            if searches.len() > 32 {
+                return Err("spec.dnsConfig.searches: Invalid value: must not have more than 32 search paths".into());
+            }
+            if let Some(bad) = searches
+                .iter()
+                .find(|x| x.is_empty() || x.contains(char::is_whitespace))
+            {
+                return Err(format!("spec.dnsConfig.searches: Invalid value: {bad:?}"));
+            }
+            let mut options = Vec::new();
+            for o in c.get("options").and_then(Json::arr).unwrap_or(&[]) {
+                let name = o.get("name").and_then(Json::str).unwrap_or("");
+                if name.is_empty() || name.contains(char::is_whitespace) {
+                    return Err("spec.dnsConfig.options[].name: Required value".into());
+                }
+                let value = o.get("value").and_then(Json::str).map(String::from);
+                if value
+                    .as_deref()
+                    .is_some_and(|v| v.contains(char::is_whitespace))
+                {
+                    return Err(format!(
+                        "spec.dnsConfig.options[{name}].value: Invalid value"
+                    ));
+                }
+                options.push((name.to_string(), value));
+            }
+            Some(DnsConfig {
+                nameservers,
+                searches,
+                options,
+            })
+        }
+    };
+    if policy == "None" && cfg.as_ref().is_none_or(|c| c.nameservers.is_empty()) {
+        return Err("spec.dnsConfig: Required value: must provide at least one DNS nameserver when DNS policy is None".into());
+    }
+    let mut aliases = Vec::new();
+    for (i, a) in spec
+        .get("hostAliases")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ip = a.get("ip").and_then(Json::str).unwrap_or("");
+        if !is_ip(ip) {
+            return Err(format!(
+                "spec.hostAliases[{i}].ip: Invalid value: {ip:?}: must be a valid IP address"
+            ));
+        }
+        let names = str_list(
+            a.get("hostnames"),
+            &format!("spec.hostAliases[{i}].hostnames"),
+        )?
+        .unwrap_or_default();
+        if let Some(bad) = names
+            .iter()
+            .find(|n| n.is_empty() || n.contains(char::is_whitespace))
+        {
+            return Err(format!(
+                "spec.hostAliases[{i}].hostnames: Invalid value: {bad:?}"
+            ));
+        }
+        aliases.push((ip.to_string(), names));
+    }
+    Ok((policy, cfg, aliases))
+}
+
+/// 容器的 `/etc/resolv.conf`（kubelet 的规则）：ClusterFirst 是节点本地的名字服务器（[`ak_proto::dns::NODE_DNS`]）、
+/// `<ns>.svc.cluster.local svc.cluster.local cluster.local` 和 `ndots:5`；Default 是“节点的解析器”
+/// （[`ak_proto::dns::NODE_UPSTREAM_DNS`]，直接问上游）；None 只有 dnsConfig。dnsConfig 的名字服务器和 search
+/// 接在后面（去重，名字服务器最多 3 个，search 最多 32 个），options 按名字盖过去。
+pub fn resolv_conf(p: &PodImage, ns: &str) -> String {
+    let ip = |o: [u8; 4]| format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]);
+    let (mut servers, mut search, mut opts): (
+        Vec<String>,
+        Vec<String>,
+        Vec<(String, Option<String>)>,
+    ) = match p.dns_policy.as_str() {
+        "None" => (Vec::new(), Vec::new(), Vec::new()),
+        "Default" => (
+            vec![ip(ak_proto::dns::NODE_UPSTREAM_DNS)],
+            Vec::new(),
+            Vec::new(),
+        ),
+        _ => (
+            vec![ip(ak_proto::dns::NODE_DNS)],
+            vec![
+                format!("{ns}.svc.{}", ak_proto::dns::CLUSTER_DOMAIN),
+                format!("svc.{}", ak_proto::dns::CLUSTER_DOMAIN),
+                ak_proto::dns::CLUSTER_DOMAIN.to_string(),
+            ],
+            vec![("ndots".to_string(), Some("5".to_string()))],
+        ),
+    };
+    if let Some(c) = &p.dns_config {
+        for n in &c.nameservers {
+            if !servers.contains(n) && servers.len() < 3 {
+                servers.push(n.clone());
+            }
+        }
+        for x in &c.searches {
+            if !search.contains(x) && search.len() < 32 {
+                search.push(x.clone());
+            }
+        }
+        for (k, v) in &c.options {
+            match opts.iter_mut().find(|o| &o.0 == k) {
+                Some(o) => o.1 = v.clone(),
+                None => opts.push((k.clone(), v.clone())),
+            }
+        }
+    }
+    let mut out = String::new();
+    for n in &servers {
+        out.push_str(&format!("nameserver {n}\n"));
+    }
+    if !search.is_empty() {
+        out.push_str(&format!("search {}\n", search.join(" ")));
+    }
+    if !opts.is_empty() {
+        let o: Vec<String> = opts
+            .iter()
+            .map(|(k, v)| match v {
+                Some(v) => format!("{k}:{v}"),
+                None => k.clone(),
+            })
+            .collect();
+        out.push_str(&format!("options {}\n", o.join(" ")));
+    }
+    out
+}
+
+/// `dnsPolicy`、`dnsConfig`、`hostAliases` 写回 Pod 规格的 JSON（`spec_json` 用）
+pub fn dns_items(p: &PodImage) -> Vec<(String, String)> {
+    let mut v = vec![("dnsPolicy".to_string(), json::esc(&p.dns_policy))];
+    if let Some(c) = &p.dns_config {
+        let opts = json::arr(c.options.iter().map(|(k, v)| match v {
+            Some(v) => Obj::new().s("name", k).s("value", v).finish(),
+            None => Obj::new().s("name", k).finish(),
+        }));
+        v.push((
+            "dnsConfig".to_string(),
+            Obj::new()
+                .raw("nameservers", &json::str_arr(&c.nameservers))
+                .raw("searches", &json::str_arr(&c.searches))
+                .raw("options", &opts)
+                .finish(),
+        ));
+    }
+    if !p.host_aliases.is_empty() {
+        v.push((
+            "hostAliases".to_string(),
+            json::arr(p.host_aliases.iter().map(|(ip, names)| {
+                Obj::new()
+                    .s("ip", ip)
+                    .raw("hostnames", &json::str_arr(names))
+                    .finish()
+            })),
+        ));
+    }
+    v
 }
 
 /// 没写 `terminationGracePeriodSeconds` 时的宽限期（秒）
@@ -305,6 +518,7 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
         .iter()
         .filter_map(|s| s.get("name").and_then(Json::str).map(String::from))
         .collect();
+    let (dns_policy, dns_config, host_aliases) = parse_dns(spec)?;
     Ok(Some(PodImage {
         name: c
             .get("name")
@@ -321,6 +535,9 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
         restart_policy,
         grace_secs,
         ports: Vec::new(),
+        dns_policy,
+        dns_config,
+        host_aliases,
     }))
 }
 
@@ -1070,6 +1287,15 @@ pub fn prepare(s: &mut State, id: u64) -> Result<Option<RunImage>, String> {
                 // 自动挂载的 ServiceAccount 令牌（控制面按 Pod 的设置决定有没有）
                 wire.push_str(&format!("remote {} ro\n", crate::storage::SA_DIR));
             }
+            // /etc/resolv.conf 和 hostAliases（节点的运行时写进容器的 /etc，和 kubelet 一样）
+            for l in resolv_conf(&pi, &ns).lines() {
+                wire.push_str(&format!("resolv {l}\n"));
+            }
+            for (ip, names) in &pi.host_aliases {
+                if !names.is_empty() {
+                    wire.push_str(&format!("hosts {ip} {}\n", names.join(" ")));
+                }
+            }
             RUNNING
                 .lock()
                 .unwrap()
@@ -1318,6 +1544,90 @@ mod tests {
         let j =
             Json::parse(r#"{"containers":[{"image":"x","imagePullPolicy":"Sometimes"}]}"#).unwrap();
         assert!(parse_pod(&j).is_err());
+    }
+
+    #[test]
+    fn dns_policy_and_resolv_conf() {
+        let pod = |extra: &str| {
+            Json::parse(&format!(
+                r#"{{"containers":[{{"image":"127.0.0.1:5000/a:1"}}]{extra}}}"#
+            ))
+            .unwrap()
+        };
+        // 默认 ClusterFirst：节点本地的名字服务器、命名空间的 search、ndots:5（和 kubelet 一样）
+        let p = parse_pod(&pod("")).unwrap().unwrap();
+        assert_eq!(p.dns_policy, "ClusterFirst");
+        assert_eq!(
+            resolv_conf(&p, "team"),
+            "nameserver 169.254.20.10\nsearch team.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+        );
+        // dnsConfig 接在后面，options 按名字盖过去
+        let p = parse_pod(&pod(
+            r#","dnsConfig":{"nameservers":["10.96.0.53"],"searches":["corp.example","svc.cluster.local"],"options":[{"name":"ndots","value":"2"},{"name":"edns0"}]}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolv_conf(&p, "default"),
+            "nameserver 169.254.20.10\nnameserver 10.96.0.53\nsearch default.svc.cluster.local svc.cluster.local cluster.local corp.example\noptions ndots:2 edns0\n"
+        );
+        // Default：节点的解析器，没有集群的 search
+        let p = parse_pod(&pod(r#","dnsPolicy":"Default""#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolv_conf(&p, "default"), "nameserver 169.254.20.11\n");
+        // None：只有 dnsConfig；没有名字服务器是错
+        let p = parse_pod(&pod(
+            r#","dnsPolicy":"None","dnsConfig":{"nameservers":["10.244.1.9"],"searches":["x.example"]}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolv_conf(&p, "default"),
+            "nameserver 10.244.1.9\nsearch x.example\n"
+        );
+        assert!(parse_pod(&pod(r#","dnsPolicy":"None""#))
+            .unwrap_err()
+            .contains("at least one DNS nameserver"));
+        assert!(parse_pod(&pod(r#","dnsPolicy":"Sometimes""#)).is_err());
+        assert!(parse_pod(&pod(r#","dnsConfig":{"nameservers":["not-an-ip"]}"#)).is_err());
+        assert!(parse_pod(&pod(
+            r#","dnsConfig":{"nameservers":["1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4"]}"#
+        ))
+        .is_err());
+        // hostAliases
+        let p = parse_pod(&pod(
+            r#","hostAliases":[{"ip":"10.1.2.3","hostnames":["foo.local","bar"]},{"ip":"fd00::1","hostnames":["six"]}]"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            p.host_aliases,
+            vec![
+                (
+                    "10.1.2.3".to_string(),
+                    vec!["foo.local".to_string(), "bar".into()]
+                ),
+                ("fd00::1".to_string(), vec!["six".to_string()])
+            ]
+        );
+        assert!(parse_pod(&pod(r#","hostAliases":[{"ip":"x","hostnames":["a"]}]"#)).is_err());
+        // 往返：spec_json 写出来的再读回来一样
+        let p = parse_pod(&pod(
+            r#","dnsPolicy":"None","dnsConfig":{"nameservers":["10.244.1.9"],"options":[{"name":"edns0"},{"name":"ndots","value":"1"}]},"hostAliases":[{"ip":"10.1.2.3","hostnames":["foo"]}]"#,
+        ))
+        .unwrap()
+        .unwrap();
+        let mut o = Obj::new();
+        for (k, v) in dns_items(&p) {
+            o = o.raw(&k, &v);
+        }
+        let mut back = Json::parse(&o.finish()).unwrap();
+        back.set(
+            "containers",
+            Json::parse(&format!("[{{{}}}]", container_fields(&p))).unwrap(),
+        );
+        assert_eq!(parse_pod(&back).unwrap(), Some(p));
     }
 
     #[test]

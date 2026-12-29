@@ -264,7 +264,7 @@ pub struct ProcSpec<'a> {
 }
 
 /// OCI 镜像容器的运行参数（RUN 的 `img=`，一行一项：`rootfs sha256:…`、`size N`、`image 名字@摘要`、
-/// `cwd /工作目录`、`remote /挂载路径 ro|rw`）。
+/// `cwd /工作目录`、`remote /挂载路径 ro|rw`、`resolv resolv.conf 的一行`、`hosts IP 名字…`）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImageRun {
     /// 根文件系统归档的摘要：节点按它向控制面要内容（`IMAGE`），收齐后校验
@@ -276,6 +276,10 @@ pub struct ImageRun {
     pub cwd: String,
     /// 落在控制面的卷（ConfigMap、Secret、PVC、emptyDir）挂在 Pod 里的路径和是否只读
     pub remote: Vec<(String, bool)>,
+    /// 容器的 `/etc/resolv.conf`（`resolv 一行`，控制面按 dnsPolicy / dnsConfig 生成）；空的时候不写
+    pub resolv: Vec<String>,
+    /// `spec.hostAliases`（`hosts IP 名字…`），接在 `/etc/hosts` 后面
+    pub hosts: Vec<String>,
 }
 
 impl ImageRun {
@@ -295,6 +299,8 @@ impl ImageRun {
                     let (p, ro) = v.rsplit_once(' ').unwrap_or((v, "rw"));
                     r.remote.push((p.into(), ro == "ro"));
                 }
+                "resolv" => r.resolv.push(v.into()),
+                "hosts" => r.hosts.push(v.into()),
                 _ => {}
             }
         }
@@ -643,6 +649,8 @@ pub struct Agent {
     task_stream: bool,
     /// 控制面分配的 Pod IP
     pod_ip: Option<String>,
+    /// 控制面开着集群 DNS（WELCOME 带 `dns=`）：有上联网卡的节点直接向它查名字，否则经控制面解析
+    cluster_dns: bool,
     /// 当前任务是这个 Pod 的第几次运行（RUN 的 `run=`，RESULT 原样带回）
     task_run: u64,
     /// 当前任务落在节点磁盘上的挂载（RUN 的 `local=`）
@@ -786,6 +794,7 @@ impl Agent {
             task_egress: None,
             task_stream: false,
             pod_ip: None,
+            cluster_dns: false,
             task_run: 0,
             task_local: Vec::new(),
             procs: None,
@@ -1137,8 +1146,10 @@ impl Agent {
         }
         match m.verb {
             "WELCOME" => {
+                self.cluster_dns = false;
                 if let Some(p) = m.get_u64("dns") {
                     plat.set_dns(p as u16);
+                    self.cluster_dns = true;
                 }
                 if let Some(ip) = m.get("podip") {
                     self.pod_ip = Some(ip.to_string());
@@ -1785,6 +1796,7 @@ impl Agent {
                         pod_ip: self.pod_ip.as_deref(),
                         depth: 0,
                         node_ip: self.info.ip.is_some(),
+                        cluster_dns: self.cluster_dns,
                         egress: egress.as_deref(),
                         env,
                         last_hb: &mut self.last_hb,
@@ -2400,6 +2412,8 @@ struct TaskHost<'a> {
     depth: u8,
     /// 节点有上联网卡（有自己的 IP）
     node_ip: bool,
+    /// 控制面开着集群 DNS（有上联网卡的节点直接向它查名字）
+    cluster_dns: bool,
     /// NetworkPolicy 出站白名单（None 不限）
     egress: Option<&'a str>,
     task: u64,
@@ -2999,6 +3013,21 @@ impl Host for TaskHost<'_> {
         );
     }
 
+    fn dns(&mut self, query: &[u8], tcp: bool, upstream: bool) -> Result<Vec<u8>, String> {
+        // 集群 DNS 在控制面（akd 的 netsvc）：报文原样经链路过去（RESOLVE raw=），回答原样回来
+        let mut l = Line::new("RESOLVE")
+            .num("task", self.task)
+            .kv("raw", &ak_proto::dns::to_hex(query));
+        if tcp {
+            l = l.kv("tcp", "1");
+        }
+        if upstream {
+            l = l.kv("upstream", "1");
+        }
+        let a = self.wait_answer(l.finish())?;
+        ak_proto::dns::from_hex(&a).ok_or_else(|| "bad DNS answer from the control plane".into())
+    }
+
     fn service_endpoint(&mut self, ip: &str, port: u16, udp: bool) -> Result<String, String> {
         let host = if ip.contains(':') {
             format!("[{ip}]")
@@ -3150,6 +3179,12 @@ impl TaskHost<'_> {
         }
     }
 
+    /// 名字经控制面解析（RESOLVE）：节点只有 Pod 网卡（没有上联网卡），或者有上联网卡但控制面没开集群 DNS
+    /// （上联网卡上 DHCP 给的名字服务器不认识集群里的名字）。两块网卡都没有的节点照旧问 Platform（它会报没有网络）。
+    fn names_via_cp(&self) -> bool {
+        (!self.node_ip && self.pod_ip.is_some()) || (self.node_ip && !self.cluster_dns)
+    }
+
     /// 主机名 → 地址：IP 字面量直接用；域名按 k8s 的 search 规则查 DNS（只有 Pod 网卡的节点经控制面解析）。
     fn resolve_host(&mut self, host: &str) -> Result<[u8; 4], String> {
         if let Some(ip) = ak_proto::dns::parse_ipv4(host) {
@@ -3162,8 +3197,9 @@ impl TaskHost<'_> {
             .unwrap_or_else(|| "default".into());
         let mut last = format!("cannot resolve {host}");
         let mut found = None;
-        if !self.node_ip && self.pod_ip.is_some() {
-            // 节点没有上联网卡（只有 Pod 网卡）：经控制面解析
+        if self.names_via_cp() {
+            // 节点没有上联网卡（只有 Pod 网卡），或者控制面没开集群 DNS（akd 没有 --dns：上联网卡上的 DHCP
+            // 名字服务器不认识集群里的名字）：经控制面解析，控制面按集群状态答，别的名字用它那台机器的解析器
             let a = self.wait_answer(
                 Line::new("RESOLVE")
                     .num("task", self.task)
@@ -3213,7 +3249,7 @@ impl TaskHost<'_> {
             .get("POD_NAMESPACE")
             .cloned()
             .unwrap_or_else(|| "default".into());
-        if !self.node_ip && self.pod_ip.is_some() {
+        if self.names_via_cp() {
             let a = self.wait_answer(
                 Line::new("RESOLVE")
                     .num("task", self.task)
@@ -3865,6 +3901,7 @@ impl TaskHost<'_> {
                     pod_ip: self.pod_ip,
                     depth: self.depth + 1,
                     node_ip: self.node_ip,
+                    cluster_dns: self.cluster_dns,
                     egress: srv.egress.as_deref(),
                     task: srv.id,
                     env: &env,
@@ -4764,7 +4801,8 @@ mod tests {
             a.hello().contains("caps=kv,ask,notify,call,api,http")
                 && a.hello().contains("ip=10.0.2.15")
         );
-        p.feed("WELCOME node=n1\n");
+        // 控制面开着集群 DNS（dns=）：Platform::resolve 向它查名字（这里的假实现答集群里的 web）
+        p.feed("WELCOME node=n1 dns=5353\n");
         a.poll(&mut p, &mut w);
         p.take();
         let run = |id: u64, url: &str| {
@@ -4814,6 +4852,58 @@ mod tests {
         p.feed(&run(6, "http://nowhere/"));
         a.poll(&mut p, &mut w);
         assert!(result_of(&p.take(), 6).1.contains("no such host"));
+    }
+
+    #[test]
+    fn names_go_through_the_control_plane_without_cluster_dns() {
+        // 有上联网卡、但控制面没开集群 DNS（WELCOME 没有 dns=）：上联网卡上的名字服务器不认识集群里的名字，
+        // 改经控制面解析（RESOLVE），不调 Platform::resolve
+        struct Web;
+        impl Platform for Web {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn http(
+                &mut self,
+                _m: &str,
+                _url: &str,
+                _b: &str,
+                _ip: Option<[u8; 4]>,
+                _source: &str,
+            ) -> Result<(u16, String), String> {
+                Ok((200, "direct".into()))
+            }
+            fn resolve(&mut self, _name: &str) -> Result<[u8; 4], String> {
+                panic!("the platform's resolver must not be asked")
+            }
+        }
+        let mut a = agent();
+        a.info.ip = Some("10.0.2.15".into());
+        let (mut p, mut w) = (Pipe::default(), Web);
+        p.feed("WELCOME node=n1\n");
+        a.poll(&mut p, &mut w);
+        p.take();
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "http")
+                .text("prog", "\"get\" \"http://web/hi\" \"\" http emit")
+                .finish(),
+        );
+        p.feed(
+            &Line::new("ANSWER")
+                .num("task", 1)
+                .text("text", "10.0.2.2")
+                .finish(),
+        );
+        a.poll(&mut p, &mut w);
+        let out = p.take();
+        assert!(out.contains("RESOLVE task=1 "), "{out}");
+        assert_eq!(result_of(&out, 1), ("ok".into(), "direct".into()));
     }
 
     #[test]

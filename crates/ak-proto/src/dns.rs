@@ -27,6 +27,40 @@ pub const NXDOMAIN: u8 = 3;
 /// 集群域名后缀。
 pub const CLUSTER_DOMAIN: &str = "cluster.local";
 
+/// 镜像容器的 `/etc/resolv.conf` 里的名字服务器（`dnsPolicy: ClusterFirst`）：和 NodeLocal DNSCache 一样是
+/// 节点本地的链路本地地址。Linux 程序发往它的 53 端口的 UDP / TCP 查询由节点内核在 socket 层接住，
+/// 经控制面链路交给集群 DNS（akd 的 `netsvc::answer`，相当于 CoreDNS），回答原样交回。
+pub const NODE_DNS: [u8; 4] = [169, 254, 20, 10];
+/// `dnsPolicy: Default` 的名字服务器：“节点的解析器”，查询原样转给集群 DNS 的上游（不答集群里的名字）。
+pub const NODE_UPSTREAM_DNS: [u8; 4] = [169, 254, 20, 11];
+
+/// 十六进制编码（线协议里传原始的 DNS 报文）
+pub fn to_hex(b: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(H[(x >> 4) as usize] as char);
+        s.push(H[(x & 15) as usize] as char);
+    }
+    s
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().as_bytes();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let v = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    s.chunks(2)
+        .map(|p| Some(v(p[0])? << 4 | v(p[1])?))
+        .collect()
+}
+
 fn push_name(out: &mut Vec<u8>, name: &str) -> Result<(), &'static str> {
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 {
@@ -413,5 +447,10 @@ mod tests {
         let empty = response(&q6, NOERROR, &[], 5).unwrap();
         assert_eq!(parse_response6(&empty, 7), Err("no IPv6 address"));
         assert!(is_service_ip([10, 96, 1, 2]));
+        assert_eq!(to_hex(&[0, 0xab, 0x10]), "00ab10");
+        assert_eq!(from_hex("00AB10"), Some(alloc::vec![0, 0xab, 0x10]));
+        assert_eq!(from_hex("0"), None);
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex(&to_hex(&q)).unwrap(), q);
     }
 }

@@ -924,6 +924,13 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 .map(crate::oci::pull_secrets_json)
                 .unwrap_or_else(|| "[]".into()),
         )
+        .raw_items(
+            // 镜像容器的 dnsPolicy / dnsConfig / hostAliases
+            s.image
+                .as_ref()
+                .map(crate::oci::dns_items)
+                .unwrap_or_default(),
+        )
         .raw("volumes", &crate::storage::volumes_json(&s.volumes))
         // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
         .raw(

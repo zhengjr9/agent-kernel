@@ -292,6 +292,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
     let local: Vec<Server> = (*p).agent.servers.clone();
     let pod_ip = (*p).agent.pod_ip.clone();
     let node_ip = (*p).agent.info.ip.is_some();
+    let cluster_dns = (*p).agent.cluster_dns;
     let done = (*p).agent.tasks_done;
     let nhooks = (*p).agent.hooks.len() as u64;
     let mut host = TaskHost {
@@ -302,6 +303,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         pod_ip: pod_ip.as_deref(),
         depth: 0,
         node_ip,
+        cluster_dns,
         egress: job.egress.as_deref(),
         env: &job.env,
         last_hb: &mut (*p).agent.last_hb,
@@ -436,6 +438,12 @@ impl Host for Released<'_, '_> {
     fn service_endpoint(&mut self, ip: &str, port: u16, udp: bool) -> Result<String, String> {
         self.rt.lock();
         let r = self.host.service_endpoint(ip, port, udp);
+        self.rt.unlock();
+        r
+    }
+    fn dns(&mut self, query: &[u8], tcp: bool, upstream: bool) -> Result<Vec<u8>, String> {
+        self.rt.lock();
+        let r = self.host.dns(query, tcp, upstream);
         self.rt.unlock();
         r
     }

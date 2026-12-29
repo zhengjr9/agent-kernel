@@ -353,6 +353,7 @@ fn main() {
         }
         ak_controller::ingress::serve_tls(l, st.clone()).unwrap_or_else(|e| die(&e));
     }
+    netsvc::set_upstream(dns_upstream);
     if let Some(addr) = &dns {
         let sock =
             std::net::UdpSocket::bind(addr).unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));

@@ -546,6 +546,38 @@ pub fn truncate_for_udp(q: &[u8], r: Vec<u8>) -> Vec<u8> {
     t
 }
 
+/// `--dns-upstream`（akd 启动时设一次；没设时取 `/etc/resolv.conf`）
+static UPSTREAM: std::sync::OnceLock<Option<SocketAddr>> = std::sync::OnceLock::new();
+
+pub fn set_upstream(up: Option<SocketAddr>) {
+    let _ = UPSTREAM.set(up);
+}
+
+fn upstream() -> Option<SocketAddr> {
+    UPSTREAM
+        .get()
+        .copied()
+        .flatten()
+        .or_else(upstream_from_resolv_conf)
+}
+
+/// 节点经链路送来的原始查询（镜像容器发给节点本地名字服务器的报文，`RESOLVE raw=`）：
+/// 和集群 DNS 的端口上收到的一样回答（不管 akd 开没开 `--dns`）。`tcp` 时不按 UDP 截断；
+/// `upstream_only`（`dnsPolicy: Default`）时不答集群里的名字，原样转给上游。
+pub fn raw_answer(st: &Shared, q: &[u8], tcp: bool, upstream_only: bool) -> Option<Vec<u8>> {
+    let r = if upstream_only {
+        ak_proto::dns::parse_query(q)?;
+        match upstream() {
+            Some(up) => forward(q, up)
+                .or_else(|| ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0))?,
+            None => ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0)?,
+        }
+    } else {
+        answer(st, q, upstream())?
+    };
+    Some(if tcp { r } else { truncate_for_udp(q, r) })
+}
+
 /// 集群 DNS 的 TCP 端（和 UDP 同一个端口）。
 pub fn serve_dns_tcp(st: Shared, l: TcpListener, upstream: Option<SocketAddr>) {
     let upstream = upstream.or_else(upstream_from_resolv_conf);
@@ -1322,6 +1354,47 @@ mod tests {
             i += 10 + len;
         }
         out
+    }
+
+    #[test]
+    fn raw_queries_from_image_containers() {
+        // 镜像容器的查询经链路原样送来（RESOLVE raw=）：集群名字照样答；dnsPolicy: Default 的直接问上游
+        let st = crate::new_state();
+        let r = crate::k8s_api::route(
+            &crate::api::Req {
+                method: "POST".into(),
+                path: "/api/v1/namespaces/default/services".into(),
+                body: r#"{"metadata":{"name":"web"},"spec":{"selector":{"app":"web"},"ports":[{"port":80}]}}"#.into(),
+                ..Default::default()
+            },
+            &st,
+        );
+        assert_eq!(r.code, 201, "{}", r.body);
+        // 假的上游：收到什么都回一个 A 记录 192.0.2.7
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let up_addr = up.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 1500];
+            while let Ok((n, from)) = up.recv_from(&mut b) {
+                let r = ak_proto::dns::response(&b[..n], 0, &[[192, 0, 2, 7]], 60).unwrap();
+                let _ = up.send_to(&r, from);
+            }
+        });
+        set_upstream(Some(up_addr));
+        let q = ak_proto::dns::query(3, "web.default.svc.cluster.local").unwrap();
+        let r = raw_answer(&st, &q, false, false).unwrap();
+        assert_eq!(
+            ak_proto::dns::parse_response(&r, 3).unwrap(),
+            vec![[10, 96, 0, 10]]
+        );
+        // Default：集群名字也直接问上游
+        let r = raw_answer(&st, &q, true, true).unwrap();
+        assert_eq!(
+            ak_proto::dns::parse_response(&r, 3).unwrap(),
+            vec![[192, 0, 2, 7]]
+        );
+        // 不是 DNS 报文：不回答
+        assert!(raw_answer(&st, b"junk", false, false).is_none());
     }
 
     #[test]

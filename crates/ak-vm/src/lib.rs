@@ -270,6 +270,11 @@ pub trait Host {
     fn service_endpoint(&mut self, _ip: &str, _port: u16, _udp: bool) -> Result<String, String> {
         Err("no cluster services here".into())
     }
+    /// 一个原始的 DNS 查询（Linux 镜像容器发给节点本地名字服务器的报文）交给集群 DNS，返回原始的回答。
+    /// `tcp`：查询是从 TCP 来的（回答不按 UDP 的大小截断）；`upstream`：`dnsPolicy: Default`，直接问上游。
+    fn dns(&mut self, _query: &[u8], _tcp: bool, _upstream: bool) -> Result<Vec<u8>, String> {
+        Err("no cluster DNS here".into())
+    }
     /// 控制面转给这个容器自己监听的端口的一个请求（`kubectl port-forward`、`services/proxy`、Ingress、
     /// 不在 Pod 网络上的调用方）：Linux 镜像容器的运行时在 tick 里取走，连到容器的端口上转过去。
     fn take_invoke(&mut self) -> Option<Invoke> {

@@ -114,6 +114,10 @@ fn handle(stream: TcpStream, st: Shared) {
                     api_request(&mut s, &st, &n, &m, &tx);
                     continue;
                 }
+                if m.verb == "RESOLVE" && m.get("raw").is_some() {
+                    dns_raw(&s, &st, &n, &m, &tx);
+                    continue;
+                }
                 // 模型：ask / chat / agent 和 Agent 循环里节点回来的工具结果（见 harness.rs）
                 if matches!(m.verb, "ASK" | "CHAT" | "AGENT" | "TOOLRESULT") {
                     crate::harness::on_request(&mut s, &st, &n, &m, &tx);
@@ -142,6 +146,32 @@ fn handle(stream: TcpStream, st: Shared) {
             eprintln!("[gateway] node {n} disconnected");
         }
     }
+}
+
+/// 镜像容器的 DNS 查询（`RESOLVE raw=十六进制 [tcp=1] [upstream=1]`）：在后台线程里回答（转发上游时要等，
+/// 不能拿着集群状态的锁），回答也是十六进制。
+fn dns_raw(s: &State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
+    let Some(id) = m.get_u64("task") else { return };
+    let l = Line::new("ANSWER").num("task", id);
+    let running_here = s.tasks.get(&id).is_some_and(|t| {
+        t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running
+    });
+    if !running_here {
+        let _ = tx.send(l.text("error", "task is not running on this node").finish());
+        return;
+    }
+    let Some(q) = ak_proto::dns::from_hex(m.get("raw").unwrap_or("")) else {
+        let _ = tx.send(l.text("error", "bad DNS query").finish());
+        return;
+    };
+    let (tcp, up) = (m.get("tcp") == Some("1"), m.get("upstream") == Some("1"));
+    let (st, tx) = (st.clone(), tx.clone());
+    thread::spawn(move || {
+        let _ = tx.send(match crate::netsvc::raw_answer(&st, &q, tcp, up) {
+            Some(r) => l.text("text", &ak_proto::dns::to_hex(&r)).finish(),
+            None => l.text("error", "malformed DNS query").finish(),
+        });
+    });
 }
 
 const MAX_API_RESPONSE: usize = 96 * 1024;
