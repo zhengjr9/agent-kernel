@@ -289,6 +289,8 @@ struct Pod<'a> {
     strace: bool,
     /// 控制面转来、正在转给容器自己监听的端口的请求（port-forward、services/proxy……）
     fwds: Vec<net::Fwd>,
+    /// AF_UNIX 的名字（抽象名字和路径名字），整个 Pod 一份
+    unix: unixsock::Names,
 }
 
 type Sh = *mut Pod<'static>;
@@ -1100,7 +1102,10 @@ fn proc_files(fs: &mut Fs, limit: u64) {
     }
 }
 
-/// 和 kubelet 一样由运行时管的 `/etc/hostname`、`/etc/hosts`（盖过镜像里的；Pod 的卷挂在 /etc 上时以卷为准）
+/// 和 kubelet 一样由运行时管的 `/etc/hostname`、`/etc/hosts`（加上 hostAliases）、`/etc/resolv.conf`（控制面按
+/// dnsPolicy / dnsConfig 生成，名字服务器是节点本地的 169.254.20.10，见 linuxnet.rs）；镜像里没有
+/// `/etc/nsswitch.conf` 时补一个 `hosts: files dns`（glibc 没有它时先问 DNS、DNS 说没有就不看 /etc/hosts）。
+/// 这些都盖过镜像里的；Pod 的卷挂在 /etc 上时以卷为准。
 fn etc_files(fs: &mut Fs, spec: &ProcSpec, pod_ip: Option<String>) {
     let now = crate::rtc::unix_now();
     let name = spec.env.get("HOSTNAME").cloned().unwrap_or_default();
@@ -1110,10 +1115,31 @@ fn etc_files(fs: &mut Fs, spec: &ProcSpec, pod_ip: Option<String>) {
     if let (Some(ip), false) = (pod_ip, name.is_empty()) {
         hosts.push_str(&format!("{ip}\t{name}\n"));
     }
+    let img = spec.image.as_ref();
+    if img.is_some_and(|i| !i.hosts.is_empty()) {
+        hosts.push_str("\n# Entries added by HostAliases.\n");
+        for h in &img.unwrap().hosts {
+            let (ip, names) = h.split_once(' ').unwrap_or((h, ""));
+            hosts.push_str(&format!("{ip}\t{}\n", names.replace(' ', "\t")));
+        }
+    }
     if !name.is_empty() {
         put_file(fs, "/etc/hostname", format!("{name}\n").as_bytes(), now);
     }
     put_file(fs, "/etc/hosts", hosts.as_bytes(), now);
+    if let Some(i) = img.filter(|i| !i.resolv.is_empty()) {
+        let mut r = i.resolv.join("\n");
+        r.push('\n');
+        put_file(fs, "/etc/resolv.conf", r.as_bytes(), now);
+        if fs.mem.lookup_path("etc/nsswitch.conf").is_none() {
+            put_file(
+                fs,
+                "/etc/nsswitch.conf",
+                b"# written by agent-kernel: the image has none\nhosts: files dns\nnetworks: files\n",
+                now,
+            );
+        }
+    }
 }
 
 /// 在内存文件系统里放一个只读文件（目录不存在就建；已经有了就换掉）
@@ -1228,6 +1254,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         term: None,
         strace: spec.env.get("AK_STRACE").is_some_and(|v| v == "1"),
         fwds: Vec::new(),
+        unix: Default::default(),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1785,12 +1812,21 @@ fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
         return true;
     }
     let a = g.acts[s as usize];
-    if pid == 1 && (a.handler == sig::SIG_DFL || a.handler == sig::SIG_IGN) {
+    // 和 Linux 一样，屏蔽着的信号不算“忽略”（处理方式可能在解除屏蔽之前改掉，signalfd / sigtimedwait
+    // 也要拿到它）：照样挂起，1 号进程也是
+    let blocked = p
+        .tasks
+        .values()
+        .any(|t| t.pid == pid && t.sigmask & sig::bit(s) != 0)
+        && s != sig::SIGKILL
+        && s != sig::SIGSTOP;
+    if !blocked && pid == 1 && (a.handler == sig::SIG_DFL || a.handler == sig::SIG_IGN) {
         return true;
     }
-    if sig::disposition(s, &a) == sig::Disposition::Ignore {
+    if !blocked && sig::disposition(s, &a) == sig::Disposition::Ignore {
         return true;
     }
+    let g = p.groups.get_mut(&pid).unwrap();
     g.pending |= sig::bit(s);
     g.info[s as usize] = info;
     if s == sig::SIGKILL {
@@ -1811,11 +1847,16 @@ fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
         return true;
     }
     let pid = t.pid;
+    let blocked = t.sigmask & sig::bit(s) != 0 && s != sig::SIGKILL && s != sig::SIGSTOP;
     let a = p.groups[&pid].acts[s as usize];
-    if pid == 1 && (a.handler == sig::SIG_DFL || a.handler == sig::SIG_IGN) && s != sig::SIGPIPE {
+    if !blocked
+        && pid == 1
+        && (a.handler == sig::SIG_DFL || a.handler == sig::SIG_IGN)
+        && s != sig::SIGPIPE
+    {
         return true;
     }
-    if sig::disposition(s, &a) == sig::Disposition::Ignore {
+    if !blocked && sig::disposition(s, &a) == sig::Disposition::Ignore {
         return true;
     }
     let t = p.tasks.get_mut(&tid).unwrap();
@@ -1882,6 +1923,15 @@ fn deliver(lp: LProc) {
         };
         match sig::disposition(s, &a) {
             sig::Disposition::Ignore => set &= !sig::bit(s),
+            // 1 号进程屏蔽着时挂起、后来解除屏蔽的信号，处理方式还是默认的：和 Linux 的 init 一样不起作用
+            sig::Disposition::Terminate
+                if g.pid == 1
+                    && a.handler == sig::SIG_DFL
+                    && s != sig::SIGKILL
+                    && s != sig::SIGPIPE =>
+            {
+                set &= !sig::bit(s)
+            }
             d => {
                 picked = Some((s, a, info, d));
                 break;
@@ -2517,6 +2567,9 @@ fn fd_ready(lp: LProc, fd: i32) -> u16 {
     if let Some(s) = net::sock_of(files, fd) {
         return net::poll(lp, &s);
     }
+    if let Some(x) = lfd::of(files, fd) {
+        return lfd::poll(lp, &x);
+    }
     if let Some(ep) = epoll_of(files, fd) {
         return if epoll_scan(lp, &ep, false).is_empty() {
             0
@@ -2718,6 +2771,10 @@ fn epoll_scan(lp: LProc, ep: &alloc::rc::Rc<dyn lfs::ExtFile>, consume: bool) ->
         if r & lfs::POLLHUP != 0 {
             rev |= EPOLLHUP | (events & EPOLLRDHUP);
         }
+        // POLLRDHUP（对端关了写方向，AF_UNIX 报）
+        if r & 0x2000 != 0 {
+            rev |= events & EPOLLRDHUP;
+        }
         if r & lfs::POLLNVAL != 0 {
             continue;
         }
@@ -2796,6 +2853,11 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.wr(b, &data));
                 return Ok(Ok(data.len() as i64));
             }
+            if let Some(x) = lfd::of(&lp.g().files, fd) {
+                let data = tryr!(lfd::read(lp, fd, &x, d as usize));
+                tryr!(lp.wr(b, &data));
+                return Ok(Ok(data.len() as i64));
+            }
             if n == nr::READ && fd == 0 {
                 host.flush(&pod.io.out);
             }
@@ -2808,6 +2870,9 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             let data = tryr!(lp.rd(b, (d as usize).min(1 << 20)));
             if let Some(s) = net::sock_of(&lp.g().files, fd) {
                 return Ok(net::send(lp, fd, &s, &data).map(|k| k as i64));
+            }
+            if let Some(x) = lfd::of(&lp.g().files, fd) {
+                return Ok(lfd::write(lp, fd, &x, &data).map(|k| k as i64));
             }
             tryr!(write_blocking(lp, fd, &data, at)) as i64
         }
@@ -3779,7 +3844,9 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
         | nr::GETSOCKNAME
         | nr::GETPEERNAME
         | nr::SETSOCKOPT
-        | nr::GETSOCKOPT => tryr!(net::sys(lp, n, x)),
+        | nr::GETSOCKOPT
+        | nr::SENDMMSG
+        | nr::RECVMMSG => tryr!(net::sys(lp, n, x)),
         nr::EPOLL_CREATE | nr::EPOLL_CREATE1 => tryr!(epoll_create(
             lp,
             if n == nr::EPOLL_CREATE { 0 } else { a as u32 }
@@ -3852,7 +3919,21 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             s as i64
         }
         nr::SCHED_SETAFFINITY => 0,
-        nr::EVENTFD2 => return Ok(Err(ENOSYS)),
+        nr::EVENTFD | nr::EVENTFD2 => tryr!(lfd::eventfd(
+            lp,
+            a as u32,
+            if n == nr::EVENTFD { 0 } else { b as u32 }
+        )),
+        nr::TIMERFD_CREATE => tryr!(lfd::timerfd_create(lp, a as u32, b as u32)),
+        nr::TIMERFD_SETTIME => tryr!(lfd::timerfd_settime(lp, a as i32, b as u32, d, e)),
+        nr::TIMERFD_GETTIME => tryr!(lfd::timerfd_gettime(lp, a as i32, b)),
+        nr::SIGNALFD | nr::SIGNALFD4 => tryr!(lfd::signalfd(
+            lp,
+            a as i32,
+            b,
+            d,
+            if n == nr::SIGNALFD { 0 } else { e as u32 }
+        )),
         nr::KILL => tryr!(kill(lp, a as i32 as i64, b as u32)),
         nr::TKILL | nr::TGKILL => {
             let (tg, tid, s) = if n == nr::TGKILL {
@@ -4080,5 +4161,9 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     Ok(start as i64)
 }
 
+#[path = "linuxfd.rs"]
+mod lfd;
 #[path = "linuxnet.rs"]
 mod net;
+#[path = "linuxunix.rs"]
+mod unixsock;

@@ -10,8 +10,11 @@
 //!   （kube-proxy 的活：按 NetworkPolicy 检查，选一个后端），然后直连那个 Pod；其余 Pod 网络上的地址直接连。
 //! - 阻塞的 `accept` / `connect` / `recv` / `send` 放开大锁睡（linux.rs 的 `block`），网络中断叫醒；
 //!   O_NONBLOCK 时返回 EAGAIN / EINPROGRESS，`poll` / `select` / `epoll` 报就绪状态。
-//! - 没有 AF_UNIX；回环地址（127.0.0.1、::1）不通（smoltcp 没有 lo 接口）；连 Pod 网络以外的地址
-//!   （节点的上联网络、集群外）不通。
+//! - 回环：127.0.0.0/8 是每个命名空间自己的地址，::1 经自己的 IPv6 地址“路由”，网桥（podnet.rs）把发给自己的帧
+//!   交回给自己，所以 127.0.0.1、::1 和 Pod 自己的地址上的 TCP / UDP 在同一个 Pod 里互通，别的 Pod 看不到；
+//!   bind 到 127.0.0.1 的监听只收发往回环的连接。
+//! - AF_UNIX 在 `linuxunix.rs`；连 Pod 网络以外的地址（节点的上联网络、集群外）不通。
+use super::unixsock as ux;
 use super::{block, LProc};
 use ak_linux::errno::*;
 use ak_linux::fs::{ExtFile, Files, Obj, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLOUT};
@@ -24,6 +27,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address};
 
+const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 const SOCK_STREAM: u32 = 1;
@@ -59,6 +63,8 @@ struct S {
     /// 监听着的 smoltcp socket（backlog）
     backlog: Vec<SocketHandle>,
     lport: u16,
+    /// bind 到的具体地址（回环或者 Pod 自己的地址；None 是任意地址）：监听只收发往它的连接
+    laddr: Option<IpAddress>,
     /// 这个 socket 占着 `lport`（accept 出来的连接共用监听的端口，不占）
     owns_port: bool,
     peer: Option<IpEndpoint>,
@@ -67,6 +73,18 @@ struct S {
     shut_rd: bool,
     shut_wr: bool,
     opts: Vec<(u32, u32, u32)>,
+    /// 节点本地名字服务器给 UDP socket 的回答（还没读走的数据报和发送方）
+    vq: alloc::collections::VecDeque<(Vec<u8>, IpEndpoint)>,
+    /// 连到节点本地名字服务器的 TCP 53 端口：没有 smoltcp 的连接，由内核就地回答
+    virt: Option<VirtDns>,
+}
+
+/// TCP 上的 DNS（RFC 1035 4.2.2：每条消息前面两字节长度），由内核就地转给集群 DNS
+struct VirtDns {
+    /// `dnsPolicy: Default` 的名字服务器（直接问上游）
+    upstream: bool,
+    inbuf: Vec<u8>,
+    outbuf: alloc::collections::VecDeque<u8>,
 }
 
 pub struct Sock {
@@ -125,12 +143,12 @@ fn release_port(ns: Ipv4Address, tcp: bool, port: u16) {
         .retain(|x| !(x.0 == ns && x.1 == tcp && x.2 == port));
 }
 
-/// 描述符指着的 socket
+/// 描述符指着的 socket（AF_INET / AF_INET6 的 [`Sock`]，或者 AF_UNIX 的 `unixsock::USock`）
 pub fn sock_of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
-        Obj::Ext(x) if x.as_any().is::<Sock>() => Some(x.clone()),
+        Obj::Ext(x) if x.as_any().is::<Sock>() || ux::is_unix(x) => Some(x.clone()),
         _ => None,
     }
 }
@@ -159,12 +177,15 @@ fn new_sock(family: u16, tcp: bool, ns: Ipv4Address) -> S {
         h: None,
         backlog: Vec::new(),
         lport: 0,
+        laddr: None,
         owns_port: false,
         peer: None,
         err: 0,
         shut_rd: false,
         shut_wr: false,
         opts: Vec::new(),
+        vq: alloc::collections::VecDeque::new(),
+        virt: None,
     }
 }
 
@@ -255,6 +276,56 @@ fn loopback(a: &IpAddress) -> bool {
     }
 }
 
+/// 节点本地的名字服务器（`/etc/resolv.conf` 里的 169.254.20.10，`dnsPolicy: Default` 是 169.254.20.11）：
+/// Some(是不是“直接问上游”的那个)
+fn dns_vip(a: &IpAddress) -> Option<bool> {
+    match a {
+        IpAddress::Ipv4(v) if v.octets() == ak_proto::dns::NODE_DNS => Some(false),
+        IpAddress::Ipv4(v) if v.octets() == ak_proto::dns::NODE_UPSTREAM_DNS => Some(true),
+        _ => None,
+    }
+}
+
+/// 把一个查询交给集群 DNS（经节点的 agent 和控制面链路），返回回答；控制面答不了时回 SERVFAIL，
+/// 客户端马上知道失败，不用等超时
+fn ask_dns(lp: LProc, q: &[u8], tcp: bool, upstream: bool) -> Option<Vec<u8>> {
+    let p = super::pod(lp.sh);
+    p.io.host_busy += 1;
+    let r = super::host(lp.sh).dns(q, tcp, upstream);
+    super::pod(lp.sh).io.host_busy -= 1;
+    match r {
+        Ok(a) => Some(a),
+        Err(e) => {
+            crate::println!("[linux] pid {}: dns: {e}", lp.pid());
+            ak_proto::dns::response(q, ak_proto::dns::SERVFAIL, &[], 0)
+        }
+    }
+}
+
+/// TCP 上的 DNS：攒够完整的消息就问，回答（带长度）放进 outbuf
+fn virt_feed(lp: LProc, v: &mut VirtDns, data: &[u8]) {
+    v.inbuf.extend_from_slice(data);
+    while v.inbuf.len() >= 2 {
+        let n = u16::from_be_bytes([v.inbuf[0], v.inbuf[1]]) as usize;
+        if v.inbuf.len() < 2 + n {
+            break;
+        }
+        let q: Vec<u8> = v.inbuf.drain(..2 + n).skip(2).collect();
+        if let Some(a) = ask_dns(lp, &q, true, v.upstream) {
+            v.outbuf.extend((a.len() as u16).to_be_bytes());
+            v.outbuf.extend(a);
+        }
+    }
+}
+
+/// 连回环地址时的源地址
+fn loop_src(a: &IpAddress) -> IpAddress {
+    match a {
+        IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)),
+        IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Address::LOCALHOST),
+    }
+}
+
 fn is_service(a: &IpAddress) -> bool {
     match a {
         IpAddress::Ipv4(v) => ak_proto::dns::is_service_ip(v.octets()),
@@ -319,10 +390,18 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
     let [a, b, d, e, f, g] = x;
     let fd = a as i32;
     if n == nr::SOCKET {
+        if a == AF_UNIX as u64 {
+            return ux::socket(lp, b as u32, d as u32);
+        }
         return socket(lp, a as u16, b as u32);
     }
     if n == nr::SOCKETPAIR {
-        return Err(EAFNOSUPPORT);
+        // socketpair 只有 AF_UNIX（和 Linux 一样，AF_INET 是 EOPNOTSUPP）
+        return match a as u16 {
+            AF_UNIX => ux::socketpair(lp, b as u32, d as u32, e),
+            AF_INET | AF_INET6 => Err(EOPNOTSUPP),
+            _ => Err(EAFNOSUPPORT),
+        };
     }
     let Some(s) = sock_of(&lp.g().files, fd) else {
         return Err(if lp.g().files.get(fd).is_ok() {
@@ -331,6 +410,12 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
             EBADF
         });
     };
+    if n == nr::SENDMMSG || n == nr::RECVMMSG {
+        return mmsg(lp, n == nr::SENDMMSG, x);
+    }
+    if ux::is_unix(&s) {
+        return ux::sys(lp, n, x, &s);
+    }
     let nb = nonblock(lp, fd);
     match n {
         nr::BIND => {
@@ -390,9 +475,21 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
             let x = st(&s).borrow();
             let pn = net()?;
             let addr = match pn.lx(x.ns) {
+                _ if x.laddr.is_some() => x.laddr.unwrap(),
                 Some(l) if x.st == St::Connected || x.st == St::Connecting => {
-                    match (&x.peer, l.ip6) {
-                        (Some(p), Some(v6)) if matches!(p.addr, IpAddress::Ipv6(_)) => {
+                    // TCP：smoltcp 记着这条连接真正用的本地地址（回环、IPv4 或 IPv6）
+                    let real = match (x.tcp, x.h) {
+                        (true, Some(h)) => l
+                            .sockets
+                            .get_mut::<tcp::Socket>(h)
+                            .local_endpoint()
+                            .map(|e| e.addr),
+                        _ => None,
+                    };
+                    match (real, &x.peer, l.ip6) {
+                        (Some(a), _, _) => a,
+                        (None, Some(p), _) if loopback(&p.addr) => loop_src(&p.addr),
+                        (None, Some(p), Some(v6)) if matches!(p.addr, IpAddress::Ipv6(_)) => {
                             IpAddress::Ipv6(v6)
                         }
                         _ => IpAddress::Ipv4(l.ip4),
@@ -539,6 +636,33 @@ fn msg(
     Ok(data.len() as i64)
 }
 
+/// sendmmsg / recvmmsg(fd, msgvec, vlen, flags[, timeout])：一组 struct mmsghdr（msghdr 加 msg_len，64 字节），
+/// 一条一条地做（glibc 的解析器用 sendmmsg 同时发 A 和 AAAA 查询）。第一条之后不再等。
+fn mmsg(lp: LProc, send: bool, x: [u64; 6]) -> Result<i64, i32> {
+    let [a, b, d, e, ..] = x;
+    let n = (d as usize).min(1024);
+    let mut done = 0usize;
+    for i in 0..n {
+        let mh = b + i as u64 * 64;
+        // 第一条照调用方的 flags（可能阻塞），后面的不等（和 Linux 一样，recvmmsg 的 MSG_WAITFORONE 也这样）
+        let mut flags = e as u32;
+        if i > 0 {
+            flags |= MSG_DONTWAIT;
+        }
+        let nr_one = if send { nr::SENDMSG } else { nr::RECVMSG };
+        let r = sys(lp, nr_one, [a, mh, flags as u64, 0, 0, 0]);
+        match r {
+            Ok(k) => {
+                lp.wr(mh + 56, &(k as u32).to_le_bytes())?;
+                done += 1;
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(done as i64)
+}
+
 fn socket(lp: LProc, family: u16, ty: u32) -> Result<i64, i32> {
     if family != AF_INET && family != AF_INET6 {
         return Err(EAFNOSUPPORT);
@@ -580,13 +704,15 @@ fn bind(s: &Rc<dyn ExtFile>, ep: IpEndpoint) -> Result<(), i32> {
     }
     let pn = net()?;
     let l = pn.lx(x.ns).ok_or(ENETUNREACH)?;
-    // 只能绑任意地址或者 Pod 自己的地址
+    // 只能绑任意地址、Pod 自己的地址或者回环地址
     let ok = ep.addr.is_unspecified()
         || ep.addr == IpAddress::Ipv4(l.ip4)
-        || l.ip6.is_some_and(|v| ep.addr == IpAddress::Ipv6(v));
+        || l.ip6.is_some_and(|v| ep.addr == IpAddress::Ipv6(v))
+        || loopback(&ep.addr);
     if !ok {
         return Err(EADDRNOTAVAIL);
     }
+    let laddr = (!ep.addr.is_unspecified()).then_some(ep.addr);
     let port = if ep.port == 0 {
         pn.lx_port(x.ns).ok_or(ENETUNREACH)?
     } else {
@@ -594,11 +720,12 @@ fn bind(s: &Rc<dyn ExtFile>, ep: IpEndpoint) -> Result<(), i32> {
     };
     take_port(x.ns, x.tcp, port)?;
     x.lport = port;
+    x.laddr = laddr;
     x.owns_port = true;
     x.st = St::Bound;
     if !x.tcp {
         let mut u = crate::net::udp_socket();
-        if u.bind(IpListenEndpoint { addr: None, port }).is_err() {
+        if u.bind(IpListenEndpoint { addr: laddr, port }).is_err() {
             return Err(EADDRINUSE);
         }
         let l = pn.lx(x.ns).ok_or(ENETUNREACH)?;
@@ -607,14 +734,14 @@ fn bind(s: &Rc<dyn ExtFile>, ep: IpEndpoint) -> Result<(), i32> {
     Ok(())
 }
 
-fn new_listener(ns: Ipv4Address, port: u16) -> Result<SocketHandle, i32> {
+fn new_listener(ns: Ipv4Address, addr: Option<IpAddress>, port: u16) -> Result<SocketHandle, i32> {
     let pn = net()?;
     let l = pn.lx(ns).ok_or(ENETUNREACH)?;
     let mut t = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; TCP_BUF]),
         tcp::SocketBuffer::new(vec![0; TCP_BUF]),
     );
-    t.listen(IpListenEndpoint { addr: None, port })
+    t.listen(IpListenEndpoint { addr, port })
         .map_err(|_| EADDRINUSE)?;
     Ok(l.sockets.add(t))
 }
@@ -638,7 +765,7 @@ fn listen(s: &Rc<dyn ExtFile>, backlog: i32) -> Result<(), i32> {
     }
     let n = (backlog.max(1) as usize).min(MAX_BACKLOG);
     for _ in 0..n {
-        let h = new_listener(x.ns, x.lport)?;
+        let h = new_listener(x.ns, x.laddr, x.lport)?;
         x.backlog.push(h);
     }
     x.st = St::Listen;
@@ -695,7 +822,7 @@ fn accept(
         let mut x = st(s).borrow_mut();
         let h = x.backlog.remove(i);
         // 补一个新的监听
-        if let Ok(nh) = new_listener(x.ns, x.lport) {
+        if let Ok(nh) = new_listener(x.ns, x.laddr, x.lport) {
             x.backlog.push(nh);
         }
         (x.ns, x.family, h)
@@ -734,9 +861,6 @@ fn accept(
 
 fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(), i32> {
     let tcp_sock = st(s).borrow().tcp;
-    if loopback(&ep.addr) {
-        return Err(ECONNREFUSED);
-    }
     let ep = resolve_service(lp, ep, !tcp_sock)?;
     if !tcp_sock {
         // UDP：只记下对端（没绑端口的先绑一个临时端口）
@@ -745,6 +869,33 @@ fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(
             bind(s, IpEndpoint::new(unspecified(fam), 0))?;
         }
         let mut x = st(s).borrow_mut();
+        x.peer = Some(ep);
+        x.st = St::Connected;
+        return Ok(());
+    }
+    if let Some(upstream) = dns_vip(&ep.addr) {
+        // 节点本地的名字服务器：只有 53 端口，连接是虚的（内核就地回答）
+        if ep.port != 53 {
+            return Err(ECONNREFUSED);
+        }
+        let mut x = st(s).borrow_mut();
+        match x.st {
+            St::Connected | St::Connecting => return Err(EISCONN),
+            St::Listen | St::Closed => return Err(EINVAL),
+            St::New | St::Bound => {}
+        }
+        if x.lport == 0 {
+            let pn = net()?;
+            let p = pn.lx_port(x.ns).ok_or(ENETUNREACH)?;
+            take_port(x.ns, true, p)?;
+            x.lport = p;
+            x.owns_port = true;
+        }
+        x.virt = Some(VirtDns {
+            upstream,
+            inbuf: Vec::new(),
+            outbuf: Default::default(),
+        });
         x.peer = Some(ep);
         x.st = St::Connected;
         return Ok(());
@@ -773,7 +924,13 @@ fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(
             tcp::SocketBuffer::new(vec![0; TCP_BUF]),
         );
         let cx = l.iface.context();
-        if t.connect(cx, ep, port).is_err() {
+        // 源地址：bind 过的地址；连回环时用回环地址（对方看到 127.0.0.1 / ::1，和 Linux 一样）
+        let local = x
+            .laddr
+            .or_else(|| loopback(&ep.addr).then(|| loop_src(&ep.addr)));
+        if t.connect(cx, ep, IpListenEndpoint { addr: local, port })
+            .is_err()
+        {
             return Err(ENETUNREACH);
         }
         x.h = Some(l.sockets.add(t));
@@ -855,6 +1012,9 @@ fn send_on(
 
 /// write / writev 到 socket
 pub fn send(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
+    if ux::is_unix(s) {
+        return ux::write(lp, fd, s, data);
+    }
     send_on(lp, fd, s, data, 0, None)
 }
 
@@ -871,15 +1031,21 @@ fn send_impl(
             Some(t) => resolve_service(lp, t, true)?,
             None => st(s).borrow().peer.ok_or(EDESTADDRREQ)?,
         };
-        if loopback(&to.addr) {
-            return Err(ECONNREFUSED);
-        }
         if st(s).borrow().st == St::New {
             let fam = st(s).borrow().family;
             bind(s, IpEndpoint::new(unspecified(fam), 0))?;
         }
         if data.len() > 4000 {
             return Err(EMSGSIZE);
+        }
+        if let Some(upstream) = dns_vip(&to.addr) {
+            // 发给节点本地名字服务器的查询：就地交给集群 DNS，回答放进这个 socket 的接收队列
+            if to.port == 53 {
+                if let Some(a) = ask_dns(lp, data, false, upstream) {
+                    st(s).borrow_mut().vq.push_back((a, to));
+                }
+            }
+            return Ok(data.len());
         }
         let r = block(lp, None, true, |_| {
             let x = st(s).borrow();
@@ -893,7 +1059,14 @@ fn send_impl(
                 pn.poll();
                 return None;
             }
-            let r = u.send_slice(data, to).map_err(|_| ENETUNREACH);
+            let meta = udp::UdpMetadata {
+                endpoint: to,
+                local_address: x
+                    .laddr
+                    .or_else(|| loopback(&to.addr).then(|| loop_src(&to.addr))),
+                meta: Default::default(),
+            };
+            let r = u.send_slice(data, meta).map_err(|_| ENETUNREACH);
             pn.poll();
             Some(r.map(|_| data.len()))
         });
@@ -918,6 +1091,12 @@ fn send_impl(
         if x.shut_wr {
             return Err(EPIPE);
         }
+    }
+    if st(s).borrow().virt.is_some() {
+        let mut v = st(s).borrow_mut().virt.take().unwrap();
+        virt_feed(lp, &mut v, data);
+        st(s).borrow_mut().virt = Some(v);
+        return Ok(data.len());
     }
     let mut done = 0;
     let r = block(lp, None, true, |_| {
@@ -960,6 +1139,9 @@ fn send_impl(
 
 /// read / readv 从 socket
 pub fn recv(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+    if ux::is_unix(s) {
+        return ux::read(lp, fd, s, len);
+    }
     recv_from(lp, fd, s, len, 0).map(|x| x.0)
 }
 
@@ -985,6 +1167,46 @@ fn recv_from(
         }
         if state != St::Connecting && state != St::Connected {
             return Err(ENOTCONN);
+        }
+    }
+    if tcp_sock && st(s).borrow().virt.is_some() {
+        // 连着节点本地名字服务器的 TCP：回答是发查询的时候就放好的；没有了就等一会儿（相当于服务器
+        // 空闲 10 秒后关掉连接），再读到结束
+        let peer = st(s).borrow().peer;
+        let deadline = crate::clock::millis() + 10_000;
+        let r = block(lp, Some(deadline), true, |_| {
+            let mut x = st(s).borrow_mut();
+            let shut = x.shut_rd || x.shut_wr;
+            let v = x.virt.as_mut()?;
+            if !v.outbuf.is_empty() {
+                let k = len.min(v.outbuf.len());
+                let b: Vec<u8> = if peek {
+                    v.outbuf.iter().take(k).copied().collect()
+                } else {
+                    v.outbuf.drain(..k).collect()
+                };
+                return Some(Ok(b));
+            }
+            if shut {
+                return Some(Ok(Vec::new()));
+            }
+            nb.then_some(Err(EAGAIN))
+        });
+        return match r {
+            Ok(r) => r.map(|b| (b, peer)),
+            Err(ETIMEDOUT) => Ok((Vec::new(), peer)),
+            Err(e) => Err(e),
+        };
+    }
+    if !tcp_sock {
+        let mut x = st(s).borrow_mut();
+        if let Some((d, from)) = x.vq.front().cloned() {
+            if !peek {
+                x.vq.pop_front();
+            }
+            let mut d = d;
+            d.truncate(len);
+            return Ok((d, Some(from)));
         }
     }
     let r = block(lp, None, true, |_| {
@@ -1050,11 +1272,25 @@ fn recv_from(
 
 /// poll / select / epoll 用的就绪状态
 pub fn poll(_lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
+    if ux::is_unix(s) {
+        return ux::poll(s);
+    }
     if let Ok(pn) = net() {
         pn.poll();
     }
     let _ = check_connect(s);
     let x = st(s).borrow();
+    if let Some(v) = &x.virt {
+        let r = if !v.outbuf.is_empty() || x.shut_rd || x.shut_wr {
+            POLLIN
+        } else {
+            0
+        };
+        return r | if x.shut_wr { 0 } else { POLLOUT };
+    }
+    if !x.tcp && !x.vq.is_empty() {
+        return POLLIN | POLLOUT;
+    }
     let Ok(pn) = net() else {
         return POLLERR;
     };
@@ -1098,7 +1334,16 @@ pub fn poll(_lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
 
 /// FIONREAD：能读的字节数
 pub fn pending(s: &Rc<dyn ExtFile>) -> usize {
+    if ux::is_unix(s) {
+        return ux::pending(s);
+    }
     let x = st(s).borrow();
+    if let Some(v) = &x.virt {
+        return v.outbuf.len();
+    }
+    if let Some((d, _)) = x.vq.front() {
+        return d.len();
+    }
     let (Ok(pn), Some(h)) = (net(), x.h) else {
         return 0;
     };

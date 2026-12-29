@@ -13,7 +13,7 @@ ak-agent = { path = "../crates/ak-agent" }
 ak-linux = { path = "../crates/ak-linux" }
 # TCP/IP 协议栈（no_std）：DHCP 拿地址、控制面链路和 Agent 的 http 工具走 TCP；
 # Pod 网络双栈（proto-ipv6：邻居发现、ICMPv6），ping 工具用 socket-icmp
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "iface-max-addr-count-4"] }
 
 [profile.dev]
 panic = "abort"

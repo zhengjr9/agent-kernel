@@ -128,7 +128,21 @@ impl Ns {
             if let Some(a) = ip6 {
                 let _ = v.push(IpCidr::new(a.into(), 56));
             }
+            // 回环（相当于 lo）：127.0.0.0/8 是这个命名空间自己的地址，发往它的帧网桥原样交回给自己
+            let _ = v.push(IpCidr::new(Ipv4Address::new(127, 0, 0, 1).into(), 8));
         });
+        // ::1：smoltcp 收目的地址是 ::1 的包，但不为 ::1 回答邻居请求；经自己的 IPv6 地址“路由”过去，
+        // 邻居请求问的就是自己的地址（网桥交回给自己）
+        if let Some(a) = ip6 {
+            iface.routes_mut().update(|r| {
+                let _ = r.push(smoltcp::iface::Route {
+                    cidr: IpCidr::new(Ipv6Address::LOCALHOST.into(), 128),
+                    via_router: a.into(),
+                    preferred_until: None,
+                    expires_at: None,
+                });
+            });
+        }
         Ns {
             ip4,
             ip6,
@@ -149,6 +163,23 @@ impl Ns {
             self.next_port + 1
         };
         self.next_port
+    }
+    /// 这一帧是不是发给这个命名空间自己的：目的 MAC 是自己的、问 127.0.0.0/8 或自己 IPv4 地址的 ARP 请求、
+    /// 问自己 IPv6 地址的邻居请求
+    fn to_self(&self, f: &[u8]) -> bool {
+        if f[0..6] == self.mac {
+            return true;
+        }
+        let et = u16::from_be_bytes([f[12], f[13]]);
+        if et == 0x0806 && f.len() >= 42 && f[20..22] == [0, 1] {
+            let t = &f[38..42];
+            return t[0] == 127 || t == self.ip4.octets();
+        }
+        // IPv6、下一个头是 ICMPv6（58）、类型 135（邻居请求），目标地址在 ICMPv6 头后面 8 字节处
+        if et == 0x86dd && f.len() >= 78 && f[20] == 58 && f[54] == 135 {
+            return self.ip6.is_some_and(|a| f[62..78] == a.octets());
+        }
+        false
     }
     fn has(&self, a: &IpAddress) -> bool {
         match a {
@@ -484,6 +515,14 @@ impl PodNet {
                 let frames = core::mem::take(&mut self.ns[i].dev.tx);
                 for f in frames {
                     if f.len() < 14 {
+                        continue;
+                    }
+                    // 发给自己的（回环、自己的 Pod IP，以及为它们问邻居的 ARP / 邻居请求）：交回给自己，不出命名空间
+                    if self.ns[i].to_self(&f) {
+                        if self.ns[i].dev.rx.len() < QUEUE_MAX {
+                            self.ns[i].dev.rx.push_back(f);
+                        }
+                        internal = true;
                         continue;
                     }
                     let group = is_group(&f[0..6]);
