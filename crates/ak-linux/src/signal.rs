@@ -54,6 +54,14 @@ pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+/// wait4 的状态：被信号停下（WIFSTOPPED、WSTOPSIG）
+pub const fn stop_status(sig: u32) -> i32 {
+    ((sig as i32) << 8) | 0x7f
+}
+/// wait4 的状态：继续运行了（WIFCONTINUED）
+pub const CONTINUED_STATUS: i32 = 0xffff;
 
 /// 信号在 sigset 里的位
 pub const fn bit(sig: u32) -> u64 {
@@ -102,7 +110,7 @@ pub enum Default {
     Terminate,
     /// 什么也不做（SIGCHLD、SIGCONT、SIGURG、SIGWINCH）
     Ignore,
-    /// 停下（SIGSTOP、SIGTSTP、SIGTTIN、SIGTTOU）：没有作业控制，当作忽略
+    /// 停下（SIGSTOP、SIGTSTP、SIGTTIN、SIGTTOU）：整个进程停到 SIGCONT
     Stop,
 }
 
@@ -120,17 +128,24 @@ pub enum Disposition {
     Ignore,
     Terminate,
     Handler,
+    /// 作业控制的停止（默认动作是停的信号）
+    Stop,
 }
 
 pub fn disposition(sig: u32, a: &Action) -> Disposition {
     if sig == SIGKILL {
         return Disposition::Terminate;
     }
+    // SIGSTOP 和 SIGKILL 一样不能捕获、不能忽略
+    if sig == SIGSTOP {
+        return Disposition::Stop;
+    }
     match a.handler {
         SIG_IGN => Disposition::Ignore,
         SIG_DFL => match default_action(sig) {
             Default::Terminate => Disposition::Terminate,
-            _ => Disposition::Ignore,
+            Default::Stop => Disposition::Stop,
+            Default::Ignore => Disposition::Ignore,
         },
         _ => Disposition::Handler,
     }
@@ -420,6 +435,14 @@ mod tests {
         };
         assert_eq!(disposition(SIGTERM, &ign), Disposition::Ignore);
         assert_eq!(disposition(SIGKILL, &ign), Disposition::Terminate);
+        assert_eq!(disposition(SIGSTOP, &ign), Disposition::Stop);
+        assert_eq!(disposition(SIGTSTP, &Action::default()), Disposition::Stop);
+        assert_eq!(disposition(SIGTSTP, &ign), Disposition::Ignore);
+        assert_eq!(
+            disposition(SIGCONT, &Action::default()),
+            Disposition::Ignore
+        );
+        assert_eq!(stop_status(SIGTSTP), 0x147f);
         assert_eq!(first(bit(SIGTERM) | bit(SIGUSR1)), Some(SIGUSR1));
         assert_eq!(exit_status(3), 0x300);
         let a = Action {

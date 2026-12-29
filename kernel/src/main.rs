@@ -48,6 +48,7 @@ mod svm;
 mod sync;
 mod syscall;
 mod utimer;
+mod vdso;
 mod vfs;
 mod virtio_blk;
 mod virtio_net;
@@ -313,6 +314,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     heap::HEAP.enable_growth();
     process::init();
     rng::init();
+    // Linux 程序的 vDSO（时钟校准和墙上时间都好了）
+    vdso::init();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot

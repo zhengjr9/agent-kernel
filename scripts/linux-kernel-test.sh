@@ -130,7 +130,10 @@ ok_run() { # ok_run <名字> <命令> <期待的日志行（正则）> <说明> 
   phase_is "$1" Succeeded && grep -qE -- "$3" <<<"$L" && pass "$4" || fail "$4: phase $(jp "$1" '{.status.phase}'): $L"
 }
 
-echo "== copy-on-write fork"
+# LK_ONLY=名字 只跑那一节（调试用）
+section() { echo "== $2"; [[ -z ${LK_ONLY:-} || ${LK_ONLY} == "$1" ]]; }
+
+if section cow "copy-on-write fork"; then
 ok_run cow '[mmtest, cow, "40"]' "^cow: fork with 40 MiB ok" \
   "fork of a process with a 40 MiB buffer succeeds under limits.memory 64Mi (copy-on-write), the child's writes stay private" \
   "    resources: {limits: {memory: 64Mi}}"
@@ -138,11 +141,36 @@ grep -E "\[proc\] pid 1 of .*lk/progs.* exited with code 0" "$OUT/lk-node.log" >
 ok_run thrfork '[mmtest, thrfork]' "^thrfork: " "a thread that exits after its process forked is joined (clear_tid on a copy-on-write page)"
 ok_run forkloop '[mmtest, forkloop, "30"]' "^forkloop: 30 forks" "30 forks of an 8 MiB process in a row"
 echo "    $(kubectl logs forkloop | tail -1)"
+fi
 
-echo "== shared mappings"
+if section shm "shared mappings"; then
 ok_run shm '[mmtest, shared]' "^shared: " "MAP_SHARED|MAP_ANONYMOUS and /dev/zero mappings stay shared after fork (both directions), MAP_PRIVATE does not"
 ok_run fmap '[mmtest, file, /tmp/mapped]' "^file: " "MAP_SHARED file mappings in the container filesystem: shared between processes, coherent with read/write, msync"
 ok_run fmapvol '[mmtest, file, /data/mapped]' "^file: " "MAP_SHARED file mappings on a hostPath volume on the node's disk" \
   "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-test, type: DirectoryOrCreate}}]"
+
+fi
+
+if section vdso "vDSO"; then
+for v in ktest ktest-dyn; do
+  L0=$(wc -l <"$OUT/lk-node.log")
+  ok_run $v-vdso "[$v, vdso, \"3000\"]" "^vdso: 3000 x" "$v: AT_SYSINFO_EHDR / [vdso], clock_gettime / gettimeofday / time agree with the syscall and never go backwards, getcpu" \
+    "    env: [{name: AK_STRACE, value: \"1\"}]"
+  n=$(tail -n +"$L0" "$OUT/lk-node.log" | grep -cE "\[strace\] [0-9]+ 228\(" || true)
+  [[ $n == 1 ]] && pass "$v: 3000 clock_gettime / gettimeofday / time calls made 0 system calls (only the test's one explicit SYS_clock_gettime)" \
+    || fail "$v: $n clock_gettime system calls"
+done
+grep -q "\[vdso\] linux-vdso.so.1" "$OUT/lk-node.log" && pass "the kernel built the vDSO at boot" || fail "vdso boot line"
+fi
+
+if section jobctl "job control"; then
+ok_run jobctl '[ktest, jobctl]' "^jobctl: " "SIGSTOP / SIGCONT / SIGTSTP, WUNTRACED / WCONTINUED, CLD_STOPPED / CLD_CONTINUED, kill(-pgid)"
+fi
+
+if section inotify "inotify"; then
+ok_run inotify '[ktest, inotify, /tmp/watched]' "^inotify: " "inotify in the container filesystem: create / modify / close_write / moves with a cookie / attrib / delete / delete_self / rm_watch"
+ok_run inotifyvol '[ktest, inotify, /data/watched]' "^inotify: " "inotify on a hostPath volume on the node's disk" \
+  "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-inotify, type: DirectoryOrCreate}}]"
+fi
 
 echo "linux-kernel-test: $NPASS checks passed"

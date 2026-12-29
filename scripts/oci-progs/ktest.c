@@ -1,2 +1,256 @@
+/* linux-kernel-test.sh 用的测试（glibc，静态和动态各编一份）：gcc -O2 -pthread [-static-pie] ktest.c
+ *   ktest vdso N      AT_SYSINFO_EHDR 指向 ELF 映像，/proc/self/maps 里有 [vdso]；N 次 clock_gettime、
+ *                     gettimeofday、time 走 vDSO（测试用 AK_STRACE=1 数系统调用），和系统调用读到的时间对得上、
+ *                     不倒退；getcpu / sched_getcpu 给出合理的 CPU 编号
+ *   ktest jobctl      作业控制：SIGSTOP 停下子进程（WUNTRACED 报 WIFSTOPPED）、停着时不跑、SIGCONT 接着跑
+ *                     （WCONTINUED 报 WIFCONTINUED，SIGCHLD 的 si_code 是 CLD_STOPPED / CLD_CONTINUED）、
+ *                     SIGTSTP 的默认动作是停、装了处理函数就调处理函数、kill(-pgid) 发给整个进程组、
+ *                     停着的进程收到 SIGKILL 照样结束
+ *   ktest inotify DIR inotify：IN_CREATE、IN_MODIFY、IN_CLOSE_WRITE、IN_MOVED_FROM / IN_MOVED_TO（同一个 cookie）、
+ *                     IN_DELETE、IN_ATTRIB、IN_DELETE_SELF + IN_IGNORED，poll / epoll / 非阻塞读，inotify_rm_watch */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdio.h>
-int main(void) { puts("ktest"); return 0; }
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf(" (errno %d)\n", errno); exit(1); } } while (0)
+
+static long long tsns(struct timespec t) { return (long long)t.tv_sec * 1000000000LL + t.tv_nsec; }
+
+static int vdso(int n) {
+  unsigned long eh = getauxval(AT_SYSINFO_EHDR);
+  CHECK(eh != 0, "AT_SYSINFO_EHDR");
+  CHECK(memcmp((void *)eh, "\177ELF", 4) == 0, "vDSO ELF header");
+  FILE *f = fopen("/proc/self/maps", "r");
+  CHECK(f, "maps");
+  char line[256];
+  int seen = 0;
+  while (fgets(line, sizeof line, f))
+    if (strstr(line, "[vdso]")) seen = 1;
+  fclose(f);
+  CHECK(seen, "[vdso] in /proc/self/maps");
+  struct timespec a, b, s;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &a) == 0, "clock_gettime");
+  long long prev = tsns(a);
+  for (int i = 0; i < n; i++) {
+    struct timespec t;
+    clock_gettime(i % 3 == 2 ? CLOCK_BOOTTIME : CLOCK_MONOTONIC, &t);
+    long long x = tsns(t);
+    CHECK(x >= prev, "monotonic went backwards: %lld < %lld", x, prev);
+    CHECK(t.tv_nsec >= 0 && t.tv_nsec < 1000000000, "tv_nsec range");
+    prev = x;
+    struct timeval tv;
+    gettimeofday(&tv, 0);
+    CHECK(tv.tv_usec >= 0 && tv.tv_usec < 1000000, "tv_usec range");
+    (void)time(0);
+  }
+  /* 系统调用读到的时间和 vDSO 的对得上（只发这一次 clock_gettime 系统调用） */
+  CHECK(clock_gettime(CLOCK_REALTIME, &a) == 0, "realtime");
+  CHECK(syscall(SYS_clock_gettime, CLOCK_REALTIME, &s) == 0, "syscall clock_gettime");
+  CHECK(clock_gettime(CLOCK_REALTIME, &b) == 0, "realtime 2");
+  CHECK(tsns(a) <= tsns(s) && tsns(s) <= tsns(b), "syscall time between two vDSO reads: %lld %lld %lld",
+        tsns(a), tsns(s), tsns(b));
+  struct timeval tv;
+  gettimeofday(&tv, 0);
+  time_t t = time(0);
+  CHECK(llabs((long long)tv.tv_sec - (long long)a.tv_sec) <= 2 && llabs((long long)t - (long long)a.tv_sec) <= 2,
+        "gettimeofday / time agree with clock_gettime");
+  CHECK(a.tv_sec > 1600000000, "wall clock looks real: %ld", (long)a.tv_sec);
+  unsigned c = 99, node = 99;
+  CHECK(getcpu(&c, &node) == 0, "getcpu");
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  CHECK(c < (unsigned)ncpu && node == 0, "getcpu cpu=%u node=%u ncpu=%ld", c, node, ncpu);
+  CHECK(sched_getcpu() >= 0, "sched_getcpu");
+  printf("vdso: %d x (clock_gettime + gettimeofday + time) in user mode, cpu %u of %ld\n", n, c, ncpu);
+  return 0;
+}
+
+static volatile int chld_code[8], nchld;
+static void on_chld(int s, siginfo_t *si, void *u) {
+  (void)s; (void)u;
+  if (nchld < 8) chld_code[nchld++] = si->si_code;
+}
+static volatile int got_tstp;
+static void on_tstp(int s) { (void)s; got_tstp++; }
+
+static int jobctl(void) {
+  struct sigaction sa = {0};
+  sa.sa_sigaction = on_chld;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGCHLD, &sa, 0);
+  int fds[2];
+  CHECK(pipe(fds) == 0, "pipe");
+  pid_t p = fork();
+  if (p == 0) {
+    close(fds[0]);
+    for (;;) {
+      char c = 'x';
+      if (write(fds[1], &c, 1) != 1) _exit(1);
+      usleep(20000);
+    }
+  }
+  close(fds[1]);
+  fcntl(fds[0], F_SETFL, O_NONBLOCK);
+  char buf[256];
+  usleep(100000);
+  CHECK(kill(p, SIGSTOP) == 0, "kill SIGSTOP");
+  int st;
+  CHECK(waitpid(p, &st, WUNTRACED) == p && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP, "WUNTRACED reports the stop: %#x", st);
+  /* 停着的时候不往管道里写 */
+  usleep(50000);
+  while (read(fds[0], buf, sizeof buf) > 0) {}
+  usleep(200000);
+  ssize_t k = read(fds[0], buf, sizeof buf);
+  CHECK(k < 0 && errno == EAGAIN, "a stopped child does not run (read %zd)", k);
+  CHECK(waitpid(p, &st, WNOHANG | WUNTRACED) == 0, "the stop is reported once");
+  CHECK(kill(p, SIGCONT) == 0, "kill SIGCONT");
+  CHECK(waitpid(p, &st, WCONTINUED) == p && WIFCONTINUED(st), "WCONTINUED reports the continue: %#x", st);
+  usleep(200000);
+  k = read(fds[0], buf, sizeof buf);
+  CHECK(k > 0, "it runs again after SIGCONT");
+  /* SIGTSTP：默认动作是停 */
+  CHECK(kill(p, SIGTSTP) == 0, "SIGTSTP");
+  CHECK(waitpid(p, &st, WUNTRACED) == p && WIFSTOPPED(st) && WSTOPSIG(st) == SIGTSTP, "SIGTSTP stops it: %#x", st);
+  /* 停着的进程收到 SIGKILL 照样结束 */
+  CHECK(kill(p, SIGKILL) == 0, "SIGKILL");
+  CHECK(waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "SIGKILL ends a stopped child: %#x", st);
+  int stopped = 0, cont = 0;
+  for (int i = 0; i < nchld; i++) {
+    if (chld_code[i] == CLD_STOPPED) stopped++;
+    if (chld_code[i] == CLD_CONTINUED) cont++;
+  }
+  CHECK(stopped == 2 && cont == 1, "SIGCHLD si_code: %d stopped, %d continued (of %d)", stopped, cont, nchld);
+  /* 装了 SIGTSTP 处理函数：调处理函数，不停 */
+  pid_t q = fork();
+  if (q == 0) {
+    signal(SIGTSTP, on_tstp);
+    while (!got_tstp) usleep(1000);
+    _exit(got_tstp == 1 ? 9 : 1);
+  }
+  usleep(100000);
+  kill(q, SIGTSTP);
+  CHECK(waitpid(q, &st, 0) == q && WIFEXITED(st) && WEXITSTATUS(st) == 9, "SIGTSTP with a handler runs the handler: %#x", st);
+  /* 进程组：两个子进程放进一个新组，kill(-pgid) 两个都收到 */
+  pid_t g1 = fork();
+  if (g1 == 0) { setpgid(0, 0); pause(); _exit(0); }
+  setpgid(g1, g1);
+  pid_t g2 = fork();
+  if (g2 == 0) { setpgid(0, g1); pause(); _exit(0); }
+  setpgid(g2, g1);
+  usleep(100000);
+  CHECK(getpgid(g2) == g1, "getpgid");
+  CHECK(kill(-g1, SIGUSR1) == 0, "kill(-pgid)");
+  int n = 0;
+  for (int i = 0; i < 2; i++) {
+    pid_t w = waitpid(-g1, &st, 0);
+    if ((w == g1 || w == g2) && WIFSIGNALED(st) && WTERMSIG(st) == SIGUSR1) n++;
+  }
+  CHECK(n == 2, "both members of the process group got the signal (%d)", n);
+  printf("jobctl: SIGSTOP / SIGCONT / SIGTSTP, WUNTRACED / WCONTINUED, CLD_STOPPED / CLD_CONTINUED, process groups ok\n");
+  return 0;
+}
+
+struct ev { unsigned mask, cookie; char name[64]; };
+static int rd_events(int fd, struct ev *out, int max) {
+  char buf[4096] __attribute__((aligned(8)));
+  ssize_t k = read(fd, buf, sizeof buf);
+  if (k <= 0) return 0;
+  int n = 0;
+  for (char *p = buf; p < buf + k && n < max;) {
+    struct inotify_event *e = (struct inotify_event *)p;
+    out[n].mask = e->mask;
+    out[n].cookie = e->cookie;
+    snprintf(out[n].name, sizeof out[n].name, "%s", e->len ? e->name : "");
+    n++;
+    p += sizeof *e + e->len;
+  }
+  return n;
+}
+static int find(struct ev *e, int n, unsigned mask, const char *name) {
+  for (int i = 0; i < n; i++)
+    if ((e[i].mask & mask) == mask && !strcmp(e[i].name, name)) return i;
+  return -1;
+}
+
+static int inotify(const char *dir) {
+  mkdir(dir, 0755);
+  int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  CHECK(in >= 0, "inotify_init1");
+  int wd = inotify_add_watch(in, dir, IN_ALL_EVENTS);
+  CHECK(wd > 0, "inotify_add_watch");
+  struct ev e[64];
+  char raw[64];
+  CHECK(read(in, raw, sizeof raw) < 0 && errno == EAGAIN, "nothing yet (EAGAIN)");
+  char p1[256], p2[256];
+  snprintf(p1, sizeof p1, "%s/a.txt", dir);
+  snprintf(p2, sizeof p2, "%s/b.txt", dir);
+  int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "create");
+  CHECK(write(fd, "hello", 5) == 5, "write");
+  close(fd);
+  struct pollfd pf = {in, POLLIN, 0};
+  CHECK(poll(&pf, 1, 1000) == 1 && (pf.revents & POLLIN), "poll says readable");
+  int n = rd_events(in, e, 64);
+  CHECK(find(e, n, IN_CREATE, "a.txt") >= 0, "IN_CREATE a.txt (%d events)", n);
+  CHECK(find(e, n, IN_MODIFY, "a.txt") >= 0, "IN_MODIFY");
+  CHECK(find(e, n, IN_CLOSE_WRITE, "a.txt") >= 0, "IN_CLOSE_WRITE");
+  CHECK(find(e, n, IN_CREATE, "a.txt") < find(e, n, IN_CLOSE_WRITE, "a.txt"), "in order");
+  CHECK(rename(p1, p2) == 0, "rename");
+  chmod(p2, 0600);
+  int ep = epoll_create1(0);
+  struct epoll_event ee = {.events = EPOLLIN};
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, in, &ee) == 0, "epoll_ctl");
+  CHECK(epoll_wait(ep, &ee, 1, 1000) == 1, "epoll says readable");
+  n = rd_events(in, e, 64);
+  int f = find(e, n, IN_MOVED_FROM, "a.txt"), t = find(e, n, IN_MOVED_TO, "b.txt");
+  CHECK(f >= 0 && t >= 0 && e[f].cookie != 0 && e[f].cookie == e[t].cookie, "IN_MOVED_FROM / IN_MOVED_TO with the same cookie");
+  CHECK(find(e, n, IN_ATTRIB, "b.txt") >= 0, "IN_ATTRIB (chmod)");
+  CHECK(unlink(p2) == 0, "unlink");
+  n = rd_events(in, e, 64);
+  CHECK(find(e, n, IN_DELETE, "b.txt") >= 0, "IN_DELETE");
+  char sub[256];
+  snprintf(sub, sizeof sub, "%s/sub", dir);
+  mkdir(sub, 0755);
+  n = rd_events(in, e, 64);
+  CHECK(find(e, n, IN_CREATE | IN_ISDIR, "sub") >= 0, "IN_CREATE|IN_ISDIR for a directory");
+  int wd2 = inotify_add_watch(in, sub, IN_CREATE | IN_DELETE_SELF);
+  CHECK(wd2 > 0 && wd2 != wd, "second watch");
+  CHECK(inotify_rm_watch(in, wd) == 0, "inotify_rm_watch");
+  n = rd_events(in, e, 64);
+  CHECK(n >= 1 && (e[n - 1].mask & IN_IGNORED), "IN_IGNORED after inotify_rm_watch");
+  char x[300];
+  snprintf(x, sizeof x, "%s/x", sub);
+  close(open(x, O_CREAT | O_WRONLY, 0644));
+  unlink(x);
+  CHECK(rmdir(sub) == 0, "rmdir");
+  n = rd_events(in, e, 64);
+  CHECK(find(e, n, IN_CREATE, "x") >= 0, "IN_CREATE in the second watch");
+  CHECK(find(e, n, IN_DELETE, "x") < 0, "IN_DELETE not in its mask");
+  CHECK(find(e, n, IN_DELETE_SELF, "") >= 0 && (e[n - 1].mask & IN_IGNORED), "IN_DELETE_SELF then IN_IGNORED when the directory goes");
+  close(in);
+  printf("inotify: create / modify / close_write / moved_from+to / attrib / delete / delete_self / ignored ok\n");
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IONBF, 0);
+  if (argc < 2) return 2;
+  if (!strcmp(argv[1], "vdso")) return vdso(argc > 2 ? atoi(argv[2]) : 1000);
+  if (!strcmp(argv[1], "jobctl")) return jobctl();
+  if (!strcmp(argv[1], "inotify")) return inotify(argc > 2 ? argv[2] : "/tmp/watched");
+  return 2;
+}

@@ -73,6 +73,8 @@ const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (16 << 20);
 const MMAP_BOTTOM: u64 = HEAP_BASE;
 /// 动态链接器（ld.so）的装载基址（mmap 区里，映射记成 VMA，别的 mmap 绕开它）
 const INTERP_BASE: u64 = 0x0000_7fe0_0000_0000;
+/// vDSO 的数据页（vvar）；ELF 映像在它后面一页（栈底下面、mmap 区域上面的空隙里）
+const VDSO_BASE: u64 = STACK_TOP - STACK_SIZE - (4 << 20);
 /// 一个 Pod 里最多同时有几个线程（所有进程加起来）
 const MAX_TASKS: usize = 256;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -229,8 +231,8 @@ struct Group {
     pending: u64,
     info: [Info; 65],
     threads: Vec<u32>,
-    /// 结束了、还没被 wait 的子进程：(pid, 等待状态)
-    zombies: Vec<(u32, i32)>,
+    /// 结束了、还没被 wait 的子进程：(pid, 等待状态, 进程组)
+    zombies: Vec<(u32, i32, u32)>,
     /// 整个进程要结束：等待状态（exit_group 的码，或者信号）
     exiting: Option<i32>,
     /// 为什么结束（被信号杀掉时写进日志和 terminated.message）
@@ -241,6 +243,12 @@ struct Group {
     alarm: (u64, u64),
     /// 已经结束的线程用掉的 CPU（微秒）
     cpu_done: u64,
+    /// 作业控制：被停止信号停下了（所有线程回用户态之前停住，直到 SIGCONT）
+    stopped: bool,
+    /// 停下了、父进程还没用 WUNTRACED 拿走的那次停止（停它的信号）
+    stop_report: Option<u32>,
+    /// 继续运行了、父进程还没用 WCONTINUED 拿走
+    cont_report: bool,
 }
 
 /// Pod 的输入输出和卷（`ak_linux::fs::Host` 的状态）
@@ -297,6 +305,8 @@ struct Pod<'a> {
     unix: unixsock::Names,
     /// MAP_SHARED 的文件映射的页缓存（linuxmm.rs）
     pcache: mmx::Cache,
+    /// inotify 实例（linuxinotify.rs）
+    inotify: inofy::Registry,
 }
 
 type Sh = *mut Pod<'static>;
@@ -425,6 +435,9 @@ fn new_group(
         vfork_done: false,
         alarm: (0, 0),
         cpu_done: 0,
+        stopped: false,
+        stop_report: None,
+        cont_report: false,
     })
 }
 
@@ -988,7 +1001,7 @@ fn load(
             "exec: arguments and environment are too large".into(),
         ));
     }
-    let auxc = 18;
+    let auxc = 19;
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxc * 2;
     let need = strings + words * 8 + 64;
     let pages = (need as u64).div_ceil(4096) + 1;
@@ -997,7 +1010,7 @@ fn load(
             .map_err(|_| (ENOMEM, "exec: out of memory building the stack".to_string()))?;
     }
     let p = pod(sh);
-    if p.limit_pages() > 0 && held + asp.pages + asp.tables > p.limit_pages() {
+    if p.limit_pages() > 0 && held + asp.charged() > p.limit_pages() {
         return Err((
             ENOMEM,
             format!(
@@ -1026,7 +1039,10 @@ fn load(
     let ev: Vec<u64> = envp.iter().map(|e| put(&asp, &z(e), &mut sp)).collect();
     sp &= !15;
     let (uid, gid) = (p.fs.uid as u64, p.fs.gid as u64);
-    let aux: [(u64, u64); 18] = [
+    // vDSO（clock_gettime 之类在用户态算，见 vdso.rs）；没做好时 AT_SYSINFO_EHDR 是 0，libc 走系统调用
+    let vdso = crate::vdso::map(&mut asp, &mut vmas, VDSO_BASE).unwrap_or(0);
+    let aux: [(u64, u64); 19] = [
+        (33, vdso),
         (3, img.phdr),
         (4, img.phent),
         (5, img.phnum),
@@ -1272,6 +1288,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         fwds: Vec::new(),
         unix: Default::default(),
         pcache: Default::default(),
+        inotify: Default::default(),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1601,6 +1618,15 @@ fn task_main(sh: Sh, tid: u32) {
         if lp.t().kill {
             break;
         }
+        if lp.g().stopped {
+            // 作业控制：整个进程停着，等 SIGCONT（或者 SIGKILL）
+            let pid = lp.pid();
+            let _ = block(lp, None, false, |p| match p.groups.get(&pid) {
+                Some(g) if g.stopped => None,
+                _ => Some(()),
+            });
+            continue;
+        }
         let cr3 = lp.m().asp.cr3();
         p.rt.unlock();
         let trap = lp.t().th.enter(cr3, SLICE_MS);
@@ -1782,7 +1808,7 @@ fn group_dead(sh: Sh, pid: u32, last: i32) {
         if let Some(pg) = p.groups.get_mut(&g.ppid) {
             let a = pg.acts[sig::SIGCHLD as usize];
             if a.handler != sig::SIG_IGN && a.flags & sig::SA_NOCLDWAIT == 0 {
-                pg.zombies.push((pid, status));
+                pg.zombies.push((pid, status, g.pgid));
             }
             let (code, st) = if status & 0x7f == 0 {
                 (sig::CLD_EXITED, (status >> 8) & 0xff)
@@ -1833,12 +1859,15 @@ fn group_exit(sh: Sh, pid: u32, status: i32, why: Option<String>) {
 /// 发给进程。1 号进程和 Linux 容器的 init 一样：没装处理函数的信号（SIGKILL 也是）别人发来不起作用。
 fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
     let p = pod(sh);
-    let Some(g) = p.groups.get_mut(&pid) else {
+    if !p.groups.contains_key(&pid) {
         return false;
-    };
+    }
     if s == 0 || s > sig::NSIG {
         return true;
     }
+    jobctl_on_send(sh, pid, s);
+    let p = pod(sh);
+    let g = p.groups.get_mut(&pid).unwrap();
     let a = g.acts[s as usize];
     // 和 Linux 一样，屏蔽着的信号不算“忽略”（处理方式可能在解除屏蔽之前改掉，signalfd / sigtimedwait
     // 也要拿到它）：照样挂起，1 号进程也是
@@ -1865,6 +1894,70 @@ fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
     true
 }
 
+/// 作业控制在发信号的时候就生效（和 Linux 的 prepare_signal 一样）：SIGCONT 让停着的进程继续、
+/// 丢掉挂起的停止信号（处理方式是忽略也一样）；停止信号丢掉挂起的 SIGCONT。
+fn jobctl_on_send(sh: Sh, pid: u32, s: u32) {
+    const STOPS: u64 = sig::bit(sig::SIGSTOP)
+        | sig::bit(sig::SIGTSTP)
+        | sig::bit(sig::SIGTTIN)
+        | sig::bit(sig::SIGTTOU);
+    let p = pod(sh);
+    let Some(g) = p.groups.get_mut(&pid) else {
+        return;
+    };
+    let clear = if s == sig::SIGCONT {
+        STOPS
+    } else if STOPS & sig::bit(s) != 0 {
+        sig::bit(sig::SIGCONT)
+    } else {
+        return;
+    };
+    g.pending &= !clear;
+    let resumed = s == sig::SIGCONT && g.stopped;
+    if resumed {
+        g.stopped = false;
+        g.stop_report = None;
+        g.cont_report = true;
+    }
+    let ts = g.threads.clone();
+    for t in ts {
+        if let Some(t) = p.tasks.get_mut(&t) {
+            t.pending &= !clear;
+        }
+    }
+    if resumed {
+        notify_parent(sh, pid, sig::CLD_CONTINUED, sig::SIGCONT as i32);
+        pod(sh).kick();
+    }
+}
+
+/// 子进程停下 / 继续了：给父进程发 SIGCHLD（父进程的 SIGCHLD 带 SA_NOCLDSTOP 时不发；wait 照样报）
+fn notify_parent(sh: Sh, pid: u32, code: i32, status: i32) {
+    let p = pod(sh);
+    let Some(ppid) = p.groups.get(&pid).map(|g| g.ppid) else {
+        return;
+    };
+    let Some(pg) = p.groups.get(&ppid) else {
+        return;
+    };
+    if pg.acts[sig::SIGCHLD as usize].flags & sig::SA_NOCLDSTOP != 0 {
+        p.kick();
+        return;
+    }
+    send_group(
+        sh,
+        ppid,
+        sig::SIGCHLD,
+        Info {
+            signo: sig::SIGCHLD,
+            code,
+            pid,
+            status,
+            ..Info::default()
+        },
+    );
+}
+
 /// 发给一个线程（tgkill、SIGPIPE）
 fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
     let p = pod(sh);
@@ -1876,6 +1969,8 @@ fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
     }
     let pid = t.pid;
     let blocked = t.sigmask & sig::bit(s) != 0 && s != sig::SIGKILL && s != sig::SIGSTOP;
+    jobctl_on_send(sh, pid, s);
+    let p = pod(sh);
     let a = p.groups[&pid].acts[s as usize];
     if !blocked
         && pid == 1
@@ -1978,6 +2073,22 @@ fn deliver(lp: LProc) {
     if d == sig::Disposition::Terminate {
         let why = format!("process {} killed by signal {s}", g.pid);
         group_exit(lp.sh, g.pid, sig::signal_status(s), Some(why));
+        return;
+    }
+    if d == sig::Disposition::Stop {
+        // 作业控制：整个进程停下（每个线程回用户态之前停住），告诉父进程；
+        // 被打断的系统调用在 SIGCONT 以后重新执行
+        if let Some(n) = restart {
+            t.th.ctx.rip -= 2;
+            t.th.ctx.rax = n;
+        }
+        if !g.stopped {
+            g.stopped = true;
+            g.stop_report = Some(s);
+            g.cont_report = false;
+            let pid = g.pid;
+            notify_parent(lp.sh, pid, sig::CLD_STOPPED, s as i32);
+        }
         return;
     }
     if let Some(n) = restart {
@@ -2353,15 +2464,13 @@ fn execve(lp: LProc, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result
 
 /// 现在的时间：(秒, 纳秒)。实时时钟 = 开机时读的 RTC + 单调时钟
 fn clock(id: u64, lp: LProc) -> Option<(u64, u64)> {
-    let tpm = crate::clock::tsc_per_ms().max(1);
-    let tsc = crate::clock::rdtsc();
-    let mono_ns = tsc / tpm * 1_000_000 + (tsc % tpm) * 1_000_000 / tpm;
+    // 和 vDSO 的算法一样（vdso.rs），程序混着用系统调用和 vDSO 时时间不会倒退
+    let mono_ns = crate::clock::nanos();
     match id {
         // REALTIME、REALTIME_COARSE
         0 | 5 => {
-            let ms = crate::clock::millis();
-            let wall = crate::rtc::unix_now();
-            Some((wall, (ms % 1000) * 1_000_000))
+            let ns = crate::clock::unix_nanos();
+            Some((ns / 1_000_000_000, ns % 1_000_000_000))
         }
         // MONOTONIC、MONOTONIC_RAW、MONOTONIC_COARSE、BOOTTIME
         1 | 4 | 6 | 7 => Some((mono_ns / 1_000_000_000, mono_ns % 1_000_000_000)),
@@ -2429,7 +2538,13 @@ enum Act {
 fn syscall(lp: LProc) {
     let c = &lp.t().th.ctx;
     let (n, a, b, d, e, f, g) = (c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9);
-    let r = match sys(lp, n, [a, b, d, e, f, g]) {
+    // inotify：改文件系统的调用之前记下路径，成功以后发事件
+    let pend = inofy::before(lp, n, [a, b, d, e, f, g]);
+    let res = sys(lp, n, [a, b, d, e, f, g]);
+    if let (Some(pd), Ok(r)) = (pend, &res) {
+        inofy::after(lp, pd, r);
+    }
+    let r = match res {
         Ok(Ok(v)) => v,
         Ok(Err(errno)) => -(errno as i64),
         Err(Act::NoRet) => return,
@@ -2463,22 +2578,31 @@ fn proc_path(lp: LProc, path: &str) -> String {
     let now = crate::rtc::unix_now();
     let mut maps = String::new();
     for v in lp.m().vmas.iter() {
+        let tag = match v.start {
+            VDSO_BASE => "                          [vvar]",
+            x if x == VDSO_BASE + 4096 => "                          [vdso]",
+            x if x == STACK_TOP - STACK_SIZE => "                          [stack]",
+            _ => "",
+        };
         maps.push_str(&format!(
-            "{:08x}-{:08x} {}{}{}p 00000000 00:00 0\n",
+            "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0{tag}\n",
             v.start,
             v.end,
             if v.prot & PROT_READ != 0 { 'r' } else { '-' },
             if v.prot & PROT_WRITE != 0 { 'w' } else { '-' },
             if v.prot & PROT_EXEC != 0 { 'x' } else { '-' },
+            if v.shared { 's' } else { 'p' },
+            v.pgoff * 4096,
         ));
     }
     let g = lp.g();
     let name = g.exe.rsplit('/').next().unwrap_or("").to_string();
     let status = format!(
-        "Name:\t{name}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\n",
+        "Name:\t{name}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\n",
+        if g.stopped { "T (stopped)" } else { "R (running)" },
         g.ppid,
         g.threads.len(),
-        (lp.m().asp.pages + lp.m().asp.tables) * 4,
+        lp.m().asp.charged() * 4,
         u = p.fs.uid,
         gg = p.fs.gid,
     );
@@ -2601,6 +2725,9 @@ fn fd_ready(lp: LProc, fd: i32) -> u16 {
     }
     if let Some(x) = lfd::of(files, fd) {
         return lfd::poll(lp, &x);
+    }
+    if let Some(x) = inofy::of(files, fd) {
+        return inofy::poll(&x);
     }
     if let Some(ep) = epoll_of(files, fd) {
         return if epoll_scan(lp, &ep, false).is_empty() {
@@ -2890,6 +3017,17 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.wr(b, &data));
                 return Ok(Ok(data.len() as i64));
             }
+            if let Some(x) = inofy::of(&lp.g().files, fd) {
+                let data = match inofy::read(lp, fd, &x, d as usize) {
+                    Err(EINTR) => {
+                        lp.t().restart = Some(nr::READ);
+                        return Ok(Err(EINTR));
+                    }
+                    r => tryr!(r),
+                };
+                tryr!(lp.wr(b, &data));
+                return Ok(Ok(data.len() as i64));
+            }
             if n == nr::READ && fd == 0 {
                 host.flush(&pod.io.out);
             }
@@ -3051,7 +3189,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 0x541B => {
                     let k = match net::sock_of(&lp.g().files, fd) {
                         Some(s) => net::pending(&s),
-                        None => tryr!(pod.fs.fstat(br!(), &lp.g().files, fd)).size as usize,
+                        None => match inofy::of(&lp.g().files, fd) {
+                            Some(x) => inofy::pending_bytes(&x),
+                            None => tryr!(pod.fs.fstat(br!(), &lp.g().files, fd)).size as usize,
+                        },
                     };
                     tryr!(lp.wr(d, &(k as u32).to_le_bytes()));
                     0
@@ -3260,6 +3401,16 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 lp.unmap_range(s, e);
             }
             mmx::sync_all(lp.sh, true);
+            0
+        }
+        nr::GETCPU => {
+            let cpu = crate::sched::this_cpu() as u32;
+            if a != 0 {
+                tryr!(lp.wr(a, &cpu.to_le_bytes()));
+            }
+            if b != 0 {
+                tryr!(lp.wr(b, &0u32.to_le_bytes()));
+            }
             0
         }
         nr::MSYNC => {
@@ -3978,6 +4129,13 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             if n == nr::EVENTFD { 0 } else { b as u32 }
         )),
         nr::TIMERFD_CREATE => tryr!(lfd::timerfd_create(lp, a as u32, b as u32)),
+        nr::INOTIFY_INIT => tryr!(inofy::init(lp, 0)),
+        nr::INOTIFY_INIT1 => tryr!(inofy::init(lp, a as u32)),
+        nr::INOTIFY_ADD_WATCH => {
+            let path = tryr!(lp.cstr(b));
+            tryr!(inofy::add_watch(lp, a as i32, &path, d as u32))
+        }
+        nr::INOTIFY_RM_WATCH => tryr!(inofy::rm_watch(lp, a as i32, b as i32)),
         nr::TIMERFD_SETTIME => tryr!(lfd::timerfd_settime(lp, a as i32, b as u32, d, e)),
         nr::TIMERFD_GETTIME => tryr!(lfd::timerfd_gettime(lp, a as i32, b)),
         nr::SIGNALFD | nr::SIGNALFD4 => tryr!(lfd::signalfd(
@@ -4046,18 +4204,31 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             return Err(Act::NoRet);
         }
         nr::WAIT4 => {
-            // wait4(pid, status, options, rusage)：pid > 0 那个子进程，其余是任意一个子进程
-            //（没有作业控制：进程组的区别不管）
+            // wait4(pid, status, options, rusage)：pid > 0 那个子进程，-1 任意一个，0 同一个进程组的，
+            // < -1 进程组 -pid 的；WNOHANG 1、WUNTRACED 2（报停下）、WCONTINUED 8（报继续）
             let pid = a as i32 as i64;
             let nohang = d & 1 != 0;
             let me = lp.pid();
-            let want = move |c: u32| pid <= 0 || c as i64 == pid;
+            let mypg = lp.g().pgid;
+            let want = move |c: u32, pg: u32| match pid {
+                -1 => true,
+                0 => pg == mypg,
+                x if x < 0 => pg as i64 == -x,
+                x => c as i64 == x,
+            };
             let r = block(lp, None, true, |p| {
-                let g = p.groups.get_mut(&me)?;
-                if let Some(i) = g.zombies.iter().position(|(c, _)| want(*c)) {
-                    return Some(Ok(g.zombies.remove(i)));
+                if let Some(r) = wait_jobctl(p, me, &want, d & 2 != 0, d & 8 != 0, true) {
+                    return Some(Ok(r));
                 }
-                let live = p.groups.values().any(|c| c.ppid == me && want(c.pid));
+                let g = p.groups.get_mut(&me)?;
+                if let Some(i) = g.zombies.iter().position(|(c, _, pg)| want(*c, *pg)) {
+                    let (c, st, _) = g.zombies.remove(i);
+                    return Some(Ok((c, st)));
+                }
+                let live = p
+                    .groups
+                    .values()
+                    .any(|c| c.ppid == me && want(c.pid, c.pgid));
                 if !live {
                     return Some(Err(ECHILD));
                 }
@@ -4081,21 +4252,32 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             c as i64
         }
         nr::WAITID => {
-            // waitid(idtype, id, infop, options)：P_ALL 0、P_PID 1；WNOHANG 1、WEXITED 4、WNOWAIT 0x1000000
+            // waitid(idtype, id, infop, options)：P_ALL 0、P_PID 1、P_PGID 2；WNOHANG 1、WSTOPPED 2、
+            // WEXITED 4、WCONTINUED 8、WNOWAIT 0x1000000
             let me = lp.pid();
             let nohang = e & 1 != 0;
             let nowait = e & 0x0100_0000 != 0;
-            let want = move |c: u32| a == 0 || (a == 1 && c as u64 == b);
+            let want = move |c: u32, pg: u32| {
+                a == 0 || (a == 1 && c as u64 == b) || (a == 2 && pg as u64 == b)
+            };
             let r = block(lp, None, true, |p| {
+                if let Some(r) = wait_jobctl(p, me, &want, e & 2 != 0, e & 8 != 0, !nowait) {
+                    return Some(Ok(r));
+                }
                 let g = p.groups.get_mut(&me)?;
-                if let Some(i) = g.zombies.iter().position(|(c, _)| want(*c)) {
-                    let z = g.zombies[i];
+                if e & 4 == 0 {
+                    // 不等结束的子进程
+                } else if let Some(i) = g.zombies.iter().position(|(c, _, pg)| want(*c, *pg)) {
+                    let (c, st, _) = g.zombies[i];
                     if !nowait {
                         g.zombies.remove(i);
                     }
-                    return Some(Ok(z));
+                    return Some(Ok((c, st)));
                 }
-                let live = p.groups.values().any(|c| c.ppid == me && want(c.pid));
+                let live = p
+                    .groups
+                    .values()
+                    .any(|c| c.ppid == me && want(c.pid, c.pgid));
                 if !live {
                     return Some(Err(ECHILD));
                 }
@@ -4106,7 +4288,11 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 let mut info = [0u8; 128];
                 if p != 0 {
                     info[..4].copy_from_slice(&sig::SIGCHLD.to_le_bytes());
-                    let (code, status) = if st & 0x7f == 0 {
+                    let (code, status) = if st == sig::CONTINUED_STATUS {
+                        (sig::CLD_CONTINUED, sig::SIGCONT as i32)
+                    } else if st & 0xff == 0x7f {
+                        (sig::CLD_STOPPED, (st >> 8) & 0xff)
+                    } else if st & 0x7f == 0 {
                         (sig::CLD_EXITED, (st >> 8) & 0xff)
                     } else {
                         (sig::CLD_KILLED, st & 0x7f)
@@ -4129,6 +4315,41 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
         }
     };
     Ok(Ok(v))
+}
+
+/// wait 的作业控制部分：子进程停下了（`stopped`，WUNTRACED / WSTOPPED）或者继续了（`cont`，WCONTINUED）、
+/// 还没报过的，返回 (pid, 等待状态)；`take` 时报过就清掉（WNOWAIT 不清）
+fn wait_jobctl(
+    p: &mut Pod<'static>,
+    me: u32,
+    want: &dyn Fn(u32, u32) -> bool,
+    stopped: bool,
+    cont: bool,
+    take: bool,
+) -> Option<(u32, i32)> {
+    if !stopped && !cont {
+        return None;
+    }
+    for c in p.groups.values_mut() {
+        if c.ppid != me || !want(c.pid, c.pgid) || c.exiting.is_some() {
+            continue;
+        }
+        if stopped {
+            if let Some(s) = c.stop_report {
+                if take {
+                    c.stop_report = None;
+                }
+                return Some((c.pid, sig::stop_status(s)));
+            }
+        }
+        if cont && c.cont_report {
+            if take {
+                c.cont_report = false;
+            }
+            return Some((c.pid, sig::CONTINUED_STATUS));
+        }
+    }
+    None
 }
 
 /// mmap：匿名映射只记下区域（第一次访问时缺页补页），私有的文件映射马上把文件内容复制进去，
@@ -4252,6 +4473,8 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     Ok(start as i64)
 }
 
+#[path = "linuxinotify.rs"]
+mod inofy;
 #[path = "linuxfd.rs"]
 mod lfd;
 #[path = "linuxmm.rs"]
