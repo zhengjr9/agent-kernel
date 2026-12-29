@@ -29,6 +29,7 @@ pub mod csi;
 pub mod dryrun;
 // 双栈：Pod 和 Service 的 IPv6 地址、AAAA、IPv6 的 EndpointSlice
 pub mod dualstack;
+pub mod egress;
 pub mod eval;
 pub mod exec;
 pub mod extres;

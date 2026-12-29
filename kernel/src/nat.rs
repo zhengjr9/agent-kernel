@@ -389,6 +389,39 @@ pub fn outbound(frame: &[u8]) -> bool {
 
 static UPLINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// 节点有没有能用的上联网卡（拿到了地址）：没有时集群外的 TCP 连接经控制面转（linuxrelay.rs）
+pub fn has_uplink() -> bool {
+    UPLINK.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Pod 的 NetworkPolicy 出站规则允不允许连 `dst:port`（经控制面转的连接用；不允许的记一笔日志）
+pub fn allowed(pod: [u8; 4], dst: [u8; 4], port: u16, tcp: bool) -> bool {
+    let n = nat();
+    let Some(list) = n.policies.get(&pod) else {
+        return true;
+    };
+    if ak_proto::policy::allows(list, dst, port) {
+        return true;
+    }
+    n.denied += 1;
+    if n.logged < LOG_MAX {
+        n.logged += 1;
+        crate::println!(
+            "[nat]  pod {}.{}.{}.{} -> {}.{}.{}.{}:{port} {} denied by NetworkPolicy egress",
+            pod[0],
+            pod[1],
+            pod[2],
+            pod[3],
+            dst[0],
+            dst[1],
+            dst[2],
+            dst[3],
+            if tcp { "tcp" } else { "udp" }
+        );
+    }
+    false
+}
+
 /// 上联网卡拿到 / 丢了地址（net.rs 的 DHCP）：(地址, 网关)
 pub fn set_uplink(ip: Option<[u8; 4]>, router: Option<[u8; 4]>) {
     let v = match ip {

@@ -4635,5 +4635,7 @@ mod mmx;
 mod net;
 #[path = "linuxpod.rs"]
 mod podrun;
+#[path = "linuxrelay.rs"]
+mod relay;
 #[path = "linuxunix.rs"]
 mod unixsock;

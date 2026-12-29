@@ -5,10 +5,12 @@
 #   有线程的进程 fork 以后 pthread_join 照常返回；
 #   vDSO（clock_gettime / gettimeofday / time / getcpu 不进内核，AT_SYSINFO_EHDR 指向 linux-vdso.so.1）；
 #   作业控制的信号（SIGSTOP / SIGCONT / SIGTSTP、WUNTRACED / WCONTINUED、进程组的 kill）；inotify；
-#   多容器 Pod（init 容器、sidecar、几个容器共用网络命名空间和卷，按容器的状态、日志、重启、--previous）。
+#   多容器 Pod（init 容器、sidecar、几个容器共用网络命名空间和卷，按容器的状态、日志、重启、--previous）；
+#   没有上联网卡的节点（串口链路）上的集群外 TCP 连接经控制面转出去。
 # 测试程序在 scripts/oci-progs/（mmtest.c、ktest.c），现场编译成静态 PIE，scripts/oci-registry.py 造镜像。
 #
-# 端口：仓库 14250，akd HTTPS 14243 / HTTP 14280，节点网关 14200，Pod 网络交换机 14260（节点那一头 14261）。
+# 端口：仓库 14250，akd HTTPS 14243 / HTTP 14280，节点网关 14200，Pod 网络交换机 14260（节点那一头 14261、
+# 串口节点 14262），集群外的服务 14290–14295。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -77,7 +79,10 @@ ents = [["dir", "bin"], ["dir", "tmp", "1777"]] + [["dir", d] for d in sorted(di
 images = [{"repo": "lk/progs", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]}, "layers": [{"entries": ents}]},
           # 多容器 Pod 的另一个镜像：同样的程序加一个标记文件（根文件系统的摘要不同）
           {"repo": "lk/side", "tags": ["1.0"], "config": {"Env": ["PATH=/bin", "SIDE_IMAGE=1"]},
-           "layers": [{"entries": ents + [["file", "side-marker", {"text": "side image\n"}, "644"]]}]}]
+           "layers": [{"entries": ents + [["file", "side-marker", {"text": "side image\n"}, "644"]]}]},
+          # 串口链路的节点用的小镜像（只有静态的 ktest）
+          {"repo": "lk/tiny", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]},
+           "layers": [{"entries": [["dir", "bin"], ["file", "bin/ktest", {"src": f"{out}/bin/ktest"}, "755"]]}]}]
 json.dump({"users": {}, "images": images}, open(f"{out}/registry.json", "w"), indent=1)
 PY
 python3 scripts/oci-registry.py --port 14250 --spec "$OUT/registry.json" --digests "$OUT/digests.txt" 2>"$OUT/registry.log" &
@@ -443,6 +448,80 @@ spec:
 waitdone one-prev 600
 phase_is one-prev Succeeded && has '^first run' kubectl logs one-prev --previous && has '^second run' kubectl logs one-prev \
   && pass "a single-container pod: kubectl logs --previous after a restart" || fail "one-prev: $(kubectl logs one-prev --previous 2>&1)"
+fi
+
+if section relay "egress through the control plane (a node without an uplink: serial link)"; then
+HOSTIP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -v '^127\.' | head -1 || true)
+if [[ -z $HOSTIP ]]; then
+  echo "  SKIP: this machine has no IPv4 address other than loopback"
+else
+# akd 这台机器上的服务（集群外）：14293 回显、14294 按请求的字节数发数据
+python3 - 14293 14294 <<'PY' 2>"$OUT/relay-echo.log" &
+import socket, sys, threading
+def serve(port, fn):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", port)); s.listen(8)
+    while True:
+        c, a = s.accept()
+        threading.Thread(target=fn, args=(c, a), daemon=True).start()
+def echo(c, a):
+    d = c.recv(4096)
+    c.sendall(b"echo:" + d.strip() + b" from " + str(a[0]).encode() + b"\n"); c.close()
+def bulk(c, a):
+    n = int(c.makefile().readline())
+    c.sendall(bytes((i * 7) & 0xff for i in range(n))); c.close()
+threading.Thread(target=serve, args=(int(sys.argv[1]), echo), daemon=True).start()
+serve(int(sys.argv[2]), bulk)
+PY
+PIDS+=($!)
+AK_NET=0 AK_MEM=512M AK_CPUS=1 AK_PODNET=127.0.0.1:14260 AK_PODNET_PORT=14262 \
+  AK_LOGDIR=$OUT AK_NODE_TOKEN= ./scripts/run-node.sh lk-serial $GW >/dev/null 2>&1 &
+PIDS+=($!)
+wait_for "a second kernel node on a serial link (no uplink NIC) is Ready" 120 \
+  bash -c "kubectl get node lk-serial 2>/dev/null | grep -q ' Ready'"
+TINY=$REG/lk/tiny:1.0
+spod() { # spod <名字> <命令> [标签]：钉在串口节点上
+  apply "apiVersion: v1
+kind: Pod
+metadata: {name: $1, labels: {app: ${3:-relay}}}
+spec:
+  restartPolicy: Never
+  nodeName: lk-serial
+  containers:
+  - name: app
+    image: $TINY
+    command: $2"
+  for _ in $(seq 1 900); do finished "$1" && break; sleep 0.2; done
+}
+spod rl-tcp "[ktest, tcp, $HOSTIP, '14293']"
+has "^tcp $HOSTIP:14293: answer \"echo:hello from a pod from $HOSTIP\"" kubectl logs rl-tcp \
+  && pass "a container on a node without an uplink connects over TCP outside the cluster (akd connects for it)" \
+  || fail "rl-tcp: $(jp rl-tcp '{.status.phase}') $(kubectl logs rl-tcp 2>&1)"
+grep -qE "\[nat\]  pod 10\.244\.[0-9.]+ -> $HOSTIP:14293 tcp via the control plane" "$OUT/lk-serial.log" \
+  && pass "the node log shows the connection relayed through the control plane" || fail "relay log: $(grep '\[nat\]' "$OUT/lk-serial.log" | tail -3)"
+spod rl-bulk "[ktest, bulk, $HOSTIP, '14294', '300000']"
+SUM=$(python3 -c "print(sum((i * 7) & 0xff for i in range(300000)))")
+has "^bulk: 300000 bytes sum $SUM\$" kubectl logs rl-bulk \
+  && pass "300000 bytes come back intact over the relayed connection (poll + non-blocking reads)" || fail "rl-bulk: $(kubectl logs rl-bulk 2>&1)"
+spod rl-refused "[ktest, tcp, $HOSTIP, '14295']"
+has "^tcp $HOSTIP:14295: connect error 111" kubectl logs rl-refused \
+  && pass "a refused connection is ECONNREFUSED in the container" || fail "rl-refused: $(kubectl logs rl-refused 2>&1)"
+apply "apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: relay-limited}
+spec:
+  podSelector: {matchLabels: {app: relay-pol}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{ipBlock: {cidr: $HOSTIP/32}}]
+    ports: [{protocol: TCP, port: 14293}]"
+spod rl-pol-ok "[ktest, tcp, $HOSTIP, '14293']" relay-pol
+spod rl-pol-no "[ktest, bulk, $HOSTIP, '14294', '10']" relay-pol
+has '^tcp .*: answer "echo:' kubectl logs rl-pol-ok && has '^bulk .*: connect error 111' kubectl logs rl-pol-no \
+  && pass "NetworkPolicy egress holds for relayed connections (allowed port works, other port refused)" \
+  || fail "relay policy: $(kubectl logs rl-pol-ok 2>&1) / $(kubectl logs rl-pol-no 2>&1)"
+kubectl delete networkpolicy relay-limited >/dev/null
+fi
 fi
 
 echo "linux-kernel-test: $NPASS checks passed"

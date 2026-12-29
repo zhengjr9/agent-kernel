@@ -205,6 +205,15 @@ impl Host for CtrHost {
     fn egress_policy(&self) -> Option<String> {
         self.real().egress_policy()
     }
+    fn egress(
+        &mut self,
+        op: &str,
+        conn: u64,
+        data: &[u8],
+        wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.exclusive(|h| h.egress(op, conn, data, wait_ms))
+    }
     fn ctr_report(&mut self, ctr: &str, what: &str, text: &str) {
         self.real().ctr_report(ctr, what, text);
     }

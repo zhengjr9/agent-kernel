@@ -3152,6 +3152,25 @@ impl Host for TaskHost<'_> {
         );
     }
 
+    fn egress(
+        &mut self,
+        op: &str,
+        conn: u64,
+        data: &[u8],
+        wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        // 经控制面转出去的集群外 TCP 连接（`EGRESS task= op= conn= data=十六进制 wait=`，见 3 节“OCI 容器镜像”）
+        let line = Line::new("EGRESS")
+            .num("task", self.task)
+            .kv("op", op)
+            .num("conn", conn)
+            .kv("data", &ak_proto::hex_encode(data))
+            .num("wait", wait_ms)
+            .finish();
+        let a = self.wait_answer(line)?;
+        ak_proto::hex_decode(&a).ok_or_else(|| "malformed egress answer".into())
+    }
+
     fn image(&mut self, digest: &str, off: u64) -> Result<(u64, Vec<u8>), String> {
         // 镜像的根文件系统归档在控制面：`IMAGE` 要一块，ANSWER 的文本是 `总长\nbase64`
         let line = Line::new("IMAGE")

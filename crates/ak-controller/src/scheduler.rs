@@ -734,6 +734,7 @@ pub fn run(st: Shared) {
                 crate::k8s_api::observe_watched(&s);
                 tick(&mut s);
                 crate::oci::forget_gone(&s);
+                crate::egress::reap(&s);
                 crate::uid::ensure(&mut s);
                 crate::k8s_api::observe_watched(&s);
             }

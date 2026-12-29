@@ -16,7 +16,9 @@
  *   ktest tcp IP PORT / ktest udp IP PORT  连集群外的地址（节点做源地址转换）：发一行，读回显，打印结果或者 errno
  *   ktest serve PORT NAME  多容器 Pod 的 sidecar：在 TCP PORT 和抽象名字 @NAME 的 AF_UNIX 上，每条连接读一行、
  *                     回 `side:<那一行>`；SIGTERM 时打印 `serve: SIGTERM` 退出 0
- *   ktest uconn NAME  连抽象名字 @NAME 的 AF_UNIX socket，发一行，打印回答 */
+ *   ktest uconn NAME  连抽象名字 @NAME 的 AF_UNIX socket，发一行，打印回答
+ *   ktest bulk IP PORT N  连过去发一行 `N`，用 poll + 非阻塞 read 读到对方关闭，打印收到的字节数和按字节的和
+ *                     （测经控制面转出去的连接上的大块数据） */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stddef.h>
@@ -491,6 +493,35 @@ static int uconn(const char *name) {
   return 0;
 }
 
+static int bulk(const char *ip, int port, long n) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+  inet_pton(AF_INET, ip, &a.sin_addr);
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+    printf("bulk %s:%d: connect error %d\n", ip, port, errno);
+    return 3;
+  }
+  char req[32];
+  int k = snprintf(req, sizeof req, "%ld\n", n);
+  CHECK(write(s, req, k) == k, "write");
+  fcntl(s, F_SETFL, O_NONBLOCK);
+  long got = 0;
+  unsigned long sum = 0;
+  char buf[8192];
+  for (;;) {
+    struct pollfd p = {.fd = s, .events = POLLIN};
+    CHECK(poll(&p, 1, 10000) == 1, "poll timed out after %ld bytes", got);
+    ssize_t r = read(s, buf, sizeof buf);
+    if (r == 0) break;
+    if (r < 0 && errno == EAGAIN) continue;
+    CHECK(r > 0, "read");
+    for (ssize_t i = 0; i < r; i++) sum += (unsigned char)buf[i];
+    got += r;
+  }
+  printf("bulk: %ld bytes sum %lu\n", got, sum);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
@@ -501,6 +532,7 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   if (!strcmp(argv[1], "serve")) return serve(atoi(argv[2]), argc > 3 ? argv[3] : "ktest");
   if (!strcmp(argv[1], "uconn")) return uconn(argv[2]);
+  if (!strcmp(argv[1], "bulk")) return bulk(argv[2], atoi(argv[3]), atol(argv[4]));
   if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;
 }
