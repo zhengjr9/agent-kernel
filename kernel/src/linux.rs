@@ -1100,6 +1100,22 @@ fn proc_files(fs: &mut Fs, limit: u64) {
     }
 }
 
+/// 和 kubelet 一样由运行时管的 `/etc/hostname`、`/etc/hosts`（盖过镜像里的；Pod 的卷挂在 /etc 上时以卷为准）
+fn etc_files(fs: &mut Fs, spec: &ProcSpec, pod_ip: Option<String>) {
+    let now = crate::rtc::unix_now();
+    let name = spec.env.get("HOSTNAME").cloned().unwrap_or_default();
+    let mut hosts = String::from(
+        "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
+    );
+    if let (Some(ip), false) = (pod_ip, name.is_empty()) {
+        hosts.push_str(&format!("{ip}\t{name}\n"));
+    }
+    if !name.is_empty() {
+        put_file(fs, "/etc/hostname", format!("{name}\n").as_bytes(), now);
+    }
+    put_file(fs, "/etc/hosts", hosts.as_bytes(), now);
+}
+
 /// 在内存文件系统里放一个只读文件（目录不存在就建；已经有了就换掉）
 fn put_file(fs: &mut Fs, path: &str, body: &[u8], now: u64) {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1165,6 +1181,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         DEFAULT_MEM.min(crate::mm::free_bytes() / 2)
     };
     proc_files(&mut fs, limit);
+    etc_files(&mut fs, spec, host.pod_ip());
     // 没有大锁的单线程模式：用自己的锁，规矩一样（系统调用拿着锁处理）
     let rt: &'static dyn Runtime = match spec.rt {
         Some(rt) => rt,
@@ -3190,6 +3207,11 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             want as i64
         }
         nr::MADVISE => 0,
+        // posix_fadvise（coreutils 的 cut、wc 会调）：只是提示
+        nr::FADVISE64 => {
+            tryr!(lp.g().files.get(a as i32));
+            0
+        }
         nr::MREMAP => return Ok(Err(ENOMEM)),
         nr::RT_SIGACTION => {
             let s = a as usize;

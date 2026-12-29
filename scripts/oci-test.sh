@@ -343,13 +343,14 @@ fi
 if [[ -n "$BUSYBOX" ]]; then
   echo "== busybox sh from this machine ($BUSYBOX: $(file -L "$BUSYBOX" | grep -o 'pie executable\|LSB executable')) with this machine's dynamically linked tools ($(wc -w <<<"$TOOLS") tools, $(wc -w <<<"$TOOLLIBS") libraries)"
   pod bb "    image: $REG/oci-test/busybox:1.0
-    command: [sh, -c, \"echo busybox-ok; ls / | sort | tr '\\\\n' ' '; echo; echo one two three | wc -w; (echo a; echo b; echo c) | grep b; echo hello world | sed s/hello/bye/; echo 3 4 | awk '{print \$1*\$2}'; sleep 0.3; seq 1 5 | tail -n 2 | head -n 1; grep -c processor /proc/cpuinfo; cat /etc/passwd | cut -d: -f1 | sort | xargs echo users:; for i in 1 2 3; do echo loop \$i; done | wc -l; x=\$(echo sub); echo \$x; test -d /bin && echo test-ok; expr 6 \\\\* 7; echo done\"]"
+    command: [sh, -c, \"echo busybox-ok; ls / | sort | tr '\\\\n' ' '; echo; echo one two three | wc -w; (echo a; echo b; echo c) | grep b; echo hello world | sed s/hello/bye/; echo 3 4 | awk '{print \$1*\$2}'; sleep 0.3; seq 1 5 | tail -n 2 | head -n 1; grep -c processor /proc/cpuinfo; cat /etc/passwd | cut -d: -f1 | sort | xargs echo users:; for i in 1 2 3; do echo loop \$i; done | wc -l; x=\$(echo sub); echo \$x; test -d /bin && echo test-ok; expr 6 \\\\* 7; echo hn=\$(cat /etc/hostname) hosts=\$(grep -c bb /etc/hosts) null=\$(wc -c < /dev/null) rnd=\$(head -c 6 /dev/urandom | wc -c) zero=\$(head -c 5 /dev/zero | tr -d '\\\\000' | wc -c); echo done\"]"
   wait_for "the busybox Pod (non-PIE, linked at 0x400000) finishes" 120 bash -c "[[ \$(kubectl get pod bb -o jsonpath='{.status.phase}') =~ Succeeded|Failed ]]"
   L=$(kubectl logs bb 2>&1)
   grep -qx "busybox-ok" <<<"$L" && grep -q "^bin " <<<"$L" && grep -qx 3 <<<"$L" && grep -qx b <<<"$L" && grep -qx "bye world" <<<"$L" \
     && grep -qx 12 <<<"$L" && grep -qx 4 <<<"$L" && grep -qx "users: nobody root" <<<"$L" && grep -qx "sub" <<<"$L" \
     && grep -qx "test-ok" <<<"$L" && grep -qx 42 <<<"$L" && grep -qx done <<<"$L" && [[ $(code bb) == 0 ]] \
-    && pass "busybox sh -c: pipes, subshells, \$(...), for loops, ls, wc, grep, sed, awk, sleep, seq, head, tail, cut, sort, xargs, expr, /proc/cpuinfo" \
+    && grep -qx "hn=bb hosts=1 null=0 rnd=6 zero=0" <<<"$L" \
+    && pass "busybox sh -c: pipes, subshells, \$(...), for loops, ls, wc, grep, sed, awk, sleep, seq, head, tail, cut, sort, xargs, expr, /proc/cpuinfo, /etc/hostname and /etc/hosts, /dev/null, /dev/urandom, /dev/zero" \
     || fail "busybox: $L / $(code bb)"
 fi
 
