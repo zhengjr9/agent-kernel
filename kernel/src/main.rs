@@ -311,6 +311,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let mut keep = alloc::vec![(boot.start_info, boot.start_info + 4096)];
     keep.extend(boot.modules.iter().map(|&(a, n)| (a, a + n)));
     mm::init(&boot.regions, &keep);
+    if boot.arg("pcid") == Some("off") {
+        paging::NO_PCID.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     paging::init(&boot.regions);
     // 内核的符号表（run-node.sh 用 nm 生成、经 QEMU 的 -initrd 交进来）：崩溃时回溯带函数名
     for &(a, n) in &boot.modules {
@@ -349,8 +352,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         heap::HEAP_SIZE >> 20
     );
     println!(
-        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages",
-        mm::top().max(4 << 30)
+        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages{}",
+        mm::top().max(4 << 30),
+        if paging::pcid_on() {
+            ", PCID (user TLB entries kept across kernel entries)"
+        } else {
+            ""
+        }
     );
 
     // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），

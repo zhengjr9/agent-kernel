@@ -1475,6 +1475,16 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         ),
         (None, None) => (Err("the container ended without a status".into()), 128),
     };
+    let tlb = if crate::paging::pcid_on() {
+        let k = crate::process::PCID_KEEP.load(core::sync::atomic::Ordering::Relaxed);
+        let f = crate::process::PCID_FLUSH.load(core::sync::atomic::Ordering::Relaxed);
+        format!(
+            ", PCID kept the TLB on {k} of {} returns to user mode",
+            k + f
+        )
+    } else {
+        String::new()
+    };
     let share = match crate::sched::group_stats() {
         Some((w, q, _, th)) if q > 0 => {
             format!(
@@ -1486,7 +1496,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         None => String::new(),
     };
     crate::println!(
-        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{share}){}",
+        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{share}{tlb}){}",
         p.image,
         cpu / 1000,
         pages * 4,
@@ -1711,9 +1721,10 @@ fn task_main(sh: Sh, tid: u32) {
             });
             continue;
         }
-        let cr3 = lp.m().asp.cr3();
+        // 地址空间在这个线程跑的时候不会被释放（线程拿着它的一份引用）
+        let asp: *const AddressSpace = &lp.m().asp;
         p.rt.unlock();
-        let trap = lp.t().th.enter(cr3, SLICE_MS);
+        let trap = lp.t().th.enter(unsafe { &*asp }, SLICE_MS);
         if trap == Trap::Preempt {
             crate::sched::preempt_point();
         }

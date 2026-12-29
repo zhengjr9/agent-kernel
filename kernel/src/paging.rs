@@ -250,6 +250,13 @@ pub fn cpu_init() {
         let cr0 = (crate::io::read_cr0() | (1 << 16) | (1 << 1)) & !(1 << 2);
         crate::io::write_cr0(cr0);
         load_kernel_cr3();
+        // PCID（CPUID.1:ECX[17]）：内核的 CR3 是 PCID 0，每个用户地址空间一个 PCID（process.rs）；
+        // 要在 CR3 的低 12 位是 0 时打开（上面刚装了内核的 CR3）
+        let (_, _, ecx1, _) = cpuid(1, 0);
+        if ecx1 & (1 << 17) != 0 && !NO_PCID.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::io::write_cr4(crate::io::read_cr4() | (1 << 17));
+            PCID_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -374,12 +381,28 @@ fn translate_in(pml4: u64, va: u64) -> Option<(u64, u64)> {
 /// 一个进程的地址空间。`Drop` 时释放它所有的页表和映射的页。
 pub struct AddressSpace {
     pml4: u64,
+    /// 地址空间的编号（不重复）和映射改过几次（拆映射、降权限、写时复制换页）：开了 PCID 时
+    /// 进用户态按它们决定这个 CPU 上这个地址空间的 TLB 项还能不能用（process.rs 的 `enter_raw`）
+    pub id: u64,
+    pub gen: core::sync::atomic::AtomicU64,
     /// 用户映射了多少页（内存上限按它算）
     pub pages: u64,
     /// 页表占了多少页（也算进内存上限）
     pub tables: u64,
     /// 带 [`BORROW`] 的页数（映射着、但不算在这个地址空间头上）
     pub borrowed: u64,
+}
+
+static NEXT_AS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// 开了 PCID（CR4.PCIDE）：进出内核换 CR3 时用户的 TLB 项按 PCID 留着，不每次都刷掉
+static PCID_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 内核命令行 `pcid=off`：不用 PCID（排查用）
+pub static NO_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn pcid_on() -> bool {
+    PCID_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, PartialEq)]
@@ -398,6 +421,8 @@ impl AddressSpace {
         }
         Some(AddressSpace {
             pml4,
+            id: NEXT_AS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            gen: core::sync::atomic::AtomicU64::new(0),
             pages: 0,
             tables: 1,
             borrowed: 0,
@@ -406,6 +431,11 @@ impl AddressSpace {
 
     pub fn cr3(&self) -> u64 {
         self.pml4
+    }
+
+    /// 映射改了（拆映射、降权限、换页）：这个地址空间在各个 CPU 上缓存的 TLB 项都不能再用了
+    pub fn changed(&self) {
+        self.gen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// 把物理页 `pa` 映射到用户地址 `va`（页对齐）；`flags` 取 W / NX。
@@ -515,6 +545,7 @@ impl AddressSpace {
     /// 调用方做完 TLB 击落再还给帧分配器）。
     pub fn unmap_keep(&mut self, va: u64) -> Option<u64> {
         let p = self.leaf(va)?;
+        self.changed();
         let pa = unsafe {
             let pa = *p & ADDR;
             if *p & BORROW != 0 {
@@ -533,6 +564,7 @@ impl AddressSpace {
         let Some(p) = self.leaf(va) else {
             return false;
         };
+        self.changed();
         unsafe {
             // 写时复制的页先不给 W：第一次写时缺页，由 [`break_cow`](Self::break_cow) 复制一份再给
             let w = if *p & COW != 0 { 0 } else { W };
@@ -548,6 +580,7 @@ impl AddressSpace {
         let Some(p) = self.leaf(va) else {
             return false;
         };
+        self.changed();
         unsafe {
             let w = if *p & COW != 0 { 0 } else { W };
             *p = (*p & (ADDR | P | U | COW | SHR | BORROW)) | (flags & (w | nx()));
@@ -600,6 +633,7 @@ impl AddressSpace {
             if e & COW == 0 {
                 return Ok(false);
             }
+            self.changed();
             let old = e & ADDR;
             let w = if writable { W } else { 0 };
             if mm::refs(old) <= 1 {
@@ -675,6 +709,9 @@ impl AddressSpace {
                     }
                 }
             }
+        }
+        if downgraded {
+            self.changed();
         }
         Some((n, downgraded))
     }
