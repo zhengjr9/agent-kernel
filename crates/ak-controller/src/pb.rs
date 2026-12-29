@@ -201,6 +201,7 @@ const CONTAINER: Schema = &[
 const POD_SPEC: Schema = &[
     (2, "containers", F::RepMsg(CONTAINER)),
     (3, "restartPolicy", F::Str),
+    (4, "terminationGracePeriodSeconds", F::Int),
     (7, "nodeSelector", F::MapStr),
     (8, "serviceAccountName", F::Str),
     (10, "nodeName", F::Str),

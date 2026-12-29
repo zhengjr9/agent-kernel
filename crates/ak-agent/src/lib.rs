@@ -696,6 +696,8 @@ struct Io {
     rt: Option<&'static dyn Runtime>,
     /// 最近一次 [`Io::read_for`] 开始时的事件计数：之后等待时用它，查完信箱到睡下之间来的事件不会丢
     seen: u64,
+    /// 正在跑的 Linux 镜像容器（任务号）：发给它们的 INVOKE 也进它们的信箱（交给容器自己监听的端口）
+    images: alloc::collections::BTreeSet<u64>,
 }
 
 impl Io {
@@ -727,7 +729,8 @@ impl Io {
                     matches!(
                         m.verb,
                         "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM" | "KEEPALIVE" | "TOOLCALL"
-                    )
+                    ) || (m.verb == "INVOKE"
+                        && m.get_u64("task").is_some_and(|t| self.images.contains(&t)))
                 })
                 .and_then(|m| m.get_u64("task"))
                 .filter(|t| self.mail.contains_key(t));
@@ -768,6 +771,7 @@ impl Agent {
                 mail: BTreeMap::new(),
                 rt: None,
                 seen: 0,
+                images: Default::default(),
             },
             kv: BTreeMap::new(),
             hooks: Vec::new(),
@@ -1119,6 +1123,9 @@ impl Agent {
                 m.verb,
                 "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM" | "KEEPALIVE" | "TOOLCALL"
             )
+            || (m.verb == "INVOKE"
+                && m.get_u64("task")
+                    .is_some_and(|t| self.io.images.contains(&t)))
         {
             if let Some(q) = m.get_u64("task").and_then(|t| self.io.mail.get_mut(&t)) {
                 q.push_back(String::from(line));
@@ -1790,6 +1797,7 @@ impl Agent {
                         link,
                         plat,
                         cancelled: false,
+                        grace_ms: None,
                         stopped: false,
                         stream: core::mem::take(&mut self.task_stream),
                         sent: 0,
@@ -1802,6 +1810,8 @@ impl Agent {
                         gid,
                         own4: own4.as_deref(),
                         own6: own6.as_deref(),
+                        image: img.is_some(),
+                        invokes: VecDeque::new(),
                     };
                     match (bin, p) {
                         (Some((path, args)), _) => run_binary(
@@ -2406,6 +2416,8 @@ struct TaskHost<'a> {
     plat: &'a mut dyn Platform,
     /// 控制面发了 CANCEL（Pod 被删掉、或者已经在别的节点上重跑）
     cancelled: bool,
+    /// CANCEL 带的宽限期（毫秒）
+    grace_ms: Option<u64>,
     /// 控制面发了 STOP（终端里按了 Ctrl-Z）还没发 CONT：下一次 tick 停在那里等
     stopped: bool,
     /// 输出实时送回控制面（`OUT`）：RUN 带 `stream=1`，或者跑着的时候控制面发了 `STREAM`
@@ -2431,6 +2443,9 @@ struct TaskHost<'a> {
     /// None 是没有自己地址的 Pod（节点不在 Pod 网络里），用节点的协议栈
     own4: Option<&'a str>,
     own6: Option<&'a str>,
+    /// 跑的是 Linux 镜像容器：控制面转给这个 Pod 的 INVOKE 交给它自己监听的端口（[`Host::take_invoke`]）
+    image: bool,
+    invokes: VecDeque<ak_vm::Invoke>,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -2947,6 +2962,7 @@ impl Host for TaskHost<'_> {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
                         self.cancelled = true;
+                        self.grace_ms = m.get_u64("grace").map(|s| s.saturating_mul(1000));
                         continue;
                     }
                 }
@@ -2959,6 +2975,53 @@ impl Host for TaskHost<'_> {
 
     fn cancelled(&self) -> Option<String> {
         self.cancelled.then(|| CANCELLED.to_string())
+    }
+
+    fn cancel_grace_ms(&self) -> Option<u64> {
+        self.grace_ms
+    }
+
+    fn pod_ip(&self) -> Option<String> {
+        self.own4.map(String::from)
+    }
+
+    fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
+        self.invokes.pop_front()
+    }
+
+    fn invoked(&mut self, call: u64, code: u16, body: &str) {
+        self.link.write_str(
+            &Line::new("INVOKED")
+                .num("call", call)
+                .num("code", code as u64)
+                .text("body", body)
+                .finish(),
+        );
+    }
+
+    fn service_endpoint(&mut self, ip: &str, port: u16, udp: bool) -> Result<String, String> {
+        let host = if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        let url = format!("{}://{host}:{port}", if udp { "udp" } else { "tcp" });
+        let (code, body) = self.http_via_cp_ip(
+            "service",
+            if udp { "UDP" } else { "TCP" },
+            &url,
+            "",
+            Some(ip.to_string()),
+        )?;
+        match code {
+            // 控制面选好的端点在同一个 Pod 网络上：直连
+            0 => Ok(body.trim().to_string()),
+            403 => Err(format!("connection to {ip}:{port} denied by NetworkPolicy")),
+            _ => Err(format!(
+                "service {ip}:{port}: no endpoint on this pod network ({})",
+                body.trim_end()
+            )),
+        }
     }
 
     fn flush(&mut self, out: &str) {
@@ -3620,7 +3683,19 @@ impl TaskHost<'_> {
         if let Some(line) = line {
             let mut handled = false;
             if let Some(m) = Msg::parse(&line) {
-                if m.verb == "STREAM" && m.get_u64("task") == Some(self.task) {
+                if m.verb == "INVOKE" && self.image && m.get_u64("task") == Some(self.task) {
+                    // 发给这个镜像容器的请求：运行时下一次 tick 取走，转到容器自己监听的端口
+                    if let Some(call) = m.get_u64("call") {
+                        self.invokes.push_back(ak_vm::Invoke {
+                            call,
+                            port: m.get_u64("port").unwrap_or(0) as u16,
+                            method: m.get("method").unwrap_or("GET").into(),
+                            path: m.get_text("path").unwrap_or_else(|| "/".into()),
+                            body: m.get_text("body").unwrap_or_default(),
+                        });
+                    }
+                    handled = true;
+                } else if m.verb == "STREAM" && m.get_u64("task") == Some(self.task) {
                     // 有人要实时看这个任务的输出：下一次 flush 把到目前为止的都送出去
                     self.stream = true;
                     handled = true;
@@ -3803,6 +3878,7 @@ impl TaskHost<'_> {
                     link: self.link,
                     plat: self.plat,
                     cancelled: false,
+                    grace_ms: None,
                     stopped: false,
                     stream: false,
                     sent: 0,
@@ -3815,6 +3891,8 @@ impl TaskHost<'_> {
                     gid: 0,
                     own4: Some(srv.ip.as_str()).filter(|x| !x.is_empty()),
                     own6: Some(srv.ip6.as_str()).filter(|x| !x.is_empty()),
+                    image: false,
+                    invokes: VecDeque::new(),
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }

@@ -726,12 +726,14 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     if !ports.is_empty() && binary.is_some() {
         return Err("pods with ports (serving pods) cannot run a binary yet".into());
     }
-    if !ports.is_empty() && image.is_some() {
-        return Err(
-            "pods with ports (serving pods) cannot run a container image yet (the kernel's Linux ABI has no sockets)"
-                .into(),
-        );
-    }
+    // 镜像容器的端口：容器自己监听（内核的 Linux socket），不当 AgentScript 的服务型 Pod
+    let (image, ports, raw_ports, udp_ports) = match image {
+        Some(mut im) if !ports.is_empty() => {
+            im.ports = ports.iter().map(|p| (*p, udp_ports.contains(p))).collect();
+            (Some(im), Vec::new(), Vec::new(), Vec::new())
+        }
+        im => (im, ports, raw_ports, udp_ports),
+    };
     if image.is_some() && runtime.is_some() {
         return Err("container images cannot use runtimeClassName yet".into());
     }
@@ -909,6 +911,13 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 .map_or("Never", |p| p.restart_policy.as_str()),
         )
         .raw(
+            "terminationGracePeriodSeconds",
+            &s.image
+                .as_ref()
+                .map(|p| p.grace().to_string())
+                .unwrap_or_else(|| "30".into()),
+        )
+        .raw(
             "imagePullSecrets",
             &s.image
                 .as_ref()
@@ -932,8 +941,13 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 env_from,
                 crate::storage::mounts_json(&s.mounts),
                 crate::resources::json(&s.resources),
-                json::arr(s.ports.iter().map(|p| {
-                    let proto = if s.udp_ports.contains(p) { "UDP" } else { "TCP" };
+                json::arr(s.ports.iter().copied().chain(
+                    s.image.iter().flat_map(|i| i.ports.iter().map(|p| p.0))
+                ).map(|p| {
+                    let udp = s.udp_ports.contains(&p)
+                        || s.image.as_ref().is_some_and(|i| i.ports.contains(&(p, true)));
+                    let proto = if udp { "UDP" } else { "TCP" };
+                    let p = &p;
                     match s.raw_ports.iter().find(|(x, _)| x == p) {
                         Some((_, name)) => format!(
                             r#"{{"name":{},"containerPort":{p},"protocol":"{proto}"}}"#,

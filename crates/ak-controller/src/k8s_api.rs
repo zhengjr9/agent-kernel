@@ -423,7 +423,11 @@ pub fn call_service(
             return status_err(403, "Forbidden", &e);
         }
         // 后端是服务型 Pod：经它所在节点的链路转过去（控制面不在 Pod 网络上）
-        if let Some((pod, ep_node, _, _)) = crate::netsvc::pick_endpoint(&mut s, &ns, &name) {
+        if let Some((pod, ep_node, _, ep_port)) = crate::netsvc::pick_endpoint(&mut s, &ns, &name) {
+            let hr = crate::netsvc::HttpReq {
+                url: crate::netsvc::with_port(&hr.url, ep_port),
+                ..hr.clone()
+            };
             let (tx2, rx2) = std::sync::mpsc::channel();
             let r = crate::netsvc::invoke(
                 &mut s,

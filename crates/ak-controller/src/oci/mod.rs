@@ -193,6 +193,25 @@ pub struct PodImage {
     pub pull_secrets: Vec<String>,
     /// `spec.restartPolicy`（Always、OnFailure、Never；没写时和 Kubernetes 一样是 Always）
     pub restart_policy: String,
+    /// `spec.terminationGracePeriodSeconds`：删除 Pod 时节点先给容器的 1 号进程发 SIGTERM，
+    /// 过了这么久还没结束再强制结束（没写时和 Kubernetes 一样是 30）
+    pub grace_secs: Option<u64>,
+    /// `ports[].containerPort`：(端口, 是不是 UDP)。镜像容器自己在 Pod 网络上监听（内核的 Linux socket），
+    /// 不是 AgentScript 那种按请求跑程序的服务型 Pod：Pod 照常跑（RUN），Service 的端点里有它
+    pub ports: Vec<(u16, bool)>,
+}
+
+/// 没写 `terminationGracePeriodSeconds` 时的宽限期（秒）
+pub const DEFAULT_GRACE_SECS: u64 = 30;
+
+impl PodImage {
+    /// 镜像容器自己监听的 TCP / UDP 端口里有没有 `port`
+    pub fn serves(&self, port: u16) -> bool {
+        self.ports.iter().any(|p| p.0 == port)
+    }
+    pub fn grace(&self) -> u64 {
+        self.grace_secs.unwrap_or(DEFAULT_GRACE_SECS)
+    }
 }
 
 fn str_list(j: Option<&Json>, what: &str) -> Result<Option<Vec<String>>, String> {
@@ -268,6 +287,17 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
             ))
         }
     };
+    let grace_secs = match spec.get("terminationGracePeriodSeconds") {
+        None | Some(Json::Null) => None,
+        Some(v) => match v.u64() {
+            Some(n) if n <= 86_400 * 365 => Some(n),
+            _ => {
+                return Err(
+                    "spec.terminationGracePeriodSeconds must be a non-negative integer".into(),
+                )
+            }
+        },
+    };
     let pull_secrets = spec
         .get("imagePullSecrets")
         .and_then(Json::arr)
@@ -289,6 +319,8 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
         pull_policy,
         pull_secrets,
         restart_policy,
+        grace_secs,
+        ports: Vec::new(),
     }))
 }
 

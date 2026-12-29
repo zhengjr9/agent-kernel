@@ -14,8 +14,9 @@ use std::time::Duration;
 pub fn feasible(n: &Node, t: &Task) -> bool {
     n.ready()
         && (n.running.len() < n.slots.max(1) as usize || !t.spec.ports.is_empty())
-        // 服务型 Pod 只能去有 Pod 网络的节点，不占任务槽
+        // 服务型 Pod 只能去有 Pod 网络的节点，不占任务槽；自己监听端口的镜像容器也要 Pod 网络（占任务槽）
         && (t.spec.ports.is_empty() || n.pod_ip.is_some())
+        && (!crate::netsvc::image_server(t) || n.pod_ip.is_some())
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
         && fits(n, &t.spec)
         && crate::resources::fits(n, &t.spec.resources).is_ok()

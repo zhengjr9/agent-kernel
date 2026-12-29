@@ -404,8 +404,13 @@ fn prepare(req: &Req, st: &Shared, ns: &str, name: &str) -> Result<Ports, crate:
             ),
         ));
     }
+    // 自己监听端口的镜像容器：它的 TCP containerPort（请求按 HTTP/1.1 拆开，转到容器监听的端口上）
+    let mut ports = t.spec.ports.clone();
+    if let Some(im) = &t.spec.image {
+        ports.extend(im.ports.iter().filter(|p| !p.1).map(|p| p.0));
+    }
     Ok((
-        t.spec.ports.clone(),
+        ports,
         t.spec
             .raw_ports
             .iter()

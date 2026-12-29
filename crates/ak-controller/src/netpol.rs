@@ -481,6 +481,18 @@ pub fn check_service(s: &State, caller: u64, ns: &str, svc: &str) -> Result<(), 
     check(s, &src, &dst, service_port(s, ns, svc)).map_err(|e| format!("service {ns}/{svc}: {e}"))
 }
 
+/// 经 ClusterIP 连到 kube-proxy 选好的端点 Pod：按那个 Pod 自己的标签判断（Service 直接选中的单独 Pod，
+/// 比如自己监听端口的镜像 Pod，没有 Deployment 模板可看）。
+pub fn check_endpoint(s: &State, caller: u64, pod: u64, port: u16) -> Result<(), String> {
+    let (Some(src), Some(dst)) = (
+        s.tasks.get(&caller).map(End::of_task),
+        s.tasks.get(&pod).map(End::of_task),
+    ) else {
+        return Ok(());
+    };
+    check(s, &src, &dst, port)
+}
+
 /// 别的成员集群经联邦网关调用这个 Service（多集群服务，见 `mcs.rs`）：调用方是对方集群里同名命名空间
 /// （命名空间相同性，KEP-1645）中带这些标签的 Pod，身份由对方网关的证书担保。只检查这边的入站策略。
 pub fn check_service_from(s: &State, src: &End, ns: &str, svc: &str) -> Result<(), String> {

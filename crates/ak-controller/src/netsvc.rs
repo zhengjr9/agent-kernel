@@ -589,6 +589,7 @@ pub fn serve_dns(st: Shared, sock: UdpSocket, upstream: Option<SocketAddr>) {
 
 // ------------------------------------------------------------------ ClusterIP → Service
 
+#[derive(Clone)]
 pub struct HttpReq {
     pub method: String,
     pub url: String,
@@ -597,6 +598,21 @@ pub struct HttpReq {
 
 pub fn port_of(url: &str) -> u16 {
     port_and_path(url).0
+}
+
+/// 把 URL 的端口换成 `port`（转给端点 Pod 时用端点的端口：自己监听端口的镜像容器按它转）
+pub fn with_port(url: &str, port: u16) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    // IPv6 的 `[地址]:端口` 只去掉方括号后面的端口
+    let host = match hostport.rfind(']') {
+        Some(i) => &hostport[..=i],
+        None => hostport.rsplit_once(':').map(|x| x.0).unwrap_or(hostport),
+    };
+    format!("{scheme}://{host}:{port}{path}")
 }
 
 fn port_and_path(url: &str) -> (u16, String) {
@@ -692,6 +708,11 @@ pub fn has_free_pod_ip(s: &State, node: &str) -> bool {
     s.nodes.get(node).is_some_and(|n| n.pod_ip.is_none()) || alloc_pod_ip(s, node).is_some()
 }
 
+/// 自己监听端口的镜像容器（`containerPort` + `image`）：端点是 Pod IP，调用方经 Pod 网络直连
+pub fn image_server(t: &crate::state::Task) -> bool {
+    t.spec.image.as_ref().is_some_and(|i| !i.ports.is_empty())
+}
+
 /// Service 的端点：后端 Deployment 里正在服务的 Pod，(Pod 任务 id, 节点, Pod IP, 端口)。
 /// Service 的选择器选中这个 Pod（和 k8s 一样按 Pod 的标签，不管 Pod 是谁建的）。
 pub fn selected(svc: &crate::k8s::Service, t: &crate::state::Task) -> bool {
@@ -712,13 +733,17 @@ pub fn endpoints(
             t.meta.namespace == ns
                 && t.phase == crate::state::Phase::Running
                 && t.reason.is_empty()
-                && !t.spec.ports.is_empty()
+                && (!t.spec.ports.is_empty() || image_server(t))
                 && selected(svc, t)
         })
         .filter_map(|t| {
-            let port = target
-                .filter(|p| t.spec.ports.contains(p))
-                .unwrap_or(t.spec.ports[0]);
+            // 镜像容器自己监听的端口（targetPort 没在它的端口里时就用 targetPort：Linux 程序可以监听任何端口）
+            let port = match &t.spec.image {
+                Some(im) if !im.ports.is_empty() => target.unwrap_or(im.ports[0].0),
+                _ => target
+                    .filter(|p| t.spec.ports.contains(p))
+                    .unwrap_or(t.spec.ports[0]),
+            };
             Some((t.id, t.node.clone()?, t.pod_ip.clone()?, port))
         })
         .collect()
@@ -923,7 +948,7 @@ pub fn invoke_conn(
     let n = s.nodes.get(node).ok_or("endpoint node is gone")?;
     s.next_invoke += 1;
     let call = s.next_invoke;
-    let (_, path) = port_and_path(&req.url);
+    let (port, path) = port_and_path(&req.url);
     let line = ak_proto::Line::new("INVOKE")
         .num("task", pod)
         .num("call", call)
@@ -931,6 +956,8 @@ pub fn invoke_conn(
         .text("path", &path)
         .text("body", &req.body)
         .text("source", source);
+    // 请求的端口（自己监听端口的镜像容器按它转到对应的端口；AgentScript 的服务型 Pod 不看）
+    let line = line.num("port", u64::from(port));
     // 发起方是集群里的 Pod（控制面按任务号认出它）：带上它自己的地址，服务方的 `REQUEST_PEER` 和
     // NetworkPolicy 看到的是发起方 Pod 的 IP（和它直连时一样）
     let caller_ip = match &to {
@@ -1143,6 +1170,26 @@ fn dechunk(mut s: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn with_port_rewrites_the_port() {
+        assert_eq!(
+            with_port("http://10.96.0.10/x?y=1", 8080),
+            "http://10.96.0.10:8080/x?y=1"
+        );
+        assert_eq!(
+            with_port("tcp://10.96.0.10:80", 9000),
+            "tcp://10.96.0.10:9000"
+        );
+        assert_eq!(
+            with_port("http://[fd00::1]:80/a", 81),
+            "http://[fd00::1]:81/a"
+        );
+        assert_eq!(
+            port_and_path(&with_port("http://a.b/c", 7)),
+            (7, "/c".to_string())
+        );
+    }
+
     fn dnsq(edns: Option<u16>) -> Vec<u8> {
         let mut q = vec![
             0x42,

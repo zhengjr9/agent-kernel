@@ -801,7 +801,12 @@ impl State {
                 } else {
                     "UNSERVE"
                 };
-                n.send(ak_proto::Line::new(verb).num("task", id).finish());
+                let mut l = ak_proto::Line::new(verb).num("task", id);
+                // 镜像容器：节点先发 SIGTERM，过了宽限期再强制结束
+                if let Some(pi) = t.spec.image.as_ref() {
+                    l = l.num("grace", pi.grace());
+                }
+                n.send(l.finish());
             }
         }
         let msg = format!("pod {}/{} deleted", t.meta.namespace, t.meta.name);

@@ -256,6 +256,27 @@ pub trait Host {
     fn cancelled(&self) -> Option<String> {
         None
     }
+    /// 取消时控制面给的宽限期（毫秒，Pod 的 `terminationGracePeriodSeconds`）：Linux 镜像容器先发
+    /// SIGTERM，过了宽限期再强制结束。None 是没给（老的控制面）。
+    fn cancel_grace_ms(&self) -> Option<u64> {
+        None
+    }
+    /// 这个 Pod 在 Pod 网络上的 IPv4 地址（Linux 镜像容器的 socket 在它的网络命名空间里）
+    fn pod_ip(&self) -> Option<String> {
+        None
+    }
+    /// Service 的 ClusterIP:端口 → 控制面选的端点（`地址:端口`，IPv6 是 `[地址]:端口`）。
+    /// 控制面按 NetworkPolicy 检查；端点不在同一个 Pod 网络上时报错（Linux 程序的连接只能直连）。
+    fn service_endpoint(&mut self, _ip: &str, _port: u16, _udp: bool) -> Result<String, String> {
+        Err("no cluster services here".into())
+    }
+    /// 控制面转给这个容器自己监听的端口的一个请求（`kubectl port-forward`、`services/proxy`、Ingress、
+    /// 不在 Pod 网络上的调用方）：Linux 镜像容器的运行时在 tick 里取走，连到容器的端口上转过去。
+    fn take_invoke(&mut self) -> Option<Invoke> {
+        None
+    }
+    /// [`Host::take_invoke`] 取走的请求的回答（HTTP 状态码和响应体；原始 TCP 是收到的全部字节）
+    fn invoked(&mut self, _call: u64, _code: u16, _body: &str) {}
     /// 程序到目前为止的全部输出（每次 tick 和每次调工具之前）：宿主可以把新的部分实时送出去。
     fn flush(&mut self, _out: &str) {}
     /// `event` 词返回的事件内容（Hook 用它拿到完整的事件：全部参数、命名空间、Pod 名……）。
@@ -273,6 +294,18 @@ pub trait Host {
     fn image(&mut self, _digest: &str, _off: u64) -> Result<(u64, Vec<u8>), String> {
         Err("this host cannot fetch container images".into())
     }
+}
+
+/// 控制面转来的一个请求（见 [`Host::take_invoke`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invoke {
+    pub call: u64,
+    /// 容器的端口（0 是没说：用容器的第一个端口）
+    pub port: u16,
+    /// HTTP 方法；`TCP` 是原始字节（写完关掉写的一半，读到对方关）
+    pub method: String,
+    pub path: String,
+    pub body: String,
 }
 
 pub const TICK_EVERY: u64 = 4096;

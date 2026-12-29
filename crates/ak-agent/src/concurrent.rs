@@ -110,9 +110,13 @@ impl Agent {
         let id = job.id;
         self.running.push(id);
         self.io.mail.entry(id).or_default();
+        if job.img.is_some() {
+            self.io.images.insert(id);
+        }
         if !(sp.f)(sp.addr, rt, job) {
             self.running.retain(|&r| r != id);
             self.io.mail.remove(&id);
+            self.io.images.remove(&id);
             plat.console(&format!("[agent] task {id}: cannot start a task thread\n"));
         }
     }
@@ -160,6 +164,7 @@ fn worker<L: Link + 'static, P: Platform + 'static>(
             .finish_task(job.id, exec, Some(&scope), &mut (*p).link, &mut (*p).plat);
         (*p).agent.running.retain(|&r| r != job.id);
         (*p).agent.io.mail.remove(&job.id);
+        (*p).agent.io.images.remove(&job.id);
     }
     rt.notify();
     rt.unlock();
@@ -309,6 +314,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         link: &mut (*p).link,
         plat: &mut (*p).plat,
         cancelled: false,
+        grace_ms: None,
         stopped: false,
         stream: job.stream,
         sent: 0,
@@ -321,6 +327,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         gid: job.gid,
         own4: job.ip4.as_deref(),
         own6: job.ip6.as_deref(),
+        image: job.img.is_some(),
+        invokes: alloc::collections::VecDeque::new(),
     };
     // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777，都属于 root
     host.plat.fs_cred(0, 0);
@@ -407,6 +415,29 @@ impl Host for Released<'_, '_> {
     }
     fn cancelled(&self) -> Option<String> {
         self.host.cancelled()
+    }
+    fn cancel_grace_ms(&self) -> Option<u64> {
+        self.host.cancel_grace_ms()
+    }
+    fn pod_ip(&self) -> Option<String> {
+        self.host.pod_ip()
+    }
+    fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
+        self.rt.lock();
+        let r = self.host.take_invoke();
+        self.rt.unlock();
+        r
+    }
+    fn invoked(&mut self, call: u64, code: u16, body: &str) {
+        self.rt.lock();
+        self.host.invoked(call, code, body);
+        self.rt.unlock();
+    }
+    fn service_endpoint(&mut self, ip: &str, port: u16, udp: bool) -> Result<String, String> {
+        self.rt.lock();
+        let r = self.host.service_endpoint(ip, port, udp);
+        self.rt.unlock();
+        r
     }
     fn wants_checkpoint(&self) -> bool {
         self.host.wants_checkpoint()

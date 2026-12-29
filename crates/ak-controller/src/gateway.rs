@@ -615,6 +615,8 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                         if let Some((pod, ep_node, ep_ip, ep_port)) =
                             crate::netsvc::pick_endpoint(s, &ns, &svc)
                         {
+                            crate::netpol::check_endpoint(s, id, pod, ep_port)
+                                .map_err(|e| format!("service {ns}/{svc}: {e}"))?;
                             let net = |n: &str| s.nodes.get(n).and_then(|x| x.podnet.clone());
                             let same = net(node).is_some() && net(node) == net(&ep_node);
                             // 发往 IPv6 ClusterIP 的请求直连端点的 IPv6 地址（`[地址]:端口`）；
@@ -642,6 +644,10 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                             let to = crate::state::Invoke::Task {
                                 node: node.to_string(),
                                 task: id,
+                            };
+                            let req = crate::netsvc::HttpReq {
+                                url: crate::netsvc::with_port(&req.url, ep_port),
+                                ..req.clone()
                             };
                             return crate::netsvc::invoke(s, pod, &ep_node, &req, &source, to);
                         }
