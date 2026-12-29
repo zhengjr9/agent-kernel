@@ -32,11 +32,25 @@ pub fn run_cmd_timeout(
     prompt: &str,
     timeout: Duration,
 ) -> String {
+    run_cmd_env(cmd, node, task, prompt, timeout, &[], MAX_ANSWER)
+}
+
+/// 同上，多给几个环境变量（Agent 循环里给命令工具定义和完整的请求），回答最多 `max` 字节
+pub fn run_cmd_env(
+    cmd: &str,
+    node: &str,
+    task: u64,
+    prompt: &str,
+    timeout: Duration,
+    env: &[(String, String)],
+    max: usize,
+) -> String {
     let child = Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .env("AK_NODE", node)
         .env("AK_TASK", task.to_string())
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -65,8 +79,8 @@ pub fn run_cmd_timeout(
         let _ = so.read_to_string(&mut out);
     }
     let mut out = out.trim_end().to_string();
-    if out.len() > MAX_ANSWER {
-        let mut cut = MAX_ANSWER;
+    if out.len() > max {
+        let mut cut = max;
         while !out.is_char_boundary(cut) {
             cut -= 1;
         }

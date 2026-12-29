@@ -61,6 +61,10 @@ pub struct Config {
     pub tokens_per_min: u64,
     /// 账单周期从每月的第几天开始（1–28，UTC），`billing` 窗口的预算按它算
     pub billing_day: u32,
+    /// stdio 的 MCP 服务器：（名字，命令），只有 `ak-system/ak-model` 的 `mcpStdio` 能登记
+    pub mcp_stdio: Vec<(String, String)>,
+    /// MCP 服务器发来的 `sampling/createMessage` 用这个 Pod 的模型配置回答（记 Pod 的账）
+    pub mcp_sampling: bool,
 }
 
 /// 预算管的是哪个账本
@@ -221,6 +225,8 @@ impl Default for Config {
             context_explicit: false,
             tokens_per_min: 0,
             billing_day: 1,
+            mcp_stdio: Vec::new(),
+            mcp_sampling: false,
         }
     }
 }
@@ -248,7 +254,17 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
         .map(str::trim)
         .filter(|x| !x.is_empty())
     {
-        let (sig, desc) = item.split_once(':').unwrap_or((item, ""));
+        // 说明在签名后面的 `:`（参数表里的 `:` 是类型）
+        let (sig, desc) = match item.find(')') {
+            Some(close) if item[..close].contains('(') => {
+                let rest = &item[close + 1..];
+                (
+                    &item[..=close],
+                    rest.trim_start().strip_prefix(':').unwrap_or(rest),
+                )
+            }
+            _ => item.split_once(':').unwrap_or((item, "")),
+        };
         let sig = sig.trim();
         let (name, params) = match sig.split_once('(') {
             Some((n, p)) => (
@@ -268,6 +284,21 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
         if params.len() > 8 {
             return Err(format!("word tool {name}: at most 8 parameters"));
         }
+        // 参数可以写类型：n:int、ratio:number、on:bool、items:list、opts:object、x:any（默认 string）
+        for p in &params {
+            if let Some((n, t)) = p.split_once(':') {
+                let ok = [
+                    "string", "str", "int", "integer", "number", "float", "bool", "boolean",
+                    "list", "array", "map", "object", "any",
+                ]
+                .contains(&t.trim());
+                if n.trim().is_empty() || !ok {
+                    return Err(format!(
+                        "word tool {name}: bad parameter {p:?} (types: string, int, number, bool, list, object, any)"
+                    ));
+                }
+            }
+        }
         out.push(WordTool {
             name: name.into(),
             params,
@@ -277,7 +308,8 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
     Ok(out)
 }
 
-/// `名字=URL`，逗号或换行分隔。
+/// `名字=URL`，逗号或换行分隔。URL 是 `http(s)://…`（Streamable HTTP）、`sse+http(s)://…`（老的 HTTP+SSE）
+/// 或者 `stdio:名字`（集群管理员在 `mcpStdio` 里登记的命令）。
 pub fn parse_mcp(v: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for item in v
@@ -292,8 +324,17 @@ pub fn parse_mcp(v: &str) -> Result<Vec<(String, String)>, String> {
         if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(format!("bad MCP server name {n:?}"));
         }
-        crate::model::split_url(u.trim())?;
-        out.push((n.into(), u.trim().into()));
+        let u = u.trim();
+        if let Some(cmd) = u.strip_prefix("stdio:") {
+            if cmd.is_empty() || !cmd.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return Err(format!(
+                    "bad stdio MCP server reference {u:?} (want stdio:name)"
+                ));
+            }
+        } else {
+            crate::model::split_url(u.strip_prefix("sse+").unwrap_or(u))?;
+        }
+        out.push((n.into(), u.into()));
     }
     Ok(out)
 }
@@ -393,6 +434,28 @@ pub fn apply_map(
             "maxSteps" => c.max_steps = u64_of(k, v)?.clamp(1, 100) as u32,
             "tools" => c.tools = list(v),
             "mcpServers" => c.mcp = parse_mcp(v)?,
+            "mcpStdio" if ns == SYSTEM_NS => {
+                c.mcp_stdio.clear();
+                for item in v.split(['\n', ';']).map(str::trim).filter(|x| !x.is_empty()) {
+                    let (n, cmd) = item
+                        .split_once('=')
+                        .ok_or_else(|| format!("bad mcpStdio entry {item:?} (want name=command)"))?;
+                    let n = n.trim();
+                    if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                        return Err(format!("bad mcpStdio name {n:?}"));
+                    }
+                    if cmd.trim().is_empty() {
+                        return Err(format!("mcpStdio {n}: empty command"));
+                    }
+                    c.mcp_stdio.push((n.into(), cmd.trim().into()));
+                }
+            }
+            "mcpStdio" => {
+                return Err(format!(
+                    "mcpStdio is only honoured in the {SYSTEM_NS}/{CONFIGMAP} ConfigMap (the command runs on the akd host)"
+                ))
+            }
+            "mcpSampling" => c.mcp_sampling = truthy(v),
             "logSteps" => c.log_steps = truthy(v),
             "command" => c.ep.cmd = Some(v.to_string()),
             _ => {}
@@ -436,6 +499,7 @@ pub fn apply_annotations(c: &mut Config, ann: &[(String, String)]) -> Result<(),
             "tools" => c.tools = list(v),
             "words" => c.words = parse_words(v)?,
             "mcp" => c.mcp = parse_mcp(v)?,
+            "mcp-sampling" => c.mcp_sampling = truthy(v),
             "budget-usd" => c.pod_budget_usd = min_opt(c.pod_budget_usd, f64_of(k, v)?),
             "budget-tokens" => c.pod_budget_tokens = min_opt(c.pod_budget_tokens, u64_of(k, v)?),
             "log-steps" => c.log_steps = truthy(v),
@@ -555,9 +619,37 @@ mod tests {
         assert_eq!(w[1].params, Vec::<String>::new());
         assert_eq!(w[1].description, "says pong");
         assert!(parse_words("bad name: x").is_err());
+        let w = parse_words("scale(n:int, by:number, on:bool, xs:list): scales; z: zed").unwrap();
+        assert_eq!(
+            w[0].params,
+            vec!["n:int", "by:number", "on:bool", "xs:list"]
+        );
+        assert_eq!(w[0].description, "scales");
+        assert_eq!(w[1].description, "zed");
+        assert!(parse_words("f(n:complex)").is_err());
         let m = parse_mcp("wx=http://127.0.0.1:9/mcp, docs=https://d.example/mcp").unwrap();
         assert_eq!(m[1], ("docs".into(), "https://d.example/mcp".into()));
         assert!(parse_mcp("x").is_err());
+        let m = parse_mcp("a=stdio:fs, b=sse+http://h:1/sse").unwrap();
+        assert_eq!(m[0].1, "stdio:fs");
+        assert!(parse_mcp("a=stdio:/bin/sh").is_err());
+        let s = State::default();
+        let mut c = Config::default();
+        apply_map(
+            &s,
+            &mut c,
+            SYSTEM_NS,
+            &kv(&[("mcpStdio", "fs=python3 srv.py --stdio\ngit = git-mcp")]),
+        )
+        .unwrap();
+        assert_eq!(
+            c.mcp_stdio,
+            vec![
+                ("fs".into(), "python3 srv.py --stdio".into()),
+                ("git".into(), "git-mcp".into())
+            ]
+        );
+        assert!(apply_map(&s, &mut c, "team", &kv(&[("mcpStdio", "x=sh")])).is_err());
     }
 
     #[test]

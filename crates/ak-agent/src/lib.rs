@@ -4179,9 +4179,16 @@ impl TaskHost<'_> {
     fn model_tool_inner(&mut self, m: &Msg) -> Result<String, String> {
         let name = m.get_text("name").unwrap_or_default();
         let n = m.get_u64("n").unwrap_or(0).min(8) as usize;
-        let args: Vec<Value> = (0..n)
-            .map(|i| Value::Str(m.get_text(&format!("a{i}")).unwrap_or_default()))
-            .collect();
+        // 带类型的参数（`j{i}=1`）是 JSON：解析成整数、布尔、列表、映射这些 AgentScript 的值
+        let mut args: Vec<Value> = Vec::new();
+        for i in 0..n {
+            let a = m.get_text(&format!("a{i}")).unwrap_or_default();
+            if m.get(&format!("j{i}")) == Some("1") {
+                args.push(ak_vm::json::parse(&a).map_err(|e| format!("argument {i}: {e}"))?);
+            } else {
+                args.push(Value::Str(a));
+            }
+        }
         let granted = |cap: &str| self.caps.iter().any(|c| c == cap);
         if let Some(rest) = name.strip_prefix("mcp:") {
             if !granted("http") {
@@ -4208,6 +4215,54 @@ impl TaskHost<'_> {
             }
             return Ok("approved".into());
         }
+        if let Some(op) = name.strip_prefix("model:") {
+            // 模型调的 ask_model / chat_send / sub_agent：控制面去问模型，这里只按 Pod 的权限和
+            // model.before / model.after Hook 授权（和程序自己调 ask 时一样）
+            if !granted("ask") {
+                return Err("capability denied: model tools need cap 'ask'".into());
+            }
+            let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+            let prompt = get(0);
+            return match op {
+                "before" => {
+                    match self.fire(
+                        HookPoint::ModelBefore,
+                        alloc::vec![Value::Int(self.task as i64), Value::str(&prompt)],
+                        &[("prompt", Value::str(&prompt))],
+                    ) {
+                        Decision::Deny(h) => Err(format!("denied by hook #{h} at model.before")),
+                        Decision::Approval(h, why) => {
+                            let a = [Value::str(&prompt)];
+                            self.approval(Tool::Ask, &a, &format!("hook:{h}"), &why)?;
+                            Ok("approved".into())
+                        }
+                        Decision::Allow => Ok("approved".into()),
+                    }
+                }
+                "after" => {
+                    let answer = get(1);
+                    let ctx = alloc::vec![
+                        Value::Int(self.task as i64),
+                        Value::str(&prompt),
+                        Value::str(&answer),
+                    ];
+                    match self.fire(
+                        HookPoint::ModelAfter,
+                        ctx,
+                        &[
+                            ("prompt", Value::str(&prompt)),
+                            ("answer", Value::str(&answer)),
+                        ],
+                    ) {
+                        Decision::Allow => Ok("approved".into()),
+                        Decision::Deny(h) | Decision::Approval(h, _) => {
+                            Err(format!("answer withheld by hook #{h} at model.after"))
+                        }
+                    }
+                }
+                _ => Err(format!("unknown model operation {op}")),
+            };
+        }
         if let Some(word) = name.strip_prefix("word:") {
             // Pod 程序里定义的词：只取定义（不跑顶层代码），参数按顺序压栈，输出加栈顶作为结果
             if !word.chars().all(|c| !c.is_whitespace()) || word.is_empty() {
@@ -4232,6 +4287,8 @@ impl TaskHost<'_> {
             return Ok(out);
         }
         let t = Tool::from_word(&name).ok_or_else(|| format!("unknown tool '{name}'"))?;
+        // ask / chat / agent 由控制面做（`model:`，上面）；终端只能读一行（`stdin@`，人在终端前敲回车）和
+        // 看大小，不能改模式（原始模式下 Ctrl-C 不再停程序）、不能读单个按键
         if matches!(
             t,
             Tool::Ask
@@ -4239,10 +4296,8 @@ impl TaskHost<'_> {
                 | Tool::ChatSystem
                 | Tool::ChatReset
                 | Tool::Agent
-                | Tool::Stdin
                 | Tool::Key
                 | Tool::TtySet
-                | Tool::TtyGet
         ) {
             return Err(format!("tool '{name}' cannot be called by the model"));
         }
@@ -4541,7 +4596,7 @@ mod tests {
         a.poll(&mut p, &mut c);
         p.take();
         p.feed("WELCOME node=n1\n");
-        let prog = ": dbl ( n -- 2n ) num 2 * ;\n\"goal\" agent . \"k\" kv@ .";
+        let prog = ": dbl ( n -- 2n ) num 2 * ;\n: kind dup type swap len cat ;\n\"goal\" agent . \"k\" kv@ .";
         p.feed(
             &Line::new("RUN")
                 .num("task", 9)
@@ -4564,11 +4619,23 @@ mod tests {
         p.feed(&call(1, "kv!", &["k", "v1"]));
         p.feed(&call(2, "word:dbl", &["21"]));
         p.feed(&call(3, "http", &["GET", "http://x/", ""]));
-        p.feed(&call(4, "stdin@", &[]));
+        p.feed(&call(4, "key@", &[]));
         p.feed(&call(5, "mcp:calc/add", &[]));
+        // 带类型的参数（j0=1）按 JSON 解析成 AgentScript 的值；model:before 由 Hook 授权
+        p.feed(
+            &Line::new("TOOLCALL")
+                .num("task", 9)
+                .num("call", 6)
+                .text("name", "word:kind")
+                .num("n", 1)
+                .text("a0", "[1,2,3]")
+                .kv("j0", "1")
+                .finish(),
+        );
+        p.feed(&call(7, "model:before", &["hi"]));
         p.feed("KEEPALIVE task=9\n");
         // 控制面在最后一个工具结果回来以后才回答 `agent`（kv! 要等控制面回答，那时后面的 TOOLCALL 已经到了）
-        p.agent_answer = Some((5, "fin".into()));
+        p.agent_answer = Some((7, "fin".into()));
         a.poll(&mut p, &mut c);
         let out = p.take();
         let res: Vec<(u64, String, String)> = out
@@ -4589,6 +4656,8 @@ mod tests {
         assert!(res[2].2.contains("needs cap 'http'"), "{}", res[2].2);
         assert!(res[3].2.contains("cannot be called by the model"));
         assert!(res[4].2.contains("MCP tools need cap 'http'"));
+        assert_eq!(res[5], (6, "ok".into(), "list3".into()));
+        assert_eq!(res[6], (7, "ok".into(), "approved".into()));
         assert!(out.contains("AGENT task=9"));
         assert_eq!(result_of(&out, 9), ("ok".into(), "fin v1 ".into()));
     }
