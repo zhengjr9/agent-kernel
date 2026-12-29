@@ -157,6 +157,9 @@ fi
 if section shm "shared mappings"; then
 ok_run shm '[mmtest, shared]' "^shared: " "MAP_SHARED|MAP_ANONYMOUS and /dev/zero mappings stay shared after fork (both directions), MAP_PRIVATE does not"
 ok_run fmap '[mmtest, file, /tmp/mapped]' "^file: " "MAP_SHARED file mappings in the container filesystem: shared between processes, coherent with read/write, msync"
+ok_run pshared '[mmtest, pshared, /tmp/pshared]' "^pshared: ok" \
+  "process-shared mutex, condition variable and semaphore (futex keyed by the shared page) in MAP_SHARED anonymous and file mappings"
+echo "    $(kubectl logs pshared | head -2 | tr '\n' ' ')"
 ok_run fmapvol '[mmtest, file, /data/mapped]' "^file: " "MAP_SHARED file mappings on a hostPath volume on the node's disk" \
   "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-test, type: DirectoryOrCreate}}]"
 

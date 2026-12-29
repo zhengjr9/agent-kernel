@@ -5,10 +5,14 @@
  *   mmtest file PATH   MAP_SHARED 的文件映射：两个进程映射同一个文件，子进程写、父进程马上看到；
  *                      munmap 以后 read() 读到映射里写的；write() 写的映射里马上看到；MAP_PRIVATE 的看不到
  *   mmtest thrfork     有线程的进程 fork（父进程的页变成写时复制），之后线程结束、pthread_join 照样返回
- *   mmtest forkloop N  连着 fork N 次（每次子进程改一页就退出），看 fork 快不快 */
+ *   mmtest forkloop N  连着 fork N 次（每次子进程改一页就退出），看 fork 快不快
+ *   mmtest pshared PATH  进程之间共享的 futex：MAP_SHARED|MAP_ANONYMOUS 和 PATH 的 MAP_SHARED 文件映射上各放一个
+ *                      PTHREAD_PROCESS_SHARED 的互斥锁和条件变量，父子进程轮流加锁计数、在条件变量上互相等，
+ *                      还有一个进程间的 sem_t */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,6 +180,65 @@ static int forkloop(int n) {
   return 0;
 }
 
+struct shm {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  sem_t sem;
+  int turn;
+  long count;
+};
+
+/* 父子各加 n 次计数，按 turn 轮流（每次都在条件变量上等对方）：叫不醒对方就卡住 */
+static int pingpong(struct shm *m, const char *what, int n) {
+  pthread_mutexattr_t ma;
+  pthread_mutexattr_init(&ma);
+  pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+  CHECK(pthread_mutex_init(&m->mu, &ma) == 0, "mutex init");
+  pthread_condattr_t ca;
+  pthread_condattr_init(&ca);
+  pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+  CHECK(pthread_cond_init(&m->cv, &ca) == 0, "cond init");
+  CHECK(sem_init(&m->sem, 1, 0) == 0, "sem init");
+  m->turn = 0;
+  m->count = 0;
+  long t0 = ms();
+  pid_t c = fork();
+  CHECK(c >= 0, "fork");
+  int me = c == 0 ? 1 : 0;
+  for (int i = 0; i < n; i++) {
+    pthread_mutex_lock(&m->mu);
+    while (m->turn != me) pthread_cond_wait(&m->cv, &m->mu);
+    m->count++;
+    m->turn = 1 - me;
+    pthread_cond_broadcast(&m->cv);
+    pthread_mutex_unlock(&m->mu);
+  }
+  if (c == 0) {
+    /* 子进程：信号量叫醒在 sem_wait 里睡着的父进程 */
+    usleep(100000);
+    sem_post(&m->sem);
+    _exit(0);
+  }
+  CHECK(sem_wait(&m->sem) == 0, "sem_wait");
+  CHECK(wait_ok(c) == 0, "child");
+  CHECK(m->count == 2L * n, "%s: count %ld, want %d", what, m->count, 2 * n);
+  printf("pshared %s: %d round trips between two processes in %ld ms\n", what, n, ms() - t0);
+  return 0;
+}
+
+static int pshared(const char *path) {
+  struct shm *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(a != MAP_FAILED, "mmap anon");
+  pingpong(a, "anonymous", 200);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0 && ftruncate(fd, 4096) == 0, "open %s", path);
+  struct shm *f = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(f != MAP_FAILED, "mmap file");
+  pingpong(f, "file", 200);
+  printf("pshared: ok\n");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
@@ -183,6 +246,7 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "shared")) return shared();
   if (!strcmp(argv[1], "file")) return file(argc > 2 ? argv[2] : "/tmp/mapped");
   if (!strcmp(argv[1], "thrfork")) return thrfork();
+  if (!strcmp(argv[1], "pshared")) return pshared(argc > 2 ? argv[2] : "/tmp/pshared");
   if (!strcmp(argv[1], "forkloop")) return forkloop(argc > 2 ? atoi(argv[2]) : 20);
   return 2;
 }

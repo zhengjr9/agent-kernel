@@ -2901,16 +2901,49 @@ const FUTEX_WAKE_OP: u64 = 5;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
+const FUTEX_PRIVATE_FLAG: u64 = 128;
+/// 进程之间共享的 futex 的“地址空间”：文件映射按（对象, 偏移）、匿名的共享映射按物理地址。
+/// 这两个值的第 47 位是 1、更高位是 0，不是规范地址，和 `Mm` 的指针（[`futex_key`] 的另一种键）撞不上
+const FUTEX_SHARED_OBJ: u64 = 1 << 47;
+const FUTEX_SHARED_PHYS: u64 = 3 << 46;
+
+/// futex 的键（和 Linux 的 get_futex_key 一样）：没带 FUTEX_PRIVATE_FLAG、地址在 MAP_SHARED 的映射里时，
+/// 映射同一处的几个进程（glibc 的 PTHREAD_PROCESS_SHARED 互斥锁、条件变量、信号量）得到同一个键；
+/// 其余按（地址空间, 用户地址）
+fn futex_key(lp: LProc, ua: u64, op: u64) -> (u64, u64) {
+    let private = (lp.m() as *mut Mm as u64, ua);
+    if op & FUTEX_PRIVATE_FLAG != 0 {
+        return private;
+    }
+    let Some(v) = lp.m().vmas.find(ua) else {
+        return private;
+    };
+    if !v.shared {
+        return private;
+    }
+    if v.obj != 0 {
+        return (
+            FUTEX_SHARED_OBJ | v.obj,
+            v.page_of(ua) * 4096 + (ua & 0xfff),
+        );
+    }
+    match lp.m().asp.translate(ua) {
+        Some((pa, _)) => (FUTEX_SHARED_PHYS, pa),
+        None => private,
+    }
+}
 
 /// futex(uaddr, op, val, timeout / val2, uaddr2, val3)：键是（地址空间，地址）
 fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     let [ua, op, val, timeout, ua2, val3] = x;
     let sh = lp.sh;
-    let space = lp.m() as *mut Mm as u64;
     let cmd = op & 0x7f;
     if ua % 4 != 0 {
         return Err(EINVAL);
     }
+    // 先读一下值：页还没映射时补上（匿名的共享映射按物理页算键）
+    lp.u32_at(ua)?;
+    let (space, ua_k) = futex_key(lp, ua, op);
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT {
@@ -2939,7 +2972,7 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
                 return Err(EAGAIN);
             }
             let tid = lp.tid();
-            pod(sh).futex.wait(space, ua, tid, bitset);
+            pod(sh).futex.wait(space, ua_k, tid, bitset);
             let r = block(lp, deadline, true, |p| p.futex.woken(tid).then_some(()));
             pod(sh).futex.leave(tid);
             r.map(|_| 0)
@@ -2950,7 +2983,7 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             } else {
                 val3 as u32
             };
-            let k = pod(sh).futex.wake(space, ua, val as u32, bitset);
+            let k = pod(sh).futex.wake(space, ua_k, val as u32, bitset);
             pod(sh).kick();
             Ok(k as i64)
         }
@@ -2958,9 +2991,14 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             if cmd == FUTEX_CMP_REQUEUE && lp.u32_at(ua)? != val3 as u32 {
                 return Err(EAGAIN);
             }
+            // 挪到的地址按它自己的键（同一个空间的才能挪：和 Linux 一样，私有和共享的不混）
+            let (space2, ua2_k) = futex_key(lp, ua2, op);
+            if space2 != space {
+                return Err(EINVAL);
+            }
             let k = pod(sh)
                 .futex
-                .requeue(space, ua, val as u32, ua2, timeout as u32);
+                .requeue(space, ua_k, val as u32, ua2_k, timeout as u32);
             pod(sh).kick();
             Ok(k as i64)
         }
@@ -2968,10 +3006,11 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             let old = lp.u32_at(ua2)?;
             let (new, ok) = futex::wake_op(val3 as u32, old);
             lp.wr(ua2, &new.to_le_bytes())?;
+            let (space2, ua2_k) = futex_key(lp, ua2, op);
             let p = pod(sh);
-            let mut k = p.futex.wake(space, ua, val as u32, u32::MAX);
+            let mut k = p.futex.wake(space, ua_k, val as u32, u32::MAX);
             if ok {
-                k += p.futex.wake(space, ua2, timeout as u32, u32::MAX);
+                k += p.futex.wake(space2, ua2_k, timeout as u32, u32::MAX);
             }
             p.kick();
             Ok(k as i64)
