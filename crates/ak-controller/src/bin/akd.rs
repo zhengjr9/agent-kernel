@@ -426,6 +426,8 @@ fn main() {
         eprintln!("[akd] federation control plane, API on http://{api_addr}");
         ak_controller::fed::start(st.clone(), name);
     } else {
+        // 加入联邦以后：自己生成网关私钥、向联邦请求证书、到期前轮换（fed/member.rs）
+        ak_controller::fed::member::start(st.clone());
         let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
         eprintln!("[akd] node gateway on {nodes}, API on http://{api_addr}");
         {

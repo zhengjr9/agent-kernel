@@ -538,13 +538,13 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
             };
             let req = m.get_text("req").unwrap_or_default();
             // 多集群服务：`<svc>.<ns>.svc.clusterset.local`（见 mcs.rs）
-            if let Some((ns, svc)) = crate::mcs::parse_name(svc) {
-                let r = crate::mcs::route(
+            if crate::mcs::parse_name(svc).is_some() {
+                // 名字里可以指定集群和 Pod：`[<Pod>.]<集群>.<svc>.<ns>.svc.clusterset.local`
+                let r = crate::mcs::route_name(
                     s,
                     node,
                     id,
-                    &ns,
-                    &svc,
+                    svc,
                     crate::mcs::Mode::Call(req),
                     tx.clone(),
                 );

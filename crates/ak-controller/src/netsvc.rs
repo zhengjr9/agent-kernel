@@ -402,7 +402,8 @@ pub fn answer(st: &Shared, q: &[u8], upstream: Option<SocketAddr>) -> Option<Vec
     }
     if ty == TYPE_SRV {
         let s = st.lock().unwrap();
-        if let Some(r) = srv_lookup(&s, &name) {
+        // clusterset 名字的 SRV 见 mcs.rs
+        if let Some(r) = srv_lookup(&s, &name).or_else(|| crate::mcs::clusterset_srv(&s, &name)) {
             return response_records(q, NOERROR, &r.0, &r.1, TTL);
         }
     }

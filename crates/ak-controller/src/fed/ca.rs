@@ -142,10 +142,123 @@ pub fn issue(
     now: u64,
     secs: u64,
 ) -> Result<(String, String), String> {
+    let (key, spki) = new_key()?;
+    let (cert, _) = issue_for(ca_cert_pem, ca_key_pem, cn, dns, ips, &spki, now, secs)?;
+    Ok((cert, pem_encode(&key, "PRIVATE KEY")))
+}
+
+/// 新的 ECDSA P-256 私钥：(私钥 PEM（PKCS#8）, SubjectPublicKeyInfo 的 DER)。
+pub fn new_key_pem() -> Result<(String, Vec<u8>), String> {
+    let (key, spki) = new_key()?;
+    Ok((pem_encode(&key, "PRIVATE KEY"), spki))
+}
+
+/// 私钥（PEM）对应的 SubjectPublicKeyInfo。
+pub fn key_spki(key_pem: &str) -> Option<Vec<u8>> {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let key = pem_decode(key_pem, "PRIVATE KEY")?;
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key, &rng()).ok()?;
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(kp.public_key().as_ref());
+    Some(seq(&[
+        seq(&[der(0x06, EC_PUBLIC_KEY), der(0x06, PRIME256V1)]),
+        der(0x03, &bits),
+    ]))
+}
+
+/// PKCS#10 证书请求（PEM）：Subject 只有 CN，用 `key_pem` 自签名。SAN 不写，由联邦按集群名和网关地址定。
+pub fn make_csr(key_pem: &str, cn: &str) -> Result<String, String> {
+    let key = pem_decode(key_pem, "PRIVATE KEY").ok_or("no PKCS#8 key")?;
+    let spki = key_spki(key_pem).ok_or("the key is not an ECDSA P-256 key")?;
+    let cri = seq(&[der(0x02, &[0]), name(cn, None), spki, der(0xa0, &[])]);
+    let sig = sign(&key, &cri)?;
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(&sig);
+    let csr = seq(&[cri, seq(&[der(0x06, ECDSA_SHA256)]), der(0x03, &bits)]);
+    Ok(pem_encode(&csr, "CERTIFICATE REQUEST"))
+}
+
+/// tbsCertificate 里 serial 之后的部分：(serial 的内容, validity 的内容, subjectPublicKeyInfo 的整个 TLV)
+fn cert_fields(cert: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let (_, c, _) = tlv(cert)?;
+    let (_, tbs, _) = tlv(c)?;
+    let mut r = tbs;
+    if r.first() == Some(&0xa0) {
+        r = tlv(r)?.2;
+    }
+    let (_, serial, r) = tlv(r)?;
+    let r = tlv(r)?.2; // signature
+    let r = tlv(r)?.2; // issuer
+    let (_, validity, r) = tlv(r)?;
+    let r = tlv(r)?.2; // subject
+    let (spki, _) = tlv_full(r)?;
+    Some((serial.to_vec(), validity.to_vec(), spki.to_vec()))
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 证书（DER）的序列号，十六进制
+pub fn cert_serial(der_cert: &[u8]) -> Option<String> {
+    cert_fields(der_cert).map(|f| hexs(&f.0))
+}
+
+/// UTCTime / GeneralizedTime → Unix 时间
+fn parse_time(tag: u8, v: &[u8]) -> Option<u64> {
+    let t = std::str::from_utf8(v).ok()?.strip_suffix('Z')?;
+    let (y, rest) = match tag {
+        0x17 => {
+            let yy: i64 = t.get(..2)?.parse().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, t.get(2..)?)
+        }
+        0x18 => (t.get(..4)?.parse().ok()?, t.get(4..)?),
+        _ => return None,
+    };
+    let n = |i: usize| -> Option<i64> { rest.get(i..i + 2)?.parse().ok() };
+    let (mo, d, h, mi, se) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
+    // 公历日期 → 天数（Howard Hinnant 的 days_from_civil）
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + se).ok()
+}
+
+/// 证书（PEM）的 (序列号, notBefore, notAfter, SubjectPublicKeyInfo)
+pub fn cert_info(cert_pem: &str) -> Option<(String, u64, u64, Vec<u8>)> {
+    let c = pem_decode(cert_pem, "CERTIFICATE")?;
+    let (serial, validity, spki) = cert_fields(&c)?;
+    let (t1, v1, r) = tlv(&validity)?;
+    let (t2, v2, _) = tlv(r)?;
+    Some((
+        hexs(&serial),
+        parse_time(t1, v1)?,
+        parse_time(t2, v2)?,
+        spki,
+    ))
+}
+
+/// 用 CA 给 `spki` 这个公钥签一张网关证书（私钥不经过联邦）：返回 (证书 PEM, 序列号)。
+#[allow(clippy::too_many_arguments)]
+pub fn issue_for(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    cn: &str,
+    dns: &[String],
+    ips: &[[u8; 4]],
+    spki: &[u8],
+    now: u64,
+    secs: u64,
+) -> Result<(String, String), String> {
     let ca_cert = pem_decode(ca_cert_pem, "CERTIFICATE").ok_or("federation CA: no certificate")?;
     let ca_key = pem_decode(ca_key_pem, "PRIVATE KEY").ok_or("federation CA: no PKCS#8 key")?;
     let issuer = subject_of(&ca_cert).ok_or("federation CA certificate could not be parsed")?;
-    let (key, spki) = new_key()?;
+    let spki = spki.to_vec();
+    // notBefore 往前倒一点防时钟误差：一般 5 分钟，有效期很短的证书按十分之一（轮换按有效期的 2/3 算）
+    let back = 300.min(secs / 10);
     let mut san = Vec::new();
     for d in dns {
         san.push(der(0x82, d.as_bytes()));
@@ -174,16 +287,14 @@ pub fn issue(
         serial()?,
         seq(&[der(0x06, ECDSA_SHA256)]),
         issuer,
-        seq(&[utc_time(now.saturating_sub(300)), utc_time(now + secs)]),
+        seq(&[utc_time(now.saturating_sub(back)), utc_time(now + secs)]),
         name(cn, Some("ak federation gateway")),
         spki,
         der(0xa3, &exts),
     ]);
     let cert = finish(tbs, &ca_key)?;
-    Ok((
-        pem_encode(&cert, "CERTIFICATE"),
-        pem_encode(&key, "PRIVATE KEY"),
-    ))
+    let serial = cert_serial(&cert).unwrap_or_default();
+    Ok((pem_encode(&cert, "CERTIFICATE"), serial))
 }
 
 /// 双向 TLS 的服务端配置：证书和私钥是自己的，只收 `ca` 签的客户端证书。
@@ -351,5 +462,41 @@ mod tests {
         let seen = h.join().unwrap();
         assert_eq!(seen[0], "m2");
         assert_eq!(seen[2], "refused", "{seen:?}");
+    }
+
+    #[test]
+    fn csr_signed_without_the_private_key() {
+        let now = 1_767_000_000;
+        let (ca, ca_key) = generate_ca("ak-fed test CA", now).unwrap();
+        // 成员自己生成私钥和 CSR，联邦只拿到 CSR
+        let (key, spki) = new_key_pem().unwrap();
+        assert_eq!(key_spki(&key).as_deref(), Some(spki.as_slice()));
+        let csr = make_csr(&key, "m1").unwrap();
+        let der_csr = pem_decode(&csr, "CERTIFICATE REQUEST").unwrap();
+        let (_, req_spki, cn, _) = crate::certs::parse_request(&der_csr).unwrap();
+        assert_eq!(cn, "m1");
+        assert_eq!(req_spki, spki);
+        let (crt, serial) = issue_for(
+            &ca,
+            &ca_key,
+            "m1",
+            &[gateway_name("m1")],
+            &[],
+            &req_spki,
+            now,
+            90,
+        )
+        .unwrap();
+        let (sn, nb, na, cert_spki) = cert_info(&crt).unwrap();
+        assert_eq!(sn, serial);
+        assert_eq!(cert_spki, spki);
+        assert_eq!((nb, na), (now - 9, now + 90));
+        // 证书和成员自己的私钥能配成双向 TLS 的服务端
+        server_config(&crt, &key, &ca).unwrap();
+        // 另一把私钥配不上
+        let (other, _) = new_key_pem().unwrap();
+        assert_ne!(key_spki(&other).unwrap(), cert_spki);
+        assert_eq!(parse_time(0x17, b"261231235959Z"), Some(1_798_761_599));
+        assert_eq!(parse_time(0x18, b"20500101000000Z"), Some(2_524_608_000));
     }
 }

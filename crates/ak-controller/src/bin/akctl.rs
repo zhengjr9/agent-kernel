@@ -60,6 +60,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
                [--labels k=v,...] [--region R] [--zone Z]
                                       注册成员集群（令牌存进 Secret fed-system/<名>-credentials），等它 Ready
   fed unjoin <名> [--no-wait]          退出：联邦先删掉它在成员里建的东西，再删 Cluster
+  fed revoke <名>                      吊销这个集群的网关证书（别的成员的网关不再收它，成员换新私钥重新请求）
   fed clusters                        成员集群的健康和容量
   fed bindings [-n 命名空间|-A]        每个被分发的资源放在哪些集群、各几个副本、几个 Ready
   资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies clusteroverridepolicies resourcebindings clusterresourcebindings
@@ -1529,6 +1530,29 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
             die(&format!(
                 "cluster {name} is still leaving (see the federation's log)"
             ));
+        }
+        ["revoke", name, ..] => {
+            // 注解的值变了就吊销：用当前时间
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let patch = format!(
+                r#"{{"metadata":{{"annotations":{{"fed.ak.agent/revoke-certificates":"{t}"}}}}}}"#
+            );
+            match http(
+                server,
+                "PATCH",
+                &format!("/apis/{FED_API}/clusters/{name}"),
+                &patch,
+            ) {
+                Ok((200, _)) => println!(
+                    "the gateway certificates of cluster {name} are revoked; it will request a new one with a new key"
+                ),
+                Ok((404, _)) => die(&format!("cluster {name} is not a member")),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
         }
         ["clusters", ..] => {
             let j = fed_get(server, &format!("/apis/{FED_API}/clusters"));

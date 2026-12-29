@@ -70,6 +70,8 @@ jobs:
         run: ./scripts/multicluster-test.sh
       - name: federation control plane high availability (3 federation replicas, controllers only on the leader)
         run: ./scripts/fed-ha-test.sh
+      - name: multi-cluster services (endpoint selection, headless imports, SRV, caller egress policy, gateway certificate CSRs, rotation, revocation)
+        run: ./scripts/mcs-ext-test.sh
       - name: upload kernel image
         uses: actions/upload-artifact@v4
         with:
@@ -88,6 +90,7 @@ jobs:
             target/quickstart.*/
             target/multicluster.*/
             target/fed-ha/
+            target/mcs-ext/
             target/agent-runtime/*.log
             target/harness-test/
             target/webhook-test/*.log
