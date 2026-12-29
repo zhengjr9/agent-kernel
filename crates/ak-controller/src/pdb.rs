@@ -213,7 +213,8 @@ pub fn evict(s: &mut State, ns: &str, name: &str) -> Result<Outcome, String> {
         &format!("Evicted pod {ns}/{name} (eviction API)"),
     );
     s.disrupted.insert(id);
-    s.delete_pod(id);
+    // 驱逐和 DELETE 一样按 Pod 的宽限期优雅终止
+    crate::lifecycle::delete(s, id, None);
     Ok(Outcome::Evicted)
 }
 

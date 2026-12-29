@@ -102,6 +102,8 @@ pub mod httpc;
 pub mod oidc;
 // Job 的 suspend、Indexed、podFailurePolicy、successPolicy、TTL、条件
 pub mod jobx;
+// 探针、preStop / postStart、优雅终止
+pub mod lifecycle;
 
 use std::sync::{Arc, Mutex};
 

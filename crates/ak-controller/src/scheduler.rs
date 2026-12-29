@@ -130,7 +130,7 @@ pub fn tick(s: &mut State) -> usize {
             &format!("Marking for deletion Pod {who} (NoExecute taint on node {node})"),
         );
         s.disrupted.insert(id);
-        s.delete_pod(id);
+        crate::lifecycle::delete(s, id, None);
     }
     s.expire_adoptions();
     crate::governance::expire(s);

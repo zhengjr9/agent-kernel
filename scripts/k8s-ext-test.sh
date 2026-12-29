@@ -411,4 +411,117 @@ has "0-1" bash -c "kubectl get jobs -o jsonpath='{range .items[*]}{.metadata.nam
 kubectl delete cronjob cidx >/dev/null
 kubectl delete job idx perindex failjob paused deadline leader tolerant strict >/dev/null
 
+echo "== probes, preStop and graceful termination"
+cat > $T/probes.yaml <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: probed, labels: {app: probed}}
+spec:
+  volumes: [{name: d, emptyDir: {}}]
+  containers:
+  - name: agent
+    ports: [{name: web, containerPort: 8080}]
+    volumeMounts: [{name: d, mountPath: /data}]
+    readinessProbe: {httpGet: {path: /ready, port: web}, periodSeconds: 1, failureThreshold: 1}
+  program: |
+    "REQUEST_PATH" env@ "/ready" = if "/data/ready" file@ drop "ready" emit else "hello" emit then
+---
+apiVersion: v1
+kind: Service
+metadata: {name: probed}
+spec:
+  selector: {app: probed}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unlive}
+spec:
+  containers:
+  - name: agent
+    ports: [{containerPort: 8080}]
+    livenessProbe: {httpGet: {path: /live, port: 8080}, periodSeconds: 1, failureThreshold: 2}
+  program: '"not alive" throw'
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: slowstart}
+spec:
+  containers:
+  - name: agent
+    ports: [{containerPort: 8080}]
+    startupProbe: {tcpSocket: {port: 8080}, periodSeconds: 1}
+    readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 1}
+  program: '"up" emit'
+Y
+kubectl apply -f $T/probes.yaml >/dev/null
+wait_for "a failing readinessProbe keeps the pod Running but not Ready" 30 has "^Running False false$" \
+  jp pod/probed '{.status.phase} {.status.conditions[?(@.type=="Ready")].status} {.status.containerStatuses[0].ready}'
+wait_for "Unhealthy Warning event: Readiness probe failed" 20 has "Warning +Unhealthy .*Readiness probe failed: HTTP probe failed with statuscode: 5" kubectl events --for pod/probed
+[[ -z $(kubectl get endpoints probed -o jsonpath='{.subsets[*].addresses[*].ip}') ]] && pass "a not-ready pod is not an endpoint" || fail "endpoints: $(kubectl get endpoints probed -o yaml)"
+kubectl exec probed -- '"/data/ready" "ok" file!' >/dev/null
+wait_for "after the probe passes the pod is Ready and an endpoint" 30 bash -c "[[ \$(kubectl get pod probed -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}') == True && -n \$(kubectl get endpoints probed -o jsonpath='{.subsets[*].addresses[*].ip}') ]]"
+has "^hello$" kubectl get --raw /api/v1/namespaces/default/services/probed/proxy/ && pass "the Service reaches the ready pod" || fail "probed service"
+has '"port":8080' kubectl get pod probed -o jsonpath='{.spec.containers[0].readinessProbe}' && pass "the probe is in the pod spec (named port resolved)" || fail "probe spec: $(kubectl get pod probed -o jsonpath='{.spec.containers[0]}')"
+wait_for "a failing livenessProbe restarts the container" 40 has "^[1-9]" jp pod/unlive '{.status.containerStatuses[0].restartCount}'
+has "Container agent failed liveness probe, will be restarted" kubectl events --for pod/unlive && pass "Killing event names the liveness probe" || fail "liveness events: $(kubectl events --for pod/unlive 2>&1 | tail -5)"
+wait_for "startupProbe then readinessProbe (tcpSocket) make the pod Ready" 30 has "^True true$" \
+  jp pod/slowstart '{.status.conditions[?(@.type=="Ready")].status} {.status.containerStatuses[0].started}'
+has "must specify exactly one handler type" bash -c "printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: badprobe}\nspec:\n  program: x\n  containers: [{name: agent, readinessProbe: {periodSeconds: 1}}]\n' | kubectl apply -f - 2>&1" \
+  && pass "a probe without a handler is rejected" || fail "probe validation"
+kubectl delete pod unlive slowstart --wait=false >/dev/null
+cat > $T/graceful.yaml <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: graceful, labels: {app: graceful}}
+spec:
+  terminationGracePeriodSeconds: 20
+  containers:
+  - name: agent
+    ports: [{containerPort: 8080}]
+    lifecycle: {preStop: {sleep: {seconds: 4}}}
+  program: '"x" emit'
+---
+apiVersion: v1
+kind: Service
+metadata: {name: graceful}
+spec:
+  selector: {app: graceful}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: worker}
+spec:
+  terminationGracePeriodSeconds: 3
+  program: '60000 sleep "done" emit'
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: forced}
+spec:
+  terminationGracePeriodSeconds: 600
+  program: '60000 sleep'
+Y
+kubectl apply -f $T/graceful.yaml >/dev/null
+wait_for "graceful, worker and forced pods run" 30 bash -c "[[ \$(kubectl get pods graceful worker forced -o jsonpath='{.items[*].status.phase}') == 'Running Running Running' && -n \$(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]]"
+T0=$(date +%s)
+kubectl delete pod graceful worker --wait=false >/dev/null
+has "graceful +Terminating" kubectl get pod graceful && pass "kubectl get shows Terminating during preStop" || fail "terminating: $(kubectl get pod graceful 2>&1)"
+has "^20 20[0-9-]+T" jp pod/graceful '{.metadata.deletionGracePeriodSeconds} {.metadata.deletionTimestamp}' \
+  && pass "deletionTimestamp and deletionGracePeriodSeconds are set" || fail "deletion fields: $(kubectl get pod graceful -o jsonpath='{.metadata}')"
+[[ -z $(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]] && pass "a terminating pod leaves the endpoints at once" || fail "terminating endpoints"
+kubectl wait --for=delete pod/graceful --timeout=30s >/dev/null 2>&1
+D=$(( $(date +%s) - T0 ))
+(( D >= 3 && D <= 12 )) && pass "the service pod stops after the 4s preStop sleep (${D}s)" || fail "preStop timing: ${D}s"
+kubectl wait --for=delete pod/worker --timeout=30s >/dev/null 2>&1
+D=$(( $(date +%s) - T0 ))
+(( D >= 2 && D <= 12 )) && has "grace period of 3s expired" kubectl get events --field-selector involvedObject.name=worker \
+  && pass "a running AgentScript pod keeps running until terminationGracePeriodSeconds (3s), then is killed (${D}s)" || fail "worker grace: ${D}s $(kubectl get events 2>&1 | grep worker | tail -3)"
+T0=$(date +%s)
+kubectl delete pod forced --grace-period=0 --force >/dev/null 2>&1
+(( $(date +%s) - T0 <= 3 )) && ! kubectl get pod forced >/dev/null 2>&1 && pass "--grace-period=0 --force deletes at once" || fail "forced delete"
+kubectl delete pod probed --wait=false >/dev/null
+kubectl delete service probed graceful >/dev/null
+
 echo "k8s extensions test passed"

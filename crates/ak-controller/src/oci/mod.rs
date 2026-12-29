@@ -1418,6 +1418,10 @@ pub fn after_exit(s: &mut State, id: u64) -> bool {
     let Some(pi) = &t.spec.image else {
         return false;
     };
+    // 正在优雅终止的 Pod 退出了就是结束了，不重启（见 lifecycle.rs）
+    if t.life.deleting.is_some() {
+        return false;
+    }
     let restart = match pi.restart_policy.as_str() {
         "Always" => t.phase.finished(),
         "OnFailure" => t.phase == Phase::Failed,

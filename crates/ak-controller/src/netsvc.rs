@@ -765,6 +765,7 @@ pub fn endpoints(
             t.meta.namespace == ns
                 && t.phase == crate::state::Phase::Running
                 && t.reason.is_empty()
+                && crate::lifecycle::ready(t)
                 && (!t.spec.ports.is_empty() || image_server(t))
                 && selected(svc, t)
         })

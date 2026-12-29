@@ -1337,6 +1337,7 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
         p if crate::hpa::WARNING_REASONS.contains(&p) => (p, true),
         p if crate::jobx::WARNING_REASONS.contains(&p) => (p, true),
+        "Unhealthy" | "FailedPreStopHook" | "FailedPostStartHook" => (e.point.as_str(), true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
@@ -1933,7 +1934,11 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     "{:<10} {:<26} {:<10} {:<12} {:>8} {:>9} {:>5}",
                     t.meta.namespace,
                     t.meta.name,
-                    t.phase.name(),
+                    if crate::lifecycle::terminating(t) {
+                        "Terminating"
+                    } else {
+                        t.phase.name()
+                    },
                     t.node.as_deref().unwrap_or("<none>"),
                     t.attempts,
                     t.fuel_used,
@@ -4901,7 +4906,25 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     return r;
                 }
             }
-            if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
+            let deleted = if t.kind == Kind::Pod {
+                // gracePeriodSeconds：查询参数或请求体里的 DeleteOptions（kubectl delete --grace-period）
+                let grace = req
+                    .query
+                    .get("gracePeriodSeconds")
+                    .and_then(|g| g.parse::<i64>().ok())
+                    .or_else(|| {
+                        Json::parse(&req.body)
+                            .ok()?
+                            .get("gracePeriodSeconds")?
+                            .i64()
+                    })
+                    .map(|g| g.max(0) as u64);
+                s.find_pod(&ns, name)
+                    .is_some_and(|id| crate::lifecycle::delete(&mut s, id, grace))
+            } else {
+                t.kind.writable() && delete(&mut s, t.kind, &ns, name)
+            };
+            if deleted {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
             } else if !t.kind.writable() {
                 status_err(

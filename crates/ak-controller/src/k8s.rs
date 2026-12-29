@@ -792,6 +792,7 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             .and_then(Json::bool),
         env: parse_env(spec)?,
         image,
+        life: crate::lifecycle::parse(spec)?,
     })
 }
 
@@ -914,10 +915,11 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         )
         .raw(
             "terminationGracePeriodSeconds",
-            &s.image
-                .as_ref()
-                .map(|p| p.grace().to_string())
-                .unwrap_or_else(|| "30".into()),
+            &s.life
+                .grace
+                .or(s.image.as_ref().map(|p| p.grace()))
+                .unwrap_or(30)
+                .to_string(),
         )
         .raw(
             "imagePullSecrets",
@@ -938,12 +940,14 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw(
             "containers",
             &format!(
-                r#"[{{{}"stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                r#"[{{{}{}"stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
                 // OCI 镜像的容器：镜像、command、args、workingDir、imagePullPolicy；AgentScript 是一个叫 agent 的“容器”
                 match &s.image {
                     Some(p) => format!("{},", crate::oci::container_fields(p)),
                     None => r#""name":"agent","image":"agentscript","#.to_string(),
                 },
+                // 探针和 lifecycle（见 lifecycle.rs）
+                crate::lifecycle::container_fields(&s.life),
                 s.stdin,
                 s.tty,
                 env,
@@ -1197,14 +1201,25 @@ pub fn pod_json(t: &Task) -> String {
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "Pod")
-        .raw("metadata", &meta_json(&pod_meta(t), t.created))
+        .raw("metadata", &{
+            let m = meta_json(&pod_meta(t), t.created);
+            match crate::lifecycle::deletion_fields(t) {
+                // 优雅终止中：deletionTimestamp（= 开始删除的时间 + 宽限期）和 deletionGracePeriodSeconds
+                Some((ts, g)) if m.ends_with('}') => format!(
+                    r#"{},"deletionTimestamp":"{ts}","deletionGracePeriodSeconds":{g}}}"#,
+                    &m[..m.len() - 1]
+                ),
+                _ => m,
+            }
+        })
         .raw("spec", &spec_json_on(&t.spec, t.node.as_deref()))
         .raw("status", &status)
         .finish()
 }
 
 fn pod_conditions(t: &Task) -> String {
-    let running = t.phase == Phase::Running;
+    // Ready：在跑、readinessProbe / startupProbe 过了、没在终止（见 lifecycle.rs）
+    let running = crate::lifecycle::ready(t);
     let cond = |ty: &str, ok: bool, reason: &str| {
         let mut o = Obj::new()
             .s("type", ty)
@@ -1345,22 +1360,8 @@ fn container_status(t: &Task) -> String {
         .s("image", &image)
         .s("imageID", &image_id)
         .s("containerID", &cid)
-        .raw(
-            "ready",
-            if t.phase == Phase::Running {
-                "true"
-            } else {
-                "false"
-            },
-        )
-        .raw(
-            "started",
-            if t.phase == Phase::Running {
-                "true"
-            } else {
-                "false"
-            },
-        )
+        .b("ready", crate::lifecycle::ready(t))
+        .b("started", crate::lifecycle::started(t))
         .n("restartCount", t.attempts.saturating_sub(1) as u64)
         .raw("state", &state)
         .raw(
@@ -2136,6 +2137,8 @@ fn spawn_pod(
 pub fn reconcile(s: &mut State) {
     // 先绑定卷，Pod 才能调度
     crate::storage::reconcile(s);
+    // 探针、优雅终止
+    crate::lifecycle::tick(s);
     // CronJob 先建 Job，再由 Job 控制器在同一轮里起 Pod
     crate::workloads::reconcile(s);
     reconcile_jobs(s);
@@ -2206,6 +2209,7 @@ pub fn sets_mut<'a>(
 fn ready_for(s: &State, id: u64, min_ready: u64) -> bool {
     s.tasks.get(&id).is_some_and(|t| {
         t.reason.is_empty()
+            && crate::lifecycle::ready(t)
             && t.started
                 .is_some_and(|st| unix_now().saturating_sub(st) >= min_ready)
     })

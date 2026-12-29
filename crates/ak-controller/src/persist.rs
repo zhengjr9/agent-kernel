@@ -686,6 +686,7 @@ fn pod_json(_: &u64, t: &Task) -> String {
         .n("served", t.served)
         .n("serve_errors", t.serve_errors)
         .n("denied", t.denied)
+        .raw("deleting", &crate::lifecycle::persist_json(t))
         .finish()
 }
 
@@ -722,6 +723,7 @@ fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
                 .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE),
             sched_event_at: None,
             nominated: None,
+            life: crate::lifecycle::restore(p.get("deleting")),
         },
     );
     s.next_task = s.next_task.max(id);
