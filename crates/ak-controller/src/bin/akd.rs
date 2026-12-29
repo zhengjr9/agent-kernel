@@ -61,6 +61,10 @@ const HELP: &str = "akd [选项]
   --fed-gateway ADDR  成员集群：联邦网关监听地址（比如 0.0.0.0:7443）。别的成员经这里访问本集群导出的 Service
                       （双向 TLS，证书由联邦签发、写在 Secret fed-system/fed-gateway 里，加入联邦之前拒绝所有连接）
   --hpa-sync-period SECS HorizontalPodAutoscaler 控制器一轮的间隔（默认 15）
+  --audit-policy-file FILE  审计策略（audit.k8s.io/v1 的 Policy，YAML 或 JSON）
+  --audit-log-path FILE 审计日志（一行一个 JSON 事件，`-` 是标准输出；要和 --audit-policy-file 一起用）
+  --audit-log-maxsize MB  审计日志到这么大就换一个文件（默认 0，不换）
+  --audit-log-maxbackup N 换下来的旧审计日志最多留几个（默认 0，都留）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
   AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
@@ -100,6 +104,10 @@ fn main() {
     let mut image_cache: Option<PathBuf> = None;
     let mut insecure_registries: Vec<String> = Vec::new();
     let mut require_signed = false;
+    let mut audit_policy: Option<String> = None;
+    let mut audit_log: Option<String> = None;
+    let mut audit_max: u64 = 0;
+    let mut audit_backup: usize = 0;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -222,6 +230,18 @@ fn main() {
                     f.display()
                 );
             }
+            "--audit-policy-file" => audit_policy = Some(val("--audit-policy-file")),
+            "--audit-log-path" => audit_log = Some(val("--audit-log-path")),
+            "--audit-log-maxsize" => {
+                audit_max = val("--audit-log-maxsize")
+                    .parse()
+                    .unwrap_or_else(|_| die("--audit-log-maxsize needs a number of megabytes"))
+            }
+            "--audit-log-maxbackup" => {
+                audit_backup = val("--audit-log-maxbackup")
+                    .parse()
+                    .unwrap_or_else(|_| die("--audit-log-maxbackup needs a number"))
+            }
             "--hpa-sync-period" => {
                 ak_controller::hpa::set_sync_period(std::time::Duration::from_secs(
                     val("--hpa-sync-period")
@@ -237,6 +257,18 @@ fn main() {
             }
             o => die(&format!("unknown argument {o}")),
         }
+    }
+    match (&audit_policy, &audit_log) {
+        (Some(p), Some(l)) => {
+            let text =
+                std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("read {p}: {e}")));
+            let policy = ak_controller::audit::Policy::parse(&text).unwrap_or_else(|e| die(&e));
+            ak_controller::audit::configure(policy, l, audit_max, audit_backup)
+                .unwrap_or_else(|e| die(&e));
+            eprintln!("[akd] audit log on: {l}");
+        }
+        (None, None) => {}
+        _ => die("--audit-policy-file and --audit-log-path go together"),
     }
     let st = new_state();
     st.lock().unwrap().cluster_ca = cluster_ca;

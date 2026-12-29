@@ -5222,12 +5222,22 @@ pub(crate) fn watch_loop<W: Write>(
         Ok(f) => f,
         Err(e) => return crate::api::write_resp(stream, &bad(&e)),
     };
-    let timeout: u64 = req
+    let mut timeout: u64 = req
         .query
         .get("timeoutSeconds")
         .and_then(|v| v.parse().ok())
         .unwrap_or(300)
         .min(1800);
+    // 请求的 `timeout`（Go 的时长写法，kubectl --request-timeout 发的）也管住 watch，和 k8s 一样
+    // （0 是不限）
+    if let Some(t) = req
+        .query
+        .get("timeout")
+        .and_then(|v| go_duration_secs(v))
+        .filter(|t| *t > 0)
+    {
+        timeout = timeout.min(t);
+    }
     let from_rv = req
         .query
         .get("resourceVersion")
@@ -5372,6 +5382,37 @@ pub(crate) fn watch_loop<W: Write>(
     }
     stream.write_all(b"0\r\n\r\n")?;
     stream.flush()
+}
+
+/// Go 的时长（`2s`、`1m30s`、`500ms`、`1h`）→ 秒（向上取整）
+pub fn go_duration_secs(v: &str) -> Option<u64> {
+    let mut total = 0f64;
+    let mut rest = v.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let n_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..n_end].parse().ok()?;
+        rest = &rest[n_end..];
+        let u_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let mul = match &rest[..u_end] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += n * mul;
+        rest = &rest[u_end..];
+    }
+    Some(total.ceil() as u64)
 }
 
 fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Result<()> {

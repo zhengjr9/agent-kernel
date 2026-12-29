@@ -94,6 +94,8 @@ pub mod yaml;
 // HorizontalPodAutoscaler 和指标 API（metrics.k8s.io、custom.metrics.k8s.io）
 pub mod hpa;
 pub mod metrics;
+// API 审计日志（audit.k8s.io/v1）
+pub mod audit;
 
 use std::sync::{Arc, Mutex};
 

@@ -39,7 +39,28 @@ mkdir -p $T
 TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '%s,alice,system:masters\n' "$TOKEN" > $T/tokens.csv
 scripts/gen-cert.sh $T/tls 127.0.0.1 >/dev/null
-./target/release/akd --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
+cat > $T/audit-policy.yaml <<'Y'
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+rules:
+- level: None
+  nonResourceURLs: ["/healthz*", "/version", "/openapi*", "/api", "/apis", "/apis/*"]
+- level: None
+  users: ["system:serviceaccount:kube-system:horizontal-pod-autoscaler"]
+- level: RequestResponse
+  resources:
+  - group: ""
+    resources: [configmaps]
+- level: Request
+  verbs: [create, patch, update]
+  resources:
+  - group: ""
+    resources: [secrets]
+- level: Metadata
+  omitStages: [RequestReceived]
+Y
+./target/release/akd --audit-policy-file $T/audit-policy.yaml --audit-log-path $T/audit.log --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
   --https $API --tls-cert $T/tls/server.crt --tls-key $T/tls/server.key \
   --hpa-sync-period 2 \
   2>$T/akd.log &
@@ -137,5 +158,53 @@ wait_for "a missing target gives AbleToScale=False FailedGetScale" 20 has "Faile
 has '"kind":"MetricValueList"' kubectl get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/requests_per_second' \
   && pass "custom.metrics.k8s.io serves requests_per_second for pods" || fail "custom metrics: $(kubectl get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/requests_per_second' 2>&1)"
 kubectl delete hpa busy rps >/dev/null
+
+echo "== audit log (audit.k8s.io/v1)"
+kubectl create configmap audited --from-literal=k=v >/dev/null
+kubectl create secret generic audited-s --from-literal=p=q >/dev/null
+kubectl --as=bob get pods >/dev/null 2>&1 || true
+curl -sk --noproxy '*' -o /dev/null https://$API/api/v1/pods
+kubectl get pods -w --request-timeout=2s >/dev/null 2>&1 || true
+# 服务端在 timeoutSeconds 到了以后结束 watch，再记 ResponseComplete
+sleep 3
+ev() { python3 - "$T/audit.log" "$@" <<'PY'
+import json, sys
+log, want = sys.argv[1], sys.argv[2]
+evs = [json.loads(l) for l in open(log)]
+def first(f):
+    for e in evs:
+        if f(e): return e
+    return None
+if want == "configmap":
+    e = first(lambda e: e.get("objectRef", {}).get("resource") == "configmaps" and e["verb"] == "create")
+    ok = e and e["level"] == "RequestResponse" and e["requestObject"]["data"] == {"k": "v"} \
+        and e["responseObject"]["metadata"]["name"] == "audited" and e["objectRef"]["name"] == "audited" \
+        and e["responseStatus"]["code"] == 201 and e["user"]["username"] == "alice" \
+        and e["annotations"]["authorization.k8s.io/decision"] == "allow" and e["sourceIPs"] == ["127.0.0.1"]
+elif want == "secret":
+    e = first(lambda e: e.get("objectRef", {}).get("resource") == "secrets" and e["verb"] == "create")
+    ok = e and e["level"] == "Request" and "requestObject" in e and "responseObject" not in e
+elif want == "impersonation":
+    e = first(lambda e: e.get("impersonatedUser", {}).get("username") == "bob")
+    ok = e and e["user"]["username"] == "alice" and e["responseStatus"]["code"] == 403 \
+        and e["annotations"]["authorization.k8s.io/decision"] == "forbid"
+elif want == "anonymous":
+    e = first(lambda e: e["responseStatus"]["code"] == 401)
+    ok = e and e["user"] == {} and e["responseStatus"]["reason"] == "Unauthorized"
+elif want == "watch":
+    st = [e for e in evs if e["verb"] == "watch" and e["objectRef"]["resource"] == "pods"]
+    ok = {e["stage"] for e in st} >= {"ResponseStarted", "ResponseComplete"} and len({e["auditID"] for e in st}) >= 1
+elif want == "omitted":
+    ok = not any(e["stage"] == "RequestReceived" for e in evs) and not any(e["requestURI"].startswith("/version") for e in evs) \
+        and not any("horizontal-pod-autoscaler" in e["user"].get("username", "") for e in evs)
+sys.exit(0 if ok else 1)
+PY
+}
+ev configmap && pass "RequestResponse: configmap create has requestObject, responseObject, objectRef name, decision" || fail "audit configmap: $(grep configmaps $T/audit.log | head -2)"
+ev secret && pass "Request level: secret create has requestObject but no responseObject" || fail "audit secret"
+ev impersonation && pass "kubectl --as: user is the real user, impersonatedUser bob, 403 forbid" || fail "audit impersonation"
+ev anonymous && pass "an unauthenticated request is logged with an empty user and 401" || fail "audit 401"
+ev watch && pass "a watch has ResponseStarted and ResponseComplete stages" || fail "audit watch: $(grep '"watch"' $T/audit.log | head -2)"
+ev omitted && pass "omitStages, level None rules (users, nonResourceURLs) are honoured" || fail "audit omitted"
 
 echo "k8s extensions test passed"
