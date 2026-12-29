@@ -11,6 +11,12 @@
 //!   回到进入用户态的那个内核调用点（`process::Process::enter` 返回）。用户进程跑在调度器的内核线程里，
 //!   所以时钟中断打断用户程序以后，那个线程回到内核再决定让不让出 CPU（见 process.rs）。
 //!
+//! 桩在高半区的别名地址上执行（IDT 里的门、IDTR 都是别名地址，见 paging.rs）：从用户态进来时 CR3 还是进程的，
+//! 里面只有内核的别名。所以每个桩先看 CR3，不是内核的就换上（`IDT_KCR3` 宏），再用绝对地址调 Rust 的
+//! 处理函数（处理函数照常在低地址上跑）。非 IST 的向量只有从用户态来（之后不再从这个帧返回，
+//! 回到 enter 的调用点）和内核态（CR3 本来就是内核的）两种，所以不用把用户的 CR3 换回去；
+//! 回用户态那条 iretq 出错的情况也是按用户态陷入处理。IST 上的向量按值保存、恢复 CR3（entry.rs）。
+//!
 //! 双重错误 IST1、NMI IST2、机器检查 IST3、#DB IST4（偏执入口，见 entry.rs），每个 CPU 的 TSS 各有一套，
 //! 见 gdt.rs。缺页不走 IST：内核栈溢出时缺页的帧压不上去，变成双重错误，在 IST1 上报告。
 use core::arch::{asm, global_asm};
@@ -18,6 +24,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 global_asm!(
     r#"
+    // 在别名地址上执行：CR3 不是内核的（从用户态来）就换成内核的；只用栈上的一个临时位置
+    .macro IDT_KCR3
+    push rax
+    mov rax, cr3
+    cmp rax, qword ptr [rip + AK_KERNEL_CR3]
+    je 81f
+    mov rax, qword ptr [rip + AK_KERNEL_CR3]
+    mov cr3, rax
+81:
+    pop rax
+    .endm
+    // 用绝对地址调 Rust 的处理函数（低地址；桩自己在别名地址上，rel32 的 call 会落到别名上）
+    .macro IDT_CALL f
+    mov rax, offset \f
+    call rax
+    .endm
+
     .macro ISR_NOERR n
     isr_\n:
         push 0
@@ -96,6 +119,7 @@ isr_2:
 
     // 栈上（从低到高）：向量、错误码、rip、cs、rflags、rsp、ss；保存完 15 个通用寄存器后 cs 在 [rsp + 18*8]
 irq_common:
+    IDT_KCR3
     test qword ptr [rsp + 24], 3
     jz 1f
     swapgs
@@ -121,7 +145,7 @@ irq_common:
     jnz 5f
     mov rbx, rsp
     and rsp, -16
-    call ak_irq
+    IDT_CALL ak_irq
     mov rsp, rbx
     pop r15
     pop r14
@@ -143,12 +167,13 @@ irq_common:
 5:
     // 用户态被中断：分发完回到进程运行时（不返回）
     and rsp, -16
-    call ak_user_irq
+    IDT_CALL ak_user_irq
 6:
     hlt
     jmp 6b
 
 isr_common:
+    IDT_KCR3
     test qword ptr [rsp + 24], 3
     jnz 3f
     // 内核态：出错的是不是回用户态的那条 iretq（ak_user_iret）？是的话 GS 已经是用户的，
@@ -177,7 +202,7 @@ isr_common:
     push r15
     mov rdi, rsp
     and rsp, -16
-    call ak_bad_iret
+    IDT_CALL ak_bad_iret
     ud2
 3:
     swapgs
@@ -205,7 +230,7 @@ isr_common:
     // 内核态：预期中的（测试用的 int3）处理完返回，其余的崩溃停机（entry.rs 的 ak_kernel_trap）
     mov rbx, rsp
     and rsp, -16
-    call ak_kernel_trap
+    IDT_CALL ak_kernel_trap
     mov rsp, rbx
     pop r15
     pop r14
@@ -226,7 +251,7 @@ isr_common:
     iretq
 5:
     and rsp, -16
-    call ak_user_trap
+    IDT_CALL ak_user_trap
 4:
     hlt
     jmp 4b
@@ -418,6 +443,8 @@ pub fn init() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         for (v, &h) in ak_isr_table.iter().enumerate() {
+            // 门里是桩的别名地址：用户态时 CR3 里只有内核的别名
+            let h = crate::paging::alias(h);
             use crate::entry::{IST_DB, IST_DF, IST_MC, IST_NMI};
             let ist: u64 = match v {
                 1 => IST_DB,
@@ -455,7 +482,7 @@ pub fn load() {
         let idt = &*core::ptr::addr_of!(IDT);
         let r = Idtr {
             limit: (512 * 8 - 1) as u16,
-            base: idt.0.as_ptr() as u64,
+            base: crate::paging::alias(idt.0.as_ptr() as u64),
         };
         asm!("lidt [{}]", in(reg) &r, options(readonly, nostack));
     }

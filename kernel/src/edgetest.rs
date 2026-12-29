@@ -308,7 +308,11 @@ fn basic_tests(t: &mut Tally) {
 
 fn gs_is_kernel() -> bool {
     let c = crate::sched::this_cpu();
-    unsafe { crate::io::rdmsr(0xC000_0101) == crate::sched::cpu(c) as *const _ as u64 }
+    // GS 基址是每 CPU 数据的别名地址（见 paging.rs）
+    unsafe {
+        crate::io::rdmsr(0xC000_0101)
+            == crate::paging::alias(crate::sched::cpu(c) as *const _ as u64)
+    }
 }
 
 struct Stress {

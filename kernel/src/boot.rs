@@ -1,7 +1,7 @@
 //! PVH 启动入口：QEMU/Firecracker/cloud-hypervisor 都能直接用 `-kernel` 加载这个 ELF。
 //!
 //! 进入时处于 32 位保护模式、未开分页，`ebx` 指向 `hvm_start_info`。
-//! 这里建一张恒等映射前 1 GiB（2 MiB 大页）的临时页表，打开 PAE + 长模式 + 分页，
+//! 这里建一张恒等映射前 1 GiB（2 MiB 大页）的临时页表（高半区 PML4 第 256 项是同一份的别名），打开 PAE + 长模式 + 分页，
 //! 装载 64 位 GDT，跳到 64 位代码，设置栈后调用 `kmain(start_info)`。
 //! 进了 Rust 之后 `paging::init` 换成内核自己的四级页表（映射全部内存、按段设权限、保护页），
 //! `gdt::init` 换成带 TSS 和用户态段的 GDT。
@@ -28,6 +28,9 @@ pvh_start32:
     mov eax, offset boot_pdpt
     or eax, 3
     mov dword ptr [boot_pml4], eax
+    // 高半区别名（PML4 第 256 项，同一张 PDPT）：GDT、IDT、TSS、每 CPU 数据从一开始就按别名地址装
+    //（见 paging.rs），所以启动页表里也要有
+    mov dword ptr [boot_pml4 + 256*8], eax
 
     mov eax, offset boot_pd
     or eax, 3

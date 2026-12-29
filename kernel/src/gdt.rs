@@ -13,6 +13,9 @@
 //! 那几块栈（boot.rs、entry.rs），其余 CPU 的从 kstack.rs 分（下面都是不映射的保护区，
 //! 启动它们之前由启动处理器分好，见 [`prepare_ap`]）。
 //! VMX 的 VM exit 要求宿主 TR 非零，vmx.rs 用当前 CPU 的 TSS（选择子 0x18）。
+//!
+//! GDT、TSS 的基址和 TSS 里的栈指针都是高半区的别名地址（`paging::alias`）：用户态时 CR3 是进程的，
+//! 里面没有内核的恒等映射，CPU 投递中断时读 GDT / TSS、往中转栈或 IST 栈上压帧都发生在换 CR3 之前。
 use crate::sched::MAX_CPUS;
 use core::arch::asm;
 
@@ -77,14 +80,14 @@ pub fn tss_addr() -> u64 {
 }
 
 fn tss_of(c: usize) -> u64 {
-    unsafe { core::ptr::addr_of!(TSS[c]) as u64 }
+    crate::paging::alias(unsafe { core::ptr::addr_of!(TSS[c]) as u64 })
 }
 
-/// 第 `c` 个 CPU 的 GDT：(基址, 界限)。AP 的启动跳板用它装 GDT。
+/// 第 `c` 个 CPU 的 GDT：(基址（别名地址）, 界限)。AP 的启动跳板在长模式里用它装 GDT。
 pub fn gdtr(c: usize) -> (u64, u16) {
     unsafe {
         (
-            core::ptr::addr_of!(GDT[c]) as u64,
+            crate::paging::alias(core::ptr::addr_of!(GDT[c]) as u64),
             (core::mem::size_of::<Gdt>() - 1) as u16,
         )
     }
@@ -96,7 +99,7 @@ fn prepare(c: usize, s: &crate::entry::Stacks) {
     let ist = crate::entry::setup(c, s);
     unsafe {
         let tss = &mut *core::ptr::addr_of_mut!(TSS[c]);
-        tss.rsp[0] = s.rsp0.0;
+        tss.rsp[0] = crate::paging::alias(s.rsp0.0);
         tss.ist = ist;
         let base = tss_of(c);
         let limit = (core::mem::size_of::<Tss>() - 1) as u64;

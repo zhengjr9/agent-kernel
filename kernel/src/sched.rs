@@ -100,7 +100,8 @@ pub struct Thread {
     pub preempted: u64,
 }
 
-/// 每个 CPU 的数据，GS 基址指向它（`gs:[0]` 是自己的地址）。
+/// 每个 CPU 的数据，GS 基址指向它的别名地址（`gs:[0]` 是自己的别名地址；用户态陷入时 CR3 还是
+/// 进程的，入口汇编在换 CR3 之前就经 GS 访问它，见 paging.rs）。
 ///
 /// 接着的三个字段给用户态进程的进出内核用（process.rs 的汇编按 [`OFF_USER_KRSP`] 这些偏移经 GS 访问）：
 /// 进用户态的那个内核线程的栈指针、当前进程的寄存器现场、SYSCALL 入口暂存的用户栈指针。
@@ -111,6 +112,8 @@ pub struct PerCpu {
     pub user_krsp: u64,
     pub user_ctx: u64,
     pub user_scratch: u64,
+    /// 要进用户态的进程的 CR3（进用户态的汇编最后一步装上）
+    pub user_cr3: u64,
     pub index: usize,
     pub apic_id: u32,
     pub online: AtomicBool,
@@ -136,6 +139,7 @@ impl PerCpu {
             user_krsp: 0,
             user_ctx: 0,
             user_scratch: 0,
+            user_cr3: 0,
             index: 0,
             apic_id: 0,
             online: AtomicBool::new(false),
@@ -156,6 +160,7 @@ impl PerCpu {
 pub const OFF_USER_KRSP: usize = core::mem::offset_of!(PerCpu, user_krsp);
 pub const OFF_USER_CTX: usize = core::mem::offset_of!(PerCpu, user_ctx);
 pub const OFF_USER_SCRATCH: usize = core::mem::offset_of!(PerCpu, user_scratch);
+pub const OFF_USER_CR3: usize = core::mem::offset_of!(PerCpu, user_cr3);
 
 static mut CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 /// 上线了的 CPU 数
@@ -204,7 +209,7 @@ pub fn this_cpu() -> usize {
 /// 把 GS 基址指向第 `i` 个 CPU 的数据（每个 CPU 上线时调一次，要在任何每 CPU 访问之前）。
 pub fn set_gs(i: usize, apic_id: u32) {
     let c = cpu_mut(i);
-    c.self_ptr = c as *const PerCpu as u64;
+    c.self_ptr = crate::paging::alias(c as *const PerCpu as u64);
     c.index = i;
     c.apic_id = apic_id;
     unsafe { crate::io::wrmsr(0xC000_0101, c.self_ptr) };
@@ -213,7 +218,7 @@ pub fn set_gs(i: usize, apic_id: u32) {
 /// 只记下第 `i` 个 CPU 的编号和 APIC ID（启动 AP 之前由启动处理器填）。
 pub fn set_gs_slot(i: usize, apic_id: u32) {
     let c = cpu_mut(i);
-    c.self_ptr = c as *const PerCpu as u64;
+    c.self_ptr = crate::paging::alias(c as *const PerCpu as u64);
     c.index = i;
     c.apic_id = apic_id;
 }

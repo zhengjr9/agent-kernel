@@ -238,8 +238,11 @@ fn paging_tests(t: &mut Tally) {
         let (pa, fl) = a.translate(USER_BASE)?;
         let good = fl & U != 0
             && fl & W != 0
-            && a.map(0x100000, pa, W) == Err(MapErr::BadAddress)
+            && a.map(0x1000, pa, W) == Err(MapErr::BadAddress)
+            && a.map(crate::paging::alias(0x100000), pa, W) == Err(MapErr::BadAddress)
             && a.map_new(USER_BASE, 0) == Err(MapErr::Exists)
+            // 内核的映像只在别名上，而且不是用户页
+            && a.translate(crate::paging::alias(0x100000)).is_none()
             && a.translate(0x100000).is_none();
         Some(good)
     })()

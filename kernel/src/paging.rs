@@ -1,8 +1,12 @@
 //! 内核自己的四级页表，以及用户进程的地址空间。
 //!
-//! 内核地址空间（PML4 第 0 项，所有进程共享，用户态不可访问）：
-//! - 物理内存恒等映射（虚拟地址 = 物理地址）：`[0, 4 GiB)` 全部映射（内存表里不是可用内存的
+//! 内核地址空间（内核的 CR3）：
+//! - PML4 第 0 项：物理内存恒等映射（虚拟地址 = 物理地址）：`[0, 4 GiB)` 全部映射（内存表里不是可用内存的
 //!   2 MiB 块按不可缓存映射，留给 LAPIC / IOAPIC / PCI BAR 之类的 MMIO），4 GiB 以上只映射可用内存；
+//!   448 GiB 起是 kstack.rs 的内核栈区。内核的代码、数据、堆、帧分配器给的页都按这个地址访问；
+//! - PML4 第 256 项（[`ALIAS`] = `0xFFFF_8000_0000_0000` 起）：和第 0 项指向同一张 PDPT，
+//!   于是整个低 512 GiB 在高半区又有一份**别名**（地址 = 低地址 | ALIAS），表是共用的，
+//!   低处补的映射（4 GiB 以上的内存、MMIO、内核栈）别名里自动就有；
 //! - `[0, 64 MiB)` 用 4 KiB 页，按段设权限：第 0 页不映射（空指针解引用直接缺页）、`.text` 只读可执行、
 //!   `.rodata` 只读不可执行、`.data`/`.bss` 和其余内存可写不可执行（W^X），各个栈下面的保护页不映射；
 //!   64 MiB 以上用 2 MiB 大页，可写不可执行；
@@ -10,9 +14,18 @@
 //!   L2 沙箱把内核映像复制成 guest 的模板、guest 直接用同一个 CR3（见 sandbox.rs），
 //!   所以 guest 窗口 `[0, 64 MiB)` 里的页表必须落在映像里；4 GiB 以上的 PD 从帧分配器拿，guest 碰不到那里。
 //!
-//! 用户地址空间：每个进程一张 PML4（从帧分配器拿），第 0 项抄内核的（内核态处理系统调用时不用换 CR3），
-//! 用户映射只能在 `[USER_BASE, USER_TOP)`（PML4 第 1–255 项），所有级别的表项带 U 位；
-//! 进程销毁时把这些表和它们映射的页全部还给帧分配器。
+//! 用户地址空间：每个进程一张 PML4（从帧分配器拿），**低半区（第 0–255 项）整个归用户**：
+//! 用户映射在 `[USER_BASE, USER_TOP)` = `[64 KiB, 128 TiB)`，所有级别的表项带 U 位，链接在 0x400000 的
+//! 传统非 PIE 程序也装得下。内核的恒等映射不在用户的页表里；用户页表里只有第 256 项抄内核的别名
+//! （不带 U 位）。所以进出内核要换 CR3（和 Linux 的 KPTI 一样）：CPU 在用户的 CR3 下投递异常、中断、
+//! SYSCALL 时要读的东西（IDT、GDT、TSS、中转栈和 IST 栈、入口代码、每 CPU 数据）都按别名地址给 CPU，
+//! 入口代码在别名地址上执行，第一件事是换上内核的 CR3（见 idt.rs、entry.rs、process.rs），
+//! 回用户态时最后一步才换成用户的 CR3、`iretq`。处理系统调用时 CR3 是内核的，用户内存按进程页表
+//! 查到物理地址再访问（本来就不直接解引用用户指针）。
+//!
+//! 内核的映射不再是全局页（G 位）：用户的低地址和内核的恒等映射重叠，全局页留在 TLB 里会让
+//! 用户态看到内核的映射；每次换 CR3 都刷掉非全局的 TLB 项（TCG 上换 CR3 本来就整个刷）。
+//! 进程销毁时把用户那一半的表和它们映射的页全部还给帧分配器。
 use crate::mm::{self, PAGE};
 use crate::pvh::Region;
 use core::arch::asm;
@@ -27,9 +40,31 @@ pub const G: u64 = 1 << 8;
 pub const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// 用户地址空间的范围：512 GiB 到 128 TiB（低 512 GiB 是内核的恒等映射）
-pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
+/// 用户地址空间的范围：64 KiB 到 128 TiB（整个低半区；最低的 64 KiB 不映射，和 Linux 的 mmap_min_addr 一样）
+pub const USER_BASE: u64 = 0x0000_0000_0001_0000;
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+/// 内核低 512 GiB（恒等映射 + 内核栈区）的高半区别名：PML4 第 256 项
+pub const ALIAS: u64 = 0xFFFF_8000_0000_0000;
+const ALIAS_SLOT: usize = 256;
+
+/// 低地址（< 512 GiB）的别名：CPU 在用户的 CR3 下也要访问的东西（IDT、GDT、TSS、入口栈、入口代码、
+/// 每 CPU 数据）都用这个地址。
+pub const fn alias(a: u64) -> u64 {
+    a | ALIAS
+}
+
+/// 别名地址 → 低地址（缺页诊断用；不是别名的原样返回）
+pub const fn unalias(a: u64) -> u64 {
+    if a >= ALIAS && a < ALIAS + (512 << 30) {
+        a - ALIAS
+    } else {
+        a
+    }
+}
+
+/// 内核 PML4 的物理地址：入口汇编（idt.rs、entry.rs、process.rs）按 RIP 相对地址读它、换上内核的 CR3
+#[no_mangle]
+pub static mut AK_KERNEL_CR3: u64 = 0;
 
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -89,7 +124,6 @@ pub fn in_guard(va: u64) -> Option<&'static str> {
 }
 
 static mut NX_OK: bool = false;
-static mut PGE_OK: bool = false;
 
 fn nx() -> u64 {
     if unsafe { NX_OK } {
@@ -98,12 +132,9 @@ fn nx() -> u64 {
         0
     }
 }
+/// 内核映射不用全局页（见文件开头：用户的低地址和恒等映射重叠，换 CR3 时必须刷掉）
 fn global() -> u64 {
-    if unsafe { PGE_OK } {
-        G
-    } else {
-        0
-    }
+    0
 }
 
 fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
@@ -122,14 +153,12 @@ fn is_ram(regions: &[Region], s: u64, e: u64) -> bool {
         .any(|r| r.kind == 1 && r.addr <= s && r.addr + r.size >= e)
 }
 
-/// 建内核页表并切换过去；同时打开 NX（EFER.NXE）、写保护（CR0.WP）、全局页（CR4.PGE）、
+/// 建内核页表并切换过去；同时打开 NX（EFER.NXE）、写保护（CR0.WP）、
 /// SMEP（内核不执行用户页）和 SSE（用户程序可能用到，CR4.OSFXSR）。
 pub fn init(regions: &[Region]) {
     unsafe {
         let (_, _, _, edx81) = cpuid(0x8000_0001, 0);
         NX_OK = edx81 & (1 << 20) != 0;
-        let (_, _, _, edx1) = cpuid(1, 0);
-        PGE_OK = edx1 & (1 << 13) != 0;
         if NX_OK {
             crate::io::wrmsr(0xC000_0080, crate::io::rdmsr(0xC000_0080) | (1 << 11));
         }
@@ -138,6 +167,9 @@ pub fn init(regions: &[Region]) {
         let pds = &mut *core::ptr::addr_of_mut!(KPD);
         let pts = &mut *core::ptr::addr_of_mut!(KPT);
         pml4.0[0] = pdpt.0.as_ptr() as u64 | P | W;
+        // 高半区别名：同一张 PDPT
+        pml4.0[ALIAS_SLOT] = pdpt.0.as_ptr() as u64 | P | W;
+        AK_KERNEL_CR3 = pml4.0.as_ptr() as u64;
         for (i, pd) in pds.iter().enumerate() {
             pdpt.0[i] = pd.0.as_ptr() as u64 | P | W;
         }
@@ -191,17 +223,15 @@ pub fn init(regions: &[Region]) {
 }
 
 /// 每个 CPU 都要设的分页和浮点相关的控制位（启动处理器在 [`init`] 里，其余 CPU 上线时调）：
-/// EFER.NXE、CR4 的 PGE / SMEP / OSFXSR / OSXMMEXCPT、CR0 的 WP / MP（清 EM），然后换上内核页表。
+/// EFER.NXE、CR4 的 SMEP / OSFXSR / OSXMMEXCPT、CR0 的 WP / MP（清 EM），然后换上内核页表。
 pub fn cpu_init() {
     unsafe {
         if NX_OK {
             crate::io::wrmsr(0xC000_0080, crate::io::rdmsr(0xC000_0080) | (1 << 11));
         }
         let (_, ebx7, _, _) = cpuid(7, 0);
-        let mut cr4 = crate::io::read_cr4();
-        if PGE_OK {
-            cr4 |= 1 << 7;
-        }
+        // 不开 CR4.PGE：内核没有全局页（见文件开头），开着反而让换 CR3 时可能留下旧的全局项
+        let mut cr4 = crate::io::read_cr4() & !(1 << 7);
         // SMEP（bit 20）：内核态不能执行用户页
         if ebx7 & (1 << 7) != 0 {
             cr4 |= 1 << 20;
@@ -247,7 +277,7 @@ unsafe fn map_kernel_2m(pa: u64, extra: u64) -> bool {
     true
 }
 
-/// 在内核地址空间（PML4 第 0 项，所有进程共享）里把一个 4 KiB 页 `va` 映射到物理页 `pa`（可写、不可执行、全局）。
+/// 在内核地址空间（PML4 第 0 项，别名第 256 项共用同一张表）里把一个 4 KiB 页 `va` 映射到物理页 `pa`（可写、不可执行）。
 /// 中间几级表从帧分配器拿。只给恒等映射以外的专用区间用（kstack.rs 的线程栈区），
 /// 那里的映射建好后不再拆，所以不用做 TLB 击落。`va` 已经映射过时返回 false。
 pub fn map_kernel_page(va: u64, pa: u64) -> bool {
@@ -354,7 +384,8 @@ impl AddressSpace {
     pub fn new() -> Option<AddressSpace> {
         let pml4 = mm::alloc_zeroed()?;
         unsafe {
-            table(pml4)[0] = (*core::ptr::addr_of!(KPML4)).0[0];
+            // 只抄内核的别名（不带 U 位）：入口代码、IDT/GDT/TSS、入口栈在用户的 CR3 下也要在
+            table(pml4)[ALIAS_SLOT] = (*core::ptr::addr_of!(KPML4)).0[ALIAS_SLOT];
         }
         Some(AddressSpace {
             pml4,
@@ -419,8 +450,8 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         unsafe {
-            // 只释放用户那一半（第 1–255 项）；第 0 项是共享的内核映射
-            for i in 1..256 {
+            // 只释放用户那一半（第 0–255 项）；第 256 项是共享的内核别名
+            for i in 0..256 {
                 free_level(table(self.pml4)[i], 3);
             }
             if read_cr3() == self.pml4 {
@@ -446,10 +477,6 @@ unsafe fn free_level(e: u64, level: u32) {
 
 pub fn read_cr3() -> u64 {
     unsafe { crate::io::read_cr3() & ADDR }
-}
-
-pub fn load_cr3(pa: u64) {
-    unsafe { asm!("mov cr3, {}", in(reg) pa, options(nostack)) };
 }
 
 // ------------------------------------------------------------------ Linux 进程要的地址空间操作（linux.rs）
@@ -504,7 +531,7 @@ impl AddressSpace {
     pub fn clone_user(&self) -> Option<AddressSpace> {
         let mut n = AddressSpace::new()?;
         unsafe {
-            for i in 1..256 {
+            for i in 0..256 {
                 let e3 = table(self.pml4)[i];
                 if e3 & P == 0 {
                     continue;

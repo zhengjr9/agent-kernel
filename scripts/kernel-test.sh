@@ -205,7 +205,7 @@ pod evil "  binary: /bin/evil
   args: [kwrite]
 $BINVOL"
 wait_for "a pod whose process writes kernel memory fails" 60 phase_is evil Failed
-has "segmentation fault: write to a read-only or protected page at 0x100000 \(kernel memory\)" $A logs evil && [[ $(exitcode evil) == 139 ]] \
+has "segmentation fault: write to a read-only or protected page at 0xffff800000100000 \(kernel memory\)" $A logs evil && [[ $(exitcode evil) == 139 ]] \
   && pass "the process is killed (segfault, exit 139)" || fail "evil: $($A logs evil) code $(exitcode evil)"
 pod after "  program: '\"node still runs: \" emit node emit'"
 wait_for "the node keeps running pods afterwards" 60 has "node still runs: ktest" $A logs after

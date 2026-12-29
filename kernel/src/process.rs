@@ -15,8 +15,8 @@
 //! [`Sched`] 是一个最小的协作式 task 接口（spawn / block / wake / next_ready），现在只有自检用；
 //! 真正跑 Pod 的进程由调度器的线程承载。
 //!
-//! 隔离：用户页只映射在 PML4 第 1–255 项（带 U 位），内核的恒等映射在第 0 项、不带 U 位，
-//! 用户态读写或执行内核地址都是缺页，进程被杀；不同进程的 CR3 不同，看不到彼此的页。
+//! 隔离：用户页映射在 PML4 第 0–255 项（带 U 位）；进程的页表里没有内核的恒等映射，只有第 256 项的
+//! 内核别名、不带 U 位（入口代码在那里换上内核的 CR3，见 paging.rs），用户态读写或执行内核地址都是缺页，进程被杀；不同进程的 CR3 不同，看不到彼此的页。
 //! 系统调用访问用户内存时按进程页表逐页查到物理地址再访问（不依赖当前 CR3，也不会因为坏指针让内核缺页）。
 use crate::paging::{AddressSpace, MapErr, NX, USER_TOP, W};
 use alloc::boxed::Box;
@@ -63,9 +63,10 @@ const _: () = assert!(
 global_asm!(
     r#"
     .section .text
-    .global ak_enter_user
-    // ak_enter_user(rdi = 进程的现场)：调用时中断必须关着
-ak_enter_user:
+    // 进用户态（rdi = 进程的现场，gs:[cr3] = 进程的 CR3）：调用时中断必须关着。
+    // 先在内核的 CR3 下记下调用点、换到别名地址上的代码和栈（进程的页表里只有内核的别名），
+    // 压好 iret 帧，最后才装进程的 CR3、swapgs、iretq。ss 是 iret 帧里的 SS（edgetest 故意给错的）
+    .macro ENTER_USER ss
     push rbx
     push rbp
     push r12
@@ -74,12 +75,19 @@ ak_enter_user:
     push r15
     mov gs:[{krsp}], rsp
     mov gs:[{ctx}], rdi
-    push 0x33
+    movabs rax, 0xFFFF800000000000
+    or rsp, rax
+    lea rcx, [rip + 77f]
+    or rcx, rax
+    jmp rcx
+77:
+    push \ss
     push qword ptr [rdi + 128]
     push qword ptr [rdi + 136]
     push 0x3b
     push qword ptr [rdi + 120]
-    mov rax, [rdi + 0]
+    // 用户的 rax 先放栈上：装 CR3 要借 rax
+    push qword ptr [rdi + 0]
     mov rbx, [rdi + 8]
     mov rcx, [rdi + 16]
     mov rdx, [rdi + 24]
@@ -94,20 +102,39 @@ ak_enter_user:
     mov r14, [rdi + 104]
     mov r15, [rdi + 112]
     mov rdi, [rdi + 40]
+    // 从这里到 iretq 完成之间 CR3 是进程的：只碰别名地址（代码、栈、GS 指向的每 CPU 数据）
+    mov rax, gs:[{cr3}]
+    mov cr3, rax
+    pop rax
     // 用户态的 GS 基址是用户的（KERNEL_GS_BASE 里一直是 0），内核的每 CPU 数据换进 KERNEL_GS_BASE。
     // 从这里到 iretq 完成之间 CPU 还在 ring 0、GS 已经是用户的：NMI / #MC / #DB 走偏执入口，
     // iretq 本身出错由 idt.rs 按地址 ak_user_iret 认出来（见 entry.rs）
     swapgs
+    .endm
+
+    .global ak_enter_user
+ak_enter_user:
+    ENTER_USER 0x33
     .global ak_user_iret
 ak_user_iret:
     iretq
 
-    // SYSCALL 入口（LSTAR）：rcx = 用户 rip，r11 = 用户 rflags，rsp 还是用户栈，中断已被 FMASK 关掉。
-    // 先 swapgs 换回内核的 GS，借 rsp 指向当前进程的上下文来保存寄存器（NMI 用 IST，不会踩到这里）。
+    // 测试用的进入用户态：和 ak_enter_user 一样，但 iret 帧里的 SS 是内核数据段（RPL 0），
+    // iretq 回 ring 3 时在 ring 0 出 #GP，GS 已经是用户的、CR3 是进程的：测 ak_bad_iret 的修复
+    .global ak_edge_enter_bad_ss
+ak_edge_enter_bad_ss:
+    ENTER_USER 0x10
+    jmp ak_user_iret
+
+    // SYSCALL 入口（LSTAR，别名地址）：rcx = 用户 rip，r11 = 用户 rflags，rsp 还是用户栈，CR3 是进程的，
+    // 中断已被 FMASK 关掉。先 swapgs 换回内核的 GS（每 CPU 数据是别名地址），借 rsp 换上内核的 CR3，
+    // 再借 rsp 指向当前进程的上下文来保存寄存器（NMI 用 IST，不会踩到这里）。
     .global ak_syscall_entry
 ak_syscall_entry:
     swapgs
     mov gs:[{scratch}], rsp
+    mov rsp, qword ptr [rip + AK_KERNEL_CR3]
+    mov cr3, rsp
     mov rsp, gs:[{ctx}]
     mov [rsp + 0], rax
     mov [rsp + 8], rbx
@@ -153,6 +180,7 @@ ak_return_to_kernel:
     krsp = const crate::sched::OFF_USER_KRSP,
     ctx = const crate::sched::OFF_USER_CTX,
     scratch = const crate::sched::OFF_USER_SCRATCH,
+    cr3 = const crate::sched::OFF_USER_CR3,
 );
 
 /// 进入用户态的汇编（`ak_enter_user`；edgetest 换成故意出错的版本）
@@ -215,7 +243,11 @@ pub fn init() {
             0xC000_0081,
             (crate::gdt::STAR_USER_BASE as u64) << 48 | (crate::gdt::KCODE as u64) << 32,
         );
-        wrmsr(0xC000_0082, ak_syscall_entry as *const () as u64);
+        // 入口是别名地址：SYSCALL 进来时 CR3 还是进程的
+        wrmsr(
+            0xC000_0082,
+            crate::paging::alias(ak_syscall_entry as *const () as u64),
+        );
         wrmsr(0xC000_0084, 0x4_0700);
     }
 }
@@ -417,7 +449,8 @@ impl Process {
         // 从装 CR3 到 iretq、从陷入回来到换回内核的 CR3 都关着中断：这个线程不会在中途被换走
         //（每 CPU 数据里记的调用点和现场指针都是这个 CPU 的）
         let irq = crate::sync::irq_save();
-        crate::paging::load_cr3(self.asp.cr3());
+        // 进程的 CR3 由进用户态的汇编最后装上（之前要用的内核数据在进程的页表里没有）
+        crate::sched::this_percpu().user_cr3 = self.asp.cr3();
         unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx, options(nostack)) };
         if slice_ms > 0 {
             crate::utimer::arm(slice_ms);
@@ -430,7 +463,10 @@ impl Process {
         self.cpu_tsc += crate::clock::rdtsc().wrapping_sub(t0);
         crate::utimer::disarm();
         unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx, options(nostack)) };
-        crate::paging::load_kernel_cr3();
+        // 入口汇编已经换回内核的 CR3；万一没有（不该发生）也在开中断之前换上
+        if crate::paging::read_cr3() != crate::paging::kernel_cr3() {
+            crate::paging::load_kernel_cr3();
+        }
         crate::sync::irq_restore(irq);
         match code {
             TRAP_SYSCALL => Trap::Syscall,

@@ -2,16 +2,16 @@
 //!
 //! - `ET_DYN`（Rust 的 x86_64-unknown-none 默认产出静态 PIE）装到 [`LOAD_BASE`]，
 //!   处理 `R_X86_64_RELATIVE`（DT_RELA）和 DT_RELR 重定位；别的重定位类型说明它不是静态程序，拒绝；
-//! - `ET_EXEC` 的所有段必须落在用户地址范围里（`0x80_0000_0000` 以上）：低 512 GiB 是内核的恒等映射，
-//!   链接在 0x400000 这种传统地址上的程序装不进来，报错说明原因；
+//! - `ET_EXEC` 的所有段必须落在用户地址范围里（`[64 KiB, 128 TiB)`，整个低半区归用户，见 paging.rs），
+//!   链接在 0x400000 这种传统地址上的程序照常装；
 //! - 有 `PT_INTERP`（动态链接）的拒绝；段同时可写又可执行的拒绝（W^X）；
 //! - 段的页按 PF_W / PF_X 设权限，文件里的内容复制进去，`.bss` 部分保持清零。
 use crate::paging::{AddressSpace, MapErr, NX, USER_BASE, USER_TOP, W};
 use alloc::format;
 use alloc::string::String;
 
-/// 静态 PIE 的装载基址
-pub const LOAD_BASE: u64 = USER_BASE + 0x0040_0000;
+/// 静态 PIE 的装载基址（512 GiB 往上 4 MiB，离传统非 PIE 程序的 0x400000 和它的 brk 远远的）
+pub const LOAD_BASE: u64 = 0x0000_0080_0040_0000;
 /// 映像最大 64 MiB
 const MAX_IMAGE: u64 = 64 << 20;
 
@@ -134,8 +134,7 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
         }
         if s < USER_BASE || e > USER_TOP {
             return Err(format!(
-                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x}); \
-                 the low 512 GiB is the kernel's identity map: link at 0x8000000000 or build a static PIE"
+                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x})"
             ));
         }
         if p.memsz > MAX_IMAGE {
@@ -319,8 +318,7 @@ pub fn load_linux(img: &[u8], asp: &mut AddressSpace) -> Result<LinuxImage, Stri
         }
         if s < USER_BASE || e > USER_TOP {
             return Err(format!(
-                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x}): this kernel keeps the low 512 GiB \
-                 for its identity map, so only position-independent static programs load (gcc -static-pie, musl, Rust *-linux-musl)"
+                "segment at {s:#x} is outside user space ({USER_BASE:#x}..{USER_TOP:#x})"
             ));
         }
         if p.memsz > MAX_IMAGE {

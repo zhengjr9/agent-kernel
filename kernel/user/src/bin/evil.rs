@@ -3,10 +3,15 @@
 //! null、cli、hlt、io、msr、stack（无限递归）、spin（死循环，测 CPU 时间上限）、
 //! bigmem（一直要内存，测内存上限）、badptr（把内核地址传给系统调用，应该得到 -EFAULT）、
 //! peek ADDR（读另一个进程的地址）。
+//! 进程的页表里内核只在高半区的别名上（`0xFFFF_8000_0000_0000` 起，见内核的 paging.rs），
+//! 所以“内核内存”用别名地址；低地址现在整个归用户。
 #![no_std]
 #![no_main]
 use ak_user::println;
 use core::arch::asm;
+
+/// 内核低 512 GiB 在进程页表里的别名基址
+const KALIAS: usize = 0xFFFF_8000_0000_0000;
 
 #[inline(never)]
 #[allow(unconditional_recursion)]
@@ -21,13 +26,13 @@ fn main(args: &[&str], _env: &[&str]) -> i32 {
     println!("evil: trying {what}");
     unsafe {
         match what {
-            "kwrite" => core::ptr::write_volatile(0x100000 as *mut u64, 0xdead_beef),
+            "kwrite" => core::ptr::write_volatile((KALIAS + 0x100000) as *mut u64, 0xdead_beef),
             "kread" => {
-                let v = core::ptr::read_volatile(0x200000 as *const u64);
+                let v = core::ptr::read_volatile((KALIAS + 0x200000) as *const u64);
                 println!("evil: read kernel memory {v:#x}");
             }
             "kexec" => {
-                let f: extern "C" fn() = core::mem::transmute(0x101000usize);
+                let f: extern "C" fn() = core::mem::transmute(KALIAS + 0x101000);
                 f();
             }
             "null" => core::ptr::write_volatile(core::ptr::null_mut::<u64>(), 1),
@@ -58,8 +63,10 @@ fn main(args: &[&str], _env: &[&str]) -> i32 {
                 }
             }
             "badptr" => {
-                let r = ak_user::syscall6(ak_user::SYS_WRITE, 1, 0x100000, 64, 0, 0, 0);
-                let w = ak_user::syscall6(ak_user::SYS_READ, 0, 0x200000, 64, 0, 0, 0);
+                let r =
+                    ak_user::syscall6(ak_user::SYS_WRITE, 1, KALIAS as u64 + 0x100000, 64, 0, 0, 0);
+                let w =
+                    ak_user::syscall6(ak_user::SYS_READ, 0, KALIAS as u64 + 0x200000, 64, 0, 0, 0);
                 println!("evil: write(kernel ptr) = {r}, read(into kernel ptr) = {w}");
                 return if r == -ak_user::EFAULT && w == -ak_user::EFAULT {
                     0

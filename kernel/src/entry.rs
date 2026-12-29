@@ -93,18 +93,31 @@ ak_paranoid_entry:
     push r13
     push r14
     push r15
-    // 从用户态来的（#DF 除外）：GS 一定是用户的，换掉，交给进程运行时（不返回）
+    // 从用户态来的（#DF 除外）：GS 一定是用户的，换掉；CR3 一定是进程的，换成内核的；
+    // 交给进程运行时（不返回）
     cmp qword ptr [rsp + 15*8], 8
     je 1f
     test qword ptr [rsp + 18*8], 3
     jz 1f
     swapgs
+    mov rax, qword ptr [rip + AK_KERNEL_CR3]
+    mov cr3, rax
     mov rdi, rsp
     and rsp, -16
-    call ak_user_trap
+    mov rax, offset ak_user_trap
+    call rax
     ud2
 1:
-    // 内核态：按值判断 GS（可能正好在 swapgs 前后的窗口里）
+    // 内核态：按值判断 CR3（回用户态前装上进程的 CR3 到 iretq、SYSCALL 进来到换 CR3 之间是进程的），
+    // 不是内核的就换上，r14 记着原来的值，返回前换回去
+    mov r14, cr3
+    mov rax, qword ptr [rip + AK_KERNEL_CR3]
+    cmp r14, rax
+    je 4f
+    mov cr3, rax
+    lock inc qword ptr [rip + AK_IST_CR3_WINDOW]
+4:
+    // 再按值判断 GS（可能正好在 swapgs 前后的窗口里）
     mov ecx, 0xC0000101
     rdmsr
     shl rdx, 32
@@ -119,12 +132,19 @@ ak_paranoid_entry:
     mov rdi, rsp
     mov r12, rsp
     and rsp, -16
-    call ak_kernel_trap
+    mov rax, offset ak_kernel_trap
+    call rax
     mov rsp, r12
     test ebx, ebx
     jz 3f
     swapgs
 3:
+    // 换回进来时的 CR3（还在别名地址上，栈也是别名地址：用户的 CR3 下照样能跑到 iretq）
+    mov rax, cr3
+    cmp rax, r14
+    je 5f
+    mov cr3, r14
+5:
     pop r15
     pop r14
     pop r13
@@ -227,13 +247,26 @@ ak_nmi_body:
     swapgs
     mov r12d, 1
 1:
+    // CR3 也按值判断（打断用户态、或者回用户态前后的窗口里是进程的）：r14 记着原来的值
+    mov r14, cr3
+    mov rax, qword ptr [rip + AK_KERNEL_CR3]
+    cmp r14, rax
+    je 3f
+    mov cr3, rax
+3:
     mov qword ptr [rsp + 176 + 16], 0
     mov rdi, rsp
     mov esi, r12d
     mov r13, rsp
     and rsp, -16
-    call ak_nmi
+    mov rax, offset ak_nmi
+    call rax
     mov rsp, r13
+    mov rax, cr3
+    cmp rax, r14
+    je 4f
+    mov cr3, r14
+4:
     test r12d, r12d
     jz 2f
     swapgs
@@ -276,26 +309,6 @@ ak_nmi_test_int3:
 ak_nmi_int3_ret:
     ret
 
-    // 测试用的进入用户态：和 ak_enter_user 一样，但 iret 帧里的 SS 是内核数据段（RPL 0），
-    // iretq 回 ring 3 时在 ring 0 出 #GP，GS 已经是用户的：测 ak_bad_iret 的修复
-    .global ak_edge_enter_bad_ss
-ak_edge_enter_bad_ss:
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    mov gs:[{krsp}], rsp
-    mov gs:[{ctx}], rdi
-    push 0x10
-    push qword ptr [rdi + 128]
-    push qword ptr [rdi + 136]
-    push 0x3b
-    push qword ptr [rdi + 120]
-    swapgs
-    jmp ak_user_iret
-
     // 启动处理器的 NMI 栈、NMI 工作栈、#MC 栈（双重错误和 #DB 的在 boot.rs），每块下面一页保护页
     .section .bss
     .balign 4096
@@ -317,9 +330,7 @@ ak_ist_mc_guard:
     .skip 16 * 1024
     .global ak_ist_mc_top
 ak_ist_mc_top:
-"#,
-    krsp = const crate::sched::OFF_USER_KRSP,
-    ctx = const crate::sched::OFF_USER_CTX,
+"#
 );
 
 extern "C" {
@@ -347,6 +358,9 @@ pub static AK_NMI_REPEATS: AtomicU64 = AtomicU64::new(0);
 /// IST 上的异常（#DB / #DF / #MC）在内核态遇到用户 GS 的次数
 #[no_mangle]
 pub static AK_IST_GS_WINDOW: AtomicU64 = AtomicU64::new(0);
+/// IST 上的异常（#DB / #DF / #MC）在内核态遇到进程的 CR3 的次数（换 CR3 前后的窗口里）
+#[no_mangle]
+pub static AK_IST_CR3_WINDOW: AtomicU64 = AtomicU64::new(0);
 
 /// 每个 CPU 处理了多少次 NMI（调 [`ak_nmi`] 的次数；嵌套合并的不另算）
 pub static NMIS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -440,13 +454,15 @@ pub fn bsp_guard_pages() -> [u64; 3] {
 
 pub const BSP_GUARD_NAMES: [&str; 3] = ["NMI stack", "NMI work stack", "machine-check stack"];
 
-/// 第 `c` 个 CPU 内核 GS 的值（它的每 CPU 数据的地址）
+/// 第 `c` 个 CPU 内核 GS 的值（它的每 CPU 数据的别名地址，见 sched::set_gs）
 fn kgs(c: usize) -> u64 {
-    crate::sched::cpu(c) as *const crate::sched::PerCpu as u64
+    crate::paging::alias(crate::sched::cpu(c) as *const crate::sched::PerCpu as u64)
 }
 
 /// 填好第 `c` 个 CPU 各块 IST 栈顶上的数据区，返回 TSS 里 IST1–IST7 的值。
+/// 都是别名地址：CPU 在用户的 CR3 下往 IST 栈上压帧，入口代码在换 CR3 之前就要读这些数据区。
 pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
+    use crate::paging::alias;
     let g = kgs(c);
     let data = |top: u64| -> u64 {
         let d = (top & !15) - DATA;
@@ -454,7 +470,7 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
             core::ptr::write_bytes(d as *mut u8, 0, DATA as usize);
             (d as *mut u64).write(g);
         }
-        d
+        alias(d)
     };
     let df = data(s.df.0);
     let mc = data(s.mc.0);
@@ -470,7 +486,7 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
             .iter()
             .enumerate()
         {
-            r[i] = (top - size, *top);
+            r[i] = (alias(top - size), alias(*top));
         }
     }
     let mut ist = [0u64; 7];
@@ -672,7 +688,7 @@ extern "C" fn ak_kernel_trap(f: &mut Frame) {
         }
         // 用户程序带着 TF 执行 SYSCALL：有的 CPU 在内核入口第一条指令上报单步（这时 GS 还是用户的，
         // 偏执入口已经处理）。FMASK 已经清了 TF，忽略这一次就行
-        1 if f.rip == ak_syscall_entry as *const () as u64 => {
+        1 if f.rip == crate::paging::alias(ak_syscall_entry as *const () as u64) => {
             f.rflags &= !(1 << 8);
             unsafe {
                 asm!("mov {0}, 0xFFFF0FF0", "mov dr6, {0}", out(reg) _, options(nomem, nostack))
