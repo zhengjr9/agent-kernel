@@ -307,8 +307,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let boot = pvh::parse(start_info);
     clock::init_wall();
     // 物理内存：帧分配器管全部可用内存，内核换上自己的四级页表，堆从此可以向帧分配器扩展
-    mm::init(&boot.regions, &[(boot.start_info, boot.start_info + 4096)]);
+    let mut keep = alloc::vec![(boot.start_info, boot.start_info + 4096)];
+    keep.extend(boot.modules.iter().map(|&(a, n)| (a, a + n)));
+    mm::init(&boot.regions, &keep);
     paging::init(&boot.regions);
+    // 内核的符号表（run-node.sh 用 nm 生成、经 QEMU 的 -initrd 交进来）：崩溃时回溯带函数名
+    for &(a, n) in &boot.modules {
+        crash::set_symbols(a, n);
+    }
     // 机器检查（CR4.MCE、MCA 银行）和 TSC_AUX；AP 上线时各自再调一次（smp.rs）
     entry::cpu_init(0);
     heap::HEAP.enable_growth();

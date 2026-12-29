@@ -43,6 +43,8 @@ pub struct BootInfo {
     pub rsdp: u64,
     /// `hvm_start_info` 本身的物理地址（帧分配器要避开它所在的页）
     pub start_info: u64,
+    /// 启动方给的模块（QEMU 的 `-initrd`）：(物理地址, 字节数)；帧分配器要避开
+    pub modules: alloc::vec::Vec<(u64, u64)>,
 }
 
 impl BootInfo {
@@ -61,6 +63,7 @@ pub fn parse(paddr: u64) -> BootInfo {
         regions: alloc::vec::Vec::new(),
         rsdp: 0,
         start_info: paddr,
+        modules: alloc::vec::Vec::new(),
     };
     if paddr == 0 || paddr >= (1 << 30) {
         return info;
@@ -71,6 +74,16 @@ pub fn parse(paddr: u64) -> BootInfo {
             return info;
         }
         info.rsdp = si.rsdp_paddr;
+        // 模块表：每项 (paddr, size, cmdline_paddr, reserved)，各 8 字节
+        if si.nr_modules > 0 && si.modlist_paddr != 0 && si.modlist_paddr < (1 << 30) {
+            let m = si.modlist_paddr as *const u64;
+            for i in 0..si.nr_modules.min(8) as usize {
+                let (pa, size) = (*m.add(i * 4), *m.add(i * 4 + 1));
+                if size > 0 {
+                    info.modules.push((pa, size));
+                }
+            }
+        }
         if si.cmdline_paddr != 0 && si.cmdline_paddr < (1 << 30) {
             let mut p = si.cmdline_paddr as *const u8;
             while *p != 0 && info.cmdline.len() < 1024 {

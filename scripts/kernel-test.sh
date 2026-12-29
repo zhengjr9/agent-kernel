@@ -103,6 +103,19 @@ for kind in stack panic null; do
     || fail "crash $kind (qemu exit $rc): $(tail -5 "$OUT/crash-$kind.log")"
 done
 $AKFS crash "$IMG" | grep -q "null pointer dereference" && pass "the host tool reads the crash record back (akfs crash)" || fail "akfs crash"
+# 符号表经 -initrd 交给内核（run-node.sh 也这样做）：回溯和崩溃记录带函数名
+if scripts/kernel-syms.sh "$KERNEL" "$OUT/kernel.syms"; then
+  SIMG=$OUT/crash-syms.img   # 单独一块盘：上面 null 的崩溃记录后面还要用
+  truncate -s 0 "$SIMG" && truncate -s 32M "$SIMG"
+  rc=0; q 256M "$OUT/crash-syms.log" "node=t crashtest=panic" -initrd "$OUT/kernel.syms" $(disk "$SIMG") || rc=$?
+  grep -qE "\[crash\] kernel symbol table: [0-9]+ symbols" "$OUT/crash-syms.log" \
+    && grep -qE "#[0-9]+ 0x[0-9a-f]+ .*(rust_begin_unwind|panic|crash_test|kmain)[^ ]*\+0x[0-9a-f]+" "$OUT/crash-syms.log" \
+    && $AKFS crash "$SIMG" | grep -qE "#[0-9]+ 0x[0-9a-f]+ [a-zA-Z_<].*\+0x" \
+    && pass "with the symbol table (-initrd) the backtrace and the crash record name functions: $(grep -m1 -oE '#1 0x[0-9a-f]+ [^ ]+' "$OUT/crash-syms.log" | cut -c1-70)" \
+    || fail "symbolized backtrace: $(grep -A6 backtrace "$OUT/crash-syms.log")"
+else
+  echo "  SKIP symbolized backtraces: no nm"
+fi
 
 echo "== filesystem: kill QEMU in the middle of writes, remount, check"
 FS=$OUT/fs.img

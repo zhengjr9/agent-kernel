@@ -14,6 +14,7 @@
 #           AK_LINK=vsock 控制面链路走 virtio-vsock（宿主机要有 /dev/vhost-vsock，再跑 scripts/vsock-bridge.py
 #           把 vsock 端口 AK_VSOCK_PORT（默认 7001）转到网关），AK_VSOCK_CID 指定 guest CID（默认按节点名算）。
 # 每个节点都带一个 virtio-rng（内核随机数的种子），关机走 ACPI（akctl node poweroff 让 QEMU 正常退出）。
+#           AK_SYMS=0 不给内核符号表（默认用 nm 从内核映像生成，经 -initrd 交给内核，崩溃回溯带函数名）。
 # 有 /dev/kvm 时自动用 KVM 并透传宿主 CPU（嵌套虚拟化需要宿主开启 nested=1）。
 set -euo pipefail
 NAME=${1:?node name}
@@ -77,9 +78,13 @@ if [[ -n "${AK_DISK:-}" ]]; then
   [[ -f "$AK_DISK" ]] || truncate -s "${AK_DISK_SIZE:-64M}" "$AK_DISK"
   DISK=(-drive "file=$AK_DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,disable-modern=on")
 fi
+SYMS=()
+if [[ "${AK_SYMS:-1}" != 0 ]] && "$ROOT/scripts/kernel-syms.sh" "$KERNEL" "$LOGDIR/$NAME.syms" 2>/dev/null; then
+  SYMS=(-initrd "$LOGDIR/$NAME.syms")
+fi
 [[ -n "${AK_SLOTS:-}" ]] && CMDLINE="$CMDLINE slots=$AK_SLOTS"
 [[ -n "${AK_KARGS:-}" ]] && CMDLINE="$CMDLINE $AK_KARGS"
 exec qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp "${AK_CPUS:-1}" -m "${AK_MEM:-256M}" -display none -no-reboot \
   -serial "$CONSOLE" "${LINK[@]}" "${PODNET[@]}" "${DISK[@]}" -device virtio-rng-pci \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-  -kernel "$KERNEL" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"
+  -kernel "$KERNEL" "${SYMS[@]}" -append "$CMDLINE${AK_NODE_TOKEN:+ token=$AK_NODE_TOKEN}" "$@"

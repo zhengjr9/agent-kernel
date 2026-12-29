@@ -4,10 +4,13 @@
 //!
 //! 崩溃路径上不分配内存（堆可能已经坏了）：文字写进一块静态缓冲区。
 //! 回溯依赖帧指针（kernel/.cargo/config.toml 里 `-C force-frame-pointers=yes`），
-//! 打印的是返回地址，用 `addr2line -e ak-kernel <地址>` 换成源码位置。
+//! 打印的是返回地址；启动方交了符号表（QEMU 的 `-initrd`：`run-node.sh` 用 `nm -n -C` 从内核映像生成，
+//! 第一行是 `AKSYMS1`，之后每行 `地址 名字`，按地址排好）时每个地址后面带上函数名和偏移
+//! （`#3 0x12345 ak_kernel::linux::syscall+0x1f`），记录里就是符号化的回溯；没有符号表时用
+//! `addr2line -e ak-kernel <地址>` 换成源码位置。符号表只在崩溃时查（逐行扫，不分配内存）。
 use crate::idt::Frame;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 崩溃记录最多这么多字节的文字
 pub const TEXT_MAX: usize = 3800;
@@ -31,6 +34,70 @@ static mut BUF: Buf = Buf {
     n: 0,
 };
 static IN_CRASH: AtomicBool = AtomicBool::new(false);
+/// 符号表：物理地址和长度（恒等映射里直接读）
+static SYMS: AtomicU64 = AtomicU64::new(0);
+static SYMS_LEN: AtomicU64 = AtomicU64::new(0);
+const SYMS_MAGIC: &[u8] = b"AKSYMS1\n";
+
+/// 开机时：启动模块是符号表就记下来（不是的忽略）
+pub fn set_symbols(pa: u64, len: u64) {
+    if len < SYMS_MAGIC.len() as u64 || len > 64 << 20 {
+        return;
+    }
+    let head = unsafe { core::slice::from_raw_parts(pa as *const u8, SYMS_MAGIC.len()) };
+    if head != SYMS_MAGIC {
+        return;
+    }
+    SYMS.store(pa, Ordering::Relaxed);
+    SYMS_LEN.store(len, Ordering::Relaxed);
+    let n = unsafe { core::slice::from_raw_parts(pa as *const u8, len as usize) }
+        .iter()
+        .filter(|&&c| c == b'\n')
+        .count();
+    crate::println!(
+        "[crash] kernel symbol table: {} symbols ({} KiB)",
+        n - 1,
+        len >> 10
+    );
+}
+
+pub fn have_symbols() -> bool {
+    SYMS.load(Ordering::Relaxed) != 0
+}
+
+/// 地址 → (函数名, 偏移)：找地址不大于它的最后一个符号
+pub fn symbolize(addr: u64) -> Option<(&'static str, u64)> {
+    let (pa, len) = (
+        SYMS.load(Ordering::Relaxed),
+        SYMS_LEN.load(Ordering::Relaxed),
+    );
+    if pa == 0 {
+        return None;
+    }
+    let text = unsafe { core::slice::from_raw_parts(pa as *const u8, len as usize) };
+    let mut best: Option<(u64, &[u8])> = None;
+    for line in text[SYMS_MAGIC.len()..].split(|&c| c == b'\n') {
+        let Some(sp) = line.iter().position(|&c| c == b' ') else {
+            continue;
+        };
+        let Ok(hex) = core::str::from_utf8(&line[..sp]) else {
+            continue;
+        };
+        let Ok(a) = u64::from_str_radix(hex, 16) else {
+            continue;
+        };
+        if a > addr {
+            break;
+        }
+        best = Some((a, &line[sp + 1..]));
+    }
+    let (a, name) = best?;
+    // 离最近的符号太远（不在内核代码里）就不算
+    if addr - a > 1 << 20 {
+        return None;
+    }
+    Some((core::str::from_utf8(name).ok()?, addr - a))
+}
 
 fn buf() -> &'static mut Buf {
     unsafe { &mut *core::ptr::addr_of_mut!(BUF) }
@@ -45,9 +112,28 @@ macro_rules! out {
     }};
 }
 
+/// 回溯的一行：地址，有符号表时带上函数名
+fn frame(i: usize, a: u64) {
+    // 返回地址按 a - 1 查（调用的是不返回的函数时，返回地址正好是下一个函数的开头）
+    let look = if i > 0 { a.saturating_sub(1) } else { a };
+    match symbolize(look).filter(|_| a != 0) {
+        Some((name, off)) => {
+            let off = off + (a - look);
+            let n = if name.len() > 100 { &name[..100] } else { name };
+            out!("      #{i} {a:#x} {n}+{off:#x}\n")
+        }
+        None => out!("      #{i} {a:#x}\n"),
+    }
+}
+
 /// 沿帧指针回溯：`[rbp]` 是上一帧的 rbp，`[rbp+8]` 是返回地址。
 fn backtrace(mut rbp: u64, rip: u64) {
-    out!("    backtrace (addr2line -e ak-kernel):\n      #0 {rip:#x}\n");
+    if have_symbols() {
+        out!("    backtrace:\n");
+    } else {
+        out!("    backtrace (addr2line -e ak-kernel):\n");
+    }
+    frame(0, rip);
     for i in 1..24 {
         if rbp == 0
             || rbp % 8 != 0
@@ -60,7 +146,7 @@ fn backtrace(mut rbp: u64, rip: u64) {
         if ret == 0 {
             break;
         }
-        out!("      #{i} {ret:#x}\n");
+        frame(i, ret);
         if next <= rbp {
             break;
         }
