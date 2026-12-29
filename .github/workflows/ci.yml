@@ -68,6 +68,8 @@ jobs:
         run: ./scripts/ha-test.sh
       - name: multi-cluster federation (a federation and 3 member clusters, no QEMU)
         run: ./scripts/multicluster-test.sh
+      - name: federation control plane high availability (3 federation replicas, controllers only on the leader)
+        run: ./scripts/fed-ha-test.sh
       - name: upload kernel image
         uses: actions/upload-artifact@v4
         with:
@@ -85,6 +87,7 @@ jobs:
             target/nodes/
             target/quickstart.*/
             target/multicluster.*/
+            target/fed-ha/
             target/agent-runtime/*.log
             target/harness-test/
             target/webhook-test/*.log
@@ -169,6 +172,8 @@ jobs:
         run: RAFT_SEEDS=1-100 cargo test --release --locked -p ak-kv --lib randomized
       - name: akv integration test with the official etcdctl over gRPC, answers compared against etcd
         run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ETCDCTL=/tmp/etcd-v3.6.4-linux-amd64/etcdctl ./scripts/akv-test.sh
+      - name: akv extended checks (gzip, watch fragments, member update, learners, compaction, TLS, auth, snapshots)
+        run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ETCDCTL=/tmp/etcd-v3.6.4-linux-amd64/etcdctl ./scripts/akv-ext-test.sh
       - name: akv vs etcd on the same runner (informational)
         run: ETCD_BIN=/tmp/etcd-v3.6.4-linux-amd64/etcd ./scripts/akv-bench.sh
       - name: upload logs
@@ -176,7 +181,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: akv-logs
-          path: target/akv-test/
+          path: |
+            target/akv-test/
+            target/akv-ext-test/
 
   nested-virt:
     # GitHub 的机器有时是 AMD EPYC、有时是 Intel Xeon：并行跑几份，尽量两条路径（SVM / VMX）都覆盖到

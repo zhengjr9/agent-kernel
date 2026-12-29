@@ -61,6 +61,8 @@ const CRD_PP: &str = "propagationpolicies.fed.ak.agent";
 const CRD_CPP: &str = "clusterpropagationpolicies.fed.ak.agent";
 const CRD_OP: &str = "overridepolicies.fed.ak.agent";
 const CRD_RB: &str = "resourcebindings.fed.ak.agent";
+const CRD_COP: &str = "clusteroverridepolicies.fed.ak.agent";
+const CRD_CRB: &str = "clusterresourcebindings.fed.ak.agent";
 
 // ------------------------------------------------------------------ CRD
 
@@ -152,7 +154,41 @@ pub fn federation_crds() -> Vec<String> {
                 ("Ready", "string", ".status.ready"),
             ],
         ),
+        // 后来加的：集群范围的覆盖策略（对所有命名空间和集群范围的资源，先于 OverridePolicy 应用）、
+        // 集群范围资源和 Hook 的绑定（以前放在 fed-system 的 ResourceBinding 里）
+        crd(
+            GROUP,
+            "ClusterOverridePolicy",
+            "clusteroverridepolicies",
+            &["cop"],
+            false,
+            true,
+            &[],
+        ),
+        crd(
+            GROUP,
+            "ClusterResourceBinding",
+            "clusterresourcebindings",
+            &["crb"],
+            false,
+            true,
+            &[
+                ("Kind", "string", ".spec.resource.kind"),
+                ("Resource", "string", ".spec.resource.name"),
+                ("Scheduled", "string", ".status.placement"),
+                ("Ready", "string", ".status.ready"),
+            ],
+        ),
     ]
+}
+
+/// 绑定的路径：命名空间是空的是 ClusterResourceBinding
+fn binding_base(ns: &str) -> String {
+    if ns.is_empty() {
+        format!("/apis/{API}/clusterresourcebindings")
+    } else {
+        format!("/apis/{API}/namespaces/{ns}/resourcebindings")
+    }
 }
 
 /// 成员集群里的多集群服务 CRD（KEP-1645，`multicluster.x-k8s.io/v1alpha1`）。
@@ -290,33 +326,42 @@ fn hex(h: u64) -> String {
 
 // ------------------------------------------------------------------ 启动
 
-/// 联邦模式的启动：注册 CRD、准备 CA，再起控制器线程。
+/// 联邦模式的启动：起控制器线程。注册 CRD、准备 CA 在控制器线程里、当上主副本以后做
+/// （开了高可用时，启动的那一刻谁都还不是主副本，跟随者上的写也会被拒绝）。
 pub fn start(st: Shared, name: String) {
+    eprintln!("[fed] federation {name:?}: control plane for member clusters (no nodes, no workload controllers)");
+    std::thread::spawn(move || run(st, name));
+}
+
+/// 注册联邦的 CRD（没有的才建）、准备 CA。主副本上做；成功了返回 true。
+fn ensure_setup(st: &Shared, name: &str) -> bool {
+    let mut ok = true;
     for c in federation_crds() {
         let j = Json::parse(&c).expect("builtin CRD");
         let n = str_at(&j, &["metadata", "name"]).to_string();
         if api_json(
-            &st,
+            st,
             &format!("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{n}"),
         )
         .is_none()
         {
             let (code, body) = api(
-                &st,
+                st,
                 "POST",
                 "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
                 &c,
             );
-            if code >= 300 {
+            if code >= 300 && code != 409 {
                 eprintln!("[fed] register {n}: HTTP {code}: {}", client::msg(&body));
+                ok = false;
             }
         }
     }
-    if let Err(e) = ensure_ca(&st, &name) {
+    if let Err(e) = ensure_ca(st, name) {
         eprintln!("[fed] federation CA: {e}");
+        ok = false;
     }
-    eprintln!("[fed] federation {name:?}: control plane for member clusters (no nodes, no workload controllers)");
-    std::thread::spawn(move || run(st, name));
+    ok
 }
 
 fn ensure_ca(st: &Shared, fed: &str) -> Result<(), String> {
@@ -735,11 +780,12 @@ struct Tmpl {
 }
 
 impl Tmpl {
+    /// 绑定的 (命名空间, 名字)：集群范围的资源和 Hook 的命名空间是空的（ClusterResourceBinding）
     fn binding_key(&self) -> (String, String) {
-        let ns = if self.namespaced {
+        let ns = if self.namespaced && self.hook.is_none() {
             self.ns.clone()
         } else {
-            NS.to_string()
+            String::new()
         };
         let base = match &self.hook {
             Some((id, ..)) => format!("hook-{id}"),
@@ -757,9 +803,62 @@ impl Tmpl {
             .collect();
         (ns, name)
     }
+    /// 能按副本划分的数：Deployment 这些是 `spec.replicas`；Job 是 `spec.parallelism`（没写是 1），
+    /// CronJob 是 `spec.jobTemplate.spec.parallelism`（completions 按同样的比例分，见 `split_job`）
     fn replicas(&self) -> Option<u64> {
-        self.obj.at(&["spec", "replicas"]).and_then(Json::u64)
+        match self.kind.as_str() {
+            "Job" => Some(
+                self.obj
+                    .at(&["spec", "parallelism"])
+                    .and_then(Json::u64)
+                    .unwrap_or(1),
+            ),
+            "CronJob" => Some(
+                self.obj
+                    .at(&["spec", "jobTemplate", "spec", "parallelism"])
+                    .and_then(Json::u64)
+                    .unwrap_or(1),
+            ),
+            _ => self.obj.at(&["spec", "replicas"]).and_then(Json::u64),
+        }
     }
+}
+
+/// 按 `shares`（每个集群分到的 parallelism）的比例分 `total`（Job 的 completions）：
+/// 每个集群都是完整的 parallelism（Duplicated）时每个集群都是完整的 completions；
+/// 否则最大余数法，余数一样时按集群名。返回 `me` 的份数。
+pub fn split_job(total: u64, shares: &[(String, u64)], full: u64, me: &str) -> u64 {
+    let sum: u64 = shares.iter().map(|x| x.1).sum();
+    if sum == 0 || shares.iter().all(|x| x.1 == full) {
+        return total;
+    }
+    let mut parts: Vec<(String, u64, u64)> = shares
+        .iter()
+        .map(|(c, r)| {
+            let exact = total as u128 * *r as u128;
+            (
+                c.clone(),
+                (exact / sum as u128) as u64,
+                (exact % sum as u128) as u64,
+            )
+        })
+        .collect();
+    let mut left = total - parts.iter().map(|p| p.1).sum::<u64>();
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|a, b| {
+        parts[*b]
+            .2
+            .cmp(&parts[*a].2)
+            .then(parts[*a].0.cmp(&parts[*b].0))
+    });
+    for i in order {
+        if left == 0 {
+            break;
+        }
+        parts[i].1 += 1;
+        left -= 1;
+    }
+    parts.iter().find(|p| p.0 == me).map(|p| p.1).unwrap_or(0)
 }
 
 /// 不分发的对象：系统自带的、联邦自己的。
@@ -1122,12 +1221,34 @@ pub fn run(st: Shared, fed: String) {
         tick: 0,
         unjoining: BTreeMap::new(),
     };
+    let mut set_up = false;
+    let mut was_leader = false;
     loop {
         let t0 = Instant::now();
-        // 联邦控制面开了高可用（--peers）时只有主副本跑控制器
+        // 联邦控制面开了高可用（--peers）时只有主副本跑控制器；跟随者什么都不做（不探测成员、不写状态）
         if !c.st.lock().unwrap().is_leader() {
+            if was_leader {
+                eprintln!(
+                    "[fed] no longer the leader: federation controllers stop on this replica"
+                );
+                was_leader = false;
+                set_up = false;
+            }
             std::thread::sleep(Duration::from_millis(500));
             continue;
+        }
+        if !was_leader {
+            eprintln!("[fed] this replica is the leader: running the federation controllers");
+            was_leader = true;
+            // 新的主副本从头开始：健康状况重新探测（容忍期从现在算），见过的成员从 Cluster 对象重新读
+            c.health.clear();
+        }
+        if !set_up {
+            set_up = ensure_setup(&c.st, &c.fed);
+            if !set_up {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
         }
         c.tick += 1;
         c.round();
@@ -1231,6 +1352,7 @@ impl Ctl {
         let tmpls = load_templates(&self.st);
         let prev: BTreeMap<(String, String), Json> = custom_objs(&self.st, CRD_RB)
             .into_iter()
+            .chain(custom_objs(&self.st, CRD_CRB))
             .map(|j| {
                 (
                     (
@@ -1715,6 +1837,19 @@ impl Ctl {
                 Err(e) => self.policy_cond("overridepolicies", &ns, &name, "False", &e),
             }
         }
+        // ClusterOverridePolicy：命名空间记成空的（对所有命名空间都生效），排在 OverridePolicy 前面
+        // 先应用（同一个字段两边都改时 OverridePolicy 的说了算，和 Karmada 一样）
+        for j in custom_objs(&self.st, CRD_COP) {
+            let name = str_at(&j, &["metadata", "name"]).to_string();
+            let spec = j.get("spec").cloned().unwrap_or(Json::Null);
+            match parse_selectors(&spec) {
+                Ok(sels) => {
+                    self.policy_cond("clusteroverridepolicies", "", &name, "True", "");
+                    ops.push((String::new(), name, sels, spec));
+                }
+                Err(e) => self.policy_cond("clusteroverridepolicies", "", &name, "False", &e),
+            }
+        }
         ops.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         (out, ops, invalid)
     }
@@ -1941,6 +2076,16 @@ impl Ctl {
                         "readyReplicas",
                         "availableReplicas",
                         "updatedReplicas",
+                        // Job
+                        "active",
+                        "succeeded",
+                        "failed",
+                        // DaemonSet
+                        "desiredNumberScheduled",
+                        "currentNumberScheduled",
+                        "numberReady",
+                        "numberAvailable",
+                        "updatedNumberScheduled",
                     ] {
                         if let Some(v) = stj.get(k).and_then(Json::u64).filter(|_| healthy) {
                             *sums.entry(k).or_default() += v;
@@ -2056,7 +2201,33 @@ impl Ctl {
                     ),
                 ),
             ];
-            if b.replicas.is_some() {
+            let sum = |k: &str| sums.get(k).copied().unwrap_or(0);
+            if t.kind == "Job" {
+                // Job：各集群的 completions 加起来就是模板的 completions
+                let want = t.obj.at(&["spec", "completions"]).and_then(Json::u64);
+                status.push((
+                    "ready",
+                    s(&match want {
+                        Some(c) => format!("{}/{c}", sum("succeeded")),
+                        None => format!("{} succeeded", sum("succeeded")),
+                    }),
+                ));
+                for k in ["active", "succeeded", "failed"] {
+                    status.push((k, n(sum(k))));
+                }
+            } else if t.kind == "DaemonSet" {
+                // DaemonSet：每个选中的集群都放一份（不能划分），每个集群的每个节点一个 Pod
+                status.push((
+                    "ready",
+                    s(&format!(
+                        "{}/{}",
+                        sum("numberReady"),
+                        sum("desiredNumberScheduled")
+                    )),
+                ));
+                status.push(("numberReady", n(sum("numberReady"))));
+                status.push(("desiredNumberScheduled", n(sum("desiredNumberScheduled"))));
+            } else if b.replicas.is_some() {
                 status.push(("ready", s(&format!("{ready_total}/{desired_total}"))));
                 status.push(("readyReplicas", n(ready_total)));
             } else {
@@ -2075,7 +2246,7 @@ impl Ctl {
                 let _ = api(
                     &self.st,
                     "DELETE",
-                    &format!("/apis/{API}/namespaces/{}/resourcebindings/{}", k.0, k.1),
+                    &format!("{}/{}", binding_base(&k.0), k.1),
                     "",
                 );
             }
@@ -2083,21 +2254,28 @@ impl Ctl {
     }
 
     fn put_binding(&self, key: &(String, String), spec: Json, status: Json, prev: Option<&Json>) {
-        let base = format!("/apis/{API}/namespaces/{}/resourcebindings", key.0);
+        let base = binding_base(&key.0);
         let spec_same = prev.and_then(|p| p.get("spec")) == Some(&spec);
         let status_same = prev.and_then(|p| p.get("status")) == Some(&status);
         if prev.is_none() {
+            let mut meta = vec![
+                ("name", s(&key.1)),
+                ("labels", obj(vec![(MANAGED_BY, s(&self.fed))])),
+            ];
+            if !key.0.is_empty() {
+                meta.push(("namespace", s(&key.0)));
+            }
             let body = obj(vec![
                 ("apiVersion", s(API)),
-                ("kind", s("ResourceBinding")),
                 (
-                    "metadata",
-                    obj(vec![
-                        ("name", s(&key.1)),
-                        ("namespace", s(&key.0)),
-                        ("labels", obj(vec![(MANAGED_BY, s(&self.fed))])),
-                    ]),
+                    "kind",
+                    s(if key.0.is_empty() {
+                        "ClusterResourceBinding"
+                    } else {
+                        "ResourceBinding"
+                    }),
                 ),
+                ("metadata", obj(meta)),
                 ("spec", spec.clone()),
             ]);
             let (code, b) = api(&self.st, "POST", &base, &body.to_string());
@@ -2255,13 +2433,39 @@ fn render(
     fed: &str,
 ) -> Result<Desired, String> {
     let mut body = clean(t);
-    if b.replicas.is_some() {
-        if let Some(spec) = body.get_mut("spec") {
-            spec.set("replicas", n(replicas));
+    if let Some(full) = b.replicas {
+        match t.kind.as_str() {
+            // Job / CronJob：parallelism 按副本分，completions 按同样的比例分
+            "Job" | "CronJob" => {
+                let path: &[&str] = if t.kind == "Job" {
+                    &["spec"]
+                } else {
+                    &["spec", "jobTemplate", "spec"]
+                };
+                let total_c = t
+                    .obj
+                    .at(&[path, &["completions"]].concat())
+                    .and_then(Json::u64);
+                let mut spec = body.at(path).cloned().unwrap_or(obj(vec![]));
+                spec.set("parallelism", n(replicas));
+                if let Some(c) = total_c {
+                    spec.set(
+                        "completions",
+                        n(split_job(c, &b.clusters, full, &info.name)),
+                    );
+                }
+                set_path(&mut body, path, spec);
+            }
+            _ => {
+                if let Some(spec) = body.get_mut("spec") {
+                    spec.set("replicas", n(replicas));
+                }
+            }
         }
     }
     for (ns, _name, sels, spec) in ops {
-        if t.namespaced && *ns != t.ns {
+        // OverridePolicy 只管自己命名空间的资源；ClusterOverridePolicy（命名空间是空的）管所有的
+        if t.namespaced && !ns.is_empty() && *ns != t.ns {
             continue;
         }
         if !sels.iter().any(|s| s.matches(t)) {
@@ -2286,6 +2490,71 @@ fn render(
         hash,
         overwrite: b.overwrite,
     })
+}
+
+/// 把 `v` 放到 `path`（中间的对象没有就建）
+fn set_path(o: &mut Json, path: &[&str], v: Json) {
+    match path.split_first() {
+        None => *o = v,
+        Some((k, rest)) => {
+            if o.get(k).is_none() {
+                o.set(k, obj(vec![]));
+            }
+            if let Some(c) = o.get_mut(k) {
+                set_path(c, rest, v);
+            }
+        }
+    }
+}
+
+/// 漂移检测：`want`（发下去的内容）里的每个字段在 `have`（成员里现在的对象）里都要一样；成员自己加的
+/// 字段不算。返回不一样的字段的路径（列表按下标比，长度不一样就是整个列表不一样）。
+pub fn drift(want: &Json, have: Option<&Json>, path: &str, out: &mut Vec<String>) {
+    match (want, have) {
+        (Json::Obj(w), Some(Json::Obj(_))) => {
+            let h = have.unwrap();
+            for (k, v) in w {
+                drift(v, h.get(k), &format!("{path}.{k}"), out);
+            }
+        }
+        (Json::Arr(w), Some(Json::Arr(h))) if w.len() == h.len() => {
+            for (i, (a, b)) in w.iter().zip(h).enumerate() {
+                drift(a, Some(b), &format!("{path}[{i}]"), out);
+            }
+        }
+        (Json::Null, None) => {}
+        (w, Some(h)) if w == h => {}
+        // 数字和字符串写法不一样但值一样（"1" 和 1）
+        (Json::Num(a), Some(Json::Str(b))) | (Json::Str(b), Some(Json::Num(a)))
+            if b.parse::<f64>().ok() == Some(*a) => {}
+        _ => out.push(path.to_string()),
+    }
+}
+
+/// 发下去以后成员自己改写了的字段（规范化、默认值）：漂移检测不看这些，免得每轮都改一遍。
+/// (集群, 对象路径, 内容哈希) → 字段
+type Normalized = BTreeMap<(String, String, String), BTreeSet<String>>;
+static NORMALIZED: std::sync::Mutex<Normalized> = std::sync::Mutex::new(BTreeMap::new());
+
+/// 要比的部分：去掉服务端字段以后的内容（metadata 只比 labels 和 annotations）
+fn drift_view(j: &Json) -> Json {
+    let mut v = j.clone();
+    if let Json::Obj(items) = &mut v {
+        items.retain(|(k, _)| k != "status");
+        for (k, m) in items.iter_mut() {
+            if k == "metadata" {
+                let keep: Vec<(String, Json)> = m
+                    .obj()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|(k, _)| k == "labels" || k == "annotations")
+                    .cloned()
+                    .collect();
+                *m = Json::Obj(keep);
+            }
+        }
+    }
+    v
 }
 
 /// 联邦里注册的自定义资源（成员里回收时也要列这些）：(apiVersion, plural, 命名空间)
@@ -2412,9 +2681,28 @@ fn apply_one(m: &Member, fed: &str, d: &Desired) -> Applied {
                     if owner.is_empty() { String::new() } else { format!(" (it belongs to {owner:?})") }
                 ));
             }
+            // 漂移：哈希和副本数以外，发下去的每个字段（成员自己规范化了的除外）都要还是那样
+            let nkey = (m.name.clone(), d.path.clone(), d.hash.clone());
+            let mut diffs = Vec::new();
+            drift(&drift_view(&d.body), Some(&cur), "", &mut diffs);
+            {
+                let norm = NORMALIZED.lock().unwrap();
+                if let Some(ign) = norm.get(&nkey) {
+                    diffs.retain(|p| !ign.contains(p));
+                }
+            }
             let same = str_at(&cur, &["metadata", "annotations", ANN_HASH]) == d.hash
                 && owner == fed
-                && cur.at(&["spec", "replicas"]) == d.body.at(&["spec", "replicas"]);
+                && cur.at(&["spec", "replicas"]) == d.body.at(&["spec", "replicas"])
+                && diffs.is_empty();
+            if !diffs.is_empty() && str_at(&cur, &["metadata", "annotations", ANN_HASH]) == d.hash {
+                eprintln!(
+                    "[fed] {}: {} drifted ({}): correcting it",
+                    m.name,
+                    d.path,
+                    diffs.join(", ")
+                );
+            }
             if same {
                 return Applied {
                     ok: true,
@@ -2443,6 +2731,16 @@ fn apply_one(m: &Member, fed: &str, d: &Desired) -> Applied {
             };
             if code >= 300 {
                 return fail(format!("update: HTTP {code}: {}", client::msg(&b)));
+            }
+            // 成员把哪些字段改写了（默认值、规范化）：记下来，以后不当漂移
+            if let Ok(after) = Json::parse(&b) {
+                let mut still = Vec::new();
+                drift(&drift_view(&d.body), Some(&after), "", &mut still);
+                let mut norm = NORMALIZED.lock().unwrap();
+                norm.retain(|k, _| !(k.0 == nkey.0 && k.1 == nkey.1 && k.2 != nkey.2));
+                if !still.is_empty() {
+                    norm.entry(nkey.clone()).or_default().extend(still);
+                }
             }
             eprintln!(
                 "[fed] {}: {} {}",
@@ -3111,5 +3409,63 @@ mod tests {
             let j = Json::parse(&c).unwrap();
             crate::crd::Crd::parse(&j, String::new(), 0).unwrap();
         }
+    }
+
+    #[test]
+    fn job_completions_follow_the_parallelism_split() {
+        let sh = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+            v.iter().map(|(c, r)| (c.to_string(), *r)).collect()
+        };
+        // parallelism 4 按 2:1:1 分，completions 8 也按 2:1:1 分
+        let s = sh(&[("m1", 2), ("m2", 1), ("m3", 1)]);
+        assert_eq!(split_job(8, &s, 4, "m1"), 4);
+        assert_eq!(split_job(8, &s, 4, "m2"), 2);
+        assert_eq!(split_job(8, &s, 4, "m3"), 2);
+        // 除不尽：最大余数法，余数一样按集群名，总数不变
+        let s = sh(&[("m1", 1), ("m2", 1), ("m3", 1)]);
+        let parts: Vec<u64> = ["m1", "m2", "m3"]
+            .iter()
+            .map(|c| split_job(10, &s, 3, c))
+            .collect();
+        assert_eq!(parts, vec![4, 3, 3]);
+        // Duplicated（每个集群都是完整的 parallelism）：每个集群都是完整的 completions
+        let s = sh(&[("m1", 3), ("m2", 3)]);
+        assert_eq!(split_job(10, &s, 3, "m2"), 10);
+        // 划分时没分到的集群是 0
+        let s = sh(&[("m1", 2), ("m2", 1)]);
+        assert_eq!(split_job(10, &s, 4, "m9"), 0);
+    }
+
+    #[test]
+    fn drift_compares_every_field_that_was_sent() {
+        let want = Json::parse(
+            r#"{"metadata":{"labels":{"app":"web"}},"spec":{"replicas":2,"template":{"spec":{"env":[{"name":"A","value":"1"}]}}}}"#,
+        )
+        .unwrap();
+        // 成员自己加的字段（status、uid、默认值）不算漂移
+        let have = Json::parse(
+            r#"{"metadata":{"labels":{"app":"web"},"uid":"x"},"spec":{"replicas":2,"paused":false,"template":{"spec":{"env":[{"name":"A","value":"1"}]}}},"status":{"replicas":2}}"#,
+        )
+        .unwrap();
+        let mut out = vec![];
+        drift(&drift_view(&want), Some(&drift_view(&have)), "", &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // 改了的字段报出路径；列表长度不一样就是整个列表
+        let have = Json::parse(
+            r#"{"metadata":{"labels":{"app":"x"}},"spec":{"replicas":"2","template":{"spec":{"env":[]}}}}"#,
+        )
+        .unwrap();
+        let mut out = vec![];
+        drift(&want, Some(&have), "", &mut out);
+        assert_eq!(out, vec![".metadata.labels.app", ".spec.template.spec.env"]);
+        // 缺了的字段也算
+        let mut out = vec![];
+        drift(
+            &want,
+            Some(&Json::parse(r#"{"spec":{}}"#).unwrap()),
+            "",
+            &mut out,
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
     }
 }

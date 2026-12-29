@@ -62,7 +62,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   fed unjoin <名> [--no-wait]          退出：联邦先删掉它在成员里建的东西，再删 Cluster
   fed clusters                        成员集群的健康和容量
   fed bindings [-n 命名空间|-A]        每个被分发的资源放在哪些集群、各几个副本、几个 Ready
-  资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies resourcebindings
+  资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies clusteroverridepolicies resourcebindings clusterresourcebindings
               serviceexports serviceimports
 
   模型 / Agent：
@@ -276,6 +276,20 @@ fn res(word: &str) -> Option<Res> {
         }
         "resourcebinding" | "resourcebindings" | "rb" | "ResourceBinding" => {
             r("ResourceBinding", "resourcebindings", FED_API, true)
+        }
+        "clusteroverridepolicy" | "clusteroverridepolicies" | "cop" | "ClusterOverridePolicy" => r(
+            "ClusterOverridePolicy",
+            "clusteroverridepolicies",
+            FED_API,
+            false,
+        ),
+        "clusterresourcebinding" | "clusterresourcebindings" | "crb" | "ClusterResourceBinding" => {
+            r(
+                "ClusterResourceBinding",
+                "clusterresourcebindings",
+                FED_API,
+                false,
+            )
         }
         "serviceexport" | "serviceexports" | "svcex" | "ServiceExport" => {
             r("ServiceExport", "serviceexports", MCS_API, true)
@@ -1584,7 +1598,25 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
                     n.unwrap_or("default")
                 ),
             };
-            let j = fed_get(server, &path);
+            let mut j = fed_get(server, &path);
+            // 集群范围资源和 Hook 的绑定是 ClusterResourceBinding（-A 或者 -n fed-system 时也列出来，
+            // 以前它们是 fed-system 里的 ResourceBinding）
+            if all_ns || ns == Some("fed-system") {
+                let c = fed_get(server, &format!("/apis/{FED_API}/clusterresourcebindings"));
+                let mut items: Vec<Json> = j
+                    .get("items")
+                    .and_then(Json::arr)
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                items.extend(
+                    c.get("items")
+                        .and_then(Json::arr)
+                        .unwrap_or(&[])
+                        .iter()
+                        .cloned(),
+                );
+                j = Json::Obj(vec![("items".to_string(), Json::Arr(items))]);
+            }
             let mut rows = vec![[
                 "NAMESPACE",
                 "NAME",
@@ -1633,7 +1665,10 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
                     );
                 }
                 rows.push(vec![
-                    s_at(b, &["metadata", "namespace"]).to_string(),
+                    match s_at(b, &["metadata", "namespace"]) {
+                        "" => "-".to_string(),
+                        x => x.to_string(),
+                    },
                     s_at(b, &["metadata", "name"]).to_string(),
                     s_at(b, &["spec", "resource", "kind"]).to_string(),
                     s_at(b, &["spec", "resource", "name"]).to_string(),

@@ -184,6 +184,78 @@ F scale deployment web --replicas 8 >/dev/null
 wait_for "and back to 4/2/2" 20 is_reps web 422
 M 2 patch deployment web -p '{"spec":{"replicas":7}}' >/dev/null
 wait_for "a hand edit in a member is put back (drift)" 10 is_rep 2 web 2
+# 别的字段的漂移（env、标签）：内容哈希没变也改回来
+M 2 patch deployment web -p '{"spec":{"template":{"spec":{"env":[{"name":"GREETING","value":"tampered"}]}}},"metadata":{"labels":{"app":"changed"}}}' >/dev/null
+untampered() { local o; o=$(M 2 get deployment web -o json); grep -q '"hello"' <<<"$o" && ! grep -q tampered <<<"$o" && [[ $(json 'd["metadata"]["labels"]["app"]' <<<"$o") == web ]]; }
+wait_for "hand edits of other fields (env, a label) are put back too (drift on all fields)" 10 untampered
+grep -q "web drifted (" "$D/fed.log" && pass "the federation logged which fields drifted" || fail "no drift log"
+
+echo "== ClusterOverridePolicy"
+cat > "$D/cop.yaml" <<'EOF'
+apiVersion: fed.ak.agent/v1alpha1
+kind: ClusterOverridePolicy
+metadata: {name: everywhere}
+spec:
+  resourceSelectors:
+  - {apiVersion: apps/v1, kind: Deployment}
+  overrideRules:
+  - targetCluster: {labelSelector: {matchLabels: {region: eu}}}
+    overriders:
+      labelsOverrider: [{operator: add, value: {cop: applied}}]
+      envOverrider: [{operator: replace, value: [{name: GREETING, value: from-cop}]}]
+EOF
+F apply -f "$D/cop.yaml" >/dev/null
+cop_ok() { local o; o=$(M 3 get deployment web -o json); [[ $(json 'd["metadata"]["labels"].get("cop","")' <<<"$o") == applied ]] && grep -q '"hallo"' <<<"$o" && ! grep -q from-cop <<<"$o"; }
+wait_for "a ClusterOverridePolicy adds a label in the eu cluster; the namespace's OverridePolicy, applied after it, wins on env" 20 cop_ok
+[[ $(M 1 get deployment web -o json | json 'd["metadata"]["labels"].get("cop","-")') == - ]] && pass "and leaves the other clusters alone" || fail "cop in m1"
+F delete clusteroverridepolicy everywhere >/dev/null
+wait_for "deleting the ClusterOverridePolicy takes the label away again" 20 eval '[[ $(M 3 get deployment web -o json | json "d[\"metadata\"][\"labels\"].get(\"cop\",\"-\")") == - ]]'
+
+echo "== Jobs divided by parallelism and completions, DaemonSets"
+cat > "$D/batch.yaml" <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: batch}
+spec:
+  parallelism: 4
+  completions: 8
+  template:
+    spec: {program: '"done" emit', restartPolicy: Never}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: probe-ds}
+spec:
+  template:
+    metadata: {labels: {app: probe-ds}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8431}]}]
+      program: '"ds" emit'
+---
+apiVersion: fed.ak.agent/v1alpha1
+kind: PropagationPolicy
+metadata: {name: batch}
+spec:
+  resourceSelectors:
+  - {apiVersion: batch/v1, kind: Job, name: batch}
+  - {apiVersion: apps/v1, kind: DaemonSet, name: probe-ds}
+  placement:
+    clusterAffinity: {clusterNames: [m1, m2, m3]}
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      replicaDivisionPreference: Weighted
+      weightPreference:
+        staticWeightList:
+        - {targetCluster: {clusterNames: [m1]}, weight: 2}
+        - {targetCluster: {clusterNames: [m2, m3]}, weight: 1}
+EOF
+F apply -f "$D/batch.yaml" >/dev/null
+jobsplit() { for i in 1 2 3; do M $i get job batch -o json 2>/dev/null | json 'str(d["spec"].get("parallelism"))+"/"+str(d["spec"].get("completions"))' 2>/dev/null || echo -; done | tr '\n' ' '; }
+wait_for "the Job's parallelism 4 and completions 8 are divided 2:1:1 (2/4 1/2 1/2)" 20 eval '[[ "$(jobsplit)" == "2/4 1/2 1/2 " ]]'
+wait_for "the Job's binding counts the succeeded completions of all clusters (8/8)" 60 has "batch-job +Job +batch +batch +m1:2,m2:1,m3:1 +8/8" F fed bindings
+dsall() { for i in 1 2 3; do M $i get daemonset probe-ds -o json >/dev/null 2>&1 || return 1; done; }
+wait_for "the DaemonSet is not divided: every selected cluster gets one" 20 dsall
+wait_for "and its binding sums numberReady over the clusters (6/6, two nodes each)" 40 has "probe-ds-daemonset .* 6/6" F fed bindings
 
 echo "== custom resources"
 curl_f() { curl -s --noproxy '*' -H "Authorization: Bearer $TF" -H 'Content-Type: application/json' "$@"; }
@@ -457,7 +529,11 @@ for i in 1 2 3; do
   wait_for "m$i installed the federation's task.exit Hook on its nodes" 20 has "fed\.fed\.$HOOK\.audit" curl_m $i "http://${API[$i]}/hooks"
 done
 has '"status":"ok"' curl_m 1 "http://${API[1]}/hooks" && pass "the propagated Hook reports ok from the nodes" || fail "hook install: $(curl_m 1 "http://${API[1]}/hooks")"
-has "hook-$HOOK +Hook +audit +platform +m1,m2,m3 +3/3 +True" F fed bindings -n fed-system && pass "the Hook's ResourceBinding (fed-system) is applied in 3 clusters" || fail "hook binding: $(F fed bindings -n fed-system)"
+has "hook-$HOOK +Hook +audit +platform +m1,m2,m3 +3/3 +True" F fed bindings -A && pass "the Hook's ClusterResourceBinding is applied in 3 clusters" || fail "hook binding: $(F fed bindings -A)"
+F get clusterresourcebindings -o json > "$D/crb.json"
+[[ $(json 'sorted(i["spec"]["resource"]["kind"] for i in d["items"])' < "$D/crb.json") == "['ClusterRole', 'CustomResourceDefinition', 'Hook']" \
+  && $(F get resourcebindings -n fed-system -o json | json 'len(d["items"])') == 0 ]] \
+  && pass "cluster-scoped resources and Hooks get ClusterResourceBindings (none left in fed-system)" || fail "crb: $(cat "$D/crb.json")"
 F hook rm "$HOOK" >/dev/null
 for i in 1 2 3; do
   wait_for "removing the Hook in the federation removes it from m$i" 20 eval "! hook_in $i"
