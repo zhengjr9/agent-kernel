@@ -409,4 +409,35 @@ wait_for "the hook's output is in the event stream" 15 has "sched/vetoed on sim-
 $A hook rm "$h" >/dev/null
 wait_for "without the hook the pod runs" 20 has '"phase":"Succeeded"' $A -n sched get pod vetoed -o json
 
+echo "== incremental checkpoints: a big state, only the changed fields are sent; the pod resumes from the latest"
+mkns inc
+prog="\"\" 300 0 do \"abcdefghij\" cat loop -> big
+0 -> k
+6 0 do
+  k 1 + -> k
+  \"progress\" k kv!
+  \"GET\" \"http://127.0.0.1:$WEB/fast\" \"\" http drop
+loop
+\"GET\" \"http://127.0.0.1:$WEB/slow\" \"\" http drop
+\"finished \" emit \"progress\" kv@ emit \" big=\" emit big len . \"on \" emit node emit"
+python3 -c 'import json,sys; print(json.dumps({"apiVersion":"v1","kind":"Pod","metadata":{"name":"big"},"spec":{"program":sys.argv[1],"caps":["http","kv"],"fuel":2000000,"agent":{"checkpoint":True}}}))' "$prog" >$OUT/pod.json
+slow0=$(curl -s "http://127.0.0.1:$WEB/slow-started")
+curl -sf -XPOST "http://$API/api/v1/namespaces/inc/pods" --data-binary @$OUT/pod.json >/dev/null || fail "create big pod"
+wait_for "the pod reaches its slow call" 30 has "^$((slow0 + 1))\$" curl -s "http://127.0.0.1:$WEB/slow-started"
+tid=$(curl -s "http://$API/tasks" | python3 -c 'import json,sys; print(next(t["id"] for t in json.load(sys.stdin) if t["name"]=="big" and t["namespace"]=="inc"))')
+ck=$(curl -s "http://$API/checkpoints/$tid")
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["seq"]==12, d' "$ck" \
+  && pass "the control plane rebuilt the latest checkpoint (call 12) from the increments" || fail "checkpoint: $ck"
+first=$($A -n inc get pod big -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec"]["nodeName"])')
+pid_var="PID_${first//-/_}"
+kill "${!pid_var}"
+echo "  killed $first"
+out=$(wait_pod inc big)
+expect_re "the pod resumed on the other node with its big state" "finished 6 big=3000 on sim-[12]" "$out"
+expect_not "and not on the killed node" "on $first" "$out"
+[[ $(curl -s "http://127.0.0.1:$WEB/slow-started") == $((slow0 + 2)) ]] \
+  && pass "only the call that was cut off ran again" || fail "slow started $(curl -s "http://127.0.0.1:$WEB/slow-started") times (from $slow0)"
+start_node "$first"
+wait_for "$first joins again" 15 has "$first +Ready" $A nodes
+
 echo "all $PASSED agent multi checks passed"

@@ -613,7 +613,14 @@ pub struct TaskOpts {
     pub deferred: VecDeque<String>,
     /// 控制面上数的工具配额管着的工具（RUN 的 `quota=`，`*` 是全部）：调用前先问控制面
     pub quota: Vec<String>,
+    /// 这次运行上一次发出去的检查点（seq, 状态）：下一次只发和它不同的部分（增量检查点）
+    pub ckpt_last: Option<(u64, String)>,
+    /// 这次运行发了几次检查点（每 [`CKPT_FULL_EVERY`] 次发一次整份）
+    pub ckpt_sent: u64,
 }
+
+/// 增量检查点之间每隔几次发一次整份（控制面漏了一次增量时很快补上）
+pub const CKPT_FULL_EVERY: u64 = 8;
 
 /// `a=1,b=2` → 映射
 pub fn parse_counts(s: &str) -> BTreeMap<String, u64> {
@@ -1307,6 +1314,8 @@ impl Agent {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    ckpt_last: None,
+                    ckpt_sent: 0,
                 };
                 self.task_uid = m.get_u64("uid").unwrap_or(0) as u32;
                 self.task_gid = m.get_u64("gid").unwrap_or(0) as u32;
@@ -3051,15 +3060,34 @@ impl Host for TaskHost<'_> {
             ));
             return;
         }
-        self.link.write_str(
-            &Line::new("CKPT")
-                .num("task", self.task)
-                .num("run", self.opts.run)
-                .num("seq", self.opts.seq)
-                .text("counts", &counts_wire(&self.opts.counts))
-                .text("state", &state)
-                .finish(),
-        );
+        let line = Line::new("CKPT")
+            .num("task", self.task)
+            .num("run", self.opts.run)
+            .num("seq", self.opts.seq)
+            .text("counts", &counts_wire(&self.opts.counts));
+        // 增量：和上一次发的比，只发中间变了的部分；变化太大（省不到四分之一）或者到了该发整份的时候发整份
+        let full = self.opts.ckpt_sent % CKPT_FULL_EVERY == 0;
+        let line = match &self.opts.ckpt_last {
+            Some((base, old)) if !full => {
+                // 自己先拼一遍：拼不回原样（不是 JSON 对象之类）就发整份
+                let d = ak_proto::delta::diff_obj(old, &state).filter(|d| {
+                    d.len() * 4 < state.len() * 3
+                        && ak_proto::delta::apply_obj(old, d).as_deref() == Some(state.as_str())
+                });
+                match d {
+                    Some(d) => line
+                        .num("base", *base)
+                        .num("blen", old.len() as u64)
+                        .text("mid", &d)
+                        .num("sum", ak_proto::delta::fnv64(&state)),
+                    None => line.text("state", &state),
+                }
+            }
+            _ => line.text("state", &state),
+        };
+        self.link.write_str(&line.finish());
+        self.opts.ckpt_sent += 1;
+        self.opts.ckpt_last = Some((self.opts.seq, state));
     }
     fn tick(&mut self) {
         self.heartbeat();
@@ -5898,6 +5926,46 @@ mod tests {
     }
 
     #[test]
+    fn incremental_checkpoints() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        // 一个大的命名值一直不变：后面的检查点只带变了的字段
+        let prog =
+            r#""" 300 0 do "abcdefghij" cat loop -> big 12 0 do "hit" notify loop big len ."#;
+        p.feed(
+            &pod_run(1, "default", "notify", prog)
+                .kv("ckpt", "1")
+                .num("run", 1)
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1).1, "3000 ");
+        let ck = lines_of(&tx, "CKPT");
+        assert_eq!(ck.len(), 12);
+        let mut state = String::new();
+        let mut full = Vec::new();
+        for (i, m) in ck.iter().enumerate() {
+            match m.get_text("state") {
+                Some(st) => {
+                    full.push(i);
+                    state = st;
+                }
+                None => {
+                    let mid = m.get_text("mid").unwrap();
+                    assert!(mid.len() < 400, "delta of {} bytes", mid.len());
+                    state = ak_proto::delta::apply_obj(&state, &mid).unwrap();
+                    assert_eq!(m.get_u64("sum"), Some(ak_proto::delta::fnv64(&state)));
+                    assert_eq!(m.get_u64("base"), Some(i as u64));
+                }
+            }
+            assert!(state.len() > 3000);
+        }
+        // 第一个和每隔 CKPT_FULL_EVERY 个是整份
+        assert_eq!(full, [0, CKPT_FULL_EVERY as usize]);
+    }
+
+    #[test]
     fn checkpoints_and_idempotent_resume() {
         let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
         a.registered = true;
@@ -5925,8 +5993,27 @@ mod tests {
         assert!(lines_of(&tx, "EVENT")
             .iter()
             .all(|m| m.get_u64("idem").is_some()));
+        // 第一个是整份，后面的是增量（和上一个比，只带中间变了的那段），拼出来和整份一样
+        assert!(ck[0].get_text("state").is_some());
+        let mut states: Vec<String> = Vec::new();
+        for (i, m) in ck.iter().enumerate() {
+            match m.get_text("state") {
+                Some(st) => states.push(st),
+                None => {
+                    assert_eq!(m.get_u64("base"), Some(seqs[i - 1]));
+                    let old = &states[i - 1];
+                    assert_eq!(m.get_u64("blen"), Some(old.len() as u64));
+                    let mid = m.get_text("mid").unwrap_or_default();
+                    assert!(mid.len() < old.len() / 2, "the delta is small");
+                    let st = ak_proto::delta::apply_obj(old, &mid).unwrap();
+                    assert_eq!(m.get_u64("sum"), Some(ak_proto::delta::fnv64(&st)));
+                    states.push(st);
+                }
+            }
+        }
+        // 小的状态（这里约 160 字节）增量省不了多少，发整份
         // 在另一个节点上从第 3 次调用之后的检查点接着跑：第 4 次调用控制面说做过了，用缓存的结果
-        let state = ck[2].get_text("state").unwrap();
+        let state = states[2].clone();
         let (mut b, mut q) = (agent(), Pipe::default());
         b.registered = true;
         q.done.insert(4, "ok\n".into());

@@ -52,7 +52,10 @@ fn running_here(s: &State, task: u64, node: &str) -> Option<u64> {
         .map(|t| u64::from(t.attempts))
 }
 
-/// `CKPT task= run= seq= counts= state=`
+/// 拼不出来、没用上的增量检查点（测试和指标用）
+pub static DELTA_MISSED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// `CKPT task= run= seq= counts= state=`（整份），或者 `base= blen= mid= sum=`（增量）
 pub fn on_ckpt(s: &mut State, node: &str, m: &Msg) {
     let Some(task) = m.get_u64("task") else {
         return;
@@ -71,13 +74,36 @@ pub fn on_ckpt(s: &mut State, node: &str, m: &Msg) {
     {
         return;
     }
+    // 增量的检查点（base= blen= mid= sum=，见 ak_proto::delta）：按手里的那一份拼出来，对不上就不要
+    // （留着原来那个更早的检查点；节点每隔几次发一次整份）
+    let state = match m.get_text("state") {
+        Some(st) => st,
+        None => {
+            let base = m.get_u64("base");
+            let prev = s
+                .checkpoints
+                .get(&task)
+                .filter(|c| c.run == run && Some(c.seq) == base)
+                .filter(|c| Some(c.state.len() as u64) == m.get_u64("blen"));
+            let built = prev.and_then(|c| {
+                ak_proto::delta::apply_obj(&c.state, &m.get_text("mid").unwrap_or_default())
+            });
+            match built {
+                Some(st) if Some(ak_proto::delta::fnv64(&st)) == m.get_u64("sum") => st,
+                _ => {
+                    *DELTA_MISSED.lock().unwrap() += 1;
+                    return;
+                }
+            }
+        }
+    };
     s.checkpoints.insert(
         task,
         Checkpoint {
             run,
             seq,
             counts: m.get_text("counts").unwrap_or_default(),
-            state: m.get_text("state").unwrap_or_default(),
+            state,
             node: node.to_string(),
             ts: unix_now(),
         },
@@ -401,5 +427,46 @@ mod tests {
         crate::persist::restore(&mut s2, &snap).unwrap();
         assert_eq!(*s2.checkpoints, *s.checkpoints);
         assert_eq!(*s2.journal, *s.journal);
+        // 第二次运行的增量检查点：按手里的 #1 拼出来（检查点的 run 是新的这次时）；base 对不上的不要
+        let ck = |seq: u64, base: u64, blen: u64, old: &str, new: &str| {
+            let d = ak_proto::delta::diff_obj(old, new).unwrap();
+            msg(Line::new("CKPT")
+                .num("task", id)
+                .num("run", 2)
+                .num("seq", seq)
+                .text("counts", "*=1")
+                .num("base", base)
+                .num("blen", blen)
+                .text("mid", &d)
+                .num("sum", ak_proto::delta::fnv64(new)))
+        };
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&msg(Line::new("CKPT")
+                .num("task", id)
+                .num("run", 2)
+                .num("seq", 1)
+                .text("counts", "*=1")
+                .text("state", "{}")))
+            .unwrap(),
+        );
+        let missed = *DELTA_MISSED.lock().unwrap();
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&ck(2, 7, 2, "{}", r#"{"a":1}"#)).unwrap(),
+        );
+        assert_eq!(s.checkpoints[&id].seq, 1);
+        assert_eq!(*DELTA_MISSED.lock().unwrap(), missed + 1);
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&ck(2, 1, 2, "{}", r#"{"a":1}"#)).unwrap(),
+        );
+        assert_eq!(
+            (s.checkpoints[&id].seq, s.checkpoints[&id].state.as_str()),
+            (2, r#"{"a":1}"#)
+        );
     }
 }
