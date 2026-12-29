@@ -831,3 +831,32 @@ fn checkpoint_with_quotations() {
     let bad = first.replacen("\\u0000xt\":[", "\\u0000xt\":[1,", 1);
     assert!(resume(&p, &bad, &Limits::default(), &mut h2).is_err());
 }
+
+#[test]
+fn regex_words() {
+    assert_eq!(
+        out("\"bob@ex.com\" \"(?<user>\\\\w+)@(?<host>[\\\\w.]+)\" match-named >json emit"),
+        "{\"0\":\"bob@ex.com\",\"host\":\"ex.com\",\"user\":\"bob\"}"
+    );
+    assert_eq!(out("\"x\" \"(?<a>y)\" match-named len ."), "0 ");
+    assert_eq!(
+        out("\"a1 b22 c333\" \"([a-z])(\\\\d+)\" match-all >json emit"),
+        "[[\"a1\",\"a\",\"1\"],[\"b22\",\"b\",\"22\"],[\"c333\",\"c\",\"333\"]]"
+    );
+    assert_eq!(out("\"abc\" \"x*\" match-all len ."), "4 ");
+    assert_eq!(
+        out("\"2026-12-29\" \"(?<y>\\\\d+)-(\\\\d+)-(\\\\d+)\" \"$3/$2/${y} $$\" replace-re emit"),
+        "29/12/2026 $"
+    );
+    assert_eq!(out("\"aaa\" \"a\" \"b\" replace-re emit"), "bbb");
+    assert_eq!(out("\"abc\" \"\" \"-\" replace-re emit"), "-a-b-c-");
+    assert_eq!(out("\"hey hey you\" \"(\\\\w+) \\\\1\" match? ."), "1 ");
+    assert_eq!(
+        out("\"cost $42\" \"(?<=\\\\$)\\\\d+\" match first emit"),
+        "42"
+    );
+    assert_eq!(
+        out("\"日本語テキスト\" \"\\\\p{Han}+\" match first emit"),
+        "日本語"
+    );
+}

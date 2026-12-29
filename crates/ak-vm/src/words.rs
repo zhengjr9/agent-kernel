@@ -92,6 +92,9 @@ pub(crate) enum B {
     SortKeyed,
     IsBool,
     IsNull,
+    MatchNamed,
+    MatchAll,
+    ReplaceRe,
 }
 
 /// 词 → 内置操作
@@ -177,6 +180,9 @@ pub(crate) const NAMES: &[(&str, B)] = &[
     ("sort-keyed", B::SortKeyed),
     ("bool?", B::IsBool),
     ("null?", B::IsNull),
+    ("match-named", B::MatchNamed),
+    ("match-all", B::MatchAll),
+    ("replace-re", B::ReplaceRe),
 ];
 
 fn name_of(b: B) -> &'static str {
@@ -888,6 +894,146 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
             let mut pairs: Vec<(Value, Value)> = keys.into_iter().zip(items).collect();
             pairs.sort_by(|a, c| sort_key(&a.0, &c.0));
             m.push(Value::list(pairs.into_iter().map(|p| p.1).collect()))?
+        }
+        B::MatchNamed | B::MatchAll => {
+            let pat = m.pop()?.to_string();
+            let s = m.pop()?.to_string();
+            let re = regex_of(m, &pat)?;
+            let text: Vec<char> = s.chars().collect();
+            m.burn(text.len() * (1 + pat.len() / 8))?;
+            let piece = |a: usize, e: usize| Value::Str(text[a..e].iter().collect());
+            let group_list = |c: &crate::regex::Captures| {
+                Value::list(
+                    c.iter()
+                        .map(|g| match g {
+                            Some((a, e)) => piece(*a, *e),
+                            None => Value::Str(String::new()),
+                        })
+                        .collect(),
+                )
+            };
+            if b == B::MatchNamed {
+                // { "0" 整个匹配 名字 分组 … }，没匹配上是空映射
+                let mut out = BTreeMap::new();
+                if let Some(c) = re
+                    .find(&text)
+                    .map_err(|e| Fault::from(format!("regex: {e}")))?
+                {
+                    if let Some((a, e)) = c[0] {
+                        out.insert("0".to_string(), piece(a, e));
+                    }
+                    for (name, g) in re.names() {
+                        let v = match c.get(*g).copied().flatten() {
+                            Some((a, e)) => piece(a, e),
+                            None => Value::Str(String::new()),
+                        };
+                        out.insert(name.clone(), v);
+                    }
+                }
+                m.push(Value::map(out))?
+            } else {
+                // 每个不重叠的匹配一个 [ 整个匹配 分组1 … ]
+                let mut all = Vec::new();
+                let mut at = 0;
+                while at <= text.len() {
+                    let Some(c) = re
+                        .find_at(&text, at)
+                        .map_err(|e| Fault::from(format!("regex: {e}")))?
+                    else {
+                        break;
+                    };
+                    let (a, e) = c[0].unwrap_or((at, at));
+                    all.push(group_list(&c));
+                    if all.len() > m.lim.max_items {
+                        return Err("list too long".into());
+                    }
+                    m.burn(64)?;
+                    at = if e > a { e } else { e + 1 };
+                }
+                m.push(Value::list(all))?
+            }
+        }
+        B::ReplaceRe => {
+            // ( s 模式 替换 -- s' )：全部替换；替换里 $0…$9 是分组，${名字} 是命名分组，$$ 是 $
+            let rep = m.pop()?.to_string();
+            let pat = m.pop()?.to_string();
+            let s = m.pop()?.to_string();
+            let re = regex_of(m, &pat)?;
+            let text: Vec<char> = s.chars().collect();
+            m.burn(text.len() * (1 + pat.len() / 8))?;
+            let rc: Vec<char> = rep.chars().collect();
+            let mut out = String::new();
+            let mut at = 0;
+            let mut last = 0;
+            while at <= text.len() {
+                let Some(c) = re
+                    .find_at(&text, at)
+                    .map_err(|e| Fault::from(format!("regex: {e}")))?
+                else {
+                    break;
+                };
+                let (a, e) = c[0].unwrap_or((at, at));
+                out.extend(&text[last..a]);
+                let grp = |g: usize, out: &mut String| {
+                    if let Some(Some((x, y))) = c.get(g) {
+                        out.extend(&text[*x..*y]);
+                    }
+                };
+                let mut i = 0;
+                while i < rc.len() {
+                    if rc[i] == '$' && i + 1 < rc.len() {
+                        let n = rc[i + 1];
+                        if n == '$' {
+                            out.push('$');
+                            i += 2;
+                            continue;
+                        }
+                        if let Some(d) = n.to_digit(10) {
+                            grp(d as usize, &mut out);
+                            i += 2;
+                            continue;
+                        }
+                        if n == '{' {
+                            if let Some(close) = rc[i + 2..].iter().position(|c| *c == '}') {
+                                let name: String = rc[i + 2..i + 2 + close].iter().collect();
+                                let g = name.parse::<usize>().ok().or_else(|| {
+                                    re.names().iter().find(|(x, _)| *x == name).map(|p| p.1)
+                                });
+                                match g {
+                                    Some(g) => grp(g, &mut out),
+                                    None => {
+                                        return Err(
+                                            format!("'replace-re': no group named {name}").into()
+                                        )
+                                    }
+                                }
+                                i += 3 + close;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(rc[i]);
+                    i += 1;
+                }
+                if out.len() > m.lim.max_str {
+                    return Err("string too long".into());
+                }
+                last = e;
+                if e > a {
+                    at = e;
+                } else {
+                    // 空匹配：原样带上下一个字符再往后找
+                    if e < text.len() {
+                        out.push(text[e]);
+                    }
+                    last = e + 1;
+                    at = e + 1;
+                }
+            }
+            if last < text.len() {
+                out.extend(&text[last..]);
+            }
+            m.push(Value::Str(out))?
         }
         B::IsBool | B::IsNull => {
             let v = m.pop()?;
