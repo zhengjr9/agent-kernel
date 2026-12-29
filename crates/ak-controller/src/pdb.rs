@@ -212,6 +212,7 @@ pub fn evict(s: &mut State, ns: &str, name: &str) -> Result<Outcome, String> {
         "Evicted",
         &format!("Evicted pod {ns}/{name} (eviction API)"),
     );
+    s.disrupted.insert(id);
     s.delete_pod(id);
     Ok(Outcome::Evicted)
 }

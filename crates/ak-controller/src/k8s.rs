@@ -60,6 +60,8 @@ pub struct Job {
     /// Complete / Failed
     pub condition: Option<&'static str>,
     pub completion_time: Option<u64>,
+    /// suspend、Indexed、podFailurePolicy、条件……（见 `jobx.rs`）
+    pub ext: crate::jobx::JobExt,
 }
 
 #[derive(Debug, Clone)]
@@ -1577,20 +1579,27 @@ pub fn job_json(j: &Job) -> String {
         .raw("metadata", &meta_json(&j.meta, j.created))
         .raw(
             "spec",
-            &Obj::new()
-                .n("completions", j.completions)
-                .n("parallelism", j.parallelism)
-                .n("backoffLimit", j.backoff_limit)
+            &j.ext
+                .spec_fields(
+                    Obj::new()
+                        .n("completions", j.completions)
+                        .n("parallelism", j.parallelism)
+                        .n("backoffLimit", j.backoff_limit)
+                        .raw("selector", &crate::jobx::selector_json(j)),
+                )
                 .raw("template", &template_json(&j.template))
                 .finish(),
         )
         .raw(
             "status",
-            &Obj::new()
-                .n("active", j.active)
-                .n("succeeded", j.succeeded)
-                .n("failed", j.failed)
-                .opt_s("condition", j.condition)
+            &j.ext
+                .status_fields(
+                    Obj::new()
+                        .n("active", j.active)
+                        .n("succeeded", j.succeeded)
+                        .n("failed", j.failed)
+                        .opt_s("condition", j.condition),
+                )
                 .raw(
                     "completionTime",
                     &j.completion_time
@@ -2162,49 +2171,7 @@ fn reconcile_services(s: &mut State) {
 }
 
 fn reconcile_jobs(s: &mut State) {
-    let job_keys: Vec<_> = s.jobs.keys().cloned().collect();
-    for key in job_keys {
-        let (ns, name) = &key;
-        let (mut active, mut ok, mut failed) = (0, 0, 0);
-        for t in owned(s, ns, "Job", name) {
-            match t.phase {
-                Phase::Pending | Phase::Running => active += 1,
-                Phase::Succeeded => ok += 1,
-                Phase::Failed => failed += 1,
-            }
-        }
-        let j = s.jobs.get_mut(&key).unwrap();
-        j.active = active;
-        j.succeeded = ok;
-        j.failed = failed;
-        if j.condition.is_some() {
-            continue;
-        }
-        if ok >= j.completions {
-            j.condition = Some("Complete");
-            j.completion_time = Some(unix_now());
-        } else if failed > j.backoff_limit {
-            j.condition = Some("Failed");
-            j.completion_time = Some(unix_now());
-        }
-        if let Some(c) = j.condition {
-            let msg = format!(
-                "job {ns}/{name} {c} ({ok}/{} succeeded, {failed} failed)",
-                j.completions
-            );
-            let obj = Some(crate::state::ObjRef::of(s, "Job", ns, name));
-            s.event_for(obj, "control-plane", "job-controller", "job.finish", &msg);
-            continue;
-        }
-        let want = j.parallelism.min(j.completions - ok).saturating_sub(active);
-        let tmpl = j.template.clone();
-        for _ in 0..want {
-            let j = s.jobs.get_mut(&key).unwrap();
-            j.seq += 1;
-            let seq = j.seq;
-            spawn_pod(s, "Job", ns, name, seq, &tmpl, &[]);
-        }
-    }
+    crate::jobx::reconcile(s);
 }
 
 fn reconcile_deployments(s: &mut State) {

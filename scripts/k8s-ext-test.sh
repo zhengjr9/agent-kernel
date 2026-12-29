@@ -236,4 +236,179 @@ ev anonymous && pass "an unauthenticated request is logged with an empty user an
 ev watch && pass "a watch has ResponseStarted and ResponseComplete stages" || fail "audit watch: $(grep '"watch"' $T/audit.log | head -2)"
 ev omitted && pass "omitStages, level None rules (users, nonResourceURLs) are honoured" || fail "audit omitted"
 
+echo "== Job: Indexed, backoffLimitPerIndex, podFailurePolicy, successPolicy, suspend, activeDeadlineSeconds, TTL"
+jp() { kubectl get "$1" -o jsonpath="$2" 2>&1; }
+cat > $T/jobs.yaml <<'Y'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: idx}
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  template:
+    spec:
+      program: '"idx=" "JOB_COMPLETION_INDEX" env@ cat emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: perindex}
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  backoffLimitPerIndex: 1
+  template:
+    spec:
+      program: '"JOB_COMPLETION_INDEX" env@ "1" = if "index one fails" throw then "ok" emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: failjob}
+spec:
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+    - action: FailJob
+      onExitCodes: {operator: In, values: [1]}
+  template:
+    spec:
+      program: '"always fails" throw'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: paused}
+spec:
+  suspend: true
+  template:
+    spec:
+      program: '"resumed" emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: deadline}
+spec:
+  activeDeadlineSeconds: 2
+  template:
+    spec:
+      program: '60000 sleep "late" emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: ttl}
+spec:
+  ttlSecondsAfterFinished: 2
+  template:
+    spec:
+      program: '"bye" emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: leader}
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  successPolicy:
+    rules:
+    - {succeededIndexes: "0"}
+  template:
+    spec:
+      program: '"JOB_COMPLETION_INDEX" env@ "0" = if "leader done" emit else 60000 sleep then'
+Y
+kubectl apply -f $T/jobs.yaml >/dev/null
+kubectl wait --for=condition=complete job/idx --timeout=60s >/dev/null 2>&1 && pass "kubectl wait --for=condition=complete works for an Indexed job" || fail "idx: $(kubectl get job idx -o yaml 2>&1 | tail -30)"
+has "^0-2 3 Indexed$" jp job/idx '{.status.completedIndexes} {.status.succeeded} {.spec.completionMode}' \
+  && pass "status.completedIndexes 0-2" || fail "completedIndexes: $(jp job/idx '{.status}')"
+has "^0 1 2 $" bash -c "kubectl get pods -l job-name=idx -o jsonpath='{range .items[*]}{.metadata.labels.batch\.kubernetes\.io/job-completion-index} {end}' | tr ' ' '\n' | sort | tr '\n' ' '" \
+  && pass "each pod carries its job-completion-index label" || fail "index labels: $(kubectl get pods -l job-name=idx --show-labels 2>&1)"
+P1=$(kubectl get pods -l job-name=idx,batch.kubernetes.io/job-completion-index=1 -o name | head -1)
+has "^idx=1$" kubectl logs "$P1" && pass "JOB_COMPLETION_INDEX reaches the program" || fail "index env: $(kubectl logs "$P1" 2>&1)"
+wait_for "backoffLimitPerIndex: index 1 fails twice, the job fails with FailedIndexes" 60 has "^Failed FailedIndexes 1 0,2 2$" \
+  jp job/perindex '{.status.conditions[?(@.type=="Failed")].type} {.status.conditions[?(@.type=="Failed")].reason} {.status.failedIndexes} {.status.completedIndexes} {.status.failed}'
+wait_for "podFailurePolicy FailJob on exit code 1 fails the job at the first failure" 60 has "^PodFailurePolicy 1 .*matching FailJob rule at index 0" \
+  jp job/failjob '{.status.conditions[?(@.type=="Failed")].reason} {.status.failed} {.status.conditions[?(@.type=="Failed")].message}'
+has "^True JobSuspended 0 $" jp job/paused '{.status.conditions[?(@.type=="Suspended")].status} {.status.conditions[?(@.type=="Suspended")].reason} {.status.active} {.status.startTime}' \
+  && [[ -z $(kubectl get pods -l job-name=paused -o name) ]] && pass "a suspended job starts no pods, Suspended=True" || fail "suspend: $(jp job/paused '{.status}')"
+has "paused .*Suspended" kubectl get jobs && pass "kubectl get jobs shows Suspended" || fail "suspended column: $(kubectl get jobs 2>&1)"
+kubectl patch job paused --type=merge -p '{"spec":{"suspend":false}}' >/dev/null
+kubectl wait --for=condition=complete job/paused --timeout=60s >/dev/null 2>&1 \
+  && has "^False JobResumed" jp job/paused '{.status.conditions[?(@.type=="Suspended")].status} {.status.conditions[?(@.type=="Suspended")].reason}' \
+  && pass "resuming (suspend: false) runs it to completion, Suspended=False JobResumed" || fail "resume: $(jp job/paused '{.status}')"
+wait_for "activeDeadlineSeconds: DeadlineExceeded, the running pod is deleted" 30 has "^DeadlineExceeded 0$" jp job/deadline '{.status.conditions[?(@.type=="Failed")].reason} {.status.active}'
+[[ -z $(kubectl get pods -l job-name=deadline --field-selector=status.phase=Running -o name) ]] && pass "no deadline pod left running" || fail "deadline pods: $(kubectl get pods -l job-name=deadline 2>&1)"
+wait_for "ttlSecondsAfterFinished deletes the finished job and its pods" 30 bash -c "! kubectl get job ttl >/dev/null 2>&1 && [[ -z \$(kubectl get pods -l job-name=ttl -o name) ]]"
+wait_for "successPolicy: index 0 succeeding completes the job (SuccessPolicy), the other pods are deleted" 60 has "^True SuccessPolicy 0$" \
+  jp job/leader '{.status.conditions[?(@.type=="SuccessCriteriaMet")].status} {.status.conditions[?(@.type=="Complete")].reason} {.status.active}'
+has "Matched rules at index 0" jp job/leader '{.status.conditions[?(@.type=="Complete")].message}' && pass "the Complete message names the matched rule" || fail "success msg"
+has "MaxFailedIndexesExceeded|FailedIndexes|PodFailurePolicy|DeadlineExceeded" kubectl get events --field-selector type=Warning \
+  && pass "job failures are Warning events" || fail "job events: $(kubectl get events 2>&1 | grep -i job | tail -5)"
+# DisruptionTarget：被驱逐的 Pod 按规则 Ignore（不算进 backoffLimit），或者没有匹配的规则时算一次失败
+cat > $T/disrupt.yaml <<'Y'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: tolerant}
+spec:
+  backoffLimit: 0
+  podFailurePolicy:
+    rules:
+    - action: Ignore
+      onPodConditions: [{type: DisruptionTarget}]
+  template:
+    spec:
+      program: '4000 sleep "survived" emit'
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: strict}
+spec:
+  backoffLimit: 0
+  podFailurePolicy:
+    rules:
+    - action: FailJob
+      onExitCodes: {operator: In, values: [42]}
+  template:
+    spec:
+      program: '60000 sleep'
+Y
+kubectl apply -f $T/disrupt.yaml >/dev/null
+evict() { printf '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"%s","namespace":"default"}}' "$1" > $T/evict.json; kubectl create --raw /api/v1/namespaces/default/pods/$1/eviction -f $T/evict.json >/dev/null; }
+wait_for "the tolerant and strict job pods run" 30 bash -c "kubectl get pods -l job-name=tolerant --field-selector=status.phase=Running -o name | grep -q . && kubectl get pods -l job-name=strict --field-selector=status.phase=Running -o name | grep -q ."
+evict "$(kubectl get pods -l job-name=tolerant -o jsonpath='{.items[0].metadata.name}')"
+evict "$(kubectl get pods -l job-name=strict -o jsonpath='{.items[0].metadata.name}')"
+kubectl wait --for=condition=complete job/tolerant --timeout=60s >/dev/null 2>&1 && has "^0 1$" jp job/tolerant '{.status.failed} {.status.succeeded}' \
+  && pass "an evicted pod matching an Ignore DisruptionTarget rule is replaced and not counted" || fail "tolerant: $(jp job/tolerant '{.status}')"
+wait_for "an evicted pod with no matching rule counts against backoffLimit 0" 30 has "^BackoffLimitExceeded 1$" jp job/strict '{.status.conditions[?(@.type=="Failed")].reason} {.status.failed}'
+for bad in 'completionMode: Indexed@completions: Required value' 'backoffLimitPerIndex: 1@requires indexed completion mode' \
+  'podFailurePolicy: {rules: [{action: FailIndex, onExitCodes: {operator: In, values: [1]}}]}@requires the backoffLimitPerIndex'; do
+  f=${bad%%@*}; want=${bad#*@}
+  has "$want" bash -c "printf 'apiVersion: batch/v1\nkind: Job\nmetadata: {name: badjob}\nspec:\n  $f\n  template: {spec: {program: x}}\n' | kubectl apply -f - 2>&1" \
+    && pass "validation: $want" || fail "job validation $f: $(printf 'apiVersion: batch/v1\nkind: Job\nmetadata: {name: badjob}\nspec:\n  %s\n  template: {spec: {program: x}}\n' "$f" | kubectl apply -f - 2>&1)"
+done
+has "spec.completionMode: Invalid value: field is immutable" bash -c "kubectl patch job idx --type=merge -p '{\"spec\":{\"completionMode\":\"NonIndexed\"}}' 2>&1" \
+  && pass "completionMode is immutable" || fail "immutable completionMode"
+cat > $T/cron-idx.yaml <<'Y'
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: cidx}
+spec:
+  schedule: "@every 2s"
+  jobTemplate:
+    spec:
+      completions: 2
+      parallelism: 2
+      completionMode: Indexed
+      ttlSecondsAfterFinished: 600
+      template:
+        spec:
+          program: '"JOB_COMPLETION_INDEX" env@ emit'
+Y
+kubectl apply -f $T/cron-idx.yaml >/dev/null
+wait_for "CronJob: Indexed jobTemplate runs, status.lastSuccessfulTime is set" 40 has "^Indexed 600 20[0-9-]+T" \
+  jp cronjob/cidx '{.spec.jobTemplate.spec.completionMode} {.spec.jobTemplate.spec.ttlSecondsAfterFinished} {.status.lastSuccessfulTime}'
+has "0-1" bash -c "kubectl get jobs -o jsonpath='{range .items[*]}{.metadata.name}={.status.completedIndexes} {end}' | tr ' ' '\n' | grep '^cidx-'" \
+  && pass "the CronJob's jobs are Indexed" || fail "cron indexed jobs: $(kubectl get jobs 2>&1)"
+kubectl delete cronjob cidx >/dev/null
+kubectl delete job idx perindex failjob paused deadline leader tolerant strict >/dev/null
+
 echo "k8s extensions test passed"

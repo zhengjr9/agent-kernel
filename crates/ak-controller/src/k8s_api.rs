@@ -1336,6 +1336,7 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         // 外部 CSI 驱动（csi/）的失败事件
         p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
         p if crate::hpa::WARNING_REASONS.contains(&p) => (p, true),
+        p if crate::jobx::WARNING_REASONS.contains(&p) => (p, true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
@@ -1958,7 +1959,7 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     format!("{}/{}", j.succeeded, j.completions),
                     j.active,
                     j.failed,
-                    j.condition.unwrap_or("Running"),
+                    crate::jobx::status_word(j),
                     age(j.created)
                 );
             }
@@ -2549,20 +2550,30 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
         Kind::Job => {
             let template = template_of(j).map_err(e400)?;
             let spec = j.get("spec").unwrap();
+            let completions = spec
+                .get("completions")
+                .and_then(Json::u64)
+                .unwrap_or(1)
+                .clamp(1, 10_000);
+            let ext =
+                crate::jobx::JobExt::parse(spec, spec.get("completions").is_some(), completions)
+                    .map_err(|e| fail(422, "Invalid", e))?;
             let job = Job {
                 meta,
                 template,
-                completions: spec
-                    .get("completions")
-                    .and_then(Json::u64)
-                    .unwrap_or(1)
-                    .clamp(1, 10_000),
+                completions,
                 parallelism: spec
                     .get("parallelism")
                     .and_then(Json::u64)
                     .unwrap_or(1)
                     .clamp(1, 1000),
-                backoff_limit: spec.get("backoffLimit").and_then(Json::u64).unwrap_or(6),
+                backoff_limit: spec.get("backoffLimit").and_then(Json::u64).unwrap_or(
+                    if ext.per_index.is_some() {
+                        2_147_483_647
+                    } else {
+                        6
+                    },
+                ),
                 created: now,
                 seq: 0,
                 succeeded: 0,
@@ -2570,6 +2581,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                 active: 0,
                 condition: None,
                 completion_time: None,
+                ext,
             };
             s.jobs.insert(key, job);
         }
@@ -2953,6 +2965,12 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             }
             if let Some(b) = j.at(&["spec", "backoffLimit"]).and_then(Json::u64) {
                 job.backoff_limit = b;
+            }
+            if let Some(spec) = j.get("spec") {
+                let c = job.completions;
+                job.ext
+                    .update(spec, c)
+                    .map_err(|e| fail(422, "Invalid", e))?;
             }
             job.meta.labels = labels;
         }

@@ -100,6 +100,8 @@ pub mod audit;
 pub mod httpc;
 // OpenID Connect 认证
 pub mod oidc;
+// Job 的 suspend、Indexed、podFailurePolicy、successPolicy、TTL、条件
+pub mod jobx;
 
 use std::sync::{Arc, Mutex};
 

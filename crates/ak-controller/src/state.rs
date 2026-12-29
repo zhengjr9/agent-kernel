@@ -642,6 +642,8 @@ pub struct State {
     pub model_rate: Tracked<String, crate::hstore::Window>,
     /// 进行中的 ask / chat / agent 请求和 Agent 循环的状态：(任务, 动词) → 请求
     pub model_runs: Tracked<(u64, String), crate::hstore::Run>,
+    /// 这一轮被驱逐、抢占、NoExecute 污点删掉的 Pod（Job 的 podFailurePolicy 按 DisruptionTarget 处理，见 jobx.rs）
+    pub disrupted: std::collections::BTreeSet<u64>,
 }
 
 impl State {
@@ -735,6 +737,7 @@ impl State {
             model_usage: self.model_usage.clone(),
             model_rate: self.model_rate.clone(),
             model_runs: self.model_runs.clone(),
+            disrupted: self.disrupted.clone(),
         }
     }
 
