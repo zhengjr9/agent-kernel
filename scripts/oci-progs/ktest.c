@@ -10,9 +10,12 @@
  *                     IN_DELETE、IN_ATTRIB、IN_DELETE_SELF + IN_IGNORED，poll / epoll / 非阻塞读，inotify_rm_watch
  *   ktest fsops DIR [OTHER]  DIR 里的硬链接（链接数、共用内容、删一个名字另一个还在）、符号链接（相对和绝对、
  *                     readlink、lstat、跟随、悬空的 ENOENT）、改名（替换已有的文件、目录搬家、搬进自己下面 EINVAL）、
- *                     AF_UNIX 的 socket 文件；OTHER 是另一个文件系统里的目录（跨文件系统改名 EXDEV） */
+ *                     AF_UNIX 的 socket 文件；OTHER 是另一个文件系统里的目录（跨文件系统改名 EXDEV）
+ *   ktest spin ALIGN SECS THREADS  THREADS 个线程空转 SECS 秒（ALIGN 不是 0 时先等到墙上时间是 ALIGN 的倍数，
+ *                     几个 Pod 同时开始），打印这段时间里进程用了多少 CPU 毫秒（测 CPU 份额和 limits.cpu） */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -268,7 +271,7 @@ static char *get(const char *p) {
 }
 
 static int fsops(const char *dir, const char *other) {
-  char a[300], b[300], c[300], l[300], abs[300], d1[300], d2[300], x[300], sk[300];
+  char a[300], b[300], c[300], l[300], abs[300], d1[300], d2[300], x[400], sk[300];
   mkdir(dir, 0755);
   snprintf(a, sizeof a, "%s/a", dir);
   snprintf(b, sizeof b, "%s/b", dir);
@@ -329,7 +332,7 @@ static int fsops(const char *dir, const char *other) {
   unlink(sk);
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   struct sockaddr_un un = {.sun_family = AF_UNIX};
-  snprintf(un.sun_path, sizeof un.sun_path, "%s", sk);
+  snprintf(un.sun_path, sizeof un.sun_path, "%.100s", sk);
   CHECK(bind(s, (struct sockaddr *)&un, sizeof un) == 0, "bind %s", sk);
   CHECK(listen(s, 4) == 0, "listen");
   struct stat ss;
@@ -354,12 +357,48 @@ static int fsops(const char *dir, const char *other) {
   return 0;
 }
 
+static volatile int spin_stop;
+static void *spinner(void *a) {
+  volatile unsigned long n = 0;
+  while (!spin_stop) n++;
+  return a;
+}
+
+static long long cpu_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+  return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+static int spin(int align, int secs, int threads) {
+  if (align > 0) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    long long ms = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+    long long next = (ms / (align * 1000LL) + 1) * align * 1000LL;
+    usleep((useconds_t)((next - ms) * 1000));
+  }
+  long long c0 = cpu_ms();
+  struct timespec a, b;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  pthread_t t[16];
+  for (int i = 0; i < threads && i < 16; i++) pthread_create(&t[i], 0, spinner, 0);
+  usleep((useconds_t)secs * 1000000);
+  spin_stop = 1;
+  for (int i = 0; i < threads && i < 16; i++) pthread_join(t[i], 0);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  long long wall = (tsns(b) - tsns(a)) / 1000000;
+  printf("spin: %d threads for %lld ms wall used %lld ms cpu\n", threads, wall, cpu_ms() - c0);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
   if (!strcmp(argv[1], "vdso")) return vdso(argc > 2 ? atoi(argv[2]) : 1000);
   if (!strcmp(argv[1], "jobctl")) return jobctl();
   if (!strcmp(argv[1], "inotify")) return inotify(argc > 2 ? argv[2] : "/tmp/watched");
+  if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;
 }

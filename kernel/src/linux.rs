@@ -1464,8 +1464,18 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         ),
         (None, None) => (Err("the container ended without a status".into()), 128),
     };
+    let share = match crate::sched::group_stats() {
+        Some((w, q, _, th)) if q > 0 => {
+            format!(
+                ", cpu weight {w}, quota {q} ms per {} ms, throttled {th} times",
+                crate::sched::PERIOD_MS
+            )
+        }
+        Some((w, _, _, _)) => format!(", cpu weight {w}"),
+        None => String::new(),
+    };
     crate::println!(
-        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls){}",
+        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{share}){}",
         p.image,
         cpu / 1000,
         pages * 4,

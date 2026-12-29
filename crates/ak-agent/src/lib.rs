@@ -225,6 +225,9 @@ pub trait Runtime: Sync {
     fn poll_ms(&self) -> u64 {
         5
     }
+    /// 当前线程（任务线程）和它以后起的线程按 `requests.cpu` / `limits.cpu`（毫核，0 是没写）分 CPU 时间；
+    /// 不支持的平台什么也不做
+    fn cpu_share(&self, _task: u64, _req_milli: u64, _lim_milli: u64) {}
 }
 
 /// 用户态程序（ring 3 进程）的运行时：内核里是 ELF 装载器 + 系统调用（kernel/src/syscall.rs）。
@@ -1417,6 +1420,8 @@ impl Agent {
                         ip4: self.task_ip4.take(),
                         ip6: self.task_ip6.take(),
                         img: self.task_img.take(),
+                        cpu_req: m.get_u64("cpu").unwrap_or(0),
+                        cpu_lim: m.get_u64("cpulim").unwrap_or(0),
                     };
                     self.start_job(job, plat);
                     return;

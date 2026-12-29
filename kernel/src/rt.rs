@@ -41,6 +41,10 @@ impl ak_agent::Runtime for KernelRt {
     fn now_ms(&self) -> u64 {
         crate::clock::millis()
     }
+    fn cpu_share(&self, task: u64, req_milli: u64, lim_milli: u64) {
+        // 组号按任务号（0 留给内核自己的线程）
+        sched::set_group((task as u32).max(1), req_milli, lim_milli);
+    }
     fn poll_ms(&self) -> u64 {
         // 有中断时 20 ms 一次只是给网络栈的定时器（TCP 重传、DHCP 续租）兜底
         if DEVICE_IRQS.load(core::sync::atomic::Ordering::Relaxed) {

@@ -422,6 +422,13 @@ pub fn tick(s: &mut State) -> usize {
         if t.spec.resources.mem_lim > 0 {
             line = line.num("mem", t.spec.resources.mem_lim);
         }
+        // 节点上按时间分 CPU：requests.cpu 是权重，limits.cpu 是带宽上限（毫核）
+        if t.spec.resources.cpu_req > 0 {
+            line = line.num("cpu", t.spec.resources.cpu_req);
+        }
+        if t.spec.resources.cpu_lim > 0 {
+            line = line.num("cpulim", t.spec.resources.cpu_lim);
+        }
         if let Some(r) = &t.spec.runtime {
             line = line.kv("iso", r);
         }

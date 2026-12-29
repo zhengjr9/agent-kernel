@@ -180,4 +180,26 @@ ok_run fsopsvol '[ktest, fsops, /data/fs, /tmp]' "^fsops: " \
   "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-fsops, type: DirectoryOrCreate}}]"
 fi
 
+if section cpu "CPU shares by time (requests.cpu weights, limits.cpu bandwidth)"; then
+# 两个 Pod 同一时刻开始，各两个线程空转 8 秒（节点 2 个 CPU）：按 requests.cpu 750m : 250m 分 CPU 时间
+for w in heavy:750m light:250m; do
+  run "cpu-${w%%:*}" '[ktest, spin, "10", "8", "2"]' "    resources: {requests: {cpu: ${w#*:}}}"
+done
+for _ in $(seq 1 600); do finished cpu-heavy && finished cpu-light && break; sleep 0.2; done
+H=$(kubectl logs cpu-heavy | sed -n 's/.* used \([0-9]*\) ms cpu/\1/p'); L=$(kubectl logs cpu-light | sed -n 's/.* used \([0-9]*\) ms cpu/\1/p')
+echo "    heavy (750m) $H ms, light (250m) $L ms of CPU in the same 8 s"
+[[ -n $H && -n $L && $L -gt 0 ]] && python3 -c "import sys; r=$H/$L; sys.exit(0 if 2.0 <= r <= 5.0 else 1)" \
+  && pass "CPU time is shared by requests.cpu weight at the same priority: $H ms vs $L ms (ratio $(python3 -c "print(round($H/$L, 2))"), weights 768:256)" \
+  || fail "CPU shares: heavy $H ms, light $L ms"
+grep -qE "exited with code 0 .*cpu weight 768\)" "$OUT/lk-node.log" && grep -qE "exited with code 0 .*cpu weight 256\)" "$OUT/lk-node.log" \
+  && pass "the node log shows each Pod's CPU weight" || fail "weights in the node log"
+# limits.cpu 300m：两个线程空转 5 秒，只能拿到大约 300m × 5 s = 1500 ms
+ok_run cpu-limit '[ktest, spin, "0", "5", "2"]' "^spin: " "a Pod with limits.cpu 300m runs" "    resources: {requests: {cpu: 300m}, limits: {cpu: 300m}}"
+C=$(kubectl logs cpu-limit | sed -n 's/.* used \([0-9]*\) ms cpu/\1/p')
+[[ -n $C && $C -ge 900 && $C -le 2400 ]] && pass "limits.cpu 300m caps two spinning threads to $C ms of CPU in 5 s (CFS-style quota per 100 ms period)" \
+  || fail "limits.cpu: $C ms"
+grep -qE "cpu weight 307, quota 30 ms per 100 ms, throttled [1-9][0-9]* times" "$OUT/lk-node.log" && pass "the node log shows the quota and how often the Pod was throttled" \
+  || fail "throttle log: $(grep 'quota' "$OUT/lk-node.log" | tail -2)"
+fi
+
 echo "linux-kernel-test: $NPASS checks passed"

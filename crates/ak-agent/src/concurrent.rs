@@ -47,6 +47,9 @@ pub(crate) struct Job {
     pub ip6: Option<String>,
     /// OCI 镜像的容器（RUN 的 `img=`）
     pub img: Option<crate::ImageRun>,
+    /// CPU 份额：`requests.cpu` / `limits.cpu`（毫核，RUN 的 `cpu=` / `cpulim=`，0 是没写）
+    pub cpu_req: u64,
+    pub cpu_lim: u64,
 }
 
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
@@ -144,6 +147,8 @@ fn worker<L: Link + 'static, P: Platform + 'static>(
     job: Job,
 ) {
     let p = addr as *mut Node<L, P>;
+    // 这个线程（和它起的线程）按 Pod 的 requests.cpu / limits.cpu 分 CPU 时间
+    rt.cpu_share(job.id, job.cpu_req, job.cpu_lim);
     rt.lock();
     // SAFETY: 见 serve；run_job 进出时都拿着锁
     unsafe {
