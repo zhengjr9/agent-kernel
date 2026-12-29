@@ -531,7 +531,8 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             .is_some_and(|v| v == "true" || v == "1")
     {
         if let Some((ns, name)) = log_path(&req.path) {
-            return crate::exec::serve_logs_follow(stream, &st, &ns, &name);
+            let ctr = req.query.get("container").cloned();
+            return crate::exec::serve_logs_follow(stream, &st, &ns, &name, ctr.as_deref());
         }
     }
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {

@@ -811,6 +811,7 @@ pub fn serve_logs_follow<S: Read + Write>(
     st: &Shared,
     ns: &str,
     name: &str,
+    container: Option<&str>,
 ) -> std::io::Result<()> {
     let id = {
         let mut s = st.lock().unwrap();
@@ -830,11 +831,26 @@ pub fn serve_logs_follow<S: Read + Write>(
     )?;
     stream.flush()?;
     let mut sent = 0usize;
+    // 多容器 Pod 里第一个以外的容器：跟着那个容器的日志
+    let other = {
+        let s = st.lock().unwrap();
+        container.filter(|c| {
+            s.tasks.get(&id).is_some_and(|t| {
+                crate::oci::multi::is_multi(t)
+                    && t.spec.image.as_ref().is_some_and(|p| p.name != *c)
+            })
+        })
+    };
     loop {
-        let r = crate::stdio::read_out(&st.lock().unwrap(), id, sent);
-        let Some((text, done, ..)) = r else { break };
+        let r = match other {
+            Some(c) => crate::oci::multi::follow(&st.lock().unwrap(), id, c, &mut sent),
+            None => crate::stdio::read_out(&st.lock().unwrap(), id, sent).map(|(t, d, ..)| (t, d)),
+        };
+        let Some((text, done)) = r else { break };
         if !text.is_empty() {
-            sent += text.len();
+            if other.is_none() {
+                sent += text.len();
+            }
             write!(stream, "{:x}\r\n{text}\r\n", text.len())?;
             stream.flush()?;
         }

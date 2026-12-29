@@ -589,6 +589,24 @@ pub fn logs(t: &Task, container: Option<&str>, previous: bool) -> Option<Result<
     Some(Ok(c.log.clone()))
 }
 
+/// `kubectl logs -f -c 容器`：从 `sent` 往后的新输出和是不是结束了（容器结束、Pod 结束或者没了）；
+/// 容器重启了（日志从头开始）就从头送
+pub fn follow(s: &State, id: u64, ctr: &str, sent: &mut usize) -> Option<(String, bool)> {
+    let t = s.tasks.get(&id)?;
+    let g = PODS.lock().unwrap();
+    let c = g.get(&id)?.ctrs.iter().find(|c| c.name == ctr)?;
+    if c.log.len() < *sent {
+        *sent = 0;
+    }
+    let mut from = *sent;
+    while !c.log.is_char_boundary(from) {
+        from += 1;
+    }
+    let text = c.log[from..].to_string();
+    *sent = c.log.len();
+    Some((text, t.phase.finished() || c.state == "terminated"))
+}
+
 /// 控制面的卷：节点把不是第一个容器的路径写成 `/.ak-ctr/<容器名>/路径`，换成那个容器的挂载点和路径
 pub fn ctr_mounts(t: &Task, path: &str) -> Option<(Vec<Mount>, String)> {
     let rest = path.strip_prefix("/.ak-ctr/")?;

@@ -417,11 +417,16 @@ spec:
   - {name: web2, image: $SIDE, command: [ktest, serve, '9101', mc-b]}"
 wait_for "a pod with two long-running containers (restartPolicy Always) is Ready with both containers running" 120 \
   bash -c "[[ \$(kubectl get pod mc-always -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status} {.status.containerStatuses[*].ready}') == 'True true true' ]]"
+kubectl logs -f mc-always -c web2 >"$OUT/mc-follow.log" 2>&1 &
+FOLLOW=$!
+PIDS+=($FOLLOW)
+wait_for "kubectl logs -f -c web2 follows the second container" 30 grep -q '^serve: listening on 9101 and @mc-b' "$OUT/mc-follow.log"
 L0=$(wc -l <"$OUT/lk-node.log")
 kubectl delete pod mc-always --wait=false >/dev/null
 wait_for "deleting it stops both containers within the grace period: each exits 0 from its SIGTERM handler, neither restarts" 30 \
   bash -c "[[ \$(tail -n +$L0 '$OUT/lk-node.log' | tr -d '\r' | grep -cE '\[pod\] container web2? \(main\) exited with code 0\$') == 2 ]] && tail -n +$L0 '$OUT/lk-node.log' | grep -q 'the pod.s containers finished: exit code 0'"
 wait_for "the deleted pod is gone" 30 bash -c "! kubectl get pod mc-always >/dev/null 2>&1"
+wait_for "kubectl logs -f -c ends when the pod is gone" 30 bash -c "! kill -0 $FOLLOW 2>/dev/null"
 
 # 单容器的 Pod：控制面重启，kubectl logs --previous 也有
 apply "apiVersion: v1
