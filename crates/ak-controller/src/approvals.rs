@@ -83,7 +83,9 @@ pub fn parse(s: &State, ns: &str, data: &[(String, String)]) -> Result<Policy, S
                     .filter(|n| *n >= 1)
                     .ok_or_else(|| format!("{name}.required must be a whole number >= 1"))?,
             };
-            if !approvers.iter().any(|a| a == "*" || a.starts_with("group:"))
+            if !approvers
+                .iter()
+                .any(|a| a == "*" || a.starts_with("group:"))
                 && (required as usize) > approvers.len()
             {
                 return Err(format!(
@@ -184,16 +186,15 @@ pub fn notify(s: &mut State, a: &Approval, kind: &str) {
     }
     let body = Obj::new()
         .s("type", kind)
-        .raw(
-            "approval",
-            &crate::governance::approval_json(&a.id, a),
-        )
+        .raw("approval", &crate::governance::approval_json(&a.id, a))
         .s("waitingFor", &waiting_for(a))
         .finish();
-    let sig = p
-        .secret
-        .as_ref()
-        .map(|k| format!("sha256={}", crate::governance::hmac_sign(k.as_bytes(), &body)));
+    let sig = p.secret.as_ref().map(|k| {
+        format!(
+            "sha256={}",
+            crate::governance::hmac_sign(k.as_bytes(), &body)
+        )
+    });
     let kind = kind.to_string();
     for url in p.notify {
         let (body, sig, kind) = (body.clone(), sig.clone(), kind.clone());
@@ -365,7 +366,8 @@ pub fn ensure_crd(s: &mut State) {
         .map(|a| (a.ns.clone(), mirror_name(a.id)))
         .collect();
     if let Some(m) = s.custom.get_mut(crate::extres::APPROVALS) {
-        let gone: Vec<(String, String)> = m.keys().filter(|k| !keep.contains(*k)).cloned().collect();
+        let gone: Vec<(String, String)> =
+            m.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for k in gone {
             m.remove(&k);
         }
@@ -380,7 +382,9 @@ fn forbid(msg: &str) -> Resp {
 /// 按批准的策略做决定；别的写一律拒绝。`crd.rs` 在拿着状态锁的时候调用
 pub fn cr_write(req: &Req, s: &mut State, ns: &str, name: Option<&str>, sub: Option<&str>) -> Resp {
     let Some(name) = name else {
-        return forbid("approvals are created by the control plane when a tool call waits for a person");
+        return forbid(
+            "approvals are created by the control plane when a tool call waits for a person",
+        );
     };
     if !matches!(req.method.as_str(), "PATCH" | "PUT") || sub.is_some() {
         return forbid("approvals are kept by the control plane: only spec.decision can be set (kubectl patch)");
@@ -388,7 +392,11 @@ pub fn cr_write(req: &Req, s: &mut State, ns: &str, name: Option<&str>, sub: Opt
     let id = name
         .strip_prefix("approval-")
         .and_then(|x| x.parse::<u64>().ok());
-    let Some(a) = id.and_then(|i| s.approvals.get(&i)).filter(|a| a.ns == ns).cloned() else {
+    let Some(a) = id
+        .and_then(|i| s.approvals.get(&i))
+        .filter(|a| a.ns == ns)
+        .cloned()
+    else {
         return crate::k8s_api::status_err(
             404,
             "NotFound",
@@ -411,8 +419,12 @@ pub fn cr_write(req: &Req, s: &mut State, ns: &str, name: Option<&str>, sub: Opt
             (find("/spec/decision"), find("/spec/note"))
         }
         j => (
-            j.at(&["spec", "decision"]).and_then(Json::str).map(String::from),
-            j.at(&["spec", "note"]).and_then(Json::str).map(String::from),
+            j.at(&["spec", "decision"])
+                .and_then(Json::str)
+                .map(String::from),
+            j.at(&["spec", "note"])
+                .and_then(Json::str)
+                .map(String::from),
         ),
     };
     let approve = match decision.as_deref().map(str::trim) {
@@ -434,8 +446,14 @@ pub fn cr_write(req: &Req, s: &mut State, ns: &str, name: Option<&str>, sub: Opt
         .as_ref()
         .map(|u| (u.name.clone(), u.groups.clone()))
         .unwrap_or_else(|| ("anonymous".into(), Vec::new()));
-    match crate::governance::decide_as(s, a.id, approve, &user, &groups, note.as_deref().unwrap_or(""))
-    {
+    match crate::governance::decide_as(
+        s,
+        a.id,
+        approve,
+        &user,
+        &groups,
+        note.as_deref().unwrap_or(""),
+    ) {
         Ok(_) => {
             let a = s.approvals.get(&a.id).cloned().unwrap_or(a);
             let mut j = mirror(&a);
@@ -557,7 +575,10 @@ mod tests {
         assert_eq!(a.decided_by, "bob,carol,dave");
         // 镜像跟着变
         let m = &s.custom[crate::extres::APPROVALS][&("t".to_string(), "approval-7".to_string())];
-        assert_eq!(m.obj.at(&["status", "phase"]).and_then(Json::str), Some("approved"));
+        assert_eq!(
+            m.obj.at(&["status", "phase"]).and_then(Json::str),
+            Some("approved")
+        );
         // 持久化来回一遍不变
         let j = Json::parse(&crate::governance::approval_json(&7, a)).unwrap();
         let mut s2 = State::default();

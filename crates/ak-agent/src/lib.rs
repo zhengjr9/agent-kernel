@@ -2490,7 +2490,15 @@ fn returns_value(t: Tool) -> bool {
             | Tool::FilePut
             | Tool::FileDel
             | Tool::TtySet
+            | Tool::Publish
+            | Tool::Subscribe
+            | Tool::Reply
     )
+}
+
+/// 结果是 JSON（列表、映射）的工具：控制面回的文本按 JSON 解析（检查点恢复时缓存的结果也一样）
+fn returns_json(t: Tool) -> bool {
+    matches!(t, Tool::Receive | Tool::Agents)
 }
 
 /// 这次调用会不会改变外部世界（`api` / `http` 的 GET、HEAD 不算）
@@ -2566,12 +2574,7 @@ impl TaskHost<'_> {
             }
         }
         // 跨 Pod、按时间窗的配额在控制面上数：这个工具有配额时先问一下（用完了的错误能 try 接住）
-        if self
-            .opts
-            .quota
-            .iter()
-            .any(|q| q == "*" || q == t.name())
-        {
+        if self.opts.quota.iter().any(|q| q == "*" || q == t.name()) {
             let line = Line::new("QUOTA")
                 .num("task", self.task)
                 .kv("tool", t.name())
@@ -2629,7 +2632,13 @@ impl TaskHost<'_> {
                     t.name()
                 ));
                 Some(if st == "ok" {
-                    Ok(returns_value(t).then(|| Value::str(text)))
+                    Ok(returns_value(t).then(|| {
+                        if returns_json(t) {
+                            ak_vm::json::parse(text).unwrap_or_else(|_| Value::str(text))
+                        } else {
+                            Value::str(text)
+                        }
+                    }))
                 } else {
                     Err(text.to_string())
                 })
@@ -2899,6 +2908,65 @@ impl TaskHost<'_> {
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
             Tool::ChatSystem | Tool::ChatReset => self.model_call(t, args),
+            Tool::Publish
+            | Tool::Subscribe
+            | Tool::Receive
+            | Tool::Request
+            | Tool::Reply
+            | Tool::Agents
+            | Tool::Handoff => {
+                // 消息总线和发现在控制面（见 akd 的 agentbus.rs）
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let ms = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => (*n).clamp(1, 3_600_000) as u64,
+                    _ => 30_000,
+                };
+                let (op, topic, text, wait) = match t {
+                    Tool::Publish => ("pub", get(0), get(1), 0),
+                    Tool::Subscribe => ("sub", get(0), String::new(), 0),
+                    Tool::Receive => ("recv", get(0), String::new(), ms(1)),
+                    Tool::Request => ("request", get(0), get(1), ms(2)),
+                    // 收到的消息（映射）整个送回去，控制面从里面取回信地址
+                    Tool::Reply => ("reply", get(0), get(1), 0),
+                    Tool::Agents => ("agents", get(0), String::new(), 0),
+                    _ => ("handoff", get(0), get(1), 120_000),
+                };
+                let line = self
+                    .tag(Line::new("BUS"))
+                    .num("task", self.task)
+                    .kv("op", op)
+                    .text("topic", &topic)
+                    .text("text", &text)
+                    .num("ms", wait)
+                    .num("seq", self.opts.seq)
+                    .finish();
+                let a = self.wait_answer_for(line, wait / 1000 + 30)?;
+                Ok(if returns_json(t) {
+                    Some(ak_vm::json::parse(&a).map_err(|e| format!("bad answer: {e}"))?)
+                } else if returns_value(t) {
+                    Some(Value::Str(a))
+                } else {
+                    None
+                })
+            }
+            Tool::Delegate => {
+                // 控制面建一个子 Agent 的 Pod，等它跑完（等的时候控制面发 KEEPALIVE）
+                let goal = args.first().map(|a| a.to_string()).unwrap_or_default();
+                let opts = match args.get(1) {
+                    Some(v @ Value::Map(_)) => v.to_string(),
+                    Some(Value::Str(s)) if s.trim_start().starts_with('{') => s.clone(),
+                    _ => "{}".into(),
+                };
+                let line = self
+                    .tag(Line::new("DELEGATE"))
+                    .num("task", self.task)
+                    .text("goal", &goal)
+                    .text("opts", &opts)
+                    .num("seq", self.opts.seq)
+                    .finish();
+                self.wait_answer_for(line, MODEL_TIMEOUT_SECS)
+                    .map(|a| Some(Value::Str(a)))
+            }
             _ => Err("unsupported".into()),
         }
     }

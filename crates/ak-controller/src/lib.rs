@@ -19,6 +19,7 @@
 //! - [`uid`]：对象的 metadata.uid（创建时的随机 UUID）
 //! - [`dryrun`]：`dryRun=All`（在状态的副本上处理写请求，什么都不改）
 pub mod agent_api;
+pub mod agentbus;
 pub mod api;
 pub mod approvals;
 pub mod auth;

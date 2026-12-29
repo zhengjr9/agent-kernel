@@ -128,7 +128,10 @@ pub fn run_fields(s: &State, t: &crate::state::Task, line: Line) -> Line {
 pub fn take(s: &mut State, ns: &str, pod: &str, tool: &str) -> Result<(), String> {
     let (qs, day) = quotas(s, ns)?;
     let now = unix_now();
-    let mine: Vec<&Quota> = qs.iter().filter(|q| q.tool == tool || q.tool == "*").collect();
+    let mine: Vec<&Quota> = qs
+        .iter()
+        .filter(|q| q.tool == tool || q.tool == "*")
+        .collect();
     for q in &mine {
         let k = key(q, ns, pod, &q.tool);
         let l = s.model_usage.get(&k).cloned().unwrap_or_default();
@@ -196,7 +199,16 @@ pub fn on_request(s: &mut State, node: &str, m: &Msg) {
         Err(e) => {
             let obj = s.tasks.get(&task).map(crate::state::ObjRef::pod);
             s.event_for(obj, node, "governance", "toolquota.exhausted", &e);
-            crate::governance::audit(s, "toolquota", "", 0, &format!("{ns}/{pod}"), node, &tool, &e);
+            crate::governance::audit(
+                s,
+                "toolquota",
+                "",
+                0,
+                &format!("{ns}/{pod}"),
+                node,
+                &tool,
+                &e,
+            );
             if let Some(n) = s.nodes.get(node) {
                 n.send(l.text("error", &e).finish());
             }
@@ -267,7 +279,11 @@ pub fn attr(
     if segs.first() != Some(&"toolquotas") {
         return None;
     }
-    let verb = if req.method == "GET" { "get" } else { "unknown" };
+    let verb = if req.method == "GET" {
+        "get"
+    } else {
+        "unknown"
+    };
     Some(("usage", segs.get(1).map(|x| x.to_string()), verb))
 }
 
@@ -319,12 +335,20 @@ mod tests {
         take(&mut s, "t", "a", "http").unwrap();
         take(&mut s, "t", "b", "http").unwrap();
         let e = take(&mut s, "t", "a", "http").unwrap_err();
-        assert!(e.contains("namespace t has made 2 of its 2 rolling-1h http calls (starts to free up at "), "{e}");
+        assert!(
+            e.contains(
+                "namespace t has made 2 of its 2 rolling-1h http calls (starts to free up at "
+            ),
+            "{e}"
+        );
         // 一个 Pod 一天三次工具调用（不管哪个工具）
         take(&mut s, "t", "a", "kv@").unwrap();
         take(&mut s, "t", "a", "kv@").unwrap();
         let e = take(&mut s, "t", "a", "kv@").unwrap_err();
-        assert!(e.contains("pod t/a has made 3 of its 3 daily tool calls (resets at "), "{e}");
+        assert!(
+            e.contains("pod t/a has made 3 of its 3 daily tool calls (resets at "),
+            "{e}"
+        );
         assert!(take(&mut s, "t", "b", "kv@").is_ok());
         let v = view(&s, "t", Some("a"), false).unwrap();
         assert!(v.contains(r#""exhausted":true"#), "{v}");

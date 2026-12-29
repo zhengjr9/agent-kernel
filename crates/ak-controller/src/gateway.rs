@@ -118,6 +118,11 @@ fn handle(stream: TcpStream, st: Shared) {
                     dns_raw(&s, &st, &n, &m, &tx);
                     continue;
                 }
+                // 多个 Agent 之间：消息总线、发现、委派（见 agentbus.rs）
+                if matches!(m.verb, "BUS" | "DELEGATE") {
+                    crate::agentbus::on_request(&mut s, &st, &n, &m, &tx);
+                    continue;
+                }
                 // 模型：ask / chat / agent 和 Agent 循环里节点回来的工具结果（见 harness.rs）
                 if matches!(m.verb, "ASK" | "CHAT" | "AGENT" | "TOOLRESULT") {
                     crate::harness::on_request(&mut s, &st, &n, &m, &tx);

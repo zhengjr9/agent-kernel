@@ -838,6 +838,8 @@ pub fn alloc_call(s: &mut State, task: u64, verb: &str) -> u64 {
 
 /// Pod 删掉：它的会话、执行记录、Pod 账本和进行中的请求一起删（命名空间和模型的账本留着）
 pub fn on_pod_deleted(s: &mut State, id: u64, ns: &str, pod: &str) {
+    // 它委派出去的子 Agent 一起删
+    crate::agentbus::on_pod_deleted(s, ns, pod);
     delete_sessions(s, ns, pod, None);
     delete_trace(s, ns, pod);
     s.model_usage.remove(&pod_key(ns, pod));

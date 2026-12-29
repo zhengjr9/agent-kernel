@@ -34,6 +34,9 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
     if let Some(a) = crate::toolquota::attr(req, segs) {
         return Some(a);
     }
+    if let Some(a) = crate::agentbus::attr(req, segs) {
+        return Some(a);
+    }
     let resource = match segs.first() {
         Some(&"memory") => "memory",
         Some(&"approvals") => "approvals",
@@ -71,6 +74,9 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
         return Some(r);
     }
     if let Some(r) = crate::toolquota::route(req, st, text) {
+        return Some(r);
+    }
+    if let Some(r) = crate::agentbus::route(req, st, text) {
         return Some(r);
     }
     let q = |k: &str| req.query.get(k).map(String::as_str);
@@ -187,7 +193,14 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
             if text {
                 let mut o = format!(
                     "{:<4} {:<9} {:<24} {:<8} {:<10} {:<14} {:<22} {}\n",
-                    "ID", "STATUS", "POD", "TOOL", "BY", "DECIDED-BY", "WAITING-FOR", "REASON / ARGS"
+                    "ID",
+                    "STATUS",
+                    "POD",
+                    "TOOL",
+                    "BY",
+                    "DECIDED-BY",
+                    "WAITING-FOR",
+                    "REASON / ARGS"
                 );
                 for (_, a) in list {
                     let args: String = a.args.chars().take(60).collect();
@@ -245,7 +258,11 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 .and_then(|j| j.get("note").and_then(Json::str).map(String::from))
                 .unwrap_or_else(|| req.body.trim().to_string());
             let user = user_of(req);
-            let groups = req.user.as_ref().map(|u| u.groups.clone()).unwrap_or_default();
+            let groups = req
+                .user
+                .as_ref()
+                .map(|u| u.groups.clone())
+                .unwrap_or_default();
             let r = crate::governance::decide_as(
                 &mut st.lock().unwrap(),
                 id,

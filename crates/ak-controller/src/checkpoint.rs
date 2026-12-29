@@ -165,6 +165,10 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
 
 /// harness 里有这个任务这个编号的 agent / chat 请求
 fn harness_run(s: &State, task: u64, seq: u64, tool: &str) -> bool {
+    // 委派和请求 / 回答也能接着等（子 Pod、回信地址按调用编号定）
+    if crate::agentbus::resumable(s, task, seq, tool) {
+        return true;
+    }
     let verb = match tool {
         "agent" => "AGENT",
         "chat" | "chat-sys" | "chat-reset" => "CHAT",

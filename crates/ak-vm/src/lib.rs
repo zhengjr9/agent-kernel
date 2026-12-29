@@ -110,6 +110,22 @@ pub enum Tool {
     /// `ping` ( host -- ms ) 发一个 ICMP / ICMPv6 回显请求（主机名、IPv4 或 IPv6 地址），返回往返毫秒数，
     /// 3 秒没有回答时报错，需要 caps=ping
     Ping,
+    /// `pub` ( topic message -- ) 往命名空间的消息总线上发一条，需要 caps=bus
+    Publish,
+    /// `sub` ( topic -- ) 从现在开始收这个主题，需要 caps=bus
+    Subscribe,
+    /// `recv` ( topic ms -- message ) 等下一条消息（`{"topic","id","from","data","reply"}`），超时报错，需要 caps=bus
+    Receive,
+    /// `request` ( topic message ms -- reply ) 发一条带回信地址的消息，等回答，需要 caps=bus
+    Request,
+    /// `reply` ( message reply -- ) 回答收到的请求，需要 caps=bus
+    Reply,
+    /// `agents` ( skill -- list ) 在跑的、声明了这个技能的 Agent（`""` 是全部），需要 caps=bus
+    Agents,
+    /// `handoff` ( skill message -- reply ) 交给会这个技能的 Agent，等它回答，需要 caps=bus
+    Handoff,
+    /// `delegate` ( goal options -- answer ) 建一个子 Agent（带预算）去做，等它的答案，需要 caps=delegate
+    Delegate,
 }
 
 /// 全部工具（文档和测试用）。
@@ -146,6 +162,14 @@ pub const TOOLS: &[Tool] = &[
     Tool::Time,
     Tool::Ms,
     Tool::Ping,
+    Tool::Publish,
+    Tool::Subscribe,
+    Tool::Receive,
+    Tool::Request,
+    Tool::Reply,
+    Tool::Agents,
+    Tool::Handoff,
+    Tool::Delegate,
 ];
 
 impl Tool {
@@ -183,6 +207,14 @@ impl Tool {
             Tool::Time => "time",
             Tool::Ms => "ms",
             Tool::Ping => "ping",
+            Tool::Publish => "pub",
+            Tool::Subscribe => "sub",
+            Tool::Receive => "recv",
+            Tool::Request => "request",
+            Tool::Reply => "reply",
+            Tool::Agents => "agents",
+            Tool::Handoff => "handoff",
+            Tool::Delegate => "delegate",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -203,6 +235,14 @@ impl Tool {
             Tool::Chat | Tool::ChatSystem | Tool::ChatReset | Tool::Agent => Some("ask"),
             Tool::Sleep | Tool::Time | Tool::Ms => None,
             Tool::Ping => Some("ping"),
+            Tool::Publish
+            | Tool::Subscribe
+            | Tool::Receive
+            | Tool::Request
+            | Tool::Reply
+            | Tool::Agents
+            | Tool::Handoff => Some("bus"),
+            Tool::Delegate => Some("delegate"),
         }
     }
     pub fn arity(self) -> usize {
@@ -218,6 +258,9 @@ impl Tool {
             Tool::Chat | Tool::ChatSystem => 2,
             Tool::ChatReset | Tool::Agent => 1,
             Tool::Ping => 1,
+            Tool::Subscribe | Tool::Agents => 1,
+            Tool::Publish | Tool::Receive | Tool::Reply | Tool::Handoff | Tool::Delegate => 2,
+            Tool::Request => 3,
         }
     }
     /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
@@ -240,6 +283,13 @@ impl Tool {
                 | Tool::ChatSystem
                 | Tool::ChatReset
                 | Tool::Agent
+                | Tool::Publish
+                | Tool::Subscribe
+                | Tool::Receive
+                | Tool::Request
+                | Tool::Reply
+                | Tool::Handoff
+                | Tool::Delegate
         )
     }
     pub fn from_word(w: &str) -> Option<Tool> {

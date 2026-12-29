@@ -685,7 +685,11 @@ pub fn decide_as(
         return Err(format!("approval {id} is already {}", a.status));
     }
     let lv = a.level.min(a.levels.len().saturating_sub(1));
-    let level = a.levels.get(lv).cloned().unwrap_or_else(Level::default_level);
+    let level = a
+        .levels
+        .get(lv)
+        .cloned()
+        .unwrap_or_else(Level::default_level);
     if !level.allows(user, groups) {
         return Err(format!(
             "forbidden: {user} may not decide level {} of approval {id} (approvers: {})",
@@ -739,7 +743,11 @@ pub fn decide_as(
         finish(s, &a);
     } else {
         // 还要别人：事件、通知
-        let next = a.levels.get(a.level).cloned().unwrap_or_else(Level::default_level);
+        let next = a
+            .levels
+            .get(a.level)
+            .cloned()
+            .unwrap_or_else(Level::default_level);
         let msg = if a.level > lv {
             format!(
                 "approval #{id}: level {} approved by {user}; now waiting for level {} ({} of {})",
