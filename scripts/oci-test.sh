@@ -15,7 +15,13 @@
 # （kubectl create secret docker-registry）、认证失败、摘要不对、tag 不存在、ErrImagePull / ImagePullBackOff、
 # imagePullPolicy（Never / IfNotPresent 用缓存 / Always 重新解析清单）、restartPolicy（OnFailure / Always 的
 # CrashLoopBackOff、restartCount、lastState）、kubectl run --image、kubectl create job --image、kubectl create deployment --image（扩缩容）、
-# 调度器只把镜像 Pod 放到声明了 feat.oci 的节点（模拟节点没有）。
+# 调度器只把镜像 Pod 放到声明了 feat.oci 的节点（模拟节点没有）；
+# 名字解析：/etc/resolv.conf（dnsPolicy ClusterFirst / Default / None、dnsConfig）、/etc/hosts（hostAliases）、
+# 节点本地名字服务器 169.254.20.10 的 UDP 和 TCP 查询经控制面到集群 DNS：静态和动态 glibc 的 getaddrinfo、
+# res_query 的 SRV / PTR、Rust std 的 TcpStream::connect("名字:端口")、getent，按名字连到镜像服务和 AgentScript
+# 服务型 Pod 背后的 Service，AgentScript Pod 在 akd 没开 --dns 时按名字调 Service；AF_UNIX（socketpair、路径和
+# 抽象名字、流 / 数据报 / seqpacket、SCM_RIGHTS、SCM_CREDENTIALS、SO_PEERCRED）、eventfd、timerfd、signalfd、
+# Pod 网络命名空间里的回环（127.0.0.1、::1、Pod 自己的地址），见 scripts/oci-progs/ipc.c 和 dnstest.c。
 #
 # 端口：仓库 13150，akd HTTPS 13143 / HTTP 13180，节点网关 13100，Pod 网络交换机 13160（节点那一头 13161）。
 set -euo pipefail
@@ -54,6 +60,7 @@ jp() { kubectl get pod "$1" -o jsonpath="$2" 2>/dev/null; }
 phase_is() { [[ $(jp "$1" '{.status.phase}') == "$2" ]]; }
 waiting_is() { [[ $(jp "$1" '{.status.containerStatuses[0].state.waiting.reason}') == "$2" ]]; }
 code() { jp "$1" '{.status.containerStatuses[0].state.terminated.exitCode}'; }
+finished() { phase_is "$1" Succeeded || phase_is "$1" Failed; }
 blob_gets() { curl -s --noproxy '*' "http://$REG/_stats" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('/v2/oci-test/$1/blobs/$2',0))"; }
 manifest_gets() { curl -s --noproxy '*' "http://$REG/_stats" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(v for k,v in d.items() if k.startswith('/v2/oci-test/$1/manifests/')))"; }
 
@@ -76,6 +83,12 @@ gcc $CW -pthread -static-pie -o "$OUT/bin/pthr" scripts/oci-progs/pthr.c
 gcc $CW -static-pie -o "$OUT/bin/sigtest" scripts/oci-progs/sigtest.c
 gcc $CW -static-pie -o "$OUT/bin/netsrv" scripts/oci-progs/netsrv.c 2>/dev/null
 gcc $CW -static-pie -o "$OUT/bin/netcli" scripts/oci-progs/netcli.c 2>/dev/null
+# AF_UNIX、eventfd / timerfd / signalfd、回环；名字解析（静态的 glibc getaddrinfo / res_query，动态的另编一份）
+gcc $CW -pthread -static-pie -o "$OUT/bin/ipc" scripts/oci-progs/ipc.c
+gcc $CW -static-pie -o "$OUT/bin/dnstest" scripts/oci-progs/dnstest.c 2>/dev/null
+gcc $CW -o "$OUT/bin/dnstest-dyn" scripts/oci-progs/dnstest.c
+RDNS=0
+rustc -O -C target-feature=+crt-static -C strip=symbols -o "$OUT/bin/rdns" scripts/oci-progs/rdns.rs 2>>"$OUT/rustc.log" && RDNS=1 || true
 RTHR=0
 rustc -O -C target-feature=+crt-static -C strip=symbols -o "$OUT/bin/rthreads" scripts/oci-progs/rthreads.rs 2>>"$OUT/rustc.log" && RTHR=1 || true
 # 动态链接：ld.so 和库（ldd 列出来的，去掉 vdso 和宿主机 /etc/ld.so.preload 加进来的）从这台机器拷进镜像
@@ -91,10 +104,10 @@ libs_of() { # libs_of 程序...：这些程序要的 ld.so 和共享库（宿主
     done
   done | sort -u | tr '\n' ' '
 }
-DYNLIBS=$(libs_of "$OUT/bin/dyn" $([[ -x $OUT/bin/rdyn ]] && echo "$OUT/bin/rdyn"))
+DYNLIBS=$(libs_of "$OUT/bin/dyn" "$OUT/bin/dnstest-dyn" $([[ -x $OUT/bin/rdyn ]] && echo "$OUT/bin/rdyn"))
 # 镜像里的常用工具：这台机器上动态链接的 coreutils / grep / sed / awk / nc，连同它们的库
 TOOLS=""
-for t in ls cat echo wc grep sed awk sleep head tail sort cut seq expr xargs tr env nc true false; do
+for t in ls cat echo wc grep sed awk sleep head tail sort cut seq expr xargs tr env nc true false getent; do
   for d in /usr/bin /bin; do [[ -x $d/$t ]] && { TOOLS="$TOOLS $t=$(readlink -f $d/$t)"; break; }; done
 done
 TOOLLIBS=$(libs_of $(for x in $TOOLS; do echo "${x#*=}"; done))
@@ -111,9 +124,10 @@ echo "== images and the registry"
 # 这台机器上的 busybox 可能只编进了 sh（nix 的最小版本）：有 --list 就用它列出的 applet
 BBLIST=""
 [[ -n "$BUSYBOX" ]] && BBLIST=$( ("$BUSYBOX" --list 2>/dev/null || true) | grep -x '[a-z0-9_.-]*' | tr '\n' ' ' || true)
-python3 - "$OUT" "$RUST" "$BUSYBOX" "$BBLIST" "$RTHR" "$DYNLIBS" "$TOOLS" "$TOOLLIBS" <<'PY'
+python3 - "$OUT" "$RUST" "$BUSYBOX" "$BBLIST" "$RTHR" "$DYNLIBS" "$TOOLS" "$TOOLLIBS" "$RDNS" <<'PY'
 import json, os, sys
 out, rust, busybox, bblist = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4].split()
+rdns = sys.argv[9] == "1"
 rthr, dynlibs = sys.argv[5] == "1", sys.argv[6].split()
 hosttools = [t.split("=", 1) for t in sys.argv[7].split()]
 toollibs = sys.argv[8].split()
@@ -171,12 +185,16 @@ if rthr:
     procs.append(["file", "bin/rthreads", {"src": f"{out}/bin/rthreads"}, "755"])
 if busybox:
     procs += [["file", "bin/busybox", {"src": busybox}, "755"], ["symlink", "bin/sh", "busybox"]]
+net = [["dir", "bin"], ["dir", "tmp", "1777"]] + \
+    [["file", "bin/" + b, {"src": f"{out}/bin/{b}"}, "755"] for b in ["netsrv", "netcli", "ipc", "dnstest"]]
+if rdns:
+    net.append(["file", "bin/rdns", {"src": f"{out}/bin/rdns"}, "755"])
 images.append({"repo": "oci-test/net", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]},
-               "layers": [{"entries": [["dir", "bin"], ["file", "bin/netsrv", {"src": f"{out}/bin/netsrv"}, "755"],
-                                       ["file", "bin/netcli", {"src": f"{out}/bin/netcli"}, "755"]]}]})
+               "layers": [{"entries": net}]})
 images.append({"repo": "oci-test/procs", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]}, "layers": [{"entries": procs}]})
 if dynlibs:
-    ents = [["dir", "bin"], ["file", "bin/dyn", {"src": f"{out}/bin/dyn"}, "755"]]
+    ents = [["dir", "bin"], ["file", "bin/dyn", {"src": f"{out}/bin/dyn"}, "755"],
+            ["file", "bin/dnstest-dyn", {"src": f"{out}/bin/dnstest-dyn"}, "755"]]
     if os.path.exists(f"{out}/bin/rdyn"):
         ents.append(["file", "bin/rdyn", {"src": f"{out}/bin/rdyn"}, "755"])
     images.append({"repo": "oci-test/dyn", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]},
@@ -523,6 +541,144 @@ spec:
     command: [/bin/netcli, tcp, \"$SVC\", \"80\", /allowed]"
 wait_for "a client with the allowed label still gets through" 90 has "hello from websrv, path /allowed" kubectl logs cli-allowed
 kubectl delete networkpolicy websrv-only-allowed >/dev/null
+echo "== names: /etc/resolv.conf, the node-local name server and the cluster DNS (static and dynamic glibc, Rust std, SRV, PTR, TCP)"
+apply "apiVersion: v1
+kind: Service
+metadata: {name: websrv-hl}
+spec:
+  clusterIP: None
+  selector: {app: websrv}
+  ports: [{name: http, port: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: websrv-ds}
+spec:
+  ipFamilyPolicy: PreferDualStack
+  selector: {app: websrv}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: websrv-alias}
+spec:
+  type: ExternalName
+  externalName: websrv.default.svc.cluster.local
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: asweb, labels: {app: asweb}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: oci-node}
+  containers: [{name: agent, ports: [{containerPort: 8080}]}]
+  program: |
+    \"asweb answered \" \"REQUEST_PATH\" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: asweb}
+spec:
+  selector: {app: asweb}
+  ports: [{port: 80, targetPort: 8080}]"
+DSIPS=$(kubectl get svc websrv-ds -o jsonpath='{.spec.clusterIPs[*]}')
+ASVC=$(kubectl get svc asweb -o jsonpath='{.spec.clusterIP}')
+wait_for "an AgentScript serving Pod behind the Service asweb is up" 90 phase_is asweb Running
+pod dns-files "    image: $REG/oci-test/box:1.0
+    command: [cat, /etc/resolv.conf, /etc/hosts, /etc/nsswitch.conf]" "  hostAliases: [{ip: 10.1.2.3, hostnames: [foo.local, bar.local]}]
+  dnsConfig:
+    searches: [corp.example]
+    options: [{name: edns0}, {name: ndots, value: \"3\"}]"
+wait_for "an image container gets a resolv.conf, hosts file and nsswitch.conf" 90 phase_is dns-files Succeeded
+L=$(kubectl logs dns-files)
+FIP=$(jp dns-files '{.status.podIP}')
+grep -qx "nameserver 169.254.20.10" <<<"$L" && grep -qx "search default.svc.cluster.local svc.cluster.local cluster.local corp.example" <<<"$L" \
+  && grep -qx "options ndots:3 edns0" <<<"$L" \
+  && pass "/etc/resolv.conf: the node-local name server 169.254.20.10, the namespace's search path and ndots (dnsConfig merged: corp.example, ndots:3, edns0)" \
+  || fail "resolv.conf: $L"
+grep -qP "^10\\.1\\.2\\.3\\tfoo\\.local\\tbar\\.local$" <<<"$L" && grep -qP "^$FIP\\tdns-files$" <<<"$L" && grep -qx "hosts: files dns" <<<"$L" \
+  && pass "/etc/hosts has the Pod's own name and the hostAliases; nsswitch.conf (the image has none) says files then dns" || fail "hosts: $L"
+pod dns-static "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, addr, websrv, websrv.default, websrv-hl, websrv-ds, websrv-alias, kubernetes.default, asweb, foo.local, nosuch.default.svc.cluster.local.]" \
+  "  hostAliases: [{ip: 10.1.2.3, hostnames: [foo.local]}]"
+wait_for "static glibc getaddrinfo in an image container finishes" 120 finished dns-static
+L=$(kubectl logs dns-static)
+grep -qx "websrv -> $SVC" <<<"$L" && grep -qx "websrv.default -> $SVC" <<<"$L" && grep -qx "kubernetes.default -> 10.96.0.1" <<<"$L" \
+  && grep -qx "asweb -> $ASVC" <<<"$L" \
+  && pass "getaddrinfo (static glibc) of short and namespace-qualified Service names through the search path: websrv → $SVC, kubernetes.default, asweb" || fail "dnstest: $L"
+grep -qE "^websrv-hl -> $PIP( |\$)" <<<"$L" && grep -qx "websrv-alias -> $SVC" <<<"$L" \
+  && pass "a headless Service resolves to the Pod IP, an ExternalName Service through its CNAME" || fail "headless / ExternalName: $L"
+for ip in $DSIPS; do grep -qE "^websrv-ds ->.* $ip( |\$)" <<<"$L" || fail "dual-stack $ip: $L"; done
+pass "a PreferDualStack Service answers A and AAAA ($DSIPS)"
+grep -qx "foo.local -> 10.1.2.3" <<<"$L" && grep -qx "nosuch.default.svc.cluster.local. -> error: Name or service not known" <<<"$L" \
+  && pass "hostAliases resolve through /etc/hosts; a missing cluster name is NXDOMAIN" || fail "hosts / NXDOMAIN: $L"
+CIP_REV=$(awk -F. '{print $4"."$3"."$2"."$1".in-addr.arpa"}' <<<"$SVC")
+PIP_REV=$(awk -F. '{print $4"."$3"."$2"."$1".in-addr.arpa"}' <<<"$PIP")
+pod dns-srv "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, srv, _http._tcp.websrv-ds.default.svc.cluster.local]"
+pod dns-ptr "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, ptr, $CIP_REV, $PIP_REV]"
+pod dns-tcp "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, tcp, websrv, websrv-hl]"
+wait_for "SRV through res_query" 90 has "^srv 0 100 80 websrv-ds\\.default\\.svc\\.cluster\\.local$" kubectl logs dns-srv
+ptr_ok() { has "^ptr websrv\\.default\\.svc\\.cluster\\.local$" kubectl logs dns-ptr && has "^ptr ${PIP//./-}\\.default\\.pod\\.cluster\\.local$" kubectl logs dns-ptr; }
+tcp_ok() { has "^websrv -> $SVC$" kubectl logs dns-tcp && has "^websrv-hl -> $PIP" kubectl logs dns-tcp; }
+wait_for "PTR through res_query: the ClusterIP and the Pod IP" 90 ptr_ok
+wait_for "queries over TCP (resolv.conf use-vc) reach the cluster DNS too" 90 tcp_ok
+pod dns-get "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, get, websrv, \"80\", /static-by-name]"
+pod dns-as "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, get, asweb, \"80\", /linux-to-agentscript]"
+wait_for "connect by name to the Service backed by the image server" 90 has "hello from websrv, path /static-by-name" kubectl logs dns-get
+wait_for "connect by name to a Service backed by an AgentScript serving Pod" 90 has "asweb answered /linux-to-agentscript" kubectl logs dns-as
+if [[ $RDNS == 1 ]]; then
+  pod dns-rust "    image: $REG/oci-test/net:1.0
+    command: [/bin/rdns, \"websrv:80\", /rust-by-name]"
+  wait_for "Rust std: TcpStream::connect(\"websrv:80\")" 90 has "TcpStream::connect\\(\"websrv:80\"\\) got: hello from websrv, path /rust-by-name" kubectl logs dns-rust
+fi
+if [[ -n $DYNLIBS ]]; then
+  pod dns-dyn "    image: $REG/oci-test/dyn:1.0
+    command: [/bin/dnstest-dyn, get, websrv-ds, \"80\", /dynamic-glibc]"
+  wait_for "dynamically linked glibc (this machine's libc.so.6) resolves and connects by name" 90 has "hello from websrv, path /dynamic-glibc" kubectl logs dns-dyn
+fi
+if [[ -n "$BUSYBOX" ]] && grep -q "getent=" <<<"$TOOLS"; then
+  pod dns-getent "    image: $REG/oci-test/busybox:1.0
+    command: [sh, -c, 'getent hosts websrv; getent ahostsv4 websrv-hl | head -n 1']"
+  getent_ok() { has "^$SVC +websrv" kubectl logs dns-getent && has "^$PIP " kubectl logs dns-getent; }
+  wait_for "getent (this machine's, dynamically linked) through NSS" 90 getent_ok
+fi
+if [[ " $BBLIST " == *" nslookup "* ]]; then
+  pod dns-nslookup "    image: $REG/oci-test/busybox:1.0
+    command: [nslookup, websrv.default.svc.cluster.local]"
+  wait_for "busybox nslookup" 90 has "$SVC" kubectl logs dns-nslookup
+fi
+pod dns-default "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, addr, websrv.default.svc.cluster.local.]" "  dnsPolicy: Default"
+pod dns-none "    image: $REG/oci-test/net:1.0
+    command: [/bin/dnstest, addr, websrv]" "  dnsPolicy: None
+  dnsConfig: {nameservers: [169.254.20.10], searches: [default.svc.cluster.local]}"
+wait_for "dnsPolicy None: only dnsConfig (its name server and search path) is used" 90 has "^websrv -> $SVC$" kubectl logs dns-none
+wait_for "dnsPolicy Default: the node's resolver (169.254.20.11, straight upstream) does not know cluster names" 120 \
+  has "^websrv.default.svc.cluster.local. -> error: " kubectl logs dns-default
+pod as-name "    image: agentscript" "  program: '\"GET\" \"http://websrv/as-by-name\" \"\" http emit'
+  caps: [http]
+  nodeSelector: {kubernetes.io/hostname: oci-node}"
+wait_for "an AgentScript Pod on the kernel node calls the Service by name (akd without --dns: resolved through the control plane)" 90 \
+  has "hello from websrv, path /as-by-name" kubectl logs as-name
+
+echo "== AF_UNIX, eventfd / timerfd / signalfd and loopback inside one Pod"
+pod ipc "    image: $REG/oci-test/net:1.0
+    command: [/bin/ipc]"
+wait_for "the IPC test program runs to the end" 120 finished ipc
+L=$(kubectl logs ipc)
+for t in socketpair scm_rights unix_path unix_abstract unix_dgram scm_credentials; do
+  grep -q "^ok $t:" <<<"$L" || fail "ipc $t: $L"
+done
+pass "AF_UNIX: socketpair, SCM_RIGHTS between processes, path sockets (SO_PEERCRED, shutdown, EPOLLRDHUP), abstract SOCK_SEQPACKET, SOCK_DGRAM, SCM_CREDENTIALS"
+for t in eventfd timerfd signalfd; do grep -q "^ok $t:" <<<"$L" || fail "ipc $t: $L"; done
+pass "eventfd (woken by a thread), timerfd (periodic, through epoll), signalfd (blocked signals, the sender's pid)"
+grep -q "^ok loopback: .*own Pod IP" <<<"$L" && grep -q "^ipc: all 10 checks passed" <<<"$L" && [[ $(code ipc) == 0 ]] \
+  && pass "loopback: TCP over 127.0.0.1 and ::1 between threads, UDP to itself, a refused port, the Pod's own IP" || fail "ipc loopback: $L"
+
 kubectl delete pod websrv --wait=false >/dev/null
 wait_for "deleting the server Pod: its SIGTERM handler runs and it exits 0" 60 grep -qE "pid 1 of [^ ]*oci-test/net[^ ]* exited with code 0" "$OUT/oci-node.log"
 
