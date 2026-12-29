@@ -307,6 +307,32 @@ struct Pod<'a> {
     pcache: mmx::Cache,
     /// inotify 实例（linuxinotify.rs）
     inotify: inofy::Registry,
+    /// 多容器 Pod：几个容器共用的 AF_UNIX 名字（Linux 的抽象名字按网络命名空间分，Pod 里的容器共用）；
+    /// 空指针时用自己的 [`Pod::unix`]
+    unix_shared: *mut unixsock::Names,
+}
+
+/// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
+pub struct CtrOpts {
+    /// 设置、清除这个 Pod 的出站策略（nat.rs）；多容器时由编排的一方管
+    pub nat: bool,
+    /// 结束时把还没答的转发请求答掉；多容器时别的容器可能还在监听，由编排的一方答
+    pub drain: bool,
+    /// 几个容器共用的 AF_UNIX 名字
+    pub unix: *mut unixsock::Names,
+    /// 容器名（日志用；空的是单容器的 Pod）
+    pub name: String,
+}
+
+impl Default for CtrOpts {
+    fn default() -> CtrOpts {
+        CtrOpts {
+            nat: true,
+            drain: true,
+            unix: core::ptr::null_mut(),
+            name: String::new(),
+        }
+    }
 }
 
 type Sh = *mut Pod<'static>;
@@ -380,6 +406,14 @@ impl Pod<'_> {
     }
     fn limit_pages(&self) -> u64 {
         self.limit / 4096
+    }
+    /// 这个容器看到的 AF_UNIX 名字（多容器 Pod 里几个容器共用一份）
+    fn names(&mut self) -> &mut unixsock::Names {
+        if self.unix_shared.is_null() {
+            &mut self.unix
+        } else {
+            unsafe { &mut *self.unix_shared }
+        }
     }
     /// 整个 Pod 用掉的 CPU（微秒）
     fn cpu_us(&self) -> u64 {
@@ -1234,6 +1268,20 @@ fn put_file(fs: &mut Fs, path: &str, body: &[u8], now: u64) {
 
 /// 跑一个镜像容器（ProcessRuntime::run 在 `spec.image` 有值时调过来，拿着大锁）
 pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec, String> {
+    // 多容器 Pod（init 容器、sidecar、几个容器）由 linuxpod.rs 编排，每个容器再回到这里的 run_ctr
+    if !img.more.is_empty() {
+        return podrun::run(spec, img, host);
+    }
+    run_ctr(spec, img, host, &CtrOpts::default())
+}
+
+/// 跑一个容器（单容器 Pod 的那一个，或者多容器 Pod 里的一个）
+pub fn run_ctr(
+    spec: &ProcSpec,
+    img: &ImageRun,
+    host: &mut dyn Host,
+    opts: &CtrOpts,
+) -> Result<Exec, String> {
     let t0 = crate::clock::millis();
     let (archive, hit) = match fetch(img, host) {
         Ok(a) => a,
@@ -1330,7 +1378,11 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
             },
             host_busy: 0,
         },
-        image: img.image.clone(),
+        image: if opts.name.is_empty() {
+            img.image.clone()
+        } else {
+            format!("{} (container {})", img.image, opts.name)
+        },
         tasks: BTreeMap::new(),
         groups: BTreeMap::new(),
         mms: Vec::new(),
@@ -1352,6 +1404,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         unix: Default::default(),
         pcache: Default::default(),
         inotify: Default::default(),
+        unix_shared: opts.unix,
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1360,10 +1413,11 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         let v: Vec<u8> = a.split('.').filter_map(|x| x.parse().ok()).collect();
         <[u8; 4]>::try_from(v).ok()
     });
+    let pod_ip = pod_ip.filter(|_| opts.nat);
     if let Some(ip) = pod_ip {
         crate::nat::set_policy(ip, self::host(sh).egress_policy());
     }
-    let r = run_pod(sh, spec, img);
+    let r = run_pod(sh, spec, img, opts.drain);
     if let Some(ip) = pod_ip {
         crate::nat::set_policy(ip, None);
     }
@@ -1373,7 +1427,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
     r
 }
 
-fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
+fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec, String> {
     let envp: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut files = Files::stdio();
     // 工作目录：镜像里没有就建（和 Docker 的 WORKDIR 一样）
@@ -1448,7 +1502,10 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         host(sh).invoked(f.call, 503, "the container exited\n");
         net::fwd_abort(f);
     }
-    while let Some(inv) = host(sh).take_invoke() {
+    while drain {
+        let Some(inv) = host(sh).take_invoke() else {
+            break;
+        };
         host(sh).invoked(inv.call, 503, "the container exited\n");
     }
     let cpu = p.cpu_us();
@@ -4576,5 +4633,7 @@ mod lfd;
 mod mmx;
 #[path = "linuxnet.rs"]
 mod net;
+#[path = "linuxpod.rs"]
+mod podrun;
 #[path = "linuxunix.rs"]
 mod unixsock;

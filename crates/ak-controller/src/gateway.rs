@@ -877,6 +877,8 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 Err(e) => l.text("error", &e).finish(),
             });
         }
+        // 多容器 Pod 的一个容器的状态和输出（节点按容器重启，见 oci/multi.rs）
+        "CTR" => crate::oci::multi::on_ctr(s, node, m),
         "EVENT" => {
             let text = m.get_text("text").unwrap_or_default();
             let source = m.get("source").unwrap_or("?").to_string();

@@ -13,9 +13,13 @@
  *                     AF_UNIX 的 socket 文件；OTHER 是另一个文件系统里的目录（跨文件系统改名 EXDEV）
  *   ktest spin ALIGN SECS THREADS  THREADS 个线程空转 SECS 秒（ALIGN 不是 0 时先等到墙上时间是 ALIGN 的倍数，
  *                     几个 Pod 同时开始），打印这段时间里进程用了多少 CPU 毫秒（测 CPU 份额和 limits.cpu）
- *   ktest tcp IP PORT / ktest udp IP PORT  连集群外的地址（节点做源地址转换）：发一行，读回显，打印结果或者 errno */
+ *   ktest tcp IP PORT / ktest udp IP PORT  连集群外的地址（节点做源地址转换）：发一行，读回显，打印结果或者 errno
+ *   ktest serve PORT NAME  多容器 Pod 的 sidecar：在 TCP PORT 和抽象名字 @NAME 的 AF_UNIX 上，每条连接读一行、
+ *                     回 `side:<那一行>`；SIGTERM 时打印 `serve: SIGTERM` 退出 0
+ *   ktest uconn NAME  连抽象名字 @NAME 的 AF_UNIX socket，发一行，打印回答 */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -426,6 +430,67 @@ static int egress(int tcp, const char *ip, int port) {
   return 0;
 }
 
+static volatile sig_atomic_t got_term;
+static void on_term(int s) { (void)s; got_term = 1; }
+
+static void answer(int c) {
+  char buf[256] = {0};
+  ssize_t k = read(c, buf, sizeof buf - 1);
+  if (k > 0) {
+    buf[strcspn(buf, "\n")] = 0;
+    char out[300];
+    int n = snprintf(out, sizeof out, "side:%s\n", buf);
+    if (write(c, out, n) < 0) printf("serve: write error %d\n", errno);
+    printf("serve: answered \"%s\"\n", buf);
+  }
+  close(c);
+}
+
+static int serve(int port, const char *name) {
+  struct sigaction sa = {.sa_handler = on_term};
+  sigaction(SIGTERM, &sa, 0);
+  int t = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+  CHECK(bind(t, (struct sockaddr *)&a, sizeof a) == 0 && listen(t, 8) == 0, "listen on %d", port);
+  int u = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un ua = {.sun_family = AF_UNIX};
+  size_t nl = strlen(name);
+  memcpy(ua.sun_path + 1, name, nl);
+  CHECK(bind(u, (struct sockaddr *)&ua, offsetof(struct sockaddr_un, sun_path) + 1 + nl) == 0 && listen(u, 8) == 0,
+        "bind @%s", name);
+  printf("serve: listening on %d and @%s (pid %d)\n", port, name, getpid());
+  while (!got_term) {
+    struct pollfd p[2] = {{.fd = t, .events = POLLIN}, {.fd = u, .events = POLLIN}};
+    if (poll(p, 2, -1) < 0) continue;
+    for (int i = 0; i < 2; i++)
+      if (p[i].revents & POLLIN) {
+        int c = accept(p[i].fd, 0, 0);
+        if (c >= 0) answer(c);
+      }
+  }
+  printf("serve: SIGTERM\n");
+  return 0;
+}
+
+static int uconn(const char *name) {
+  int u = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un ua = {.sun_family = AF_UNIX};
+  size_t nl = strlen(name);
+  memcpy(ua.sun_path + 1, name, nl);
+  if (connect(u, (struct sockaddr *)&ua, offsetof(struct sockaddr_un, sun_path) + 1 + nl) != 0) {
+    printf("uconn @%s: connect error %d (%s)\n", name, errno, strerror(errno));
+    return 3;
+  }
+  const char *msg = "hello over a unix socket\n";
+  CHECK(write(u, msg, strlen(msg)) > 0, "write");
+  char buf[256] = {0};
+  ssize_t k = read(u, buf, sizeof buf - 1);
+  buf[k > 0 ? strcspn(buf, "\n") : 0] = 0;
+  printf("uconn @%s: answer \"%s\" (my pid %d)\n", name, buf, getpid());
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
@@ -434,6 +499,8 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "inotify")) return inotify(argc > 2 ? argv[2] : "/tmp/watched");
   if (!strcmp(argv[1], "tcp") || !strcmp(argv[1], "udp")) return egress(argv[1][0] == 't', argv[2], atoi(argv[3]));
   if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+  if (!strcmp(argv[1], "serve")) return serve(atoi(argv[2]), argc > 3 ? argv[3] : "ktest");
+  if (!strcmp(argv[1], "uconn")) return uconn(argv[2]);
   if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;
 }

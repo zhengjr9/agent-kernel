@@ -304,6 +304,9 @@ pub trait Host {
     fn egress_policy(&self) -> Option<String> {
         None
     }
+    /// 多容器 Pod 里一个容器的报告（节点的运行时发给控制面）：`what` 是 `state`（状态一行）或
+    /// `log`（新的一段输出），`ctr` 是容器名。只有节点 agent 的任务宿主实现
+    fn ctr_report(&mut self, _ctr: &str, _what: &str, _text: &str) {}
 }
 
 /// 控制面转来的一个请求（见 [`Host::take_invoke`]）

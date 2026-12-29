@@ -446,6 +446,10 @@ pub fn tick(s: &mut State) -> usize {
                 line = line.text("args", &r.argv[1..].join("\n"));
             }
             line = line.text("img", &r.wire);
+            // 多容器 Pod 的其余容器
+            if let Some(c) = &r.ctrs {
+                line = line.text("ctrs", c);
+            }
         }
         if let Some((uid, gid)) = t
             .spec

@@ -4385,6 +4385,32 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         ("GET", Some(name), Some("log")) if t.kind == Kind::Pod => match s.find_pod(&ns, name) {
             Some(id) => {
                 let t = &s.tasks[&id];
+                let previous = req
+                    .query
+                    .get("previous")
+                    .is_some_and(|v| v == "true" || v == "1");
+                // 多容器 Pod：按容器（`-c`）分开的日志
+                if let Some(r) = crate::oci::multi::logs(
+                    t,
+                    req.query.get("container").map(String::as_str),
+                    previous,
+                ) {
+                    return match r {
+                        Ok(l) => Resp::text(l),
+                        Err(e) => bad(&e),
+                    };
+                }
+                // `--previous`：重启以前那一次运行的输出
+                if previous && t.spec.image.is_some() {
+                    return match crate::oci::previous_log(id) {
+                        Some(l) => Resp::text(l),
+                        None => bad(&format!(
+                            "previous terminated container \"{}\" in pod \"{}\" not found",
+                            t.spec.image.as_ref().map_or("", |p| p.name.as_str()),
+                            t.meta.name
+                        )),
+                    };
+                }
                 // 镜像容器还在跑：到现在为止的输出（节点实时送上来的）
                 match crate::stdio::live(&s, id) {
                     Some(l) if t.phase == crate::state::Phase::Running && t.spec.image.is_some() => {

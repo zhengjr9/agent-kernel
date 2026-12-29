@@ -4,7 +4,8 @@
 #   MAP_SHARED 的匿名映射和 /dev/zero 映射在 fork 以后共用、MAP_SHARED 的文件映射在进程之间共享并且和 read/write 一致、
 #   有线程的进程 fork 以后 pthread_join 照常返回；
 #   vDSO（clock_gettime / gettimeofday / time / getcpu 不进内核，AT_SYSINFO_EHDR 指向 linux-vdso.so.1）；
-#   作业控制的信号（SIGSTOP / SIGCONT / SIGTSTP、WUNTRACED / WCONTINUED、进程组的 kill）；inotify。
+#   作业控制的信号（SIGSTOP / SIGCONT / SIGTSTP、WUNTRACED / WCONTINUED、进程组的 kill）；inotify；
+#   多容器 Pod（init 容器、sidecar、几个容器共用网络命名空间和卷，按容器的状态、日志、重启、--previous）。
 # 测试程序在 scripts/oci-progs/（mmtest.c、ktest.c），现场编译成静态 PIE，scripts/oci-registry.py 造镜像。
 #
 # 端口：仓库 14250，akd HTTPS 14243 / HTTP 14280，节点网关 14200，Pod 网络交换机 14260（节点那一头 14261）。
@@ -51,6 +52,7 @@ mkdir -p "$OUT/bin"
 CW="-O2 -Wno-unused-result"
 gcc $CW -pthread -static-pie -o "$OUT/bin/mmtest" scripts/oci-progs/mmtest.c
 gcc $CW -pthread -static-pie -o "$OUT/bin/ktest" scripts/oci-progs/ktest.c
+gcc $CW -static-pie -o "$OUT/bin/ocibox" scripts/oci-progs/ocibox.c
 gcc $CW -pthread -o "$OUT/bin/ktest-dyn" scripts/oci-progs/ktest.c
 PRE=$(cat /etc/ld.so.preload 2>/dev/null || true)
 DYNLIBS=$(for l in $(ldd "$OUT/bin/ktest-dyn" 2>/dev/null | awk '/=>/ {print $3; next} $1 ~ /^\// {print $1}'); do
@@ -69,9 +71,13 @@ for l in libs:
         dirs.add(d)
         d = os.path.dirname(d)
 ents = [["dir", "bin"], ["dir", "tmp", "1777"]] + [["dir", d] for d in sorted(dirs)] + \
-    [["file", "bin/" + b, {"src": f"{out}/bin/{b}"}, "755"] for b in ["mmtest", "ktest", "ktest-dyn"]] + \
-    [["file", l.lstrip("/"), {"src": os.path.realpath(l)}, "755"] for l in libs]
-images = [{"repo": "lk/progs", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]}, "layers": [{"entries": ents}]}]
+    [["file", "bin/" + b, {"src": f"{out}/bin/{b}"}, "755"] for b in ["mmtest", "ktest", "ktest-dyn", "ocibox"]] + \
+    [["file", l.lstrip("/"), {"src": os.path.realpath(l)}, "755"] for l in libs] + \
+    [["symlink", "bin/" + t, "ocibox"] for t in ["sh", "cat", "echo", "write", "sleep", "exit", "true", "false"]]
+images = [{"repo": "lk/progs", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]}, "layers": [{"entries": ents}]},
+          # 多容器 Pod 的另一个镜像：同样的程序加一个标记文件（根文件系统的摘要不同）
+          {"repo": "lk/side", "tags": ["1.0"], "config": {"Env": ["PATH=/bin", "SIDE_IMAGE=1"]},
+           "layers": [{"entries": ents + [["file", "side-marker", {"text": "side image\n"}, "644"]]}]}]
 json.dump({"users": {}, "images": images}, open(f"{out}/registry.json", "w"), indent=1)
 PY
 python3 scripts/oci-registry.py --port 14250 --spec "$OUT/registry.json" --digests "$OUT/digests.txt" 2>"$OUT/registry.log" &
@@ -260,6 +266,178 @@ has '^udp 10.0.2.2:14291: no answer' kubectl logs egp-udp && pass "NetworkPolicy
 grep -q "denied by NetworkPolicy egress" "$OUT/lk-node.log" && pass "the node log shows the denied flows" || fail "denied log"
 ok_run egr-other '[ktest, tcp, 10.0.2.2, "14292"]' '^tcp 10.0.2.2:14292: answer' "Pods the policy does not select are not restricted"
 kubectl delete networkpolicy egress-limited >/dev/null
+fi
+
+if section pods "multi-container pods: init containers, sidecars, several containers"; then
+SIDE=$REG/lk/side:1.0
+waitdone() { for _ in $(seq 1 ${2:-900}); do finished "$1" && break; sleep 0.2; done; }
+clog() { kubectl logs "$1" -c "$2" 2>&1 || true; }
+# init 容器按顺序写进 emptyDir（控制面的卷）和 hostPath（节点磁盘），主容器（两个镜像、挂载点不一样）读到
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-init}
+spec:
+  restartPolicy: Never
+  volumes:
+  - {name: w, emptyDir: {}}
+  - {name: h, hostPath: {path: /lk-mc, type: DirectoryOrCreate}}
+  initContainers:
+  - name: init1
+    image: $IMG
+    command: [ocibox, sh, -c, 'write /work/a.txt from-init1; echo init1 done']
+    volumeMounts: [{name: w, mountPath: /work}]
+  - name: init2
+    image: $SIDE
+    command: [ocibox, sh, -c, 'cat /work/a.txt; write /h2/b.txt from-init2; cat /side-marker']
+    volumeMounts: [{name: w, mountPath: /work}, {name: h, mountPath: /h2}]
+  containers:
+  - name: app
+    image: $IMG
+    command: [ocibox, sh, -c, 'cat /work/a.txt; cat /data/b.txt; echo app ok']
+    volumeMounts: [{name: w, mountPath: /work}, {name: h, mountPath: /data}]
+  - name: helper
+    image: $SIDE
+    command: [ocibox, sh, -c, 'cat /w2/a.txt; cat /side-marker; echo SIDE_IMAGE=\$SIDE_IMAGE; echo helper ok']
+    volumeMounts: [{name: w, mountPath: /w2}]"
+waitdone mc-init
+phase_is mc-init Succeeded && pass "a pod with two init containers and two containers (two images) succeeds" \
+  || fail "mc-init: phase $(jp mc-init '{.status.phase}') $(jp mc-init '{.status}')"
+has '^init1 done' clog mc-init init1 && pass "kubectl logs -c init1: the first init container's own output" || fail "init1 log: $(clog mc-init init1)"
+L=$(clog mc-init init2)
+grep -q '^from-init1' <<<"$L" && grep -q '^side image' <<<"$L" \
+  && pass "the second init container runs after the first (reads its file from the emptyDir) in its own image" || fail "init2 log: $L"
+L=$(clog mc-init app)
+grep -q '^from-init1' <<<"$L" && grep -q '^from-init2' <<<"$L" && grep -q '^app ok' <<<"$L" \
+  && pass "the main container reads both init containers' files (emptyDir on the control plane, hostPath on the node's disk)" || fail "app log: $L"
+L=$(clog mc-init helper)
+grep -q '^from-init1' <<<"$L" && grep -q '^SIDE_IMAGE=1' <<<"$L" && grep -q '^helper ok' <<<"$L" \
+  && pass "the second container: its own image, image env and its own mount point (/w2) for the same emptyDir" || fail "helper log: $L"
+[[ $(kubectl logs mc-init 2>/dev/null | tail -1) == "app ok" ]] && pass "kubectl logs without -c shows the default (first) container" || fail "default container log"
+[[ $(jp mc-init '{.status.initContainerStatuses[*].name}') == "init1 init2" \
+   && $(jp mc-init '{.status.initContainerStatuses[*].state.terminated.reason}') == "Completed Completed" \
+   && $(jp mc-init '{.status.containerStatuses[*].name}') == "app helper" \
+   && $(jp mc-init '{.status.containerStatuses[*].state.terminated.exitCode}') == "0 0" ]] \
+  && pass "initContainerStatuses and containerStatuses: every container Completed with exit code 0" \
+  || fail "statuses: $(jp mc-init '{.status.initContainerStatuses}') $(jp mc-init '{.status.containerStatuses}')"
+SIDE_ID=$(jp mc-init '{.status.containerStatuses[1].imageID}')
+grep -q "lk/side@sha256:$(grep 'lk/side:1.0' "$OUT/digests.txt" | awk '{print $2}' | sed 's/^sha256://')" <<<"$SIDE_ID" \
+  && pass "the second container's imageID is its own image ($SIDE_ID)" || fail "imageID: $SIDE_ID / $(cat "$OUT/digests.txt")"
+[[ $(kubectl get pod mc-init -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}') == "init1 init2 app helper" ]] \
+  && pass "the pod spec keeps all containers and init containers" || fail "spec: $(kubectl get pod mc-init -o jsonpath='{.spec}')"
+has 'is not valid for pod mc-init' kubectl logs mc-init -c nosuch && pass "kubectl logs -c with an unknown container name is refused" || fail "bad container"
+grep -qE "\[pod\] 4 containers: init1 \(init\), init2 \(init\), app \(main\), helper \(main\)" "$OUT/lk-node.log" \
+  && pass "the node log shows the pod's containers in order" || fail "pod log line"
+
+# sidecar（restartPolicy: Always 的 init 容器）：先起来、一直跑；主容器经回环 TCP 和抽象 AF_UNIX 名字连它
+# （同一个网络命名空间）；主容器都结束以后 sidecar 收到 SIGTERM，Pod 成功
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-side}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  initContainers:
+  - name: proxy
+    image: $SIDE
+    restartPolicy: Always
+    command: [ktest, serve, '9000', mc-sock]
+  containers:
+  - name: app
+    image: $IMG
+    command: [ocibox, sh, -c, 'sleep 1; ktest tcp 127.0.0.1 9000']
+  - name: unix
+    image: $IMG
+    command: [ocibox, sh, -c, 'sleep 1; ktest uconn mc-sock']"
+waitdone mc-side
+phase_is mc-side Succeeded && pass "a pod with a sidecar init container succeeds once its containers finish" \
+  || fail "mc-side: $(jp mc-side '{.status.phase}') $(jp mc-side '{.status}')"
+has '^tcp 127.0.0.1:9000: answer "side:hello from a pod"' clog mc-side app \
+  && pass "a container reaches the sidecar over 127.0.0.1 (the pod's containers share the network namespace)" || fail "app: $(clog mc-side app)"
+has '^uconn @mc-sock: answer "side:hello over a unix socket" \(my pid 3\)' clog mc-side unix \
+  && pass "and over an abstract AF_UNIX name; each container has its own pid namespace (pid 1 is the shell, sleep was pid 2, ktest is pid 3)" || fail "unix: $(clog mc-side unix)"
+L=$(clog mc-side proxy)
+grep -q '^serve: listening on 9000 and @mc-sock (pid 1)' <<<"$L" && grep -q '^serve: SIGTERM' <<<"$L" \
+  && pass "the sidecar ran as pid 1 of its container and got SIGTERM after the main containers finished" || fail "proxy: $L"
+[[ $(jp mc-side '{.status.initContainerStatuses[0].restartPolicy}') == Always \
+   && $(jp mc-side '{.status.initContainerStatuses[0].state.terminated.exitCode}') == 0 ]] \
+  && pass "the sidecar's status: restartPolicy Always, terminated with exit code 0" || fail "sidecar status: $(jp mc-side '{.status.initContainerStatuses}')"
+
+# 按容器重启（节点上做）：OnFailure，第一次退出 3，等 10 秒重启后成功；另一个容器不受影响
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-restart}
+spec:
+  restartPolicy: OnFailure
+  volumes: [{name: w, emptyDir: {}}]
+  containers:
+  - name: app
+    image: $IMG
+    command: [ocibox, sh, -c, 'cat /w/m && exit 0; write /w/m x; echo first run; exit 3']
+    volumeMounts: [{name: w, mountPath: /w}]
+  - name: steady
+    image: $IMG
+    command: [ocibox, sh, -c, 'sleep 14; echo steady done']"
+wait_for "while it backs off, the failed container is waiting in CrashLoopBackOff with lastState exit code 3" 30 \
+  bash -c "[[ \$(kubectl get pod mc-restart -o jsonpath='{.status.containerStatuses[0].state.waiting.reason} {.status.containerStatuses[0].lastState.terminated.exitCode} {.status.containerStatuses[1].state.running.startedAt}') == CrashLoopBackOff\ 3\ 20* ]]"
+waitdone mc-restart 600
+phase_is mc-restart Succeeded && [[ $(jp mc-restart '{.status.containerStatuses[0].restartCount}') == 1 \
+   && $(jp mc-restart '{.status.containerStatuses[1].restartCount}') == 0 ]] \
+  && pass "the container restarted once on the node (restartCount 1) and the pod succeeded; the other container did not restart" \
+  || fail "mc-restart: $(jp mc-restart '{.status.phase}') $(jp mc-restart '{.status.containerStatuses}')"
+has '^first run' kubectl logs mc-restart -c app --previous && ! has 'first run' clog mc-restart app \
+  && pass "kubectl logs --previous shows the run before the restart, kubectl logs the current one" \
+  || fail "previous: $(kubectl logs mc-restart -c app --previous 2>&1)"
+
+# init 容器失败、restartPolicy Never：Pod 失败，主容器没起
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-initfail}
+spec:
+  restartPolicy: Never
+  initContainers:
+  - {name: bad, image: $IMG, command: [ocibox, exit, '4']}
+  containers:
+  - {name: app, image: $IMG, command: [ocibox, echo, never]}"
+waitdone mc-initfail
+phase_is mc-initfail Failed && [[ $(jp mc-initfail '{.status.initContainerStatuses[0].state.terminated.exitCode}') == 4 \
+   && $(jp mc-initfail '{.status.containerStatuses[0].state.waiting.reason}') == PodInitializing ]] \
+  && pass "a failed init container fails the pod (restartPolicy Never); the main container never starts" \
+  || fail "mc-initfail: $(jp mc-initfail '{.status}')"
+[[ $(kubectl get pod mc-initfail -o jsonpath='{.status.conditions[?(@.type=="Initialized")].status}') == False ]] \
+  && pass "the pod's Initialized condition is False" || fail "Initialized condition"
+
+# restartPolicy Always（默认）：两个一直跑的容器都 Ready；删 Pod 时每个容器收到 SIGTERM，很快结束
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-always}
+spec:
+  terminationGracePeriodSeconds: 5
+  containers:
+  - {name: web, image: $IMG, command: [ktest, serve, '9100', mc-a]}
+  - {name: web2, image: $SIDE, command: [ktest, serve, '9101', mc-b]}"
+wait_for "a pod with two long-running containers (restartPolicy Always) is Ready with both containers running" 120 \
+  bash -c "[[ \$(kubectl get pod mc-always -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status} {.status.containerStatuses[*].ready}') == 'True true true' ]]"
+L0=$(wc -l <"$OUT/lk-node.log")
+kubectl delete pod mc-always --wait=false >/dev/null
+wait_for "deleting it stops both containers within the grace period: each exits 0 from its SIGTERM handler, neither restarts" 30 \
+  bash -c "[[ \$(tail -n +$L0 '$OUT/lk-node.log' | tr -d '\r' | grep -cE '\[pod\] container web2? \(main\) exited with code 0\$') == 2 ]] && tail -n +$L0 '$OUT/lk-node.log' | grep -q 'the pod.s containers finished: exit code 0'"
+wait_for "the deleted pod is gone" 30 bash -c "! kubectl get pod mc-always >/dev/null 2>&1"
+
+# 单容器的 Pod：控制面重启，kubectl logs --previous 也有
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: one-prev}
+spec:
+  restartPolicy: OnFailure
+  volumes: [{name: w, emptyDir: {}}]
+  containers:
+  - name: app
+    image: $IMG
+    command: [ocibox, sh, -c, 'cat /w/m && echo second run && exit 0; write /w/m x; echo first run; exit 2']
+    volumeMounts: [{name: w, mountPath: /w}]"
+waitdone one-prev 600
+phase_is one-prev Succeeded && has '^first run' kubectl logs one-prev --previous && has '^second run' kubectl logs one-prev \
+  && pass "a single-container pod: kubectl logs --previous after a restart" || fail "one-prev: $(kubectl logs one-prev --previous 2>&1)"
 fi
 
 echo "linux-kernel-test: $NPASS checks passed"
