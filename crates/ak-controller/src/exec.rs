@@ -661,6 +661,10 @@ pub fn serve<S: Read + Write>(
     {
         return crate::shell::run(stream, st, ns, name, tty, want_stdin);
     }
+    // kubectl exec POD -- sh -c '命令' / sh 文件：控制面上的 shell 跑这个脚本
+    if command.len() > 1 && crate::shell::SHELLS.contains(&command[0].as_str()) {
+        return crate::shell::run_args(stream, st, ns, name, tty, want_stdin, &command[1..]);
+    }
     if command.first().map(String::as_str) == Some("tar") {
         // kubectl cp：在 Pod 的卷上打包 / 解包
         let stdin = if want_stdin {

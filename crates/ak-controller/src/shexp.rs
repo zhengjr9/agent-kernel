@@ -1,29 +1,79 @@
 //! 内置 shell（`shell.rs`）的展开和几个纯计算的内置命令：
 //!
-//! - 参数展开：`${#X}`、`${X:-默认}` / `${X-默认}`、`${X:+替换}` / `${X+替换}`、`${X:?消息}` / `${X?消息}`、
-//!   `${X#模式}` / `${X##模式}`、`${X%模式}` / `${X%%模式}`（模式里 `*`、`?`、`[…]`），
-//!   `${X:偏移}` / `${X:偏移:长度}`；默认值、替换值里可以再有 `$Y`、`${…}`、`$((…))`；
-//! - 算术展开 `$((…))`：64 位整数，`+ - * / % **`、`<< >>`、`< <= > >= == !=`、`& ^ |`、`&& ||`、`!`、`~`、
-//!   `? :`、括号，十进制和 `0x` 十六进制；变量直接写名字（`$((n + 1))`、`$((n+1))`），没设的是 0；
+//! - 参数展开：`${#X}`、`${X:-默认}` / `${X-默认}`、`${X:=默认}` / `${X=默认}`（没值时赋上）、
+//!   `${X:+替换}` / `${X+替换}`、`${X:?消息}` / `${X?消息}`、`${X#模式}` / `${X##模式}`、
+//!   `${X%模式}` / `${X%%模式}`、`${X/模式/替换}` / `${X//模式/替换}` / `${X/#模式/替换}` / `${X/%模式/替换}`、
+//!   `${X^^}` / `${X,,}` / `${X^}` / `${X,}`（大小写）、`${X:偏移}` / `${X:偏移:长度}`；
+//!   默认值、模式、替换里可以再有引号、`$Y`、`${…}`、`$((…))`、`$(…)` 和反引号；
+//! - 算术展开 `$((…))`：64 位整数，C 的运算符和优先级，包括赋值 `= += -= *= /= %= <<= >>= &= ^= |=`、
+//!   `++` / `--`（前缀和后缀）、逗号、`**`、`? :`，`&&` `||` `? :` 短路（不走的一边不赋值、不报除以 0）；
+//!   十进制、`0x` 十六进制、`0` 开头的八进制；变量直接写名字，没设的是 0，值本身又可以是表达式；
 //! - `test` / `[ … ]`：`-z -n = != ==`、`-eq -ne -lt -le -gt -ge`、`! ( ) -a -o`，文件的 `-e -f -d -s`；
 //! - `printf`：`%s %d %i %u %x %X %o %c %b %%`，标志 `-` `0` `+` 空格、宽度、精度，`\n \t \\ \0NNN` 转义，
 //!   参数比格式多时格式重复用。
 //!
-//! `${X:=默认}` 这样会赋值的展开不支持（展开时不改变量），会报错。
+//! 变量经 [`Env`] 读写，命令替换也经它跑（这里只管语法和计算）。
 use std::cmp::Ordering;
 
-/// 一个 `${…}` 里面的东西（不含花括号）或 `((…))` 算术展开 → 值。`get` 取变量（没有的是空串）。
-pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String> {
+/// 展开时要用到的 shell 状态。
+pub trait Env {
+    /// 变量或特殊参数的值，没有的是空串
+    fn get(&mut self, name: &str) -> String;
+    /// 设了没有（设成空串也算设了）
+    fn is_set(&mut self, name: &str) -> bool;
+    /// 赋值（`${X:=…}`、`$((X += 1))`）
+    fn set(&mut self, name: &str, val: &str) -> Result<(), String>;
+    /// 命令替换 `$(…)`：跑这段源码，返回它的标准输出（去掉末尾的换行）
+    fn subst(&mut self, _src: &str) -> Result<String, String> {
+        Err("command substitution is not available here".into())
+    }
+    /// `set -u`：展开没设的变量是错误
+    fn nounset(&self) -> bool {
+        false
+    }
+}
+
+/// 只有变量的环境（测试和不能跑命令的地方用）。
+#[derive(Debug, Default, Clone)]
+pub struct MapEnv(pub std::collections::BTreeMap<String, String>);
+
+impl Env for MapEnv {
+    fn get(&mut self, name: &str) -> String {
+        self.0.get(name).cloned().unwrap_or_default()
+    }
+    fn is_set(&mut self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    fn set(&mut self, name: &str, val: &str) -> Result<(), String> {
+        self.0.insert(name.into(), val.into());
+        Ok(())
+    }
+}
+
+/// `get`，`set -u` 时没设的变量报错。
+fn get_checked(env: &mut dyn Env, name: &str) -> Result<String, String> {
+    if env.nounset() && !special(name) && !env.is_set(name) {
+        return Err(format!("{name}: unbound variable"));
+    }
+    Ok(env.get(name))
+}
+
+fn special(name: &str) -> bool {
+    matches!(name, "?" | "$" | "!" | "#" | "0" | "@" | "*" | "-")
+}
+
+/// 一个 `${…}` 里面的东西（不含花括号）或 `((…))` 算术展开 → 值。
+pub fn expand(expr: &str, env: &mut dyn Env) -> Result<String, String> {
     if let Some(a) = expr.strip_prefix("((") {
-        return arith(a, get).map(|v| v.to_string());
+        return arith(a, env).map(|v| v.to_string());
     }
     if expr == "~" {
-        let h = get("HOME");
+        let h = env.get("HOME");
         return Ok(if h.is_empty() { "/root".into() } else { h });
     }
     if let Some(name) = expr.strip_prefix('#') {
         if !name.is_empty() && valid_name(name) {
-            return Ok(get(name).chars().count().to_string());
+            return Ok(get_checked(env, name)?.chars().count().to_string());
         }
     }
     let n = name_len(expr);
@@ -31,12 +81,11 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
         return Err(format!("${{{expr}}}: bad substitution"));
     }
     let (name, rest) = expr.split_at(n);
-    let val = get(name);
-    let set = is_set(name, get);
     if rest.is_empty() {
-        return Ok(val);
+        return get_checked(env, name);
     }
-    let word = |w: &str| inline(w, get);
+    let val = env.get(name);
+    let set = special(name) || env.is_set(name);
     let (colon, op_rest) = match rest.strip_prefix(':') {
         Some(r) => (true, r),
         None => (false, rest),
@@ -44,10 +93,30 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
     // “有值”：带冒号时要非空，不带冒号时设了就算
     let has = if colon { !val.is_empty() } else { set };
     let mut ch = op_rest.chars();
-    match ch.next() {
-        Some('-') => Ok(if has { val } else { word(ch.as_str())? }),
+    let op = ch.next();
+    let arg = ch.as_str();
+    // 不是 :- := :+ :? 的操作要先看变量设了没有（set -u）
+    let check = |env: &mut dyn Env| -> Result<(), String> {
+        if env.nounset() && !set {
+            return Err(format!("{name}: unbound variable"));
+        }
+        Ok(())
+    };
+    match op {
+        Some('-') => Ok(if has { val } else { inline(arg, env)? }),
+        Some('=') => {
+            if has {
+                return Ok(val);
+            }
+            if !valid_ident(name) {
+                return Err(format!("${name}: cannot assign in this way"));
+            }
+            let v = inline(arg, env)?;
+            env.set(name, &v)?;
+            Ok(v)
+        }
         Some('+') => Ok(if has {
-            word(ch.as_str())?
+            inline(arg, env)?
         } else {
             String::new()
         }),
@@ -55,7 +124,7 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
             if has {
                 Ok(val)
             } else {
-                let m = word(ch.as_str())?;
+                let m = inline(arg, env)?;
                 Err(format!(
                     "{name}: {}",
                     if m.is_empty() {
@@ -66,17 +135,15 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
                 ))
             }
         }
-        Some('=') => Err(format!(
-            "${{{expr}}}: assigning expansions are not supported, use {name}=${{{name}:-…}}"
-        )),
         _ if colon => {
+            check(env)?;
             // ${X:偏移} / ${X:偏移:长度}
-            let (off, len) = match op_rest.split_once(':') {
+            let (off, len) = match split_top(op_rest, ':') {
                 Some((o, l)) => (o, Some(l)),
                 None => (op_rest, None),
             };
             let chars: Vec<char> = val.chars().collect();
-            let off = arith(off, get)?;
+            let off = arith(off, env)?;
             let start = if off < 0 {
                 (chars.len() as i64 + off).max(0) as usize
             } else {
@@ -85,7 +152,7 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
             let end = match len {
                 None => chars.len(),
                 Some(l) => {
-                    let l = arith(l, get)?;
+                    let l = arith(l, env)?;
                     if l < 0 {
                         ((chars.len() as i64 + l).max(start as i64)) as usize
                     } else {
@@ -96,32 +163,157 @@ pub fn expand(expr: &str, get: &dyn Fn(&str) -> String) -> Result<String, String
             Ok(chars[start..end.max(start)].iter().collect())
         }
         Some('#') => {
-            let (long, pat) = match ch.as_str().strip_prefix('#') {
+            check(env)?;
+            let (long, pat) = match arg.strip_prefix('#') {
                 Some(p) => (true, p),
-                None => (false, ch.as_str()),
+                None => (false, arg),
             };
-            let pat = word(pat)?;
+            let pat = inline_pat(pat, env)?;
             Ok(strip_prefix(&val, &pat, long))
         }
         Some('%') => {
-            let (long, pat) = match ch.as_str().strip_prefix('%') {
+            check(env)?;
+            let (long, pat) = match arg.strip_prefix('%') {
                 Some(p) => (true, p),
-                None => (false, ch.as_str()),
+                None => (false, arg),
             };
-            let pat = word(pat)?;
+            let pat = inline_pat(pat, env)?;
             Ok(strip_suffix(&val, &pat, long))
+        }
+        Some('/') => {
+            check(env)?;
+            // ${X/模式/替换}：// 全部，/# 开头，/% 结尾
+            let (mode, body) = match arg.chars().next() {
+                Some(c @ ('/' | '#' | '%')) => (c, &arg[1..]),
+                _ => (' ', arg),
+            };
+            let (pat, rep) = match split_top(body, '/') {
+                Some((p, r)) => (p, r),
+                None => (body, ""),
+            };
+            let pat = inline_pat(pat, env)?;
+            let rep = inline(rep, env)?;
+            Ok(replace(&val, &pat, &rep, mode))
+        }
+        Some(c @ ('^' | ',')) => {
+            check(env)?;
+            let all = arg.starts_with(c);
+            let up = c == '^';
+            let conv = |s: &str| {
+                if up {
+                    s.to_uppercase()
+                } else {
+                    s.to_lowercase()
+                }
+            };
+            Ok(if all {
+                conv(&val)
+            } else {
+                let mut it = val.chars();
+                match it.next() {
+                    Some(f) => conv(&f.to_string()) + it.as_str(),
+                    None => String::new(),
+                }
+            })
         }
         _ => Err(format!("${{{expr}}}: bad substitution")),
     }
 }
 
-fn valid_name(n: &str) -> bool {
+/// 在最外层（不在引号、`${}`、`$()` 里）的第一个 `sep` 处切开。
+fn split_top(s: &str, sep: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut q: Option<char> = None;
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match (q, c) {
+            (_, '\\') if q != Some('\'') => esc = true,
+            (Some(x), c) if c == x => q = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => q = Some(c),
+            (None, '{' | '(') => depth += 1,
+            (None, '}' | ')') => depth -= 1,
+            (None, c) if c == sep && depth == 0 => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 把 `v` 里匹配模式的部分换掉：mode ' ' 第一个，'/' 全部，'#' 开头，'%' 结尾（都是最长匹配）。
+fn replace(v: &str, pat: &str, rep: &str, mode: char) -> String {
+    let idx: Vec<usize> = v
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(v.len()))
+        .collect();
+    match mode {
+        '#' => {
+            for &e in idx.iter().rev() {
+                if glob_match(pat, &v[..e]) {
+                    return format!("{rep}{}", &v[e..]);
+                }
+            }
+            v.to_string()
+        }
+        '%' => {
+            for &s in &idx {
+                if glob_match(pat, &v[s..]) {
+                    return format!("{}{rep}", &v[..s]);
+                }
+            }
+            v.to_string()
+        }
+        _ => {
+            if pat.is_empty() {
+                return v.to_string();
+            }
+            let mut out = String::new();
+            let mut k = 0;
+            let mut done = false;
+            while k < idx.len() - 1 {
+                let s = idx[k];
+                let hit = (!done)
+                    .then(|| {
+                        idx[k + 1..]
+                            .iter()
+                            .rev()
+                            .find(|&&e| glob_match(pat, &v[s..e]))
+                            .copied()
+                    })
+                    .flatten();
+                match hit {
+                    Some(e) => {
+                        out.push_str(rep);
+                        k = idx.iter().position(|&x| x == e).unwrap();
+                        if mode != '/' {
+                            done = true;
+                        }
+                    }
+                    None => {
+                        out.push_str(&v[s..idx[k + 1]]);
+                        k += 1;
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn valid_ident(n: &str) -> bool {
     n.chars()
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        || matches!(n, "?" | "$" | "!" | "#" | "@" | "*")
-        || (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn valid_name(n: &str) -> bool {
+    valid_ident(n) || special(n) || (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// 开头变量名的长度
@@ -138,71 +330,169 @@ fn name_len(e: &str) -> usize {
             .find(|(_, c)| !c.is_ascii_digit())
             .map(|(i, _)| i)
             .unwrap_or(e.len()),
-        Some((_, '?' | '$' | '!' | '#' | '@' | '*')) => 1,
+        Some((_, '?' | '$' | '!' | '#' | '@' | '*' | '-')) => 1,
         _ => 0,
     }
 }
 
-fn is_set(name: &str, get: &dyn Fn(&str) -> String) -> bool {
-    // 特殊参数总是设了的；普通变量按“值非空或者被标记为设了”判断（get 的约定：没设的变量是空串，
-    // 设成空串的变量 shell 传 "\u{0}set" 进来问）
-    matches!(name, "?" | "$" | "!" | "#" | "0")
-        || !get(name).is_empty()
-        || get(&format!("\u{0}set:{name}")) == "1"
+/// 默认值、替换值里的 `$X`、`${…}`、`$((…))`、`$(…)`、反引号和引号：展开成普通的字符串。
+pub fn inline(w: &str, env: &mut dyn Env) -> Result<String, String> {
+    inline_mode(w, env, false)
 }
 
-/// 默认值、模式里的 `$X`、`${…}`、`$((…))`
-pub fn inline(w: &str, get: &dyn Fn(&str) -> String) -> Result<String, String> {
+/// 同 [`inline`]，结果是模式：引号里的 `* ? [ ] \` 前面加 `\`，不当通配符。
+pub fn inline_pat(w: &str, env: &mut dyn Env) -> Result<String, String> {
+    inline_mode(w, env, true)
+}
+
+fn inline_mode(w: &str, env: &mut dyn Env, pat: bool) -> Result<String, String> {
     let mut out = String::new();
     let cs: Vec<char> = w.chars().collect();
+    let lit = |out: &mut String, c: char| {
+        if pat && matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    };
     let mut i = 0;
+    let mut dq = false;
     while i < cs.len() {
         let c = cs[i];
         if c == '\\' && i + 1 < cs.len() {
-            out.push(cs[i + 1]);
+            // 双引号里只有 $ ` " \ 能转义
+            if dq && !matches!(cs[i + 1], '$' | '`' | '"' | '\\') {
+                lit(&mut out, '\\');
+                i += 1;
+                continue;
+            }
+            lit(&mut out, cs[i + 1]);
             i += 2;
             continue;
         }
-        if c != '$' || i + 1 >= cs.len() {
-            out.push(c);
+        if c == '"' {
+            dq = !dq;
             i += 1;
             continue;
         }
+        if c == '\'' && !dq {
+            let end = cs[i + 1..]
+                .iter()
+                .position(|x| *x == '\'')
+                .ok_or("unterminated quote: '")?;
+            for &x in &cs[i + 1..i + 1 + end] {
+                lit(&mut out, x);
+            }
+            i += end + 2;
+            continue;
+        }
+        if c == '`' {
+            let end = cs[i + 1..]
+                .iter()
+                .position(|x| *x == '`')
+                .ok_or("unterminated `")?;
+            let src: String = cs[i + 1..i + 1 + end].iter().collect();
+            push_val(&mut out, &env.subst(&src)?, pat && dq);
+            i += end + 2;
+            continue;
+        }
+        if c != '$' || i + 1 >= cs.len() {
+            if dq {
+                lit(&mut out, c);
+            } else {
+                out.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        let rest: String = cs[i + 1..].iter().collect();
         if cs[i + 1] == '{' {
-            let mut depth = 1;
-            let mut j = i + 2;
-            while j < cs.len() && depth > 0 {
-                match cs[j] {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth != 0 {
-                return Err("bad substitution: missing `}'".into());
-            }
-            let inner: String = cs[i + 2..j - 1].iter().collect();
-            out.push_str(&expand(&inner, get)?);
-            i = j;
+            let inner_len = brace_end(&rest[1..]).ok_or("bad substitution: missing `}'")?;
+            let inner = &rest[1..1 + inner_len];
+            let v = expand(inner, env)?;
+            push_val(&mut out, &v, pat && dq);
+            i += 2 + inner.chars().count() + 1;
         } else if cs[i + 1] == '(' && cs.get(i + 2) == Some(&'(') {
-            let rest: String = cs[i + 3..].iter().collect();
-            let end = arith_end(&rest).ok_or("missing `))'")?;
-            out.push_str(&arith(&rest[..end], get)?.to_string());
-            i += 3 + rest[..end + 2].chars().count();
+            let end = arith_end(&rest[2..]).ok_or("missing `))'")?;
+            out.push_str(&arith(&rest[2..2 + end], env)?.to_string());
+            i += 3 + rest[2..2 + end + 2].chars().count();
+        } else if cs[i + 1] == '(' {
+            let end = paren_end(&rest[1..]).ok_or("missing `)'")?;
+            let v = env.subst(&rest[1..1 + end])?;
+            push_val(&mut out, &v, pat && dq);
+            i += 2 + rest[1..1 + end].chars().count() + 1;
         } else {
-            let rest: String = cs[i + 1..].iter().collect();
             let n = name_len(&rest);
             if n == 0 {
                 out.push('$');
                 i += 1;
             } else {
-                out.push_str(&get(&rest[..n]));
+                let v = get_checked(env, &rest[..n])?;
+                push_val(&mut out, &v, pat && dq);
                 i += 1 + rest[..n].chars().count();
             }
         }
     }
     Ok(out)
+}
+
+fn push_val(out: &mut String, v: &str, escape: bool) {
+    for c in v.chars() {
+        if escape && matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+/// `{` 后面的文本里配对的 `}` 在哪里（字节下标），跳过引号和嵌套的 `{}`。
+pub fn brace_end(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut q: Option<char> = None;
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match (q, c) {
+            (Some('\''), '\'') => q = None,
+            (Some('\''), _) => {}
+            (_, '\\') => esc = true,
+            (Some('"'), '"') => q = None,
+            (None, '\'' | '"') => q = Some(c),
+            (_, '{') => depth += 1,
+            (_, '}') if depth == 0 => return Some(i),
+            (_, '}') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `(` 后面的文本里配对的 `)` 在哪里（字节下标），跳过引号。
+pub fn paren_end(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut q: Option<char> = None;
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match (q, c) {
+            (Some('\''), '\'') => q = None,
+            (Some('\''), _) => {}
+            (_, '\\') => esc = true,
+            (Some('"'), '"') => q = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => q = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return Some(i),
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `$((` 后面的文本里，配对的 `))` 从哪里开始（字节下标）
@@ -354,19 +644,23 @@ fn strip_suffix(v: &str, pat: &str, long: bool) -> String {
 
 // ------------------------------------------------------------------ 算术
 
+/// 算术表达式：边解析边求值；`live` 是假的时候只解析（`&&` `||` `? :` 不走的一边），不赋值也不报错。
 struct Ar<'a> {
     t: Vec<String>,
     i: usize,
-    get: &'a dyn Fn(&str) -> String,
+    env: &'a mut dyn Env,
+    depth: u32,
 }
 
 fn tokens(s: &str) -> Result<Vec<String>, String> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
+    // 长的在前面
     const OPS: &[&str] = &[
-        "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+", "-", "*", "/", "%", "<", ">",
-        "&", "^", "|", "!", "~", "(", ")", "?", ":",
+        "<<=", ">>=", "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--", "+=", "-=",
+        "*=", "/=", "%=", "&=", "^=", "|=", "+", "-", "*", "/", "%", "<", ">", "&", "^", "|", "!",
+        "~", "(", ")", "?", ":", "=", ",",
     ];
     while i < cs.len() {
         let c = cs[i];
@@ -383,7 +677,7 @@ fn tokens(s: &str) -> Result<Vec<String>, String> {
             out.push(cs[st..i].iter().collect());
             continue;
         }
-        let rest: String = cs[i..].iter().take(2).collect();
+        let rest: String = cs[i..].iter().take(3).collect();
         match OPS.iter().find(|o| rest.starts_with(**o)) {
             Some(o) => {
                 out.push(o.to_string());
@@ -399,9 +693,62 @@ fn tokens(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn is_ident(t: &str) -> bool {
+    let t = t.strip_prefix('$').unwrap_or(t);
+    t.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+const ASSIGN: &[&str] = &[
+    "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|=",
+];
+
+fn binop(op: &str, a: i64, b: i64, live: bool) -> Result<i64, String> {
+    Ok(match op {
+        "||" => (a != 0 || b != 0) as i64,
+        "&&" => (a != 0 && b != 0) as i64,
+        "|" => a | b,
+        "^" => a ^ b,
+        "&" => a & b,
+        "==" => (a == b) as i64,
+        "!=" => (a != b) as i64,
+        "<" => (a < b) as i64,
+        "<=" => (a <= b) as i64,
+        ">" => (a > b) as i64,
+        ">=" => (a >= b) as i64,
+        "<<" => a.wrapping_shl(b as u32),
+        ">>" => a.wrapping_shr(b as u32),
+        "+" => a.wrapping_add(b),
+        "-" => a.wrapping_sub(b),
+        "*" => a.wrapping_mul(b),
+        "/" | "%" if b == 0 => {
+            if live {
+                return Err("division by 0".into());
+            }
+            0
+        }
+        "/" => a.wrapping_div(b),
+        "%" => a.wrapping_rem(b),
+        "**" => {
+            if b < 0 {
+                if live {
+                    return Err("exponent less than 0".into());
+                }
+                return Ok(0);
+            }
+            a.wrapping_pow(b.min(u32::MAX as i64) as u32)
+        }
+        o => return Err(format!("{o}: unknown operator")),
+    })
+}
+
 impl Ar<'_> {
     fn peek(&self) -> Option<&str> {
         self.t.get(self.i).map(String::as_str)
+    }
+    fn at(&self, k: usize) -> Option<&str> {
+        self.t.get(self.i + k).map(String::as_str)
     }
     fn eat(&mut self, op: &str) -> bool {
         if self.peek() == Some(op) {
@@ -411,19 +758,57 @@ impl Ar<'_> {
             false
         }
     }
-    fn ternary(&mut self) -> Result<i64, String> {
-        let c = self.bin(0)?;
+    fn var(&mut self, name: &str, live: bool) -> Result<i64, String> {
+        if !live {
+            return Ok(0);
+        }
+        num(name, self.env, self.depth)
+    }
+    fn store(&mut self, name: &str, v: i64, live: bool) -> Result<(), String> {
+        if live {
+            let n = name.strip_prefix('$').unwrap_or(name);
+            self.env.set(n, &v.to_string())?;
+        }
+        Ok(())
+    }
+    fn comma(&mut self, live: bool) -> Result<i64, String> {
+        let mut v = self.assign(live)?;
+        while self.eat(",") {
+            v = self.assign(live)?;
+        }
+        Ok(v)
+    }
+    fn assign(&mut self, live: bool) -> Result<i64, String> {
+        if let (Some(n), Some(op)) = (self.peek(), self.at(1)) {
+            if is_ident(n) && ASSIGN.contains(&op) {
+                let (n, op) = (n.to_string(), op.to_string());
+                self.i += 2;
+                let b = self.assign(live)?;
+                let v = if op == "=" {
+                    b
+                } else {
+                    let a = self.var(&n, live)?;
+                    binop(&op[..op.len() - 1], a, b, live)?
+                };
+                self.store(&n, v, live)?;
+                return Ok(v);
+            }
+        }
+        self.ternary(live)
+    }
+    fn ternary(&mut self, live: bool) -> Result<i64, String> {
+        let c = self.bin(0, live)?;
         if self.eat("?") {
-            let a = self.ternary()?;
+            let a = self.assign(live && c != 0)?;
             if !self.eat(":") {
                 return Err("expected `:' in conditional expression".into());
             }
-            let b = self.ternary()?;
+            let b = self.assign(live && c == 0)?;
             return Ok(if c != 0 { a } else { b });
         }
         Ok(c)
     }
-    fn bin(&mut self, level: usize) -> Result<i64, String> {
+    fn bin(&mut self, level: usize, live: bool) -> Result<i64, String> {
         const LEVELS: &[&[&str]] = &[
             &["||"],
             &["&&"],
@@ -437,63 +822,56 @@ impl Ar<'_> {
             &["*", "/", "%"],
         ];
         if level == LEVELS.len() {
-            return self.power();
+            return self.power(live);
         }
-        let mut a = self.bin(level + 1)?;
+        let mut a = self.bin(level + 1, live)?;
         while let Some(op) = self.peek().filter(|o| LEVELS[level].contains(o)) {
             let op = op.to_string();
             self.i += 1;
-            let b = self.bin(level + 1)?;
-            a = match op.as_str() {
-                "||" => (a != 0 || b != 0) as i64,
-                "&&" => (a != 0 && b != 0) as i64,
-                "|" => a | b,
-                "^" => a ^ b,
-                "&" => a & b,
-                "==" => (a == b) as i64,
-                "!=" => (a != b) as i64,
-                "<" => (a < b) as i64,
-                "<=" => (a <= b) as i64,
-                ">" => (a > b) as i64,
-                ">=" => (a >= b) as i64,
-                "<<" => a.wrapping_shl(b as u32),
-                ">>" => a.wrapping_shr(b as u32),
-                "+" => a.wrapping_add(b),
-                "-" => a.wrapping_sub(b),
-                "*" => a.wrapping_mul(b),
-                "/" | "%" if b == 0 => return Err("division by 0".into()),
-                "/" => a.wrapping_div(b),
-                _ => a.wrapping_rem(b),
+            // 短路：|| 左边是真、&& 左边是假时右边不求值
+            let right_live = match op.as_str() {
+                "||" => live && a == 0,
+                "&&" => live && a != 0,
+                _ => live,
             };
+            let b = self.bin(level + 1, right_live)?;
+            a = binop(&op, a, b, live)?;
         }
         Ok(a)
     }
-    fn power(&mut self) -> Result<i64, String> {
-        let a = self.unary()?;
+    fn power(&mut self, live: bool) -> Result<i64, String> {
+        let a = self.unary(live)?;
         if self.eat("**") {
-            let b = self.power()?;
-            if b < 0 {
-                return Err("exponent less than 0".into());
-            }
-            return Ok(a.wrapping_pow(b.min(u32::MAX as i64) as u32));
+            let b = self.power(live)?;
+            return binop("**", a, b, live);
         }
         Ok(a)
     }
-    fn unary(&mut self) -> Result<i64, String> {
+    fn unary(&mut self, live: bool) -> Result<i64, String> {
+        for op in ["++", "--"] {
+            if self.peek() == Some(op) && self.at(1).is_some_and(is_ident) {
+                self.i += 1;
+                let n = self.peek().unwrap().to_string();
+                self.i += 1;
+                let v = self.var(&n, live)? + if op == "++" { 1 } else { -1 };
+                self.store(&n, v, live)?;
+                return Ok(v);
+            }
+        }
         if self.eat("-") {
-            return Ok(self.unary()?.wrapping_neg());
+            return Ok(self.unary(live)?.wrapping_neg());
         }
         if self.eat("+") {
-            return self.unary();
+            return self.unary(live);
         }
         if self.eat("!") {
-            return Ok((self.unary()? == 0) as i64);
+            return Ok((self.unary(live)? == 0) as i64);
         }
         if self.eat("~") {
-            return Ok(!self.unary()?);
+            return Ok(!self.unary(live)?);
         }
         if self.eat("(") {
-            let v = self.ternary()?;
+            let v = self.comma(live)?;
             if !self.eat(")") {
                 return Err("missing `)'".into());
             }
@@ -502,12 +880,36 @@ impl Ar<'_> {
         let Some(t) = self.peek().map(String::from) else {
             return Err("syntax error: operand expected".into());
         };
+        if !t
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            return Err(format!(
+                "syntax error: operand expected (error token is \"{t}\")"
+            ));
+        }
         self.i += 1;
-        num(&t, self.get, 0)
+        if is_ident(&t) {
+            // 后缀 ++ / --
+            for op in ["++", "--"] {
+                if self.peek() == Some(op) {
+                    self.i += 1;
+                    let v = self.var(&t, live)?;
+                    self.store(&t, v + if op == "++" { 1 } else { -1 }, live)?;
+                    return Ok(v);
+                }
+            }
+            return self.var(&t, live);
+        }
+        if !live {
+            return Ok(0);
+        }
+        num(&t, self.env, self.depth)
     }
 }
 
-fn num(t: &str, get: &dyn Fn(&str) -> String, depth: u32) -> Result<i64, String> {
+fn num(t: &str, env: &mut dyn Env, depth: u32) -> Result<i64, String> {
     let t = t.strip_prefix('$').unwrap_or(t);
     if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -520,39 +922,35 @@ fn num(t: &str, get: &dyn Fn(&str) -> String, depth: u32) -> Result<i64, String>
         return t.parse().map_err(|_| format!("{t}: invalid number"));
     }
     // 变量：值本身又可以是表达式（和 bash 一样），没设的是 0
-    let v = get(t);
+    if env.nounset() && !env.is_set(t) && !special(t) {
+        return Err(format!("{t}: unbound variable"));
+    }
+    let v = env.get(t);
     let v = v.trim();
     if v.is_empty() {
         return Ok(0);
     }
-    if depth > 8 {
-        return Err(format!("{t}: expression recursion level exceeded"));
-    }
     if let Ok(n) = v.parse() {
         return Ok(n);
     }
-    let mut a = Ar {
-        t: tokens(v)?,
-        i: 0,
-        get,
-    };
-    let r = a.ternary()?;
-    let _ = depth;
-    Ok(r)
+    if depth > 8 {
+        return Err(format!("{t}: expression recursion level exceeded"));
+    }
+    eval(v, env, depth + 1)
 }
 
-pub fn arith(s: &str, get: &dyn Fn(&str) -> String) -> Result<i64, String> {
-    // 里面的 $X / ${X} 先展开
-    let s = inline(s, get)?;
-    let mut a = Ar {
-        t: tokens(&s)?,
-        i: 0,
-        get,
-    };
-    if a.t.is_empty() {
+fn eval(s: &str, env: &mut dyn Env, depth: u32) -> Result<i64, String> {
+    let t = tokens(s)?;
+    if t.is_empty() {
         return Ok(0);
     }
-    let v = a.ternary()?;
+    let mut a = Ar {
+        t,
+        i: 0,
+        env,
+        depth,
+    };
+    let v = a.comma(true)?;
     if a.i != a.t.len() {
         return Err(format!(
             "syntax error in expression (error token is \"{}\")",
@@ -560,6 +958,12 @@ pub fn arith(s: &str, get: &dyn Fn(&str) -> String) -> Result<i64, String> {
         ));
     }
     Ok(v)
+}
+
+/// `$((…))` 里面的表达式（里面的 `$X` / `${X}` / `$(…)` 先展开）。
+pub fn arith(s: &str, env: &mut dyn Env) -> Result<i64, String> {
+    let s = inline(s, env)?;
+    eval(&s, env, 0)
 }
 
 // ------------------------------------------------------------------ test
@@ -808,7 +1212,7 @@ pub fn printf(fmt: &str, args: &[&str]) -> Result<String, String> {
                 }
                 a.trim()
                     .parse()
-                    .or_else(|_| num(a.trim(), &|_| String::new(), 0))
+                    .or_else(|_| num(a.trim(), &mut MapEnv::default(), 0))
                     .map_err(|_| format!("printf: {a}: invalid number"))
             };
             let s = match conv {
@@ -869,21 +1273,25 @@ pub fn printf(fmt: &str, args: &[&str]) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn env(k: &str) -> String {
-        match k {
-            "A" => "hello.tar.gz".into(),
-            "N" => "7".into(),
-            "E" => String::new(),
-            "\u{0}set:E" => "1".into(),
-            "HOME" => "/home/me".into(),
-            "X" => "N*2".into(),
-            _ => String::new(),
+    fn env() -> MapEnv {
+        let mut m = MapEnv::default();
+        for (k, v) in [
+            ("A", "hello.tar.gz"),
+            ("N", "7"),
+            ("E", ""),
+            ("HOME", "/home/me"),
+            ("X", "N*2"),
+            ("P", "a-b-c"),
+        ] {
+            m.0.insert(k.into(), v.into());
         }
+        m
     }
 
     #[test]
     fn parameters() {
-        let e = |s: &str| expand(s, &env);
+        let mut m = env();
+        let mut e = |s: &str| expand(s, &mut m);
         assert_eq!(e("A").unwrap(), "hello.tar.gz");
         assert_eq!(e("#A").unwrap(), "12");
         assert_eq!(e("U:-dflt").unwrap(), "dflt");
@@ -891,6 +1299,7 @@ mod tests {
         assert_eq!(e("E-dflt").unwrap(), "");
         assert_eq!(e("U-$N").unwrap(), "7");
         assert_eq!(e("U:-${A%%.*}").unwrap(), "hello");
+        assert_eq!(e("U:-'a  b'\"$N\"").unwrap(), "a  b7");
         assert_eq!(e("N:+set").unwrap(), "set");
         assert_eq!(e("U:+set").unwrap(), "");
         assert!(e("U:?missing").unwrap_err().contains("U: missing"));
@@ -898,18 +1307,72 @@ mod tests {
         assert_eq!(e("A##*.").unwrap(), "gz");
         assert_eq!(e("A%.*").unwrap(), "hello.tar");
         assert_eq!(e("A%%.*").unwrap(), "hello");
+        assert_eq!(e("A%\"*\"").unwrap(), "hello.tar.gz");
         assert_eq!(e("A:0:5").unwrap(), "hello");
         assert_eq!(e("A:6").unwrap(), "tar.gz");
         assert_eq!(e("A: -2").unwrap(), "gz");
+        assert_eq!(e("A:N-6:$((1+1))").unwrap(), "el");
         assert_eq!(e("~").unwrap(), "/home/me");
-        assert!(e("U:=x").is_err());
+        // 替换
+        assert_eq!(e("P/-/+").unwrap(), "a+b-c");
+        assert_eq!(e("P//-/+").unwrap(), "a+b+c");
+        assert_eq!(e("P//-").unwrap(), "abc");
+        assert_eq!(e("P/#a/X").unwrap(), "X-b-c");
+        assert_eq!(e("P/%c/X").unwrap(), "a-b-X");
+        assert_eq!(e("P/b*/Z").unwrap(), "a-Z");
+        assert_eq!(e("A/[lo]/_").unwrap(), "he_lo.tar.gz");
+        assert_eq!(e("P^^").unwrap(), "A-B-C");
+        assert_eq!(e("P^").unwrap(), "A-b-c");
+        assert_eq!(e("A,,").unwrap(), "hello.tar.gz");
         assert!(e("1bad").is_err());
         assert!(e("-x").is_err());
+        // 赋值的展开
+        assert_eq!(e("U:=new").unwrap(), "new");
+        assert_eq!(e("U").unwrap(), "new");
+        assert_eq!(e("E=x").unwrap(), "");
+        assert_eq!(e("E:=x$N").unwrap(), "x7");
+        assert_eq!(m.0["E"], "x7");
+        assert!(expand("1:=x", &mut m).is_err());
+    }
+
+    struct Strict(MapEnv);
+    impl Env for Strict {
+        fn get(&mut self, n: &str) -> String {
+            self.0.get(n)
+        }
+        fn is_set(&mut self, n: &str) -> bool {
+            self.0.is_set(n)
+        }
+        fn set(&mut self, n: &str, v: &str) -> Result<(), String> {
+            self.0.set(n, v)
+        }
+        fn subst(&mut self, src: &str) -> Result<String, String> {
+            Ok(format!("<{src}>"))
+        }
+        fn nounset(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn nounset_and_substitution() {
+        let mut s = Strict(env());
+        assert!(expand("U", &mut s)
+            .unwrap_err()
+            .contains("U: unbound variable"));
+        assert!(expand("#U", &mut s).is_err());
+        assert!(expand("U%x", &mut s).is_err());
+        assert_eq!(expand("U:-ok", &mut s).unwrap(), "ok");
+        assert_eq!(expand("E", &mut s).unwrap(), "");
+        assert!(arith("U + 1", &mut s).is_err());
+        assert_eq!(inline("a $(echo x) `b`", &mut s).unwrap(), "a <echo x> <b>");
+        assert_eq!(expand("U:-$(date)", &mut s).unwrap(), "<date>");
     }
 
     #[test]
     fn arithmetic() {
-        let a = |s: &str| arith(s, &env);
+        let mut m = env();
+        let mut a = |s: &str| arith(s, &mut m);
         assert_eq!(a("1 + 2 * 3").unwrap(), 7);
         assert_eq!(a("(1 + 2) * 3").unwrap(), 9);
         assert_eq!(a("N * 2 + $N").unwrap(), 21);
@@ -923,8 +1386,24 @@ mod tests {
         assert_eq!(a("X + 1").unwrap(), 15);
         assert!(a("1 / 0").is_err());
         assert!(a("1 +").is_err());
+        // 赋值
+        assert_eq!(a("C = 5").unwrap(), 5);
+        assert_eq!(a("C += 2, C *= 3").unwrap(), 21);
+        assert_eq!(a("C++").unwrap(), 21);
+        assert_eq!(a("++C").unwrap(), 23);
+        assert_eq!(a("C--, --C").unwrap(), 21);
+        assert_eq!(a("C <<= 1").unwrap(), 42);
+        assert_eq!(a("C %= 5").unwrap(), 2);
+        assert_eq!(a("D = C = 9").unwrap(), 9);
+        // 短路：不走的一边不赋值、不报错
+        assert_eq!(a("0 && (C = 100)").unwrap(), 0);
+        assert_eq!(a("1 || 1 / 0").unwrap(), 1);
+        assert_eq!(a("1 ? 3 : (C = 50)").unwrap(), 3);
+        assert_eq!(a("C").unwrap(), 9);
+        assert!(a("3 = 4").is_err());
+        assert_eq!(m.0["D"], "9");
         assert_eq!(arith_end("1+(2*3))) rest"), Some(7));
-        assert_eq!(inline("n=$((N+1)) ${A%%.*}", &env).unwrap(), "n=8 hello");
+        assert_eq!(inline("n=$((N+1)) ${A%%.*}", &mut m).unwrap(), "n=8 hello");
     }
 
     #[test]
@@ -963,6 +1442,8 @@ mod tests {
             glob_match("*.t?t", "a.txt")
                 && glob_match("[a-c]*", "beta")
                 && !glob_match("[!a]*", "abc")
+                && glob_match("a\\*", "a*")
+                && !glob_match("a\\*", "ab")
         );
     }
 }

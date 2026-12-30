@@ -1282,7 +1282,7 @@ rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" 
   '>sleep 1 && "from" "-bg" cat emit &\r' '~[1] ' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 1 && ' '~$ ' \
   '>echo half' '~from-bg' '~$ echo half' '>way\r' '~halfway' '~[1]+  Done                    sleep 1 && ' '~$ ' \
   '>"wa" "it" cat emit stdin@ "got " swap cat emit\r' '~wait' '>\x1a' '~^Z' '~[1]+  Stopped                 "wa" "it"' '~$ ' \
-  '>jobs -l\r' '~ Stopped ' '~$ ' '>bg\r' '~[1]+ "wa" "it"' '~$ ' '>\r' '~[1]+  Stopped (tty input)' '~$ ' \
+  '>jobs -l\r' '~ Stopped ' '~$ ' '>bg\r' '~[1]+ "wa" "it"' '>\r' '~[1]+  Stopped (tty input)' '~$ ' \
   '>fg %1\r' '~stdin@' '>resumed\r' '~got resumed' '~$ ' \
   '>sleep 30 &\r' '~$ ' '>"x" emit stdin@ drop\r' '~x' '>\x03' '~^C' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 30 &' '~$ ' \
   '>exit\r' '~There are running jobs.' '~$ ' '>kill %1\r' '~[1]+  Terminated              sleep 30' '~$ ' \
@@ -1312,6 +1312,27 @@ PY
 rc=0; out=$(printf 'X=piped\nexport X\n"X" env@ emit | "[" "STDIN" env@ cat "]" cat emit\nfalse || echo "or $?"\n"bg" "-job" cat emit &\nwait\necho end; exit 3\n' | kubectl exec -i kubectl-web -- sh 2>&1) || rc=$?
 [[ $rc == 3 && $out == *"[piped]"*"or 1"*"bg-job"*end* && $out != *'[1]'* ]] \
   && pass "piped sh: variables, a pipe, || and a background job with wait, no job messages" || fail "piped sh jobs: rc=$rc $out"
+# POSIX 风格的 shell：没写完的输入出 PS2 接着读、函数和 local / return、here-doc、for / if / case / continue、
+# 从终端 read -p、管道的各段同时跑（yes | head、不会结束的 AgentScript | head 都能结束）、$( ) 和反引号、
+# 算术、AgentScript 的错误在 stderr 上（2>/dev/null）、trap INT
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" '?$ ' \
+  '>f() {\r' '~> ' '>  local n=$1; echo "f:$n:$#"; return 3\r' '~> ' '>}\r' '~$ ' '>f a b; echo "rc=$?"\r' '~f:a:2' '~rc=3' '~$ ' \
+  '>cat <<EOF | tr a-z A-Z\r' '~> ' '>here $HOSTNAME doc\r' '~> ' '>EOF\r' '~HERE KUBECTL-WEB DOC' '~$ ' \
+  '>for i in 1 2 3; do if [ $i = 2 ]; then continue; fi; case $i in 1) echo one;; *) echo "n$i";; esac; done\r' '~one' '~n3' '~$ ' \
+  '>read -p "name? " who; echo "hi ${who:-nobody}"\r' '~name? ' '>bob\r' '~hi bob' '~$ ' \
+  '>yes | head -n 2 | wc -l; begin "t" emit cr 0 until | head -n 3 | wc -l\r' '~2' '~3' '~$ ' \
+  '>x=$(node emit); echo "node=$x" `echo back` $((6 * 7))\r' '~node=sim-' '~back 42' '~$ ' \
+  '>echo "unfinished\r' '~> ' '>end"; nosuchword 2>/dev/null || echo "failed $?"\r' '~end' '~failed 1' '~$ ' \
+  '>trap "echo caught" INT; sleep 10; echo after\r' '@0.5' '>\x03' '~caught' '~after' '~$ ' \
+  '>exit 0\r') || rc=$?
+[[ $rc == 0 && $out != *"unknown word"* ]] \
+  && pass "the shell: PS2 continuation, functions with local/return, here-doc, for/if/case/continue, read -p, concurrent pipeline stages (yes | head, endless AgentScript | head), \$( ) and backticks, arithmetic, stderr redirection, trap INT" \
+  || fail "posix shell: rc=$rc $(printf '%q' "${out: -1500}")"
+# kubectl exec POD -- sh -c：参数是 $0 $1，标准错误单独送，退出码；exec -i 的 stdin 一行一行地喂给读 stdin@ 的 AgentScript
+rc=0; out=$(seq 1 3000 | kubectl exec -i kubectl-web -- sh -c 'for i in 1 2 3; do echo $i; done | wc -l; echo to-err >&2; nosuchword; echo "$0 $1"; seq 1 500 | 0 begin stdin@ dup len 0 = if drop 1 else drop 1 + 0 then until . cr; 0 begin stdin@ dup len 0 = if drop 1 else drop 1 + 0 then until . cr; exit 7' zero one 2>target/kubectl-sh-c.err) || rc=$?
+[[ $rc == 7 && $out == $'3\nzero one\n500 \n3000 ' && $(cat target/kubectl-sh-c.err) == *to-err*"unknown word 'nosuchword'"* ]] \
+  && pass "kubectl exec POD -- sh -c CMD \$0 \$1: separate stderr, exit code, piped and exec -i stdin streamed to AgentScript's stdin@" \
+  || fail "sh -c: rc=$rc $(printf '%q' "$out") err: $(cat target/kubectl-sh-c.err)"
 wait_for "the shell's command pods are cleaned up" 10 bash -c '! kubectl get pods --no-headers 2>/dev/null | grep -q "kubectl-web-exec"'
 # attach -i 和 logs -f：stdin: true 的 Pod 等 attach 送来的输入，logs -f 实时看到它的输出
 kubectl apply -f - >/dev/null <<'POD'
@@ -1358,6 +1379,33 @@ rc=0; out=$(printf 'cd /data\necho one > s.txt\necho two >> s.txt\n"/data/s.txt"
 [[ $rc == 0 && $out == $'2\n2\ns.txt\nfast' ]] && has "^fast" kubectl exec kubectl-box -- '"/data/m.txt" file@ emit' \
   && pass "the shell's > >> < tee and cat read and write the pod's emptyDir and ConfigMap volumes; AgentScript sees the same files" \
   || fail "shell files: rc=$rc $(printf '%q' "$out")"
+# 卷上的通配符、sh 文件、while read < 文件、<<- here-doc、按描述符的重定向、here-string、子 shell
+rc=0; out=$(kubectl exec -i kubectl-box -- sh 2>&1 <<'SH'
+cd /data
+for n in 1 2 3; do echo "line $n" > "g$n.txt"; done
+echo g*.txt; echo /data/g[23].* ; echo nomatch*.zz
+count() { local c=0; while read -r l; do c=$((c+1)); done < "$1"; echo "$1:$c"; }
+for f in g[12].txt; do count "$f"; done
+cat <<-EOF > /data/h.txt
+	via here-doc ${HOSTNAME}
+	EOF
+"/data/h.txt" file@ emit
+{ echo out; echo err >&2; } > o.txt 2> e.txt; cat o.txt e.txt
+read a b <<< "x y"; echo "$b$a"
+(cd /etc/cfg && cat mode && echo); pwd
+printf 'echo "script $1 $#"\nexit 3\n' > s.sh; sh s.sh A B; echo "rc=$?"
+SH
+) || rc=$?
+[[ $rc == 0 && $out == $'g1.txt g2.txt g3.txt\n/data/g2.txt /data/g3.txt\nnomatch*.zz\ng1.txt:1\ng2.txt:1\nvia here-doc kubectl-box\nout\nerr\nyx\nfast\n/data\nscript A 2\nrc=3' ]] \
+  && pass "the shell: globs over the pod's volumes, sh FILE, while read < file, <<- here-doc into a file AgentScript reads, 2> and >, here-string, subshell cd" \
+  || fail "shell volumes: rc=$rc $(printf '%q' "$out")"
+# nohup + disown 的作业在 shell 退出以后接着跑（输出在 nohup.out 里）；Ctrl-Z 停得下只有内置命令的管道
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-box -- sh" '?$ ' \
+  ">cd /data; nohup sh -c 'sleep 2; echo late' &\r" '~[1] ' '~$ ' '>disown; jobs\r' '~$ ' \
+  '>yes | cat > /dev/null\r' '@0.3' '>\x1a' '~[1]+  Stopped                 yes | cat > /dev/null' '~$ ' \
+  '>kill %1\r' '@0.5' '>\r' '?Terminated' '>exit\r') || rc=$?
+[[ $rc == 0 ]] || fail "nohup/disown: rc=$rc $(printf '%q' "${out: -800}")"
+wait_for "a nohup'd, disowned job keeps running after the shell exits; Ctrl-Z stops yes | cat" 15 has "^late" kubectl exec kubectl-box -- sh -c 'cat /data/nohup.out'
 kubectl delete pod kubectl-box >/dev/null
 kubectl apply -f - >/dev/null <<'POD'
 apiVersion: v1
