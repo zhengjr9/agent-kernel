@@ -515,7 +515,7 @@ wait_for "the restarted container runs again" 60 bash -c "[[ \$(kubectl get pod 
 L0=$(wc -l <"$OUT/lk-node.log")
 T0=$(date +%s)
 kubectl delete pod mc-live --wait=false >/dev/null
-wait_for "deleting the pod: Terminating while the second container's preStop sleeps" 10 has "mc-live +[0-9/]+ +Terminating" kubectl get pod mc-live
+wait_for "deleting the pod: Terminating while the second container's preStop sleeps" 10 has "mc-live +Terminating" kubectl get pod mc-live
 wait_for "after the preStop both containers get SIGTERM and the pod is gone" 60 bash -c "! kubectl get pod mc-live >/dev/null 2>&1"
 D=$(( $(date +%s) - T0 ))
 tail -n +$L0 "$OUT/lk-node.log" | tr -d '\r' | grep -qE '\[pod\] container steady \(main\) exited with code 0$' && (( D >= 4 && D <= 30 )) \
