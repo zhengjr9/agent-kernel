@@ -157,7 +157,7 @@ U=$(grep '^unmapped:' <<<"$L")
   || fail "after munmap: $U"
 
 echo "== Guaranteed Pods do not swap (LimitedSwap): over the limit is OOMKilled"
-run noswap swap-node '[memswap, swap, "48"]' "    resources: {requests: {memory: 32Mi, cpu: 100m}, limits: {memory: 32Mi, cpu: 100m}}"
+run noswap swap-node '[memswap, swap, "48"]' "    resources: {requests: {memory: 32Mi, cpu: \"1\"}, limits: {memory: 32Mi, cpu: \"1\"}}"
 wait_done noswap || fail "noswap did not finish"
 [[ $(reason noswap) == OOMKilled && $(code noswap) == 137 ]] \
   && pass "a Guaranteed Pod writing 48 MiB under limits.memory 32Mi is OOMKilled (exit 137), nothing swapped" \
@@ -184,7 +184,8 @@ D=$(val "$LD" oom_score_adj)
 
 echo "== node out of memory: the OOM killer picks by oom_score_adj"
 # Guaranteed（-997）占 200 MiB；Burstable（requests 32Mi，oom_score_adj ≈ 938）一直要内存直到节点耗尽
-run guar swap-node '[memswap, hog, "200"]' "    resources: {requests: {memory: 240Mi, cpu: 100m}, limits: {memory: 240Mi, cpu: 100m}}"
+# cpu 写 1 核：limits.cpu 也是程序一共能用的 CPU 时间的上限（100m 只有 1 秒），机器忙时 TCG 上写满 200 MiB 会超过 1 秒
+run guar swap-node '[memswap, hog, "200"]' "    resources: {requests: {memory: 240Mi, cpu: \"1\"}, limits: {memory: 240Mi, cpu: \"1\"}}"
 wait_for "the Guaranteed Pod holds 200 MiB" 120 has "holding 200 MiB" kubectl logs guar
 run greedy swap-node '[memswap, grow, "1000"]' "    resources: {requests: {memory: 32Mi}, limits: {memory: 1000Mi}}"
 wait_done greedy 1500 || fail "greedy did not finish: $(kubectl logs greedy 2>&1 | tail -2)"
