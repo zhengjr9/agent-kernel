@@ -318,11 +318,13 @@ fn early_nmi_test(start_info: u64) -> bool {
             return false;
         }
         let apic = 0xFEE0_0000u64;
-        // 软件打开 APIC（SVR 第 8 位），发 NMI 给自己（目的简写 self、送达方式 NMI、assert）
+        // 软件打开 APIC（SVR 第 8 位），按自己的 APIC ID 发 NMI（物理目的、送达方式 NMI、assert）。
+        // 不用目的简写 self：Intel SDM 里 self 只配 Fixed 送达方式，真机和硬件虚拟化的 APIC 可能不送 NMI
         let svr = (apic + 0xF0) as *mut u32;
         core::ptr::write_volatile(svr, core::ptr::read_volatile(svr) | 0x1FF);
-        core::ptr::write_volatile((apic + 0x310) as *mut u32, 0);
-        core::ptr::write_volatile((apic + 0x300) as *mut u32, 0x0004_4400);
+        let id = core::ptr::read_volatile((apic + 0x20) as *const u32) >> 24;
+        core::ptr::write_volatile((apic + 0x310) as *mut u32, id << 24);
+        core::ptr::write_volatile((apic + 0x300) as *mut u32, 0x0000_4400);
         let mut spins = 0u64;
         while core::ptr::read_volatile(core::ptr::addr_of!(ak_early_nmis)) == 0
             && spins < 100_000_000
@@ -1035,6 +1037,8 @@ fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     static OK: AtomicUsize = AtomicUsize::new(0);
     static CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     static INTR0: AtomicU64 = AtomicU64::new(0);
+    // 循环要长到两个 guest 一定同时在跑、中间至少来一次时钟中断（10 ms 一次）：KVM 上（宿主机原生速度）
+    // 30 万次只要十几毫秒，所以用 120 万次（TCG 下几秒）
     let lim = ak_vm::Limits {
         fuel: 50_000_000,
         ..ak_vm::Limits::default()
@@ -1047,12 +1051,12 @@ fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
         let mut b = boxed;
         CPU.store(sched::this_cpu(), Ordering::Relaxed);
         let r = b.0.run(
-            "0 300000 0 do i 2 * + loop \"slot1: \" emit .",
+            "0 1200000 0 do i 2 * + loop \"slot1: \" emit .",
             &[],
             &lim2,
             &mut NoHost,
         );
-        if matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot1: 89999700000 ") {
+        if matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot1: 1439998800000 ") {
             OK.fetch_add(1, Ordering::Relaxed);
         } else {
             println!("[l2multi] slot 1: {:?}", r.map(|e| (e.out, e.result)));
@@ -1061,12 +1065,12 @@ fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
         DONE.fetch_add(1, Ordering::Release);
     });
     let r = rt.run(
-        "0 300000 0 do i + loop \"slot0: \" emit .",
+        "0 1200000 0 do i + loop \"slot0: \" emit .",
         &[],
         &lim,
         &mut NoHost,
     );
-    let main_ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot0: 44999850000 ");
+    let main_ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot0: 719999400000 ");
     if !main_ok {
         println!("[l2multi] slot 0: {:?}", r.map(|e| (e.out, e.result)));
     }
