@@ -602,6 +602,17 @@ fn mce_test() -> ! {
         "[edgetest] mce: all cpus still answer NMIs: {}",
         alive.iter().all(|x| *x)
     );
+    {
+        use crate::entry::{MCE_LAST_ARRIVED, MCE_LAST_MONARCH, MCE_ROUNDS, MCE_RV_TIMEOUTS};
+        crate::println!(
+            "[edgetest] mce: rendezvous rounds {}, last round {} of {} cpus arrived, monarch cpu {}, timeouts {}",
+            MCE_ROUNDS.load(Ordering::Relaxed),
+            MCE_LAST_ARRIVED.load(Ordering::Relaxed),
+            crate::sched::ncpus(),
+            MCE_LAST_MONARCH.load(Ordering::Relaxed),
+            MCE_RV_TIMEOUTS.load(Ordering::Relaxed)
+        );
+    }
     // 坏页隔离：银行里的地址那一页不再分配出去（空着的马上拿走，用着的放掉时不放回去）
     let bad = crate::entry::last_mce().addr & !0xfff;
     crate::println!(

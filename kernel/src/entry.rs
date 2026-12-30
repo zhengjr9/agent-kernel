@@ -563,6 +563,10 @@ fn mc_banks() -> u32 {
 pub fn cpu_init(c: usize) {
     unsafe {
         let (_, _, _, edx) = cpuid(1);
+        // Intel 广播机器检查：读银行之前会合（见 [`mce_rendezvous`]）
+        if c == 0 && mca() && cpuid(0).1 == u32::from_le_bytes(*b"Genu") {
+            MC_RENDEZVOUS.store(true, Ordering::Relaxed);
+        }
         if mca() {
             let cap = crate::io::rdmsr(MCG_CAP);
             if cap & (1 << 8) != 0 {
@@ -757,6 +761,108 @@ pub fn last_mce() -> Mce {
     }
 }
 
+// ------------------------------------------------------------------ 机器检查的会合（Monarch）
+//
+// Intel 把机器检查广播给所有 CPU，银行可能是几个 CPU 共用的（一个核的两个线程、整个封装的非核心部分）：
+// 各读各的话，共用银行上的错误谁先读到算谁的，可能被一个跟它无关的 CPU 先读走、清掉。和 Linux 的
+// `mce_start` / `mce_end` 一样：
+// 1. 进来的 CPU 报到（CALLIN 加一，拿到自己的序号），等所有 CPU 都到（最多 [`MC_TIMEOUT_MS`]，
+//    非广播的机器检查别的 CPU 不会来，到时间就按已经到的算）；
+// 2. 按序号一个一个地读、清自己的银行（第一个到的——Monarch——先读，共用银行上的错误归它）；
+// 3. Monarch 等大家都读完，看所有 CPU 的记录里最重的：有处理器现场坏了的（PCC）或者打在内核态的，
+//    记下“要停机”，然后放大家走；
+// 4. 每个 CPU 按自己读到的记录处理（用户态的杀进程、不是自己的接着跑、内核态的停机）；要停机、
+//    自己又没有要处理的错误的 CPU 原地等停机的 NMI。最后一个出去的清掉计数。
+// 只在 Intel 的 CPU 上会合（AMD 不广播，每个 CPU 的 #MC 是它自己的）。
+
+/// 等别的 CPU 报到、轮到自己读银行、等 Monarch 放行，各最多多久
+const MC_TIMEOUT_MS: u64 = 500;
+/// 会合打开着（Intel，开机时判断）
+static MC_RENDEZVOUS: AtomicBool = AtomicBool::new(false);
+static MC_CALLIN: AtomicU64 = AtomicU64::new(0);
+/// 读完银行的 CPU 数（也是下一个该读的序号减一）
+static MC_READ: AtomicU64 = AtomicU64::new(0);
+static MC_OUT: AtomicU64 = AtomicU64::new(0);
+/// Monarch 放行的次数（每轮加一）
+static MC_GEN: AtomicU64 = AtomicU64::new(0);
+/// 这一轮报到的 CPU 数（Monarch 定）
+static MC_ARRIVED: AtomicU64 = AtomicU64::new(0);
+/// 这一轮有人的记录要停机
+static MC_PANIC: AtomicBool = AtomicBool::new(false);
+/// 每个 CPU 这一轮读到的：(状态, 是不是要停机的)
+static MC_REC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// 会合了几轮、最近一轮几个 CPU 到了、Monarch 是哪个 CPU、等超时的次数（edgetest 看）
+pub static MCE_ROUNDS: AtomicU64 = AtomicU64::new(0);
+pub static MCE_LAST_ARRIVED: AtomicU64 = AtomicU64::new(0);
+pub static MCE_LAST_MONARCH: AtomicU64 = AtomicU64::new(0);
+pub static MCE_RV_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// 自旋等 `cond`，最多 [`MC_TIMEOUT_MS`]（按 TSC，不靠时钟中断）；超时返回 false
+fn mc_wait(cond: impl Fn() -> bool) -> bool {
+    let per_ms = crate::clock::tsc_per_ms().max(1);
+    let end = unsafe { core::arch::x86_64::_rdtsc() } + MC_TIMEOUT_MS * per_ms;
+    while !cond() {
+        if unsafe { core::arch::x86_64::_rdtsc() } > end {
+            MCE_RV_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// 机器检查的入口（内核态和用户态都从这里读银行）：多 CPU 的 Intel 上先会合，按顺序读银行，
+/// 返回这个 CPU 自己读到的记录。`kernel` 是被打断的是不是内核态（内核态的有效记录要停机）。
+pub fn mce_rendezvous(kernel: bool) -> Mce {
+    let n = crate::sched::ncpus().min(MAX_CPUS) as u64;
+    if n < 2 || !MC_RENDEZVOUS.load(Ordering::Relaxed) {
+        return mce_take();
+    }
+    let c = cpu_by_apic();
+    let gen = MC_GEN.load(Ordering::Acquire);
+    let order = MC_CALLIN.fetch_add(1, Ordering::AcqRel) + 1;
+    mc_wait(|| MC_CALLIN.load(Ordering::Acquire) >= n);
+    // 轮到自己再读（序号 1 的 Monarch 先读）
+    mc_wait(|| MC_READ.load(Ordering::Acquire) >= order - 1);
+    let m = mce_take();
+    let stop = !mce_not_ours(&m) && (m.fatal() || kernel || m.mcg_status & 1 == 0 && m.status == 0);
+    MC_REC[c].store(m.status | stop as u64, Ordering::Relaxed);
+    if stop {
+        MC_PANIC.store(true, Ordering::Release);
+    }
+    MC_READ.fetch_add(1, Ordering::AcqRel);
+    if order == 1 {
+        // Monarch：等报到了的都读完（晚到的不等），看最重的，放行
+        let arrived = MC_CALLIN.load(Ordering::Acquire);
+        mc_wait(|| MC_READ.load(Ordering::Acquire) >= arrived);
+        MC_ARRIVED.store(arrived, Ordering::Relaxed);
+        MCE_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        MCE_LAST_ARRIVED.store(arrived, Ordering::Relaxed);
+        MCE_LAST_MONARCH.store(c as u64, Ordering::Relaxed);
+        MC_GEN.fetch_add(1, Ordering::AcqRel);
+    } else {
+        mc_wait(|| MC_GEN.load(Ordering::Acquire) != gen);
+    }
+    let panic = MC_PANIC.load(Ordering::Acquire);
+    // 最后一个出去的清掉这一轮的计数
+    let arrived = MC_ARRIVED.load(Ordering::Relaxed).max(1);
+    if MC_OUT.fetch_add(1, Ordering::AcqRel) + 1 >= arrived {
+        MC_CALLIN.store(0, Ordering::Release);
+        MC_READ.store(0, Ordering::Release);
+        MC_OUT.store(0, Ordering::Release);
+        MC_PANIC.store(false, Ordering::Release);
+    }
+    if panic && !stop {
+        // 别的 CPU 的记录要停机：它停机时经 NMI 让这个 CPU 也停下（等一会儿，不算超时）
+        let per_ms = crate::clock::tsc_per_ms().max(1);
+        let end = unsafe { core::arch::x86_64::_rdtsc() } + 4 * MC_TIMEOUT_MS * per_ms;
+        while unsafe { core::arch::x86_64::_rdtsc() } < end {
+            core::hint::spin_loop();
+        }
+    }
+    m
+}
+
 /// 这次机器检查不是这个 CPU 的（没有打开报告的有效银行）、而且能从被打断的地方接着跑（MCG_STATUS.RIPV）
 fn mce_not_ours(m: &Mce) -> bool {
     m.status == 0 && m.mcg_status & 1 != 0
@@ -866,7 +972,7 @@ extern "C" fn ak_kernel_trap(f: &mut Frame) {
             return;
         }
         // 机器检查不是这个 CPU 的（广播来的）、能接着跑：忽略
-        18 if mce_not_ours(&mce_take()) => {
+        18 if mce_not_ours(&mce_rendezvous(true)) => {
             MCE_IGNORED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -897,7 +1003,7 @@ extern "C" fn ak_bad_iret(f: &mut Frame) -> ! {
 pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) -> u64 {
     match f.vector {
         18 => {
-            let m = mce_take();
+            let m = mce_rendezvous(false);
             if mce_not_ours(&m) {
                 MCE_IGNORED.fetch_add(1, Ordering::Relaxed);
                 return RESUME_CODE;

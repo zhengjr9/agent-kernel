@@ -9,7 +9,8 @@
 #     NMI 处理里改写 CR2 后返回前改回来；`earlynmi=1`：装 IDT 之前的 NMI 由启动时的临时 IDT 接住；
 #   - x2APIC 和 xAPIC 两条路径：有 KVM 时（-cpu host 带 x2APIC）各跑一遍；QEMU TCG 不模拟 x2APIC，
 #     只跑 xAPIC，x2APIC 那一项记为 SKIP；
-#   - 机器检查（edgetest=mce）：经 QEMU 监视器的 mce 命令往第二个 CPU 注入，先打在用户态（进程被杀、
+#   - 机器检查（edgetest=mce）：经 QEMU 监视器的 mce 命令往第二个 CPU 注入（Intel 的广播时两个 CPU 先会合，
+#     Monarch 先读银行），先打在用户态（进程被杀、
 #     内核照常），再打在内核态（停机、崩溃记录写进磁盘，akfs crash 读得出来）；
 #   - crashtest=kstack：内核线程栈溢出踩到保护区，缺页的帧压不上去变成双重错误，IST1 上报告、写崩溃记录；
 #     crashtest=dfault：直接造一个双重错误；crashtest=stack：启动栈溢出，同样经双重错误报告。
@@ -232,11 +233,20 @@ if [[ $BCAST -eq 1 ]]; then
   ign=$(grep -o "without an enabled bank, ignored: [0-9]*" "$log" | grep -o "[0-9]*$")
   [[ ${ign:-0} -ge 1 ]] && pass "broadcast #MC (mce -b): the other cpu sees no enabled bank, ignores it and keeps running ($ign)" \
     || { tail -20 "$log"; fail "broadcast mce on the other cpu"; }
+  # Monarch 会合：两个 CPU 都到了、按顺序读银行，没有等超时
+  grep -qE "rendezvous rounds [1-9][0-9]*, last round 2 of 2 cpus arrived, monarch cpu [01], timeouts 0" "$log" \
+    && pass "broadcast #MC: both cpus meet before reading the banks (Monarch rendezvous): $(grep -o 'rendezvous rounds.*' "$log" | head -1)" \
+    || { grep "rendezvous" "$log"; fail "mce rendezvous"; }
 else
   skip "broadcast #MC: QEMU does not broadcast machine checks on this cpu model (only Intel family 6 model >= 14)"
 fi
 sleep 1
-mon "$sock" "mce 1 2 $MCI_USER 0x3 0x6789000 0" >>"$log.mon" 2>&1 || true
+# 广播时内核态的这一次也广播：两个 CPU 会合，cpu1 读到自己的银行、停机，cpu0 等停机的 NMI
+if [[ $BCAST -eq 1 ]]; then
+  mon "$sock" "mce -b 1 2 $MCI_USER 0x3 0x6789000 0" >>"$log.mon" 2>&1 || true
+else
+  mon "$sock" "mce 1 2 $MCI_USER 0x3 0x6789000 0" >>"$log.mon" 2>&1 || true
+fi
 rc=0; wait $QP || rc=$?
 grep -q "CPU exception 18 (machine check)" "$log" && grep -q "machine check: bank 2 status=$MCI_USER addr=0x6789000" "$log" \
   && grep -q "crash record written to the node disk" "$log" && [[ $rc -ne 0 && $rc -ne 33 ]] \
