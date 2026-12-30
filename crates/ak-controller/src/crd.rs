@@ -67,6 +67,8 @@ pub struct Crd {
     pub versions: Vec<Version>,
     /// 原样保存的 spec（输出和持久化用）
     pub spec: String,
+    /// `spec.conversion` 是 Webhook 时的配置（见 `conversion.rs`）
+    pub conversion: Option<crate::conversion::Webhook>,
 }
 
 /// 一个自定义资源对象：完整的 JSON（`metadata` 里的 resourceVersion 输出时再算）。
@@ -260,7 +262,9 @@ impl Crd {
                 ));
             }
         }
+        let conversion = crate::conversion::parse(spec)?;
         Ok(Crd {
+            conversion,
             name,
             uid,
             created,
@@ -1341,7 +1345,7 @@ pub fn jsonpath<'a>(j: &'a Json, path: &str) -> Option<&'a Json> {
     Some(cur)
 }
 
-fn set_path(j: &mut Json, path: &str, v: Json) -> bool {
+pub(crate) fn set_path(j: &mut Json, path: &str, v: Json) -> bool {
     let keys: Vec<&str> = path.trim_start_matches('.').split('.').collect();
     let Some((last, parents)) = keys.split_last() else {
         return false;
@@ -1388,7 +1392,23 @@ fn parse_time(s: &str) -> Option<u64> {
 // ------------------------------------------------------------------ 输出
 
 fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
-    let mut j = o.obj.clone();
+    // conversion webhook 转好的内容（metadata 照存的，只取它的 labels 和 annotations）
+    let mut j = match crate::conversion::view_obj(crd, o, version) {
+        Some(mut c) => {
+            let mut m = o.obj.get("metadata").cloned().unwrap_or(Json::Obj(vec![]));
+            for k in ["labels", "annotations"] {
+                match c.at(&["metadata", k]) {
+                    Some(v) => m.set(k, v.clone()),
+                    None => {
+                        m.remove(k);
+                    }
+                }
+            }
+            c.set("metadata", m);
+            c
+        }
+        None => o.obj.clone(),
+    };
     j.set("apiVersion", Json::Str(format!("{}/{version}", crd.group)));
     j.set("kind", Json::Str(crd.kind.clone()));
     let name = j
@@ -1424,8 +1444,29 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
     }
     // resourceVersion 是内容的哈希（和内置对象一样）；不同版本的输出内容只差 apiVersion，所以先按
     // 存储的 apiVersion 算，各版本拿到的版本号一样
-    let mut base = j.clone();
+    // 转换过的对象也按存的内容算（各版本的版本号一样）
+    let mut base = if crd.conversion.is_some() {
+        let mut b = o.obj.clone();
+        if let Some(m) = b.get_mut("metadata") {
+            m.set("uid", Json::Str(o.uid.clone()));
+            m.set(
+                "creationTimestamp",
+                Json::Str(crate::k8s::rfc3339(o.created)),
+            );
+            m.set("generation", Json::Num(o.generation as f64));
+            m.set("resourceVersion", Json::Str("0".into()));
+            if o.managed.is_empty() {
+                m.remove("managedFields");
+            } else {
+                m.set("managedFields", crate::ssa::managed_json(&o.managed));
+            }
+        }
+        b
+    } else {
+        j.clone()
+    };
     base.set("apiVersion", Json::Str(crd.group.clone()));
+    base.set("kind", Json::Str(crd.kind.clone()));
     let (_, rv) = crate::k8s::finish_rv(base.to_string());
     if let Some(m) = j.get_mut("metadata") {
         m.set("resourceVersion", Json::Str(rv.clone()));
@@ -1437,6 +1478,16 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
         json: j.to_string(),
         rv,
     }
+}
+
+/// 存的对象的 apiVersion 写成存储版本（`conversion: None` 时各版本只差 apiVersion；Webhook 时请求已经
+/// 转成了存储版本，见 `conversion.rs`）
+fn stamp(crd: &Crd, mut j: Json) -> Json {
+    j.set(
+        "apiVersion",
+        Json::Str(format!("{}/{}", crd.group, crate::conversion::storage(crd))),
+    );
+    j
 }
 
 /// 这个版本的 openAPIV3Schema（server-side apply 按它的 x-kubernetes-list-type 合并列表）。
@@ -1471,6 +1522,23 @@ fn one(s: &State, crd: &Crd, version: &str, ns: &str, name: &str) -> Option<View
         .find(|v| v.name == name)
 }
 
+/// 同一把锁下一个对象在两个版本里的 resourceVersion（各版本的变更日志各自编号，`conversion.rs` 换版本写时
+/// 用它把客户端拿到的版本号换成存储版本的）
+pub(crate) fn rv_pair(
+    st: &Shared,
+    crd: &Crd,
+    ns: &str,
+    name: &str,
+    a: &str,
+    b: &str,
+) -> Option<(String, String)> {
+    let s = st.lock().unwrap();
+    let crd = by_name(&s, &crd.name)?.clone();
+    let x = one(&s, &crd, a, ns, name)?.rv;
+    let y = one(&s, &crd, b, ns, name)?.rv;
+    Some((x, y))
+}
+
 /// `observe_watched` 用：按变更日志里的名字取一次快照。
 pub fn observe_key(s: &State, key: &str) {
     if key == CRD_KEY {
@@ -1490,7 +1558,28 @@ fn crd_views(s: &State) -> Vec<View> {
         .crds
         .values()
         .map(|c| {
-            let (json, rv) = crate::k8s::finish_rv(c.to_json());
+            // status.storedVersions：存储版本加上还有对象存着的版本（见 `conversion.rs`）
+            let mut stored: Vec<String> = s
+                .custom
+                .get(&c.name)
+                .map(|m| {
+                    m.values()
+                        .map(|o| crate::conversion::stored_version(&o.obj).to_string())
+                        .filter(|v| c.versions.iter().any(|x| &x.name == v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            stored.push(crate::conversion::storage(c).to_string());
+            stored.sort();
+            stored.dedup();
+            let mut cj = Json::parse(&c.to_json()).unwrap_or(Json::Null);
+            if let Some(stt) = cj.get_mut("status") {
+                stt.set(
+                    "storedVersions",
+                    Json::Arr(stored.into_iter().map(Json::Str).collect()),
+                );
+            }
+            let (json, rv) = crate::k8s::finish_rv(cj.to_string());
             View {
                 ns: String::new(),
                 name: c.name.clone(),
@@ -1786,7 +1875,7 @@ fn spec_part(j: &Json) -> Json {
     }
 }
 
-fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
+pub(crate) fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
     if req.ctype.contains("json-patch") {
         crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
     } else if req.ctype.contains("strategic-merge-patch") && crate::extres::is_builtin(&crd.name) {
@@ -1827,6 +1916,37 @@ pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
             404,
             "NotFound",
             "the server could not find the requested resource",
+        ));
+    }
+    if crd.conversion.is_some() {
+        let route = |r: &Req| match parse_path(&r.path) {
+            Some(t2) => {
+                // 用现在的 CRD（中间可能改了）
+                let c = by_name(&st.lock().unwrap(), &crd.name).cloned();
+                match c {
+                    Some(c) if c.version(&t2.version).is_some() => handle_custom(r, st, &c, &t2),
+                    _ => status_err(
+                        404,
+                        "NotFound",
+                        "the server could not find the requested resource",
+                    ),
+                }
+            }
+            None => status_err(
+                404,
+                "NotFound",
+                "the server could not find the requested resource",
+            ),
+        };
+        return Some(crate::conversion::serve(
+            req,
+            st,
+            &crd,
+            &t.version,
+            t.ns.as_deref().filter(|_| crd.namespaced),
+            t.name.as_deref(),
+            t.sub.as_deref(),
+            &route,
         ));
     }
     Some(handle_custom(req, st, &crd, &t))
@@ -1921,7 +2041,8 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Some(o) => Resp::json(
                     200,
                     scale_json_sel(
-                        &o.obj,
+                        &crate::conversion::view_obj(crd, o, version)
+                            .unwrap_or_else(|| o.obj.clone()),
                         &ns,
                         name,
                         &spec_p,
@@ -2034,7 +2155,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 unix_now(),
             );
             let o = CustomObj {
-                obj: j,
+                obj: stamp(crd, j),
                 created: unix_now(),
                 uid: crate::uid::new(),
                 generation: 1,
@@ -2123,7 +2244,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     j.remove("status");
                 }
                 let o = CustomObj {
-                    obj: j,
+                    obj: stamp(crd, j),
                     created: unix_now(),
                     uid: crate::uid::new(),
                     generation: 1,
@@ -2257,7 +2378,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 cur.generation
             };
             let o = CustomObj {
-                obj: j,
+                obj: stamp(crd, j),
                 created: cur.created,
                 uid: cur.uid.clone(),
                 generation,
@@ -2573,6 +2694,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         &key,
         ns.clone(),
         || {
+            // conversion webhook：先不拿锁把要转的对象转好（失败时这一轮显示存的内容，下一轮再试）
+            let _ = crate::conversion::prefill(st, &crd, &version, ns.as_deref(), None);
             let s = st.lock().unwrap();
             // CRD 被删掉了：对象都没了（watch 看到 DELETED）
             match by_name(&s, &crd.name) {

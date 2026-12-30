@@ -26,6 +26,7 @@ pub mod auth;
 pub mod cel;
 pub mod certs;
 pub mod checkpoint;
+pub mod conversion;
 pub mod crd;
 pub mod csi;
 pub mod dryrun;

@@ -1455,6 +1455,33 @@ fn transport(st: &Shared, h: &Hook, review: &str) -> Result<String, String> {
     }
 }
 
+/// 别的模块（CRD 的 conversion webhook，见 `conversion.rs`）按同样的传输 POST 一个 review
+pub(crate) fn post_review(
+    st: &Shared,
+    client: &Client,
+    ca: Option<&[u8]>,
+    timeout: u64,
+    review: &str,
+) -> Result<String, String> {
+    let h = Hook {
+        config: String::new(),
+        name: "conversion".into(),
+        mutating: false,
+        client: client.clone(),
+        ca: ca.map(<[u8]>::to_vec),
+        rules: vec![],
+        ignore: false,
+        exact: false,
+        ns_sel: Selector::default(),
+        obj_sel: Selector::default(),
+        side_effects: "None".into(),
+        timeout,
+        reinvoke: false,
+        conditions: vec![],
+    };
+    transport(st, &h, review)
+}
+
 fn tls_config(ca: Option<&[u8]>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     let Some(pem) = ca else {
         return Ok(crate::netsvc::tls_config());
