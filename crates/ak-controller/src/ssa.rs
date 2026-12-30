@@ -15,7 +15,12 @@
 //! 自定义资源的列表按 CRD schema 的 `x-kubernetes-list-type` 处理：`map` 按 `x-kubernetes-list-map-keys`
 //! 的键合并元素（`k:{"a":1,"b":"x"}`，多个键都要相等），`set` 按值合并，其余（含 `atomic`、没写）整体算一个字段。
 //!
-//! 没有做的：按 apiVersion 区分字段集合（一个对象只记一套）、管理者条目的合并上限。
+//! 每个条目记着写入时请求的 apiVersion。用 conversion webhook 的自定义资源内部按存储版本算字段集合（冲突检查、
+//! 删字段都在同一个版本里比），条目的版本不是存储版本时，再把它拥有的那部分对象交给 webhook 转成条目的版本，
+//! 得到那个版本的字段集合（`shown`，`managedFields` 显示的是它，见 `conversion::refresh_managed`）；
+//! `strategy: None` 的各版本是同一份数据，字段集合不用换。
+//!
+//! 没有做的：冲突消息里的字段路径是存储版本的；管理者条目的合并上限。
 use crate::json::Json;
 use std::collections::BTreeSet;
 
@@ -31,6 +36,10 @@ pub struct Entry {
     pub fields: BTreeSet<Path>,
     /// 经子资源改的（`scale`）；管理者按 (名字, 操作, 子资源) 区分，和 Kubernetes 一样
     pub subresource: String,
+    /// `fields` 换成这个条目的 apiVersion 的样子（自定义资源用 conversion webhook 转换、`api_version`
+    /// 不是存储版本时，见 `conversion::refresh_managed`）；`managedFields` 显示的是它。改了字段集合以后
+    /// 清掉，再算一次
+    pub shown: Option<BTreeSet<Path>>,
 }
 
 impl Entry {
@@ -387,6 +396,7 @@ pub fn apply(
     api_version: &str,
     now: u64,
 ) -> Result<Json, Conflicts> {
+    invalidate(entries);
     let new_set = leaves(applied, keys);
     let Some(cur) = current else {
         entries.clear();
@@ -397,6 +407,7 @@ pub fn apply(
             time: now,
             fields: new_set,
             subresource: String::new(),
+            shown: None,
         });
         return Ok(applied.clone());
     };
@@ -441,6 +452,7 @@ pub fn apply(
         time: now,
         fields: new_set,
         subresource: String::new(),
+        shown: None,
     });
     entries.retain(|e| !e.fields.is_empty());
     Ok(merged)
@@ -456,6 +468,7 @@ pub fn record_update(
     api_version: &str,
     now: u64,
 ) {
+    invalidate(entries);
     let nl = leaves(new, keys);
     let ol = old.map(|o| leaves(o, keys)).unwrap_or_default();
     let changed: BTreeSet<Path> = nl
@@ -495,6 +508,7 @@ pub fn record_update(
                 time: now,
                 fields: changed,
                 subresource: String::new(),
+                shown: None,
             }),
         }
     }
@@ -510,6 +524,7 @@ pub fn take(
     api_version: &str,
     now: u64,
 ) {
+    invalidate(entries);
     let p: Path = p.iter().map(|s| s.to_string()).collect();
     for e in entries.iter_mut() {
         e.fields.remove(&p);
@@ -529,6 +544,7 @@ pub fn take(
             time: now,
             fields: [p].into(),
             subresource: subresource.into(),
+            shown: None,
         }),
     }
     entries.retain(|e| !e.fields.is_empty());
@@ -593,7 +609,10 @@ pub fn managed_json(entries: &[Entry]) -> Json {
                     ("apiVersion".into(), Json::Str(e.api_version.clone())),
                     ("time".into(), Json::Str(crate::k8s::rfc3339(e.time))),
                     ("fieldsType".into(), Json::Str("FieldsV1".into())),
-                    ("fieldsV1".into(), fields_v1(&e.fields)),
+                    (
+                        "fieldsV1".into(),
+                        fields_v1(e.shown.as_ref().unwrap_or(&e.fields)),
+                    ),
                 ];
                 if !e.subresource.is_empty() {
                     v.push(("subresource".into(), Json::Str(e.subresource.clone())));
@@ -617,12 +636,14 @@ pub fn entries_from(j: Option<&Json>) -> Vec<Entry> {
                 time: e.get("timeUnix").and_then(Json::u64).unwrap_or(0),
                 fields: from_fields_v1(e.get("fieldsV1")?),
                 subresource: s("subresource"),
+                shown: e.get("fieldsShown").map(from_fields_v1),
             })
         })
         .collect()
 }
 
-/// 持久化用：和 managed_json 一样，另外带 unix 时间。
+/// 持久化用：和 managed_json 一样，另外带 unix 时间；`fieldsV1` 是内部（存储版本）的字段集合，
+/// 换成条目版本的样子的另外存在 `fieldsShown`。
 pub fn persist_json(entries: &[Entry]) -> Json {
     match managed_json(entries) {
         Json::Arr(v) => Json::Arr(
@@ -630,6 +651,14 @@ pub fn persist_json(entries: &[Entry]) -> Json {
                 .zip(entries)
                 .map(|(j, e)| match j {
                     Json::Obj(mut m) => {
+                        if let Some(sh) = &e.shown {
+                            for (k, v) in m.iter_mut() {
+                                if k == "fieldsV1" {
+                                    *v = fields_v1(&e.fields);
+                                }
+                            }
+                            m.push(("fieldsShown".into(), fields_v1(sh)));
+                        }
                         m.push(("timeUnix".into(), Json::Num(e.time as f64)));
                         Json::Obj(m)
                     }
@@ -638,6 +667,27 @@ pub fn persist_json(entries: &[Entry]) -> Json {
                 .collect(),
         ),
         o => o,
+    }
+}
+
+/// 只留下 `set` 里的字段（换版本转换一个管理者拥有的那部分用）：先删不在里面的字段，再删不在里面的列表元素
+pub fn restrict(obj: &Json, set: &BTreeSet<Path>, keys: Keys) -> Json {
+    let mut out = obj.clone();
+    let all = leaves(obj, keys);
+    let (elems, fields): (Vec<&Path>, Vec<&Path>) = all
+        .iter()
+        .filter(|p| !set.contains(*p))
+        .partition(|p| p.last().is_some_and(|l| l == "."));
+    for p in fields.into_iter().chain(elems) {
+        remove(&mut out, p);
+    }
+    out
+}
+
+/// 写操作开始时：字段集合要变了，换过版本的样子作废（之后重新算）
+fn invalidate(entries: &mut [Entry]) {
+    for e in entries {
+        e.shown = None;
     }
 }
 

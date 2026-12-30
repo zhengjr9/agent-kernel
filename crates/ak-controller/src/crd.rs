@@ -1495,6 +1495,11 @@ fn schema_of<'a>(crd: &'a Crd, version: &str) -> Option<&'a Json> {
     crd.version(version).and_then(|v| v.schema.as_ref())
 }
 
+/// 一个版本的 schema（server-side apply 按它合并列表）
+pub fn schema_for<'a>(crd: &'a Crd, version: &str) -> Option<&'a Json> {
+    schema_of(crd, version)
+}
+
 /// 变更日志里一个 CRD 的一个版本（每个版本单独一份，版本号各自单调）。
 fn cr_key(crd: &str, version: &str) -> String {
     format!("cr:{crd}/{version}")
@@ -1987,6 +1992,8 @@ fn strict(req: &Req) -> bool {
 fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
     let version = t.version.as_str();
     let api = format!("{}/{version}", crd.group);
+    // managedFields 记请求的版本（经 conversion webhook 转到存储版本的写入也记原来的版本）
+    let mf_api = crate::conversion::request_api().unwrap_or_else(|| api.clone());
     let res = format!("{}.{}", crd.plural, crd.group);
     let ns = t.ns.clone().unwrap_or_default();
     let key = (
@@ -2099,7 +2106,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 &segs,
                 &crate::ssa::manager_of(req),
                 "scale",
-                &api,
+                &mf_api,
                 unix_now(),
             );
             let out = scale_json_sel(
@@ -2157,7 +2164,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 &j,
                 &crate::ssa::manager_of(req),
                 crate::ssa::Keys::Schema(schema_of(crd, version)),
-                &api,
+                &mf_api,
                 unix_now(),
             );
             let o = CustomObj {
@@ -2224,7 +2231,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &manager,
                     force,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 )
                 .unwrap_or(body);
@@ -2294,7 +2301,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &manager,
                     force,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 ) {
                     Ok(m) => m,
@@ -2316,7 +2323,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &new,
                     &manager,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 );
             }

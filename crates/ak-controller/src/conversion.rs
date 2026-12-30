@@ -489,9 +489,117 @@ fn read(
     ))
 }
 
+thread_local! {
+    /// 正在处理的写请求的 apiVersion（转到存储版本以后 managedFields 还记原来的版本）
+    static REQ_API: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 经 `serve` 转换的写请求原来的 apiVersion
+pub fn request_api() -> Option<String> {
+    REQ_API.with(|r| r.borrow().clone())
+}
+
+/// server-side apply 和别的写入以后：apiVersion 不是存储版本的 managedFields 条目，把它拥有的那部分对象
+/// 交给 webhook 转成条目的版本，算出那个版本的字段集合（`ssa::Entry::shown`）。不拿锁转换，转完对象
+/// 没变才写回；webhook 出错时条目照旧显示存储版本的字段。
+pub fn refresh_managed(st: &Shared, crd: &Crd, ns: &str, name: &str) {
+    let sv_api = format!("{}/{}", crd.group, storage(crd));
+    let key = (ns.to_string(), name.to_string());
+    let Some((obj, entries)) = ({
+        let s = st.lock().unwrap();
+        s.custom
+            .get(&crd.name)
+            .and_then(|m| m.get(&key))
+            .map(|o| (o.obj.clone(), o.managed.clone()))
+    }) else {
+        return;
+    };
+    let keys = crate::ssa::Keys::Schema(crate::crd::schema_for(crd, storage(crd)));
+    let mut by_version: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (i, e) in entries.iter().enumerate() {
+        if e.api_version != sv_api && e.shown.is_none() {
+            if let Some(v) = e.api_version.strip_prefix(&format!("{}/", crd.group)) {
+                if crd.version(v).is_some() {
+                    by_version.entry(v.to_string()).or_default().push(i);
+                }
+            }
+        }
+    }
+    if by_version.is_empty() {
+        return;
+    }
+    let mut shown: Vec<(usize, std::collections::BTreeSet<crate::ssa::Path>)> = Vec::new();
+    for (v, idx) in by_version {
+        let parts: Vec<Json> = idx
+            .iter()
+            .map(|&i| {
+                let mut p = crate::ssa::restrict(&obj, &entries[i].fields, keys);
+                p.set("apiVersion", Json::Str(sv_api.clone()));
+                p
+            })
+            .collect();
+        let Ok(conv) = convert(st, crd, &parts, &v) else {
+            continue;
+        };
+        let vkeys = crate::ssa::Keys::Schema(crate::crd::schema_for(crd, &v));
+        for (&i, c) in idx.iter().zip(&conv) {
+            shown.push((i, crate::ssa::leaves(c, vkeys)));
+        }
+    }
+    let mut s = st.lock().unwrap();
+    let Some(o) = s.custom.get_mut(&crd.name).and_then(|m| m.get_mut(&key)) else {
+        return;
+    };
+    // 中间又被改了：下一次写入时再算
+    if o.managed.len() != entries.len()
+        || o.managed
+            .iter()
+            .zip(&entries)
+            .any(|(a, b)| a.fields != b.fields || a.api_version != b.api_version)
+    {
+        return;
+    }
+    for (i, set) in shown {
+        o.managed[i].shown = Some(set);
+    }
+}
+
 /// CRD 有 conversion webhook 时自定义资源的请求从这里过（`crd::handle` 调）。`route` 处理一个（路径里
 /// 可能换了版本的）请求。
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
+    req: &Req,
+    st: &Shared,
+    crd: &Crd,
+    version: &str,
+    ns: Option<&str>,
+    name: Option<&str>,
+    sub: Option<&str>,
+    route: &dyn Fn(&Req) -> Resp,
+) -> Resp {
+    if req.method == "GET" || req.method == "DELETE" {
+        return serve_inner(req, st, crd, version, ns, name, sub, route);
+    }
+    REQ_API.with(|r| *r.borrow_mut() = Some(format!("{}/{version}", crd.group)));
+    let r = serve_inner(req, st, crd, version, ns, name, sub, route);
+    REQ_API.with(|r| *r.borrow_mut() = None);
+    if r.code < 300 && !matches!(crate::dryrun::requested(req), Ok(true)) {
+        if let Ok(j) = Json::parse(&r.body) {
+            let n = j.at(&["metadata", "name"]).and_then(Json::str);
+            let ns = j
+                .at(&["metadata", "namespace"])
+                .and_then(Json::str)
+                .unwrap_or("");
+            if let Some(n) = n {
+                refresh_managed(st, crd, if crd.namespaced { ns } else { "" }, n);
+            }
+        }
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_inner(
     req: &Req,
     st: &Shared,
     crd: &Crd,
