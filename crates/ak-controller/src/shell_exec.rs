@@ -2596,10 +2596,23 @@ impl Interp {
                     g.stdio.get(&id).map(|x| x.input.len()).unwrap_or(0),
                 )
             };
-            let Some((text, done, ok, why)) = r else {
+            let Some((mut text, done, ok, why)) = r else {
                 // 被删了（比如 Pod 被删）
                 return Ok(1);
             };
+            // 节点把出错的原因接在输出后面（`error: …`）：这一行写到标准错误
+            let mut err_line = None;
+            if done && !ok && text.ends_with('\n') {
+                let start = text[..text.len() - 1].rfind('\n').map_or(0, |k| k + 1);
+                let last = &text[start..];
+                let generic = why.is_empty() || why == "task error";
+                if last.starts_with("error: ") && (generic || last == format!("error: {why}\n")) {
+                    let tail = last.to_string();
+                    text.truncate(start);
+                    sent += tail.len();
+                    err_line = Some(tail);
+                }
+            }
             if !text.is_empty() {
                 sent += text.len();
                 total_tail = text.chars().last();
@@ -2625,7 +2638,9 @@ impl Interp {
                     };
                     let _ = ctx.out(&self.job, false, nl, Some(false));
                 }
-                if !ok && why != "task error" && !why.is_empty() {
+                if let Some(e) = err_line {
+                    self.errw(&e);
+                } else if !ok && why != "task error" && !why.is_empty() {
                     let all = crate::stdio::read_out(&st.lock().unwrap(), id, 0)
                         .map(|(a, ..)| a)
                         .unwrap_or_default();

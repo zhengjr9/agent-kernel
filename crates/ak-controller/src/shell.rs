@@ -100,6 +100,8 @@ fn globals(st: &Shared, ns: &str, pod: &str) -> Globals {
         .collect();
     vars.insert("PWD".into(), var("/", false));
     vars.entry("PS2".into()).or_insert_with(|| var("> ", false));
+    vars.entry("HOSTNAME".into())
+        .or_insert_with(|| var(pod, false));
     Globals {
         vars,
         cwd: "/".into(),

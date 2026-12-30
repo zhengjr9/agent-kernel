@@ -1269,7 +1269,8 @@ impl P<'_> {
                     continue;
                 }
                 '|' | '&' => break,
-                ')' if tok_start && self.paren > 0 && self.at(1).is_none_or(is_meta) => break,
+                // `$(node emit)`、`( "x" emit )`：AgentScript 的块注释整个吃掉了，这里的 `)` 是 shell 的
+                ')' if self.paren > 0 => break,
                 ';' if !(in_def && tok_start && next_ws) => break,
                 ';' => {
                     in_def = false;
@@ -1868,6 +1869,18 @@ mod tests {
         assert_eq!(l.len(), 3);
         match compound(&l[0].first.cmds[0]) {
             Compound::Sub(s) => assert_eq!(script(&s[0].first.cmds[0]), "\"a\" emit"),
+            c => panic!("{c:?}"),
+        }
+        // $( ) 里的 AgentScript 到 `)` 为止（块注释整个吃掉）
+        let l = p(r#"n=$(node emit) m=$("a" emit ( c ) )"#);
+        match &l[0].first.cmds[0] {
+            Cmd::Simple { assigns, .. } => match (&assigns[0].value[0], &assigns[1].value[0]) {
+                (Part::Sub(a, false), Part::Sub(b, false)) => {
+                    assert_eq!(script(&a[0].first.cmds[0]), "node emit");
+                    assert_eq!(script(&b[0].first.cmds[0]), "\"a\" emit ( c )");
+                }
+                v => panic!("{v:?}"),
+            },
             c => panic!("{c:?}"),
         }
         // AgentScript 的行注释吃掉剩下的
