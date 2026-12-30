@@ -219,6 +219,7 @@ pub fn range_req(b: &[u8]) -> Result<(RangeReq, RangeOpts), String> {
         }
         Ok(())
     })?;
+    r.opts = o;
     Ok((r, o))
 }
 
@@ -362,6 +363,21 @@ pub fn member_add_req(b: &[u8]) -> Result<(Vec<String>, bool), String> {
     Ok((peers, learner))
 }
 
+/// MemberUpdateRequest：ID = 1，peerURLs = 2
+pub fn member_update_req(b: &[u8]) -> Result<(u64, Vec<String>), String> {
+    let mut id = 0;
+    let mut peers = Vec::new();
+    each(b, |n, v| {
+        match n {
+            1 => id = v.u64(),
+            2 => peers.push(v.string()),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((id, peers))
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct WatchCreate {
     pub key: Vec<u8>,
@@ -372,6 +388,8 @@ pub struct WatchCreate {
     pub no_delete: bool,
     pub prev_kv: bool,
     pub watch_id: i64,
+    /// 大的回答分成几片送（etcd 的 fragment）
+    pub fragment: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -405,6 +423,7 @@ pub fn watch_req(b: &[u8]) -> Result<WatchReq, String> {
                         }
                         6 => c.prev_kv = v.bool(),
                         7 => c.watch_id = v.i64(),
+                        8 => c.fragment = v.bool(),
                         _ => {}
                     }
                     Ok(())
@@ -544,9 +563,15 @@ pub fn header_only(h: &Header) -> Vec<u8> {
 pub fn member(e: &mut Enc, f: u32, m: &Member) {
     e.msg(f, |e| {
         e.u64(1, m.id).str(2, &m.name);
-        e.raw(3, format!("http://{}", m.peer).as_bytes());
+        e.raw(
+            3,
+            format!("{}://{}", crate::tls::peer_scheme(), m.peer).as_bytes(),
+        );
         if !m.client.is_empty() {
-            e.raw(4, format!("http://{}", m.client).as_bytes());
+            e.raw(
+                4,
+                format!("{}://{}", crate::tls::client_scheme(), m.client).as_bytes(),
+            );
         }
         e.bool(5, m.learner);
     });
@@ -586,6 +611,7 @@ pub struct WatchResp<'a> {
     pub canceled: bool,
     pub compact_revision: i64,
     pub cancel_reason: &'a str,
+    pub fragment: bool,
     pub events: &'a [Event],
 }
 
@@ -596,7 +622,8 @@ pub fn watch_resp(h: &Header, w: &WatchResp) -> Vec<u8> {
         .bool(3, w.created)
         .bool(4, w.canceled)
         .i64(5, w.compact_revision)
-        .str(6, w.cancel_reason);
+        .str(6, w.cancel_reason)
+        .bool(7, w.fragment);
     for ev in w.events {
         event(&mut e, 11, ev);
     }

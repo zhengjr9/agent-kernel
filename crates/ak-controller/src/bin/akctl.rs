@@ -60,9 +60,11 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
                [--labels k=v,...] [--region R] [--zone Z]
                                       注册成员集群（令牌存进 Secret fed-system/<名>-credentials），等它 Ready
   fed unjoin <名> [--no-wait]          退出：联邦先删掉它在成员里建的东西，再删 Cluster
+  fed join <名> --pull [--ca-out F] [--gateway A] [--labels …]  拉模式：成员从里面往外连联邦（打印成员 akd 的参数）
+  fed revoke <名>                      吊销这个集群的网关证书（别的成员的网关不再收它，成员换新私钥重新请求）
   fed clusters                        成员集群的健康和容量
   fed bindings [-n 命名空间|-A]        每个被分发的资源放在哪些集群、各几个副本、几个 Ready
-  资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies resourcebindings
+  资源还包括：clusters propagationpolicies clusterpropagationpolicies overridepolicies clusteroverridepolicies resourcebindings clusterresourcebindings
               serviceexports serviceimports
 
   模型 / Agent：
@@ -276,6 +278,20 @@ fn res(word: &str) -> Option<Res> {
         }
         "resourcebinding" | "resourcebindings" | "rb" | "ResourceBinding" => {
             r("ResourceBinding", "resourcebindings", FED_API, true)
+        }
+        "clusteroverridepolicy" | "clusteroverridepolicies" | "cop" | "ClusterOverridePolicy" => r(
+            "ClusterOverridePolicy",
+            "clusteroverridepolicies",
+            FED_API,
+            false,
+        ),
+        "clusterresourcebinding" | "clusterresourcebindings" | "crb" | "ClusterResourceBinding" => {
+            r(
+                "ClusterResourceBinding",
+                "clusterresourcebindings",
+                FED_API,
+                false,
+            )
         }
         "serviceexport" | "serviceexports" | "svcex" | "ServiceExport" => {
             r("ServiceExport", "serviceexports", MCS_API, true)
@@ -1383,6 +1399,98 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
     let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let o = |k: &str| opt(&owned, k);
     match args {
+        ["join", name, ..] if owned.iter().any(|a| a == "--pull") => {
+            // 拉模式：生成加入令牌，存进 fed-system/<名>-pull；成员自己连进来
+            let mut raw = [0u8; 24];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw))
+                .unwrap_or_else(|e| die(&format!("random: {e}")));
+            let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let secret = format!("{name}-pull");
+            let sbody = format!(
+                r#"{{"apiVersion":"v1","kind":"Secret","metadata":{{"name":"{secret}","namespace":"fed-system"}},"type":"Opaque","data":{{"token":{}}}}}"#,
+                json::esc(&json::b64_encode(token.as_bytes()))
+            );
+            match http(
+                server,
+                "POST",
+                "/api/v1/namespaces/fed-system/secrets",
+                &sbody,
+            ) {
+                Ok((201, _)) => {}
+                Ok((409, _)) => {
+                    let _ = http(
+                        server,
+                        "PUT",
+                        &format!("/api/v1/namespaces/fed-system/secrets/{secret}"),
+                        &sbody,
+                    );
+                }
+                Ok((c, b)) => die(&format!("store the join token: HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+            let mut labels: Vec<String> = Vec::new();
+            for kv in o("--labels")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|x| !x.is_empty())
+            {
+                let (k, v) = kv
+                    .split_once('=')
+                    .unwrap_or_else(|| die(&format!("--labels: {kv:?} is not k=v")));
+                labels.push(format!("{}:{}", json::esc(k), json::esc(v)));
+            }
+            let mut spec = vec![r#""syncMode":"Pull""#.to_string()];
+            for (flag, key) in [
+                ("--gateway", "gatewayEndpoint"),
+                ("--region", "region"),
+                ("--zone", "zone"),
+            ] {
+                if let Some(v) = o(flag) {
+                    spec.push(format!("\"{key}\":{}", json::esc(&v)));
+                }
+            }
+            let body = format!(
+                r#"{{"apiVersion":"{FED_API}","kind":"Cluster","metadata":{{"name":"{name}","labels":{{{}}}}},"spec":{{{}}}}}"#,
+                labels.join(","),
+                spec.join(",")
+            );
+            match http(server, "POST", &format!("/apis/{FED_API}/clusters"), &body) {
+                Ok((201, _)) => {}
+                Ok((409, _)) => die(&format!(
+                    "cluster {name} is already a member (fed unjoin it first)"
+                )),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+            // 成员要用联邦 CA 校验隧道：只把 CA 证书写出来（私钥不出联邦）
+            let ca = fed_get(server, "/api/v1/namespaces/fed-system/secrets/fed-ca");
+            let crt = json::b64_decode(s_at(&ca, &["data", "tls.crt"]))
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+                .unwrap_or_default();
+            if crt.is_empty() {
+                die("the federation has no CA yet (is it running?)");
+            }
+            let out = o("--ca-out").unwrap_or_else(|| "fed-ca.crt".into());
+            std::fs::write(&out, &crt).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+            let tun = match http(
+                server,
+                "GET",
+                "/api/v1/namespaces/fed-system/configmaps/fed-tunnel",
+                "",
+            ) {
+                Ok((200, b)) => Json::parse(&b).unwrap_or(Json::Null),
+                _ => Json::Null,
+            };
+            let addr = match s_at(&tun, &["data", "address"]) {
+                "" => "<the federation's --fed-tunnel address>".to_string(),
+                a => a.to_string(),
+            };
+            println!("cluster {name} joined in pull mode; start its akd with:");
+            println!(
+                "  --fed-pull {addr} --fed-cluster {name} --fed-pull-token {token} --fed-ca {out}"
+            );
+        }
         ["join", name, ..] => {
             let url = o("--cluster-server")
                 .unwrap_or_else(|| die("fed join needs --cluster-server http(s)://HOST:PORT"));
@@ -1516,6 +1624,29 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
                 "cluster {name} is still leaving (see the federation's log)"
             ));
         }
+        ["revoke", name, ..] => {
+            // 注解的值变了就吊销：用当前时间
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let patch = format!(
+                r#"{{"metadata":{{"annotations":{{"fed.ak.agent/revoke-certificates":"{t}"}}}}}}"#
+            );
+            match http(
+                server,
+                "PATCH",
+                &format!("/apis/{FED_API}/clusters/{name}"),
+                &patch,
+            ) {
+                Ok((200, _)) => println!(
+                    "the gateway certificates of cluster {name} are revoked; it will request a new one with a new key"
+                ),
+                Ok((404, _)) => die(&format!("cluster {name} is not a member")),
+                Ok((c, b)) => die(&format!("HTTP {c}: {b}")),
+                Err(e) => die(&e),
+            }
+        }
         ["clusters", ..] => {
             let j = fed_get(server, &format!("/apis/{FED_API}/clusters"));
             let mut rows = vec![[
@@ -1584,7 +1715,25 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
                     n.unwrap_or("default")
                 ),
             };
-            let j = fed_get(server, &path);
+            let mut j = fed_get(server, &path);
+            // 集群范围资源和 Hook 的绑定是 ClusterResourceBinding（-A 或者 -n fed-system 时也列出来，
+            // 以前它们是 fed-system 里的 ResourceBinding）
+            if all_ns || ns == Some("fed-system") {
+                let c = fed_get(server, &format!("/apis/{FED_API}/clusterresourcebindings"));
+                let mut items: Vec<Json> = j
+                    .get("items")
+                    .and_then(Json::arr)
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                items.extend(
+                    c.get("items")
+                        .and_then(Json::arr)
+                        .unwrap_or(&[])
+                        .iter()
+                        .cloned(),
+                );
+                j = Json::Obj(vec![("items".to_string(), Json::Arr(items))]);
+            }
             let mut rows = vec![[
                 "NAMESPACE",
                 "NAME",
@@ -1633,7 +1782,10 @@ fn fed(server: &str, args: &[&str], ns: Option<&str>, all_ns: bool) {
                     );
                 }
                 rows.push(vec![
-                    s_at(b, &["metadata", "namespace"]).to_string(),
+                    match s_at(b, &["metadata", "namespace"]) {
+                        "" => "-".to_string(),
+                        x => x.to_string(),
+                    },
                     s_at(b, &["metadata", "name"]).to_string(),
                     s_at(b, &["spec", "resource", "kind"]).to_string(),
                     s_at(b, &["spec", "resource", "name"]).to_string(),

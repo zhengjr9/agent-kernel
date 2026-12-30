@@ -197,6 +197,40 @@ pub struct Shared {
     pub input: Sender<Input>,
     /// 正在 watch 的数量（没有时状态机不记事件内容）
     pub watchers: std::sync::atomic::AtomicUsize,
+    /// `Node::open` 以后由驱动方设置的选项（不放进 NodeConfig，免得改所有建 NodeConfig 的地方）
+    pub ext: Ext,
+}
+
+/// 可选的行为（默认都关着，和以前一样）。
+#[derive(Default)]
+pub struct Ext {
+    /// 主副本自动提升追上了的 learner（etcd 没有；akv 的扩展）
+    pub auto_promote: std::sync::atomic::AtomicBool,
+    /// `--auto-compaction-mode periodic`：只留这么长时间以内的修订号（主副本按 etcd 的算法提交压缩）
+    pub periodic_compaction: Mutex<Option<Duration>>,
+    /// etcd 的 --max-request-bytes（默认 1.5 MiB）：watch 分片的大小按它算
+    pub max_request_bytes: std::sync::atomic::AtomicUsize,
+    /// 客户端接口是 https 时，转给主副本的请求用的 TLS 客户端配置
+    pub client_tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
+    /// 租约检查点的间隔（etcd 的 --experimental-enable-lease-checkpoint，间隔默认 5 分钟）；None 不做
+    pub lease_checkpoint: Mutex<Option<Duration>>,
+    /// 认证发的令牌（经日志发到每个副本，不存进快照）：令牌 → (用户, 发令牌时认证的修订号, 过期时间)
+    pub tokens: Mutex<HashMap<String, (String, u64, Instant)>>,
+}
+
+/// 令牌多久不用就过期（etcd 的 --auth-token-ttl 默认 300 秒）
+pub const TOKEN_TTL: Duration = Duration::from_secs(300);
+
+/// 副本之间的 TLS：监听用的服务端配置和连别的副本用的客户端配置
+#[derive(Clone)]
+pub struct PeerTls {
+    pub server: Arc<rustls::ServerConfig>,
+    pub client: Arc<rustls::ClientConfig>,
+}
+
+/// etcd 的 readyPercent：learner 复制到的位置至少是主副本的 90% 才算追上
+pub fn learner_ready(learner_match: u64, leader_match: u64) -> bool {
+    learner_match as f64 >= leader_match as f64 * 0.9
 }
 
 // ------------------------------------------------------------------ 副本之间的连接
@@ -204,26 +238,74 @@ pub struct Shared {
 struct Transport {
     peers: BTreeMap<Id, SyncSender<Msg>>,
     token: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    /// 副本的地址、有没有正在发的大快照（大快照单独一条连接分块发，见 `send_snapshot`）
+    addrs: BTreeMap<Id, (String, Arc<std::sync::atomic::AtomicBool>)>,
 }
+
+/// 快照比这个大就分块、单独一条连接发（不堵住给这个副本的心跳和日志复制）。`AKV_SNAPSHOT_CHUNK` 可以改（测试用）。
+pub fn snapshot_chunk() -> usize {
+    std::env::var("AKV_SNAPSHOT_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v >= 1024)
+        .unwrap_or(1 << 20)
+}
+
+/// 分块帧的标记（普通帧的长度不会这么大）
+const CHUNK_MARK: u32 = u32::MAX;
 
 impl Transport {
     fn add(&mut self, id: Id, addr: String) {
         if self.peers.contains_key(&id) {
             return;
         }
+        self.addrs.insert(
+            id,
+            (
+                addr.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
+        );
         let (tx, rx) = mpsc::sync_channel::<Msg>(8192);
         self.peers.insert(id, tx);
         let token = self.token.clone();
+        let tls = self.tls.clone();
         std::thread::Builder::new()
             .name(format!("peer-{id}"))
-            .spawn(move || peer_sender(addr, token, rx))
+            .spawn(move || peer_sender(addr, token, tls, rx))
             .ok();
     }
     fn remove(&mut self, id: Id) {
         self.peers.remove(&id);
+        self.addrs.remove(&id);
     }
     fn send(&self, msgs: Vec<Msg>) {
+        let chunk = snapshot_chunk();
         for m in msgs {
+            let big = m.snapshot.as_ref().is_some_and(|s| s.data.len() > chunk);
+            if let (true, Some((addr, busy))) = (big, self.addrs.get(&m.to)) {
+                // 已经有一份在发：这份丢掉（Raft 过一会儿会重发）
+                if busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let (addr, busy) = (addr.clone(), busy.clone());
+                let (token, tls) = (self.token.clone(), self.tls.clone());
+                std::thread::spawn(move || {
+                    let to = m.to;
+                    let idx = m.snapshot.as_ref().map(|s| s.index).unwrap_or(0);
+                    match send_snapshot(&addr, &token, tls, m, chunk) {
+                        Ok((bytes, n)) => eprintln!(
+                            "[akv] sent the snapshot at index {idx} to member {to:x}: {bytes} bytes in {n} chunks"
+                        ),
+                        Err(e) => eprintln!(
+                            "[akv] sending the snapshot at index {idx} to member {to:x} failed: {e}"
+                        ),
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+                continue;
+            }
             if let Some(tx) = self.peers.get(&m.to) {
                 // 队列满了就丢：Raft 会重发
                 if let Err(TrySendError::Full(_)) = tx.try_send(m) {}
@@ -244,8 +326,96 @@ fn hello(token: &str) -> Vec<u8> {
 
 const HELLO: &[u8] = b"AKV-PEER-TOKEN:";
 
-fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
-    let mut conn: Option<TcpStream> = None;
+/// 副本连接：明文或 TLS
+enum PeerConn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Write for PeerConn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PeerConn::Plain(s) => s.write(b),
+            PeerConn::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PeerConn::Plain(s) => s.flush(),
+            PeerConn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn connect_peer(
+    addr: &str,
+    token: &str,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+) -> std::io::Result<PeerConn> {
+    let sa = addr
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("bad peer address {addr}")))?;
+    let mut s = match tls {
+        None => TcpStream::connect_timeout(&sa, Duration::from_millis(500)).map(|s| {
+            let _ = s.set_nodelay(true);
+            PeerConn::Plain(s)
+        })?,
+        Some(cfg) => PeerConn::Tls(Box::new(crate::tls::connect(
+            cfg,
+            addr,
+            Duration::from_millis(1000),
+        )?)),
+    };
+    let tcp = match &s {
+        PeerConn::Plain(t) => t,
+        PeerConn::Tls(t) => &t.sock,
+    };
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+    if !token.is_empty() {
+        s.write_all(&hello(token))?;
+    }
+    Ok(s)
+}
+
+/// 大快照：单独一条连接，先发一块块的数据（`CHUNK_MARK`、总长 u64、这块的长度 u32、数据），
+/// 最后发数据是空的快照消息，接收方把攒好的数据填进去再交给 Raft。返回 (字节数, 块数)。
+fn send_snapshot(
+    addr: &str,
+    token: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    mut m: Msg,
+    chunk: usize,
+) -> std::io::Result<(usize, usize)> {
+    let data = m
+        .snapshot
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.data))
+        .unwrap_or_default();
+    let mut c = connect_peer(addr, token, &tls)?;
+    let mut n = 0;
+    for part in data.chunks(chunk) {
+        let mut h = Vec::with_capacity(16);
+        h.extend_from_slice(&CHUNK_MARK.to_le_bytes());
+        h.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        h.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        c.write_all(&h)?;
+        c.write_all(part)?;
+        n += 1;
+    }
+    let b = encode_msg(&m);
+    c.write_all(&(b.len() as u32).to_le_bytes())?;
+    c.write_all(&b)?;
+    c.flush()?;
+    Ok((data.len(), n))
+}
+
+fn peer_sender(
+    addr: String,
+    token: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    rx: Receiver<Msg>,
+) {
+    let mut conn: Option<PeerConn> = None;
     let mut buf = Vec::with_capacity(1 << 20);
     let mut backoff = Instant::now();
     loop {
@@ -267,20 +437,11 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
             if Instant::now() < backoff {
                 continue; // 刚连不上：这批丢掉
             }
-            match TcpStream::connect_timeout(
-                &match addr.parse() {
-                    Ok(a) => a,
-                    Err(_) => return,
-                },
-                Duration::from_millis(500),
-            ) {
-                Ok(mut s) => {
-                    let _ = s.set_nodelay(true);
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                    if token.is_empty() || s.write_all(&hello(&token)).is_ok() {
-                        conn = Some(s);
-                    }
-                }
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                return;
+            }
+            match connect_peer(&addr, &token, &tls) {
+                Ok(s) => conn = Some(s),
                 Err(_) => {
                     backoff = Instant::now() + Duration::from_millis(200);
                     continue;
@@ -288,7 +449,7 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
             }
         }
         if let Some(s) = conn.as_mut() {
-            if s.write_all(&buf).is_err() {
+            if s.write_all(&buf).and_then(|_| s.flush()).is_err() {
                 conn = None;
             }
         }
@@ -296,32 +457,63 @@ fn peer_sender(addr: String, token: String, rx: Receiver<Msg>) {
 }
 
 /// 收副本发来的消息，交给事件循环。
-fn peer_listener(l: TcpListener, token: String, input: Sender<Input>) {
+fn peer_listener(
+    l: TcpListener,
+    token: String,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    input: Sender<Input>,
+) {
     for s in l.incoming().flatten() {
         let input = input.clone();
         let token = token.clone();
+        let tls = tls.clone();
         let _ = s.set_nodelay(true);
         std::thread::spawn(move || {
+            let s: Box<dyn Read + Send> = match tls {
+                None => Box::new(s),
+                Some(cfg) => match crate::tls::accept(&cfg, s) {
+                    Ok((c, tcp)) => Box::new(rustls::StreamOwned::new(c, tcp)),
+                    Err(_) => return,
+                },
+            };
             let mut r = BufReader::with_capacity(1 << 20, s);
             let mut len = [0u8; 4];
             let mut body = Vec::new();
+            // 分块发来的快照数据：(总长, 已收到的)
+            let mut snap: Option<(usize, Vec<u8>)> = None;
+            let mut chunks = 0usize;
             if !token.is_empty() {
                 // 先核对令牌（固定时间比较），对不上就断开
                 let want = hello(&token);
                 let mut got = vec![0u8; want.len()];
-                if r.get_mut()
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .is_err()
-                    || r.read_exact(&mut got).is_err()
+                if r.read_exact(&mut got).is_err()
                     || got.iter().zip(&want).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0
                 {
                     return;
                 }
-                let _ = r.get_mut().set_read_timeout(None);
             }
             loop {
                 if r.read_exact(&mut len).is_err() {
                     return;
+                }
+                if u32::from_le_bytes(len) == CHUNK_MARK {
+                    let mut h = [0u8; 12];
+                    if r.read_exact(&mut h).is_err() {
+                        return;
+                    }
+                    let total = u64::from_le_bytes(h[..8].try_into().unwrap()) as usize;
+                    let n = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+                    let (t, buf) = snap.get_or_insert_with(|| (total, Vec::new()));
+                    if *t != total || buf.len() + n > total || total > 16 << 30 {
+                        return;
+                    }
+                    let at = buf.len();
+                    buf.resize(at + n, 0);
+                    if r.read_exact(&mut buf[at..]).is_err() {
+                        return;
+                    }
+                    chunks += 1;
+                    continue;
                 }
                 let n = u32::from_le_bytes(len) as usize;
                 if n > 512 << 20 {
@@ -332,7 +524,19 @@ fn peer_listener(l: TcpListener, token: String, input: Sender<Input>) {
                     return;
                 }
                 match decode_msg(&body) {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        // 分块的快照收齐了：数据填回消息里
+                        if let (Some((total, buf)), Some(sn)) = (snap.take(), m.snapshot.as_mut()) {
+                            if buf.len() != total || !sn.data.is_empty() {
+                                return;
+                            }
+                            eprintln!(
+                                "[akv] received the snapshot at index {} from member {:x}: {total} bytes in {chunks} chunks",
+                                sn.index, m.from
+                            );
+                            sn.data = buf;
+                            chunks = 0;
+                        }
                         if input.send(Input::Msg(m)).is_err() {
                             return;
                         }
@@ -376,6 +580,14 @@ pub struct Node {
     prof: Option<Prof>,
     snaps_sent: u64,
     snaps_installed: u64,
+    /// 周期压缩：主副本记下的 (时刻, 修订号)
+    compact_samples: std::collections::VecDeque<(Instant, i64)>,
+    next_sample: Instant,
+    last_compact: Instant,
+    /// 自动提升：上次为某个 learner 提议提升的时刻（不重复提）
+    promoting: HashMap<Id, Instant>,
+    /// 下一次租约检查点
+    next_checkpoint: Instant,
 }
 
 #[derive(Default)]
@@ -402,6 +614,14 @@ fn now_nanos() -> u64 {
 impl Node {
     /// 打开数据目录，恢复状态，起副本之间的监听。返回节点（还没开始跑）和共享状态。
     pub fn open(cfg: NodeConfig) -> std::io::Result<(Node, Arc<Shared>)> {
+        Self::open_tls(cfg, None)
+    }
+
+    /// 同 [`Node::open`]，`peer_tls` 有时副本之间走 TLS。
+    pub fn open_tls(
+        cfg: NodeConfig,
+        peer_tls: Option<PeerTls>,
+    ) -> std::io::Result<(Node, Arc<Shared>)> {
         let (mut wal, rec) = Wal::open(&cfg.data_dir)?;
         wal.no_sync = cfg.no_sync;
         let mut members: BTreeMap<Id, Member> = BTreeMap::new();
@@ -445,15 +665,22 @@ impl Node {
             lease_expiry: Mutex::new(HashMap::new()),
             input: tx.clone(),
             watchers: std::sync::atomic::AtomicUsize::new(0),
+            ext: Ext {
+                max_request_bytes: std::sync::atomic::AtomicUsize::new(1536 * 1024),
+                ..Default::default()
+            },
         });
         let l = TcpListener::bind(&cfg.listen_peer)?;
         let token = cfg.peer_token.clone();
+        let stls = peer_tls.as_ref().map(|p| p.server.clone());
         std::thread::Builder::new()
             .name("peer-listener".into())
-            .spawn(move || peer_listener(l, token, tx))?;
+            .spawn(move || peer_listener(l, token, stls, tx))?;
         let mut transport = Transport {
+            addrs: BTreeMap::new(),
             peers: BTreeMap::new(),
             token: cfg.peer_token.clone(),
+            tls: peer_tls.map(|p| p.client),
         };
         for m in members.values() {
             if m.id != cfg.id {
@@ -464,9 +691,10 @@ impl Node {
         {
             let mut e = shared.lease_expiry.lock().unwrap();
             for l in shared.mvcc.read().unwrap().leases.values() {
+                let left = if l.remaining > 0 { l.remaining } else { l.ttl };
                 e.insert(
                     l.id,
-                    Instant::now() + Duration::from_secs(l.ttl.max(1) as u64),
+                    Instant::now() + Duration::from_secs(left.max(1) as u64),
                 );
             }
         }
@@ -491,6 +719,11 @@ impl Node {
             prof: std::env::var("AKV_PROF").is_ok().then(Prof::default),
             snaps_sent: 0,
             snaps_installed: 0,
+            compact_samples: Default::default(),
+            next_sample: Instant::now(),
+            last_compact: Instant::now(),
+            promoting: HashMap::new(),
+            next_checkpoint: Instant::now(),
             cfg,
         };
         Ok((node, shared))
@@ -628,6 +861,27 @@ impl Node {
             }
             Input::Read { tx, tag } => reads.push((tx, tag)),
             Input::Conf { cc, tx } => {
+                // 提升 learner：主副本先看它追上了没有（和 etcd 一样，没追上的拒绝）
+                if cc.change == Change::AddVoter
+                    && self.raft.role == Role::Leader
+                    && self.members.get(&cc.id).is_some_and(|m| m.learner)
+                {
+                    let lm = self.raft.prs.get(&cc.id).map(|p| p.matched).unwrap_or(0);
+                    let me = self
+                        .raft
+                        .prs
+                        .get(&self.cfg.id)
+                        .map(|p| p.matched)
+                        .unwrap_or(0)
+                        .max(self.raft.last_index());
+                    if !learner_ready(lm, me) {
+                        let _ = tx.send(Err(
+                            "etcdserver: can only promote a learner member which is in sync with leader"
+                                .into(),
+                        ));
+                        return;
+                    }
+                }
                 self.next_req = self.next_req.wrapping_add(1);
                 let id = self.next_req;
                 let mut cc = cc;
@@ -690,15 +944,7 @@ impl Node {
         });
         // 主副本：刚上任时把所有租约从现在起重新计时（和 etcd 一样，旧主副本那里的倒计时不算）
         let is_leader = self.raft.role == Role::Leader;
-        if is_leader && !self.was_leader {
-            let m = self.shared.mvcc.read().unwrap();
-            let mut e = self.shared.lease_expiry.lock().unwrap();
-            for l in m.leases.values() {
-                e.insert(l.id, now + Duration::from_secs(l.ttl.max(1) as u64));
-            }
-            self.revoking.clear();
-        }
-        self.was_leader = is_leader;
+        self.check_leadership();
         if is_leader {
             // 过期的租约：提交撤销
             let expired: Vec<i64> = self
@@ -726,6 +972,13 @@ impl Node {
                 let _ = self.raft.propose(vec![(Kind::Normal, w.b)]);
             }
         }
+        if is_leader {
+            self.periodic_compact(now);
+            self.auto_promote(now);
+            self.lease_checkpoints(now);
+        } else {
+            self.compact_samples.clear();
+        }
         // 太久没被应用的读（主副本换了）
         if self.reads.len() > 10_000 {
             for (_, v) in self.reads.drain() {
@@ -740,6 +993,143 @@ impl Node {
                     let _ = tx.send((tag, Err("etcdserver: leader changed".into())));
                 }
             }
+        }
+    }
+
+    /// 刚当上主副本：所有租约从现在起重新计时（和 etcd 一样，旧主副本那里的倒计时不算），有检查点的
+    /// 租约从检查点记的剩余时间接着倒数（etcd 的 remainingTTL）。选上以后马上做（不等下一个 tick），
+    /// 免得刚选上的时候 TimeToLive 回旧的数。
+    fn check_leadership(&mut self) {
+        let is_leader = self.raft.role == Role::Leader;
+        if is_leader && !self.was_leader {
+            let now = Instant::now();
+            let m = self.shared.mvcc.read().unwrap();
+            let mut e = self.shared.lease_expiry.lock().unwrap();
+            for l in m.leases.values() {
+                let left = if l.remaining > 0 { l.remaining } else { l.ttl };
+                e.insert(l.id, now + Duration::from_secs(left.max(1) as u64));
+            }
+            self.revoking.clear();
+            self.next_checkpoint = now;
+        }
+        self.was_leader = is_leader;
+    }
+
+    /// 提一条 Normal 的操作（不等回答）
+    fn propose_op(&mut self, op: Op) {
+        self.next_req = self.next_req.wrapping_add(1);
+        let mut w = W::new();
+        w.b.extend_from_slice(&self.next_req.to_le_bytes());
+        op.encode(&mut w);
+        let _ = self.raft.propose(vec![(Kind::Normal, w.b)]);
+    }
+
+    /// `--auto-compaction-mode periodic`（etcd 的 Periodic 压缩器）：每 retention/10（最多 6 分钟）记一次
+    /// 当前修订号，留 retention 那么长；每 retention（最多 1 小时）把最早记下的那个修订号压缩掉。
+    fn periodic_compact(&mut self, now: Instant) {
+        let Some(period) = *self.shared.ext.periodic_compaction.lock().unwrap() else {
+            return;
+        };
+        let interval = period.min(Duration::from_secs(3600));
+        let sample = (interval / 10).max(self.cfg.tick);
+        if now >= self.next_sample {
+            let rev = self.shared.mvcc.read().unwrap().rev;
+            self.compact_samples.push_back((now, rev));
+            self.next_sample = now + sample;
+            // 只要 retention 以内的样本，再加一个刚好超过的（那就是要压缩到的修订号）
+            while self.compact_samples.len() > 1
+                && now.duration_since(self.compact_samples[1].0) >= period
+            {
+                self.compact_samples.pop_front();
+            }
+        }
+        if now.duration_since(self.last_compact) < interval {
+            return;
+        }
+        let Some(&(t, rev)) = self.compact_samples.front() else {
+            return;
+        };
+        if now.duration_since(t) < period {
+            return;
+        }
+        self.last_compact = now;
+        let cur = self.shared.mvcc.read().unwrap().compact_rev;
+        if rev > cur {
+            eprintln!("[akv] periodic compaction to revision {rev} (retention {period:?})");
+            self.propose_op(Op::Compact(rev));
+        }
+    }
+
+    /// 租约检查点：每个间隔把每个租约还剩几秒提交进日志（只提交比 TTL 短了的），换了主副本以后新的
+    /// 主副本从这里接着倒数，不再从头计时。
+    fn lease_checkpoints(&mut self, now: Instant) {
+        let Some(every) = *self.shared.ext.lease_checkpoint.lock().unwrap() else {
+            return;
+        };
+        if now < self.next_checkpoint {
+            return;
+        }
+        self.next_checkpoint = now + every;
+        let cps: Vec<(i64, i64)> = {
+            let m = self.shared.mvcc.read().unwrap();
+            let e = self.shared.lease_expiry.lock().unwrap();
+            m.leases
+                .values()
+                .filter_map(|l| {
+                    let left = e.get(&l.id)?.saturating_duration_since(now);
+                    let secs = left.as_secs_f64().ceil() as i64;
+                    (secs > 0 && secs < l.ttl && secs != l.remaining).then_some((l.id, secs))
+                })
+                .take(1000)
+                .collect()
+        };
+        if !cps.is_empty() {
+            self.propose_op(Op::LeaseCheckpoint(cps));
+        }
+    }
+
+    /// 自动提升 learner：主副本看到 learner 追上了（etcd 的 90%）就提一个配置变更把它变成投票成员。
+    fn auto_promote(&mut self, now: Instant) {
+        if !self
+            .shared
+            .ext
+            .auto_promote
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self.raft.pending_conf()
+        {
+            return;
+        }
+        let me = self.raft.last_index();
+        let ready: Vec<Id> = self
+            .members
+            .values()
+            .filter(|m| m.learner)
+            .filter(|m| {
+                self.raft
+                    .prs
+                    .get(&m.id)
+                    .is_some_and(|p| p.matched > 0 && learner_ready(p.matched, me))
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in ready {
+            if self
+                .promoting
+                .get(&id)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(5))
+            {
+                continue;
+            }
+            self.promoting.insert(id, now);
+            eprintln!("[akv] learner {id:x} caught up: promoting it to a voter");
+            self.next_req = self.next_req.wrapping_add(1);
+            let cc = ConfChange {
+                change: Change::AddVoter,
+                id,
+                ctx: self.next_req.to_le_bytes().to_vec(),
+            };
+            let _ = self.raft.propose(vec![(Kind::Conf, cc.encode())]);
+            return; // 一次一个
         }
     }
 
@@ -805,6 +1195,7 @@ impl Node {
         {
             self.snapshot();
         }
+        self.check_leadership();
         self.update_status();
         Ok(())
     }
@@ -865,7 +1256,33 @@ impl Node {
                                 continue;
                             }
                         };
+                        if let Op::MemberUpdate { id: mid, peer } = &op {
+                            if let Some(mem) = self.members.get_mut(mid) {
+                                mem.peer = peer.clone();
+                                if *mid != self.cfg.id {
+                                    self.transport.remove(*mid);
+                                    self.transport.add(*mid, peer.clone());
+                                }
+                            }
+                        }
                         let (r, events) = m.apply(&op);
+                        if let (Op::Auth(a), Ok(_)) = (&op, &r) {
+                            let mut t = self.shared.ext.tokens.lock().unwrap();
+                            match a {
+                                crate::auth::AuthOp::Authenticate { name, token } => {
+                                    t.insert(
+                                        token.clone(),
+                                        (name.clone(), m.auth.revision, Instant::now() + TOKEN_TTL),
+                                    );
+                                }
+                                crate::auth::AuthOp::Disable => t.clear(),
+                                crate::auth::AuthOp::UserDelete(n)
+                                | crate::auth::AuthOp::UserChangePassword { name: n, .. } => {
+                                    t.retain(|_, (u, _, _)| u != n)
+                                }
+                                _ => {}
+                            }
+                        }
                         match (&op, &r) {
                             (Op::LeaseGrant { id, ttl }, Ok(_)) => {
                                 lease_updates.push((*id, Some(*ttl)))
@@ -987,7 +1404,7 @@ impl Node {
                 .members
                 .iter()
                 .zip(self.members.iter())
-                .any(|((a, x), (b, y))| a != b || x.learner != y.learner)
+                .any(|((a, x), (b, y))| a != b || x.learner != y.learner || x.peer != y.peer)
         {
             st.members = self.members.clone();
         }
@@ -1002,6 +1419,45 @@ fn propose_err(e: &ProposeError) -> String {
             "etcdserver: unhealthy cluster (a membership change is pending)".into()
         }
     }
+}
+
+/// 从快照恢复（`akv --restore-snapshot`，和 `etcdutl snapshot restore` 一样每个成员各做一次）：
+/// 在空的数据目录里写一个位置 1 的 Raft 快照，内容是恢复出来的状态机，成员是 `--initial-cluster`。
+pub fn restore_data_dir(cfg: &NodeConfig, m: &Mvcc) -> std::io::Result<()> {
+    for sub in ["snap", "wal"] {
+        if let Ok(mut d) = std::fs::read_dir(cfg.data_dir.join(sub)) {
+            if d.next().is_some() {
+                return Err(std::io::Error::other(format!(
+                    "data dir {} is not empty",
+                    cfg.data_dir.display()
+                )));
+            }
+        }
+    }
+    std::fs::create_dir_all(cfg.data_dir.join("snap"))?;
+    std::fs::create_dir_all(cfg.data_dir.join("wal"))?;
+    let mut members = BTreeMap::new();
+    let mut conf = ConfState::default();
+    for (id, (peer, client)) in &cfg.initial {
+        conf.voters.insert(*id);
+        members.insert(
+            *id,
+            Member {
+                id: *id,
+                name: format!("m{id}"),
+                peer: peer.clone(),
+                client: client.clone(),
+                learner: false,
+            },
+        );
+    }
+    let s = Snapshot {
+        index: 1,
+        term: 1,
+        conf,
+        data: encode_state(m, &members),
+    };
+    crate::wal::write_snapshot_file(&cfg.data_dir, &s, cfg.no_sync)
 }
 
 /// 快照里的状态机：MVCC 和成员表。
@@ -1163,4 +1619,41 @@ pub fn member_id(peer: &str) -> Id {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     (h & 0x7fff_ffff_ffff_ffff).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::MsgType;
+
+    #[test]
+    fn big_snapshots_go_in_chunks_and_arrive_whole() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel::<Input>();
+        std::thread::spawn(move || peer_listener(l, "tok".into(), None, tx));
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut m = Msg::new(MsgType::Snap, 2);
+        m.from = 1;
+        m.term = 3;
+        m.snapshot = Some(Snapshot {
+            index: 42,
+            term: 3,
+            conf: Default::default(),
+            data: data.clone(),
+        });
+        let (bytes, n) = send_snapshot(&addr, "tok", None, m, 4096).unwrap();
+        assert_eq!((bytes, n), (300_000, 74));
+        let Input::Msg(got) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a message")
+        };
+        let s = got.snapshot.unwrap();
+        assert_eq!((got.from, s.index, s.term), (1, 42, 3));
+        assert!(s.data == data, "the snapshot data arrive whole");
+        // 令牌不对的连接收不到
+        let mut m = Msg::new(MsgType::Snap, 2);
+        m.snapshot = Some(Snapshot::default());
+        let _ = send_snapshot(&addr, "wrong", None, m, 4096);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
 }

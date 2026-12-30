@@ -12,10 +12,10 @@ use crate::h2::{self, Event, Headers, Out, Sink};
 use crate::mvcc::{EventType, Op, RangeReq, TxnReq};
 use crate::node::{Input, Reply, Shared, WatchMsg, Watcher, WriteResult, REQUEST_TIMEOUT};
 use crate::pb::{self, Enc, WatchReq, WatchResp};
+use crate::tls::Sock;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::net::TcpStream;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 /// 一条消息最多多大（和 JSON 网关的请求体上限一样）
 const MAX_MSG: usize = 64 << 20;
 
-pub fn serve_conn(s: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
-    let w = s.try_clone()?;
-    let r = BufReader::with_capacity(64 * 1024, s);
+pub fn serve_conn(r: BufReader<Sock>, w: Sock, sh: Arc<Shared>) -> std::io::Result<()> {
+    // 客户端证书的 CN（开了认证、请求没带令牌时当用户名）
+    let cn = w.peer_cn();
     let pool = Rc::new(Pool::new());
     let fast: Rc<Fast> = Rc::new(Fast::new(sh.clone()));
     h2::serve(r, w, move |sid, headers, out| {
-        open_stream(&sh, &pool, &fast, sid, headers, out)
+        open_stream(&sh, &pool, &fast, sid, headers, out, &cn)
     })
 }
 
@@ -51,6 +51,18 @@ pub fn frame_msg(m: &[u8]) -> Vec<u8> {
 struct Msgs {
     buf: Vec<u8>,
     at: usize,
+    /// 请求头里的 grpc-encoding（空是 identity）：压缩标志是 1 的消息按它解压
+    encoding: String,
+}
+
+/// 请求头里的 grpc-encoding
+fn encoding_of(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(n, _)| n == "grpc-encoding")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| v != "identity")
+        .unwrap_or_default()
 }
 
 impl Msgs {
@@ -67,10 +79,18 @@ impl Msgs {
             return None;
         }
         let len = u32::from_be_bytes([b[1], b[2], b[3], b[4]]) as usize;
-        if b[0] != 0 {
+        if b[0] != 0 && self.encoding != "gzip" {
+            // grpc-go 的文字
             return Some(Err((
                 code::UNIMPLEMENTED,
-                "grpc: compressed messages are not supported".into(),
+                if self.encoding.is_empty() {
+                    "grpc: compressed flag set with identity or empty encoding".into()
+                } else {
+                    format!(
+                        "grpc: Decompressor is not installed for grpc-encoding \"{}\"",
+                        self.encoding
+                    )
+                },
             )));
         }
         if len > MAX_MSG {
@@ -82,8 +102,22 @@ impl Msgs {
         if b.len() < 5 + len {
             return None;
         }
+        let compressed = b[0] != 0;
         let m = b[5..5 + len].to_vec();
         self.at += 5 + len;
+        let m = if compressed {
+            match crate::gzip::gunzip(&m, MAX_MSG) {
+                Ok(m) => m,
+                Err(e) => {
+                    return Some(Err((
+                        code::INTERNAL,
+                        format!("grpc: failed to decompress the received message: {e}"),
+                    )))
+                }
+            }
+        } else {
+            m
+        };
         if self.at > (1 << 20) {
             self.buf.drain(..self.at);
             self.at = 0;
@@ -109,6 +143,7 @@ fn resp_headers() -> Headers {
     vec![
         (":status", "200".into()),
         ("content-type", "application/grpc".into()),
+        ("grpc-accept-encoding", "gzip".into()),
     ]
 }
 
@@ -120,8 +155,20 @@ fn err_trailers(c: u32, msg: &str) -> Headers {
     vec![("grpc-status", c.to_string()), ("grpc-message", pct(msg))]
 }
 
-fn send_ok(out: &Out, sid: u32, msg: &[u8]) {
-    out.response(sid, resp_headers(), frame_msg(msg), ok_trailers());
+fn send_ok(out: &Out, sid: u32, gz: bool, msg: &[u8]) {
+    if gz {
+        // 请求是 gzip 压缩的：回答也用 gzip（grpc-go 的服务端也这样）
+        let mut h = resp_headers();
+        h.push(("grpc-encoding", "gzip".into()));
+        let z = crate::gzip::gzip(msg);
+        let mut b = Vec::with_capacity(5 + z.len());
+        b.push(1);
+        b.extend_from_slice(&(z.len() as u32).to_be_bytes());
+        b.extend_from_slice(&z);
+        out.response(sid, h, b, ok_trailers());
+    } else {
+        out.response(sid, resp_headers(), frame_msg(msg), ok_trailers());
+    }
 }
 
 /// Trailers-Only：一个 HEADERS 帧里带状态，没有消息
@@ -203,27 +250,73 @@ fn open_stream(
     sid: u32,
     headers: Vec<(String, String)>,
     out: &Out,
+    cn: &Option<String>,
 ) -> Sink {
+    let ctx = api::AuthCtx {
+        token: headers
+            .iter()
+            .find(|(n, _)| n == "token")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default(),
+        cn: cn.clone(),
+    };
     let path = headers
         .iter()
         .find(|(n, _)| n == ":path")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let out = out.clone();
+    let grpc = headers
+        .iter()
+        .any(|(n, v)| n == "content-type" && v.starts_with("application/grpc"));
+    if !grpc {
+        let mut ctx = ctx;
+        ctx.token = headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        return gateway_stream(sh, pool, sid, &headers, out, ctx);
+    }
     match path.as_str() {
-        "/etcdserverpb.Watch/Watch" => stream_thread(sh, sid, out, "watch", watch_stream),
-        "/etcdserverpb.Lease/LeaseKeepAlive" => {
-            stream_thread(sh, sid, out, "keepalive", keepalive_stream)
-        }
-        "/etcdserverpb.Maintenance/Snapshot" => {
-            stream_thread(sh, sid, out, "snapshot", snapshot_stream)
-        }
+        "/etcdserverpb.Watch/Watch" => stream_thread(
+            sh,
+            sid,
+            out,
+            encoding_of(&headers),
+            "watch",
+            watch_stream,
+            ctx,
+        ),
+        "/etcdserverpb.Lease/LeaseKeepAlive" => stream_thread(
+            sh,
+            sid,
+            out,
+            encoding_of(&headers),
+            "keepalive",
+            keepalive_stream,
+            ctx,
+        ),
+        "/etcdserverpb.Maintenance/Snapshot" => stream_thread(
+            sh,
+            sid,
+            out,
+            encoding_of(&headers),
+            "snapshot",
+            snapshot_stream,
+            ctx,
+        ),
         _ => {
             // 一元调用：收完一条消息，等 END_STREAM 再处理
             let sh = sh.clone();
             let pool = pool.clone();
             let fast = fast.clone();
-            let mut msgs = Msgs::default();
+            let enc = encoding_of(&headers);
+            let gz = enc == "gzip";
+            let mut msgs = Msgs {
+                encoding: enc,
+                ..Default::default()
+            };
             let mut req: Option<Result<Vec<u8>, Fail>> = None;
             let mut done = false;
             Box::new(move |e| match e {
@@ -247,14 +340,17 @@ fn open_stream(
                             )
                         }
                     };
-                    match fast.try_start(&out, sid, &path, &m) {
-                        Start::Done(r) => return reply(&out, sid, r),
+                    if let Err(e) = check_rpc(&sh, &ctx, &path, &m) {
+                        return reply(&out, sid, gz, Err(e));
+                    }
+                    match fast.try_start(&out, sid, gz, &path, &m) {
+                        Start::Done(r) => return reply(&out, sid, gz, r),
                         Start::Pending => return,
                         Start::Pool => {}
                     }
-                    let (sh, out, path) = (sh.clone(), out.clone(), path.clone());
+                    let (sh, out, path, ctx) = (sh.clone(), out.clone(), path.clone(), ctx.clone());
                     pool.submit(Box::new(move || {
-                        reply(&out, sid, unary(&sh, &path, &m));
+                        reply(&out, sid, gz, unary(&sh, &ctx, &path, &m));
                     }));
                 }
                 _ => {}
@@ -263,9 +359,68 @@ fn open_stream(
     }
 }
 
-fn reply(out: &Out, sid: u32, r: Result<Vec<u8>, Fail>) {
+/// HTTP/2 上不是 gRPC 的请求（TLS 时 curl 之类的客户端商定了 h2）：交给 JSON 网关（watch 的流除外）
+fn gateway_stream(
+    sh: &Arc<Shared>,
+    pool: &Rc<Pool>,
+    sid: u32,
+    headers: &[(String, String)],
+    out: Out,
+    ctx: api::AuthCtx,
+) -> Sink {
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let (method, path) = (get(":method"), get(":path"));
+    let path = path.split('?').next().unwrap_or("").to_string();
+    let (sh, pool) = (sh.clone(), pool.clone());
+    let mut body = Vec::new();
+    Box::new(move |e| match e {
+        Event::Data(d) => {
+            if body.len() < MAX_MSG {
+                body.extend_from_slice(d)
+            }
+        }
+        Event::End => {
+            let (sh, out, method, path, body, ctx) = (
+                sh.clone(),
+                out.clone(),
+                method.clone(),
+                path.clone(),
+                std::mem::take(&mut body),
+                ctx.clone(),
+            );
+            pool.submit(Box::new(move || {
+                let (code, text) = if path == "/v3/watch" {
+                    (
+                        501,
+                        "{\"error\":\"akv: /v3/watch needs HTTP/1.1\",\"code\":12}".to_string(),
+                    )
+                } else {
+                    crate::server::route(&sh, &ctx, &method, &path, &body)
+                };
+                out.headers(
+                    sid,
+                    vec![
+                        (":status", code.to_string()),
+                        ("content-type", "application/json".into()),
+                    ],
+                    false,
+                );
+                out.data(sid, text.into_bytes(), true);
+            }));
+        }
+        Event::Reset => {}
+    })
+}
+
+fn reply(out: &Out, sid: u32, gz: bool, r: Result<Vec<u8>, Fail>) {
     match r {
-        Ok(m) => send_ok(out, sid, &m),
+        Ok(m) => send_ok(out, sid, gz, &m),
         Err((c, e)) => send_err(out, sid, c, &e),
     }
 }
@@ -293,6 +448,7 @@ enum Start {
 struct Pending<K> {
     out: Out,
     sid: u32,
+    gz: bool,
     kind: K,
     at: Instant,
 }
@@ -327,7 +483,7 @@ impl Fast {
         self.tag.get()
     }
 
-    fn try_start(&self, out: &Out, sid: u32, path: &str, m: &[u8]) -> Start {
+    fn try_start(&self, out: &Out, sid: u32, gz: bool, path: &str, m: &[u8]) -> Start {
         let sh = &self.sh;
         match path {
             "/etcdserverpb.KV/Range" => {
@@ -345,14 +501,14 @@ impl Fast {
                             .map_err(fail),
                     );
                 }
-                self.read(out, sid, RKind::Range(r, o))
+                self.read(out, sid, gz, RKind::Range(r, o))
             }
             "/etcdserverpb.KV/Put" => {
                 let op = pb::put_req(m)
                     .map_err(bad)
                     .and_then(|p| api::put_op(p).map_err(fail));
                 match op {
-                    Ok(op) => self.write(out, sid, WKind::Put, op),
+                    Ok(op) => self.write(out, sid, gz, WKind::Put, op),
                     Err(e) => Start::Done(Err(e)),
                 }
             }
@@ -361,7 +517,7 @@ impl Fast {
                     .map_err(bad)
                     .and_then(|d| api::delete_op(d).map_err(fail));
                 match op {
-                    Ok(op) => self.write(out, sid, WKind::Delete, op),
+                    Ok(op) => self.write(out, sid, gz, WKind::Delete, op),
                     Err(e) => Start::Done(Err(e)),
                 }
             }
@@ -375,16 +531,16 @@ impl Fast {
                     return Start::Done(Err(fail(e)));
                 }
                 if api::txn_read_only(&t) {
-                    self.read(out, sid, RKind::Txn(t))
+                    self.read(out, sid, gz, RKind::Txn(t))
                 } else {
-                    self.write(out, sid, WKind::Txn, Op::Txn(t))
+                    self.write(out, sid, gz, WKind::Txn, Op::Txn(t))
                 }
             }
             _ => Start::Pool,
         }
     }
 
-    fn write(&self, out: &Out, sid: u32, kind: WKind, op: Op) -> Start {
+    fn write(&self, out: &Out, sid: u32, gz: bool, kind: WKind, op: Op) -> Start {
         let tx = self.wtx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<(u64, WriteResult)>();
             let (sh, pend) = (self.sh.clone(), self.w.clone());
@@ -403,7 +559,7 @@ impl Fast {
                         }
                     })
                 });
-                reply(&p.out, p.sid, r);
+                reply(&p.out, p.sid, p.gz, r);
             });
             tx
         });
@@ -413,6 +569,7 @@ impl Fast {
             Pending {
                 out: out.clone(),
                 sid,
+                gz,
                 kind,
                 at: Instant::now(),
             },
@@ -429,7 +586,7 @@ impl Fast {
         Start::Pending
     }
 
-    fn read(&self, out: &Out, sid: u32, kind: RKind) -> Start {
+    fn read(&self, out: &Out, sid: u32, gz: bool, kind: RKind) -> Start {
         let tx = self.rtx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<(u64, Result<(), String>)>();
             let (sh, pend) = (self.sh.clone(), self.r.clone());
@@ -440,7 +597,7 @@ impl Fast {
                     RKind::Txn(t) => api::read_txn_local(&sh, t)
                         .map(|(ok, rs, rev)| pb::txn_resp(&hdr(&sh, rev), ok, &rs)),
                 });
-                reply(&p.out, p.sid, r.map_err(fail));
+                reply(&p.out, p.sid, p.gz, r.map_err(fail));
             });
             tx
         });
@@ -450,6 +607,7 @@ impl Fast {
             Pending {
                 out: out.clone(),
                 sid,
+                gz,
                 kind,
                 at: Instant::now(),
             },
@@ -527,19 +685,30 @@ enum In {
     Events(i64, WatchMsg),
 }
 
-type StreamFn = fn(Arc<Shared>, u32, Out, Receiver<In>, Sender<In>);
+type StreamFn = fn(Arc<Shared>, u32, Out, Receiver<In>, Sender<In>, api::AuthCtx);
 
-fn stream_thread(sh: &Arc<Shared>, sid: u32, out: Out, name: &str, f: StreamFn) -> Sink {
+fn stream_thread(
+    sh: &Arc<Shared>,
+    sid: u32,
+    out: Out,
+    encoding: String,
+    name: &str,
+    f: StreamFn,
+    ctx: api::AuthCtx,
+) -> Sink {
     let (tx, rx) = mpsc::channel();
     let (sh2, out2, tx2) = (sh.clone(), out.clone(), tx.clone());
     if std::thread::Builder::new()
         .name(format!("grpc-{name}"))
-        .spawn(move || f(sh2, sid, out2, rx, tx2))
+        .spawn(move || f(sh2, sid, out2, rx, tx2, ctx))
         .is_err()
     {
         send_err(&out, sid, code::UNAVAILABLE, "akv: cannot start a thread");
     }
-    let mut msgs = Msgs::default();
+    let mut msgs = Msgs {
+        encoding,
+        ..Default::default()
+    };
     Box::new(move |e| match e {
         Event::Data(d) => {
             msgs.push(d);
@@ -569,7 +738,168 @@ fn cur_rev(sh: &Shared) -> i64 {
     sh.mvcc.read().unwrap().rev
 }
 
-fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
+/// 开了认证时，一元调用要的权限（和 etcd 一样；见 `api::authorize`）
+fn check_rpc(sh: &Shared, ctx: &api::AuthCtx, path: &str, b: &[u8]) -> Result<(), Fail> {
+    if !api::auth_enabled(sh) {
+        return Ok(());
+    }
+    let (svc, method) = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .unwrap_or(("", ""));
+    use api::Need;
+    let needs: Vec<Need> = match (svc, method) {
+        ("etcdserverpb.KV", "Range") => api::needs_range(&pb::range_req(b).map_err(bad)?.0),
+        ("etcdserverpb.KV", "Put") => api::needs_put(&pb::put_req(b).map_err(bad)?),
+        ("etcdserverpb.KV", "DeleteRange") => api::needs_delete(&pb::delete_req(b).map_err(bad)?),
+        ("etcdserverpb.KV", "Txn") => match pb::txn_req(b) {
+            Ok(t) => api::needs_txn(&t),
+            Err(_) => return Ok(()), // 请求本身的错由后面报
+        },
+        ("etcdserverpb.Lease", "LeaseRevoke") => {
+            vec![Need::LeaseRevoke(pb::ints::<1>(b).map_err(bad)?[0])]
+        }
+        ("etcdserverpb.Lease", "LeaseTimeToLive") => {
+            let [id, keys] = pb::ints::<2>(b).map_err(bad)?;
+            if keys != 0 {
+                vec![Need::LeaseKeys(id)]
+            } else {
+                Vec::new()
+            }
+        }
+        (
+            "etcdserverpb.Cluster",
+            "MemberAdd" | "MemberRemove" | "MemberUpdate" | "MemberPromote",
+        ) => {
+            vec![Need::Admin]
+        }
+        (
+            "etcdserverpb.Maintenance",
+            "Defragment" | "Snapshot" | "Hash" | "HashKV" | "MoveLeader" | "Downgrade",
+        ) => vec![Need::Admin],
+        // 和 etcd 一样，开了认证以后 AuthStatus 也只有 root 能看
+        ("etcdserverpb.Auth", "Authenticate" | "UserGet" | "RoleGet") => Vec::new(),
+        ("etcdserverpb.Auth", _) => vec![Need::Admin],
+        _ => Vec::new(),
+    };
+    api::authorize(sh, ctx, &needs).map_err(fail)
+}
+
+/// 认证接口的请求里的字符串字段
+fn auth_fields(b: &[u8]) -> Result<HashMap<u32, Vec<u8>>, Fail> {
+    let mut m = HashMap::new();
+    pb::each(b, |n, v| {
+        m.insert(n, v.bytes().to_vec());
+        Ok(())
+    })
+    .map_err(bad)?;
+    Ok(m)
+}
+
+fn auth_unary(sh: &Shared, ctx: &api::AuthCtx, method: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
+    let f = auth_fields(b)?;
+    let s = |n: u32| {
+        String::from_utf8_lossy(f.get(&n).map(|v| v.as_slice()).unwrap_or(&[])).into_owned()
+    };
+    let bs = |n: u32| f.get(&n).cloned().unwrap_or_default();
+    let done = |rev: i64| Ok(pb::header_only(&hdr(sh, rev)));
+    let list = |items: Vec<String>, rev: i64| {
+        let mut e = Enc::new();
+        pb::header(&mut e, 1, &hdr(sh, rev));
+        for x in items {
+            e.raw(2, x.as_bytes());
+        }
+        Ok(e.done())
+    };
+    match method {
+        "AuthStatus" => {
+            let (on, arev, rev) = api::auth_status(sh);
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            e.bool(2, on).u64(3, arev);
+            Ok(e.done())
+        }
+        "Authenticate" => {
+            let (token, rev) = api::authenticate(sh, &s(1), &s(2)).map_err(fail)?;
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            e.str(2, &token);
+            Ok(e.done())
+        }
+        "AuthEnable" => done(api::auth_enable(sh).map_err(fail)?),
+        "AuthDisable" => done(api::auth_disable(sh).map_err(fail)?),
+        "UserAdd" => {
+            // options（字段 3）里的 no_password（字段 1）
+            let mut no_pw = false;
+            if let Some(o) = f.get(&3) {
+                pb::each(o, |n, v| {
+                    if n == 1 {
+                        no_pw = v.bool();
+                    }
+                    Ok(())
+                })
+                .map_err(bad)?;
+            }
+            done(api::user_add(sh, &s(1), &s(2), no_pw).map_err(fail)?)
+        }
+        "UserDelete" => done(api::user_delete(sh, &s(1)).map_err(fail)?),
+        "UserChangePassword" => done(api::user_change_password(sh, &s(1), &s(2)).map_err(fail)?),
+        "UserGrantRole" => done(api::user_grant_role(sh, &s(1), &s(2)).map_err(fail)?),
+        "UserRevokeRole" => done(api::user_revoke_role(sh, &s(1), &s(2)).map_err(fail)?),
+        "RoleAdd" => done(api::role_add(sh, &s(1)).map_err(fail)?),
+        "RoleDelete" => done(api::role_delete(sh, &s(1)).map_err(fail)?),
+        "UserGet" => {
+            let (roles, rev) = api::user_get(sh, ctx, &s(1)).map_err(fail)?;
+            list(roles, rev)
+        }
+        "UserList" => {
+            let (users, rev) = api::user_list(sh).map_err(fail)?;
+            list(users, rev)
+        }
+        "RoleList" => {
+            let (roles, rev) = api::role_list(sh).map_err(fail)?;
+            list(roles, rev)
+        }
+        "RoleGet" => {
+            let (perms, rev) = api::role_get(sh, ctx, &s(1)).map_err(fail)?;
+            let mut e = Enc::new();
+            pb::header(&mut e, 1, &hdr(sh, rev));
+            for p in perms {
+                e.msg(2, |e| {
+                    e.u64(1, p.typ as u64)
+                        .bytes(2, &p.key)
+                        .bytes(3, &p.range_end);
+                });
+            }
+            Ok(e.done())
+        }
+        "RoleGrantPermission" => {
+            let mut perm = crate::auth::Perm {
+                typ: 0,
+                key: Vec::new(),
+                range_end: Vec::new(),
+            };
+            pb::each(&bs(2), |n, v| {
+                match n {
+                    1 => perm.typ = v.u64().min(2) as u8,
+                    2 => perm.key = v.bytes().to_vec(),
+                    3 => perm.range_end = v.bytes().to_vec(),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(bad)?;
+            done(api::role_grant(sh, &s(1), perm).map_err(fail)?)
+        }
+        "RoleRevokePermission" => done(api::role_revoke(sh, &s(1), &bs(2), &bs(3)).map_err(fail)?),
+        m => Err((
+            code::UNIMPLEMENTED,
+            format!("unknown method {m} for service etcdserverpb.Auth"),
+        )),
+    }
+}
+
+fn unary(sh: &Shared, ctx: &api::AuthCtx, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
     let (svc, method) = path
         .trim_start_matches('/')
         .split_once('/')
@@ -665,9 +995,14 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
             let (ms, _) = api::member_remove(sh, id as u64).map_err(fail)?;
             Ok(pb::members_resp(&hdr(sh, 0), None, &ms))
         }
+        ("etcdserverpb.Cluster", "MemberUpdate") => {
+            let (id, peers) = pb::member_update_req(b).map_err(bad)?;
+            let (ms, _) = api::member_update(sh, id, &peers).map_err(fail)?;
+            Ok(pb::members_resp(&hdr(sh, 0), None, &ms))
+        }
         ("etcdserverpb.Cluster", "MemberPromote") => {
             let [id] = pb::ints::<1>(b).map_err(bad)?;
-            let (ms, _) = api::member_promote(sh, id as u64).map_err(fail)?;
+            let (ms, _) = api::member_promote(sh, ctx, id as u64).map_err(fail)?;
             Ok(pb::members_resp(&hdr(sh, 0), None, &ms))
         }
         ("etcdserverpb.Maintenance", "Status") => {
@@ -704,7 +1039,10 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
             let (h, at, compact, cur) = hash_kv(sh, rev).map_err(fail)?;
             let mut e = Enc::new();
             pb::header(&mut e, 1, &hdr(sh, cur));
-            e.u64(2, h as u64).i64(3, compact).i64(4, at);
+            // 和 etcd 一样，从没压缩过时 compact_revision 是 -1
+            e.u64(2, h as u64)
+                .i64(3, if compact == 0 { -1 } else { compact })
+                .i64(4, at);
             Ok(e.done())
         }
         ("etcdserverpb.Maintenance", "Hash") => {
@@ -714,33 +1052,17 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
             e.u64(2, h as u64);
             Ok(e.done())
         }
-        ("etcdserverpb.Auth", "AuthStatus") => {
-            // 没有认证：enabled 是 false，authRevision 和新的 etcd 一样是 1
-            let mut e = Enc::new();
-            pb::header(&mut e, 1, &hdr(sh, cur_rev(sh)));
-            e.u64(3, 1);
-            Ok(e.done())
-        }
-        ("etcdserverpb.Auth", "Authenticate") => Err((
-            code::FAILED_PRECONDITION,
-            "etcdserver: authentication is not enabled".into(),
-        )),
+        ("etcdserverpb.Auth", m) => auth_unary(sh, ctx, m, b),
         // grpc.health.v1：SERVING（有主副本时）
         ("grpc.health.v1.Health", "Check") => {
             let mut e = Enc::new();
             e.u64(1, if sh.status().leader != 0 { 1 } else { 2 });
             Ok(e.done())
         }
-        ("etcdserverpb.Cluster", m)
-        | ("etcdserverpb.Maintenance", m)
-        | ("etcdserverpb.Auth", m)
-            if !m.is_empty() =>
-        {
-            Err((
-                code::UNIMPLEMENTED,
-                format!("akv: {svc}/{m} is not supported"),
-            ))
-        }
+        ("etcdserverpb.Cluster", m) | ("etcdserverpb.Maintenance", m) if !m.is_empty() => Err((
+            code::UNIMPLEMENTED,
+            format!("akv: {svc}/{m} is not supported"),
+        )),
         ("etcdserverpb.KV" | "etcdserverpb.Lease" | "etcdserverpb.Watch", m) => Err((
             code::UNIMPLEMENTED,
             format!("unknown method {m} for service {svc}"),
@@ -749,35 +1071,11 @@ fn unary(sh: &Shared, path: &str, b: &[u8]) -> Result<Vec<u8>, Fail> {
     }
 }
 
-/// 某个修订号时所有键值的 CRC-32（akv 自己的算法，和 etcd 的不一样，但各副本之间可以比）。
-/// 返回 (哈希, 修订号, 压缩到的修订号, 当前修订号)。
+/// 和 etcd 一样的 HashKV（见 `Mvcc::hash_kv`）。返回 (哈希, 修订号, 压缩到的修订号, 当前修订号)。
 fn hash_kv(sh: &Shared, rev: i64) -> Result<(u32, i64, i64, i64), String> {
     let m = sh.mvcc.read().unwrap();
-    let at = if rev <= 0 { m.rev } else { rev };
-    let r = m
-        .range(&RangeReq {
-            key: vec![0],
-            range_end: vec![0],
-            revision: at,
-            ..Default::default()
-        })
-        .map_err(|e| e.to_string())?;
-    let mut c = Crc32::new();
-    for kv in &r.kvs {
-        for n in [
-            kv.key.len() as i64,
-            kv.create_revision,
-            kv.mod_revision,
-            kv.version,
-            kv.lease,
-            kv.value.len() as i64,
-        ] {
-            c.update(&n.to_le_bytes());
-        }
-        c.update(&kv.key);
-        c.update(&kv.value);
-    }
-    Ok((c.finish(), at, m.compact_rev, m.rev))
+    let (h, at, compact) = m.hash_kv_full(rev).map_err(|e| e.to_string())?;
+    Ok((h, at, compact, m.rev))
 }
 
 // ------------------------------------------------------------------ Watch
@@ -788,6 +1086,86 @@ struct WatchState {
     progress: bool,
     /// 上一次进度通知以后没送过事件
     quiet: bool,
+    fragment: bool,
+}
+
+/// 分片的上限：etcd 的 --max-request-bytes（默认 1.5 MiB）加 512 KiB 的 gRPC 开销
+fn fragment_limit(sh: &Shared) -> usize {
+    sh.ext.max_request_bytes.load(Ordering::Relaxed) + 512 * 1024
+}
+
+/// 把一批事件按 etcd 的 sendFragments 分成几片：回答不超过 `limit` 或者只有一个事件时不分；
+/// 否则每片尽量多放事件（至少一个），除了最后一片都带 fragment。返回每片的 (起, 止)。
+pub fn fragments(sizes: &[usize], base: usize, limit: usize) -> Vec<(usize, usize)> {
+    let total: usize = base + sizes.iter().sum::<usize>();
+    if total < limit || sizes.len() < 2 {
+        return vec![(0, sizes.len())];
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sizes.len() {
+        let mut cur = base + sizes[i];
+        let mut j = i + 1;
+        while j < sizes.len() && cur + sizes[j] < limit {
+            cur += sizes[j];
+            j += 1;
+        }
+        out.push((i, j));
+        i = j;
+    }
+    out
+}
+
+/// 送一批事件；`fragment` 时按 [`fragments`] 分片
+fn send_events(
+    sh: &Shared,
+    out: &Out,
+    sid: u32,
+    rev: i64,
+    id: i64,
+    events: &[crate::mvcc::Event],
+    fragment: bool,
+) -> bool {
+    let h = hdr(sh, rev);
+    if !fragment || events.len() < 2 {
+        let r = WatchResp {
+            watch_id: id,
+            events,
+            ..Default::default()
+        };
+        return send_msg(out, sid, &pb::watch_resp(&h, &r));
+    }
+    let sizes: Vec<usize> = events
+        .iter()
+        .map(|e| {
+            let mut x = Enc::new();
+            pb::event(&mut x, 11, e);
+            x.done().len()
+        })
+        .collect();
+    let base = pb::watch_resp(
+        &h,
+        &WatchResp {
+            watch_id: id,
+            fragment: true,
+            ..Default::default()
+        },
+    )
+    .len();
+    let parts = fragments(&sizes, base, fragment_limit(sh));
+    let n = parts.len();
+    for (k, (a, b)) in parts.into_iter().enumerate() {
+        let r = WatchResp {
+            watch_id: id,
+            events: &events[a..b],
+            fragment: k + 1 < n,
+            ..Default::default()
+        };
+        if !send_msg(out, sid, &pb::watch_resp(&h, &r)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 进度通知的间隔（etcd 默认 10 分钟；AKV_WATCH_PROGRESS_NOTIFY_INTERVAL_MS 可以改，测试用）
@@ -812,7 +1190,14 @@ fn unregister(sh: &Shared, hub: i64) {
     }
 }
 
-fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sender<In>) {
+fn watch_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    tx: Sender<In>,
+    ctx: api::AuthCtx,
+) {
     out.headers(sid, resp_headers(), false);
     let mut ws: HashMap<i64, WatchState> = HashMap::new();
     let mut by_hub: HashMap<i64, i64> = HashMap::new();
@@ -850,15 +1235,12 @@ fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sende
             }
             In::Events(hub, msg) => {
                 let Some(id) = by_hub.get(&hub) else { continue };
+                let mut frag = false;
                 if let Some(w) = ws.get_mut(id) {
                     w.quiet = false;
+                    frag = w.fragment;
                 }
-                let r = WatchResp {
-                    watch_id: *id,
-                    events: &msg.events,
-                    ..Default::default()
-                };
-                if !send_msg(&out, sid, &pb::watch_resp(&hdr(&sh, msg.rev), &r)) {
+                if !send_events(&sh, &out, sid, msg.rev, *id, &msg.events, frag) {
                     break false;
                 }
             }
@@ -871,6 +1253,25 @@ fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sende
                 Ok(WatchReq::Create(mut c)) => {
                     if c.key.is_empty() {
                         c.key = vec![0];
+                    }
+                    if api::authorize(
+                        &sh,
+                        &ctx,
+                        &[api::Need::Read(c.key.clone(), c.range_end.clone())],
+                    )
+                    .is_err()
+                    {
+                        // 和 etcd 一样：watch_id 是 -1，created 和 canceled 一起送
+                        let r = WatchResp {
+                            watch_id: -1,
+                            created: true,
+                            canceled: true,
+                            cancel_reason:
+                                "rpc error: code = PermissionDenied desc = etcdserver: permission denied",
+                            ..Default::default()
+                        };
+                        send_msg(&out, sid, &pb::watch_resp(&hdr(&sh, cur_rev(&sh)), &r));
+                        continue;
                     }
                     let id = if c.watch_id != 0 {
                         c.watch_id
@@ -899,6 +1300,7 @@ fn watch_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, tx: Sende
                                 hub,
                                 progress: c.progress_notify,
                                 quiet: true,
+                                fragment: c.fragment,
                             },
                         );
                         by_hub.insert(hub, id);
@@ -1027,12 +1429,7 @@ fn create_watch(
                 j += 1;
             }
             let batch: Vec<crate::mvcc::Event> = evs[i..j].iter().map(|(_, e)| e.clone()).collect();
-            let r = WatchResp {
-                watch_id: id,
-                events: &batch,
-                ..Default::default()
-            };
-            send_msg(out, sid, &pb::watch_resp(&hdr(sh, cur), &r));
+            send_events(sh, out, sid, cur, id, &batch, c.fragment);
             i = j;
         }
     }
@@ -1041,7 +1438,14 @@ fn create_watch(
 
 // ------------------------------------------------------------------ LeaseKeepAlive
 
-fn keepalive_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: Sender<In>) {
+fn keepalive_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    _tx: Sender<In>,
+    _ctx: api::AuthCtx,
+) {
     out.headers(sid, resp_headers(), false);
     while let Ok(m) = rx.recv() {
         match m {
@@ -1088,9 +1492,8 @@ fn keepalive_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: 
 
 // ------------------------------------------------------------------ Snapshot
 
-/// 快照：akv 自己的状态机格式（不是 boltdb 文件，etcdutl 不能用它恢复），按 etcd 的样子补到 512 字节的
-/// 整数倍、最后加 32 字节的 SHA-256，所以 `etcdctl snapshot save` 能存下来。
-/// 文件 = `AKVSNAP1` + 长度（8 字节小端）+ 状态机快照 + 补的 0 + SHA-256（前面所有字节的）。
+/// akv 以前的快照格式（`bolt::restore_file` 还认它）：`AKVSNAP1` + 长度（8 字节小端）+ 状态机快照 +
+/// 补到 512 字节整数倍的 0 + SHA-256。现在 `Snapshot` 发的是 bbolt 的格式（见 bolt.rs）。
 pub fn snapshot_file(state: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(state.len() + 600);
     b.extend_from_slice(b"AKVSNAP1");
@@ -1104,7 +1507,17 @@ pub fn snapshot_file(state: &[u8]) -> Vec<u8> {
     b
 }
 
-fn snapshot_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: Sender<In>) {
+fn snapshot_stream(
+    sh: Arc<Shared>,
+    sid: u32,
+    out: Out,
+    rx: Receiver<In>,
+    _tx: Sender<In>,
+    ctx: api::AuthCtx,
+) {
+    if let Err(e) = api::authorize(&sh, &ctx, &[api::Need::Admin]) {
+        return send_err(&out, sid, api::grpc_code(&e), &e);
+    }
     // 请求是空的：等它发完
     loop {
         match rx.recv() {
@@ -1114,12 +1527,18 @@ fn snapshot_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: S
             Ok(In::Reset) | Err(_) => return,
         }
     }
-    let (state, rev) = {
+    // etcd 的格式：bbolt 的数据库文件，最后加 32 字节的 SHA-256（etcdutl snapshot restore 能用）
+    let st = sh.status();
+    let members: Vec<_> = st.members.values().cloned().collect();
+    let (mut file, rev) = {
         let m = sh.mvcc.read().unwrap();
-        (m.snapshot(), m.rev)
+        (
+            crate::bolt::etcd_db(&m, &members, st.applied, st.term),
+            m.rev,
+        )
     };
-    let file = snapshot_file(&state);
-    drop(state);
+    let sum = sha256(&file);
+    file.extend_from_slice(&sum);
     out.headers(sid, resp_headers(), false);
     let h = hdr(&sh, rev);
     let mut sent = 0;
@@ -1138,30 +1557,6 @@ fn snapshot_stream(sh: Arc<Shared>, sid: u32, out: Out, rx: Receiver<In>, _tx: S
 }
 
 // ------------------------------------------------------------------ 校验和
-
-struct Crc32(u32);
-
-impl Crc32 {
-    fn new() -> Crc32 {
-        Crc32(0xffff_ffff)
-    }
-    fn update(&mut self, b: &[u8]) {
-        for &x in b {
-            let mut c = (self.0 ^ x as u32) & 0xff;
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xedb8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-            self.0 = (self.0 >> 8) ^ c;
-        }
-    }
-    fn finish(&self) -> u32 {
-        !self.0
-    }
-}
 
 /// SHA-256（FIPS 180-4）
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -1258,9 +1653,19 @@ mod tests {
             hex(&sha256(&long)),
             "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
-        let mut c = Crc32::new();
-        c.update(b"123456789");
-        assert_eq!(c.finish(), 0xcbf4_3926);
+        assert_eq!(crate::gzip::crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn watch_fragments_follow_etcd() {
+        // 不超过上限、或只有一个事件：不分
+        assert_eq!(fragments(&[10, 10], 5, 100), vec![(0, 2)]);
+        assert_eq!(fragments(&[500], 5, 100), vec![(0, 1)]);
+        // 每片尽量多放（不到上限），至少一个
+        assert_eq!(
+            fragments(&[40, 40, 40, 200, 10], 5, 100),
+            vec![(0, 2), (2, 3), (3, 4), (4, 5)]
+        );
     }
 
     #[test]

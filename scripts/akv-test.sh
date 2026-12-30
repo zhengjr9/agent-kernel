@@ -149,8 +149,10 @@ if [[ -n "$ETCDCTL" ]]; then
   [[ -n "$PID_HEX" && "$PH" == *"ETCD_INITIAL_CLUSTER_STATE=\"existing\""* ]] && pass "member add --learner" || fail "member add: $PH"
   ctl "$F" member list -w json | jget '[m for m in d["members"] if m["peerURLs"] == ["http://127.0.0.1:24091"]][0]["isLearner"]' | grep -q True \
     && pass "member list shows the new member as an unstarted learner" || fail "learner not listed"
-  # etcdctl 用 %16x 打成员编号（不够 16 位时前面是空格）
-  [[ "$(ctl "$F" member promote "$PID_HEX")" =~ ^Member\ +$PID_HEX\ promoted\ in\ cluster ]] && pass "member promote" || fail "promote"
+  # 没起来的 learner 没追上：和 etcd 一样拒绝提升（经跟随者问的也由主副本判断）
+  PR=$(ctl "$F" member promote "$PID_HEX" || true)
+  [[ "$PR" == "Error: etcdserver: can only promote a learner member which is in sync with leader" ]] \
+    && pass "member promote of a learner that has not caught up is refused as in etcd" || fail "promote: $PR"
   [[ "$(ctl "$G" member remove "$PID_HEX")" =~ ^Member\ +$PID_HEX\ removed\ from\ cluster && "$(ctl "$L" member list | grep -c .)" == 3 ]] \
     && pass "member remove, three members left" || fail "member remove"
   T=$F; TID=$(printf '%x' "$T")
@@ -160,7 +162,7 @@ if [[ -n "$ETCDCTL" ]]; then
   wait_for "every replica sees the new leader $T" 5 moved
   SN=$(ctl "$G" snapshot save "$W/ctl.snap")
   SZ=$(stat -c %s "$W/ctl.snap" 2>/dev/null || echo 0)
-  [[ "$SN" == *"Snapshot saved at $W/ctl.snap"* && $((SZ % 512)) == 32 ]] && pass "snapshot save (akv's own format, sha256 at the end like etcd's)" || fail "snapshot: $SN"
+  [[ "$SN" == *"Snapshot saved at $W/ctl.snap"* && $((SZ % 512)) == 32 ]] && pass "snapshot save (etcd's bbolt format, sha256 at the end like etcd's)" || fail "snapshot: $SN"
   [[ "$(ctl "$EPS" defrag | grep -c Finished)" == 3 && -z "$(ctl "$EPS" alarm list)" ]] && pass "defrag and alarm list" || fail "defrag/alarm"
   L=$(leader 1)
 fi

@@ -224,7 +224,7 @@ struct WStream {
 }
 
 struct Writer {
-    sock: TcpStream,
+    sock: crate::tls::Sock,
     enc: hpack::Encoder,
     conn_window: i64,
     init_window: i64,
@@ -425,7 +425,7 @@ impl Writer {
             }
         }
         if !go {
-            let _ = self.sock.shutdown(std::net::Shutdown::Both);
+            self.sock.shutdown();
         }
         go
     }
@@ -489,7 +489,7 @@ fn unpad(p: &[u8], flags: u8, prio: bool) -> io::Result<&[u8]> {
 /// 它返回这个流之后的事件的回调。连接断了才返回。
 pub fn serve<R: Read>(
     mut r: BufReader<R>,
-    sock: TcpStream,
+    sock: crate::tls::Sock,
     mut open: impl FnMut(u32, Vec<(String, String)>, &Out) -> Sink,
 ) -> io::Result<()> {
     let mut pre = [0u8; 24];
@@ -704,8 +704,8 @@ mod tests {
         std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             assert!(is_preface(&s).unwrap());
-            let r = BufReader::new(s.try_clone().unwrap());
-            let _ = serve(r, s, |sid, h, out| {
+            let r = BufReader::new(crate::tls::Sock::Plain(s.try_clone().unwrap()));
+            let _ = serve(r, crate::tls::Sock::Plain(s), |sid, h, out| {
                 let path = h
                     .iter()
                     .find(|(n, _)| n == ":path")

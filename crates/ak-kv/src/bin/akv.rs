@@ -30,6 +30,24 @@ fn parse_cluster(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// etcd 的周期压缩的保留时间：带单位（`1h`、`30m`、`10s`、`500ms`）或者纯数字（小时）
+fn parse_retention(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if let Ok(h) = s.parse::<f64>() {
+        return (h > 0.0).then(|| Duration::from_secs_f64(h * 3600.0));
+    }
+    let (num, unit) = s.split_at(s.find(|c: char| c.is_ascii_alphabetic())?);
+    let n: f64 = num.parse().ok()?;
+    let secs = match unit {
+        "ms" => n / 1000.0,
+        "s" => n,
+        "m" => n * 60.0,
+        "h" => n * 3600.0,
+        _ => return None,
+    };
+    (secs > 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
 fn id_of(name: &str, peer: &str) -> u64 {
     name.parse().unwrap_or_else(|_| member_id(peer))
 }
@@ -52,7 +70,7 @@ fn main() {
     }
     let get = |k: &str, d: &str| flags.get(k).cloned().unwrap_or_else(|| d.to_string());
     if flags.contains_key("help") || flags.contains_key("h") {
-        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-retention 100000] [--peer-token TOKEN] [--unsafe-no-fsync]");
+        println!("usage: akv --name N --data-dir DIR --listen-client-urls URL --listen-peer-urls URL --initial-cluster N=URL,... [--initial-cluster-state new|existing] [--initial-cluster-clients N=URL,...] [--snapshot-count 100000] [--heartbeat-interval 100] [--election-timeout 1000] [--auto-compaction-mode revision|periodic] [--auto-compaction-retention 100000|1h] [--auto-promote-learners] [--max-request-bytes 1572864] [--peer-token TOKEN] [--cert-file F --key-file F [--trusted-ca-file F] [--client-cert-auth]] [--peer-cert-file F --peer-key-file F --peer-trusted-ca-file F [--peer-client-cert-auth]] [--experimental-enable-lease-checkpoint [--experimental-lease-checkpoint-interval 5m]] [--restore-snapshot FILE] [--unsafe-no-fsync]");
         return;
     }
     let name = get("name", "1");
@@ -94,10 +112,72 @@ fn main() {
             .or_else(|| std::env::var("AKV_PEER_TOKEN").ok())
             .unwrap_or_default(),
     };
-    let retention: i64 = get("auto-compaction-retention", "100000")
-        .parse()
-        .unwrap_or(100_000);
-    let (node, shared) = match Node::open(cfg) {
+    let periodic = get("auto-compaction-mode", "revision") == "periodic";
+    let retention_s = get(
+        "auto-compaction-retention",
+        if periodic { "1h" } else { "100000" },
+    );
+    let retention: i64 = if periodic {
+        0 // 周期压缩：按修订号个数的自动压缩关掉
+    } else {
+        retention_s.parse().unwrap_or(100_000)
+    };
+    // TLS：和 etcd 一样的参数
+    let client_https = get("listen-client-urls", "").starts_with("https://");
+    let peer_https = get("listen-peer-urls", "").starts_with("https://");
+    ak_kv::tls::set_schemes(client_https, peer_https);
+    let die = |e: String| -> ! {
+        eprintln!("akv: {e}");
+        std::process::exit(1)
+    };
+    let peer_tls = if peer_https {
+        let (c, k) = (get("peer-cert-file", ""), get("peer-key-file", ""));
+        let ca = get("peer-trusted-ca-file", "");
+        if c.is_empty() || k.is_empty() || ca.is_empty() {
+            die(
+                "https peer URLs need --peer-cert-file, --peer-key-file and --peer-trusted-ca-file"
+                    .into(),
+            );
+        }
+        let server = ak_kv::tls::server_config(
+            &c,
+            &k,
+            Some(&ca),
+            flags.contains_key("peer-client-cert-auth"),
+        )
+        .unwrap_or_else(|e| die(e));
+        let client = ak_kv::tls::client_config(&ca, Some((&c, &k)), &[]).unwrap_or_else(|e| die(e));
+        Some(ak_kv::node::PeerTls { server, client })
+    } else {
+        None
+    };
+    let client_tls = if client_https {
+        let (c, k) = (get("cert-file", ""), get("key-file", ""));
+        if c.is_empty() || k.is_empty() {
+            die("https client URLs need --cert-file and --key-file".into());
+        }
+        let ca = flags.get("trusted-ca-file").cloned();
+        let require = flags.contains_key("client-cert-auth");
+        if require && ca.is_none() {
+            die("--client-cert-auth needs --trusted-ca-file".into());
+        }
+        Some(ak_kv::tls::server_config(&c, &k, ca.as_deref(), require).unwrap_or_else(|e| die(e)))
+    } else {
+        None
+    };
+    // 从 etcd / akv 的快照文件恢复（数据目录要是空的），然后照常起来
+    if let Some(f) = flags.get("restore-snapshot") {
+        let data = std::fs::read(f).unwrap_or_else(|e| die(format!("read {f}: {e}")));
+        let m = ak_kv::bolt::restore_file(&data).unwrap_or_else(|e| die(format!("{f}: {e}")));
+        eprintln!(
+            "[akv] restoring {f}: revision {}, compacted at {}, {} keys",
+            m.rev,
+            m.compact_rev,
+            m.key_count()
+        );
+        ak_kv::node::restore_data_dir(&cfg, &m).unwrap_or_else(|e| die(e.to_string()));
+    }
+    let (node, shared) = match Node::open_tls(cfg, peer_tls) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("akv: {e}");
@@ -105,6 +185,36 @@ fn main() {
         }
     };
     shared.mvcc.write().unwrap().retention = retention;
+    if periodic {
+        match parse_retention(&retention_s) {
+            Some(d) => *shared.ext.periodic_compaction.lock().unwrap() = Some(d),
+            None => {
+                eprintln!("akv: bad --auto-compaction-retention {retention_s}");
+                std::process::exit(1);
+            }
+        }
+    }
+    use std::sync::atomic::Ordering;
+    shared.ext.auto_promote.store(
+        flags.contains_key("auto-promote-learners"),
+        Ordering::Relaxed,
+    );
+    if flags.contains_key("experimental-enable-lease-checkpoint")
+        || flags.contains_key("enable-lease-checkpoint")
+    {
+        let iv = flags
+            .get("experimental-lease-checkpoint-interval")
+            .or_else(|| flags.get("lease-checkpoint-interval"))
+            .map(|s| {
+                parse_retention(if s.parse::<f64>().is_ok() { "x" } else { s })
+                    .unwrap_or_else(|| die(format!("bad lease checkpoint interval {s}")))
+            })
+            .unwrap_or(Duration::from_secs(300));
+        *shared.ext.lease_checkpoint.lock().unwrap() = Some(iv);
+    }
+    if let Some(b) = flags.get("max-request-bytes").and_then(|v| v.parse().ok()) {
+        shared.ext.max_request_bytes.store(b, Ordering::Relaxed);
+    }
     let l = match std::net::TcpListener::bind(&client) {
         Ok(l) => l,
         Err(e) => {
@@ -113,6 +223,24 @@ fn main() {
         }
     };
     eprintln!("[akv] member {id:x} ({name}) serving clients on {client}, peers on {peer}");
-    std::thread::spawn(move || ak_kv::server::serve(l, shared));
+    if client_https {
+        // 转给主副本的请求：按客户端的 CA 校验对方，带上自己的证书（开了 client-cert-auth 时要）
+        let ca = get("trusted-ca-file", "");
+        let ca = if ca.is_empty() {
+            get("peer-trusted-ca-file", "")
+        } else {
+            ca
+        };
+        if !ca.is_empty() {
+            let cfg = ak_kv::tls::client_config(
+                &ca,
+                Some((&get("cert-file", ""), &get("key-file", ""))),
+                &[],
+            )
+            .unwrap_or_else(|e| die(e));
+            let _ = shared.ext.client_tls.set(cfg);
+        }
+    }
+    std::thread::spawn(move || ak_kv::server::serve_tls(l, shared, client_tls));
     node.run();
 }

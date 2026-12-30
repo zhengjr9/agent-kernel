@@ -44,6 +44,8 @@ pub mod code {
     pub const UNIMPLEMENTED: u32 = 12;
     pub const INTERNAL: u32 = 13;
     pub const UNAVAILABLE: u32 = 14;
+    pub const PERMISSION_DENIED: u32 = 7;
+    pub const UNAUTHENTICATED: u32 = 16;
 }
 
 /// etcd 的 rpctypes 里的错误文字和 gRPC 码（客户端按文字认错误，所以文字要一样）。
@@ -101,6 +103,58 @@ const ETCD_ERRORS: &[(&str, u32)] = &[
         "etcdserver: bad leader transferee",
         code::FAILED_PRECONDITION,
     ),
+    (
+        "etcdserver: can only promote a learner member which is in sync with leader",
+        code::FAILED_PRECONDITION,
+    ),
+    // 认证（etcd 的 rpctypes）
+    ("etcdserver: user name is empty", code::INVALID_ARGUMENT),
+    (
+        "etcdserver: user name already exists",
+        code::FAILED_PRECONDITION,
+    ),
+    ("etcdserver: user name not found", code::FAILED_PRECONDITION),
+    (
+        "etcdserver: role name already exists",
+        code::FAILED_PRECONDITION,
+    ),
+    ("etcdserver: role name not found", code::FAILED_PRECONDITION),
+    ("etcdserver: role name is empty", code::INVALID_ARGUMENT),
+    (
+        "etcdserver: authentication failed, invalid user ID or password",
+        code::INVALID_ARGUMENT,
+    ),
+    ("etcdserver: permission denied", code::PERMISSION_DENIED),
+    (
+        "etcdserver: role is not granted to the user",
+        code::FAILED_PRECONDITION,
+    ),
+    (
+        "etcdserver: permission is not granted to the role",
+        code::FAILED_PRECONDITION,
+    ),
+    (
+        "etcdserver: authentication is not enabled",
+        code::FAILED_PRECONDITION,
+    ),
+    ("etcdserver: invalid auth token", code::UNAUTHENTICATED),
+    (
+        "etcdserver: invalid auth management",
+        code::INVALID_ARGUMENT,
+    ),
+    (
+        "etcdserver: revision of auth store is old",
+        code::INVALID_ARGUMENT,
+    ),
+    (
+        "etcdserver: root user does not exist",
+        code::FAILED_PRECONDITION,
+    ),
+    (
+        "etcdserver: root user does not have root role",
+        code::FAILED_PRECONDITION,
+    ),
+    ("etcdserver: password is empty", code::INVALID_ARGUMENT),
 ];
 
 /// 错误文字 → gRPC 码。
@@ -147,17 +201,7 @@ pub fn http_status(code: u32) -> u16 {
 
 // ------------------------------------------------------------------ KV
 
-/// RangeRequest 里状态机本身不处理的部分：按别的字段排序、按修订号过滤（和 etcd 一样，先全部取出来，
-/// 过滤、排序以后再截到 limit）。只对顶层的读有效，事务里的读不支持。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RangeOpts {
-    /// 0 KEY，1 VERSION，2 CREATE，3 MOD，4 VALUE
-    pub sort_target: u8,
-    pub min_mod: i64,
-    pub max_mod: i64,
-    pub min_create: i64,
-    pub max_create: i64,
-}
+pub use crate::mvcc::RangeOpts;
 
 pub fn check_range(r: &RangeReq, o: &RangeOpts) -> Res<()> {
     if r.key.is_empty() {
@@ -178,65 +222,19 @@ pub fn range(sh: &Shared, r: &RangeReq, o: &RangeOpts) -> Res<(RangeResp, i64)> 
     range_local(sh, r, o)
 }
 
-/// 读本地的状态机（线性一致读在屏障之后调这个）
+/// 读本地的状态机（线性一致读在屏障之后调这个）。排序和过滤由状态机做（事务里的读也一样）。
 pub fn range_local(sh: &Shared, r: &RangeReq, o: &RangeOpts) -> Res<(RangeResp, i64)> {
     let m = sh.mvcc.read().unwrap();
-    let filtered = o.sort_target != 0
-        || o.min_mod != 0
-        || o.max_mod != 0
-        || o.min_create != 0
-        || o.max_create != 0;
-    if !filtered {
-        let out = m.range(r).map_err(|e| e.to_string())?;
-        return Ok((out, m.rev));
+    let out = if o.is_default() || r.opts == *o {
+        m.range(r)
+    } else {
+        m.range(&RangeReq {
+            opts: *o,
+            ..r.clone()
+        })
     }
-    let all = RangeReq {
-        limit: 0,
-        keys_only: false,
-        sort_order: 0,
-        ..r.clone()
-    };
-    let mut out = m.range(&all).map_err(|e| e.to_string())?;
-    let rev = m.rev;
-    drop(m);
-    out.kvs.retain(|kv| {
-        !(o.max_mod != 0 && kv.mod_revision > o.max_mod
-            || o.min_mod != 0 && kv.mod_revision < o.min_mod
-            || o.max_create != 0 && kv.create_revision > o.max_create
-            || o.min_create != 0 && kv.create_revision < o.min_create)
-    });
-    // 目标不是 KEY 而顺序是 NONE 时按升序（和 etcd 一样）；按键升序就是取出来的顺序
-    let order = match (o.sort_target, r.sort_order) {
-        (t, 0) if t != 0 => 1,
-        (0, 1) => 0,
-        (_, s) => s,
-    };
-    if order != 0 {
-        let key = |kv: &KeyValue| -> (i64, Vec<u8>) {
-            match o.sort_target {
-                1 => (kv.version, Vec::new()),
-                2 => (kv.create_revision, Vec::new()),
-                3 => (kv.mod_revision, Vec::new()),
-                4 => (0, kv.value.clone()),
-                _ => (0, kv.key.clone()),
-            }
-        };
-        out.kvs.sort_by_key(key);
-        if order == 2 {
-            out.kvs.reverse();
-        }
-    }
-    out.more = false;
-    if r.limit > 0 && out.kvs.len() > r.limit as usize {
-        out.kvs.truncate(r.limit as usize);
-        out.more = true;
-    }
-    if r.keys_only {
-        for kv in &mut out.kvs {
-            kv.value.clear();
-        }
-    }
-    Ok((out, rev))
+    .map_err(|e| e.to_string())?;
+    Ok((out, m.rev))
 }
 
 pub fn check_put(p: &PutReq) -> Res<()> {
@@ -295,7 +293,7 @@ pub fn delete_result(r: ApplyResp) -> (i64, Vec<KeyValue>) {
 fn check_ops(ops: &[ReqOp]) -> Res<()> {
     for op in ops {
         match op {
-            ReqOp::Range(r) => check_range(r, &RangeOpts::default())?,
+            ReqOp::Range(r) => check_range(r, &r.opts)?,
             ReqOp::Put(p) => check_put(p)?,
             ReqOp::Delete(d) => {
                 if d.key.is_empty() {
@@ -392,14 +390,18 @@ pub fn lease_revoke(sh: &Shared, id: i64) -> Res<i64> {
 /// 返回 TTL 和修订号；租约不存在时报 lease not found。
 pub fn lease_keepalive(sh: &Shared, id: i64) -> Res<(i64, i64)> {
     sh.read_barrier()?;
-    let (ttl, rev) = {
+    let (ttl, rev, checkpointed) = {
         let m = sh.mvcc.read().unwrap();
         let l = m
             .leases
             .get(&id)
             .ok_or("etcdserver: requested lease not found")?;
-        (l.ttl, m.rev)
+        (l.ttl, m.rev, l.remaining > 0)
     };
+    // 续期了：主副本清掉这个租约的检查点（和 etcd 一样），换主副本以后从整个 TTL 起算
+    if checkpointed && sh.status().leader == sh.id {
+        let _ = sh.propose_async(Op::LeaseCheckpoint(vec![(id, 0)]));
+    }
     sh.lease_expiry
         .lock()
         .unwrap()
@@ -416,8 +418,47 @@ pub struct LeaseInfo {
     pub keys: Vec<Vec<u8>>,
 }
 
-/// 租约还剩多久；不存在时是 None。第二个值是当前修订号。
+/// 租约还剩多久；不存在时是 None。第二个值是当前修订号。到期时间只有主副本的准（它撤销过期的租约，
+/// 续期也都转给它），所以跟随者把请求转给主副本（etcd 也这样）；转不过去时答本地的。
 pub fn lease_ttl(sh: &Shared, id: i64, keys: bool) -> (Option<LeaseInfo>, i64) {
+    let st = sh.status();
+    if st.leader != 0 && st.leader != sh.id {
+        let body = format!("{{\"ID\":\"{id}\",\"keys\":{keys}}}");
+        if let Ok(r) =
+            crate::server::forward_to_leader(sh, &AuthCtx::default(), "/v3/lease/timetolive", &body)
+        {
+            if let Ok(j) = crate::json::Json::parse(&r) {
+                let num = |k: &str| -> i64 {
+                    j.get(k)
+                        .and_then(|v| match v {
+                            crate::json::Json::Str(s) => s.parse().ok(),
+                            crate::json::Json::Num(n) => Some(*n as i64),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                };
+                let rev = sh.mvcc.read().unwrap().rev;
+                if num("TTL") < 0 || j.get("TTL").is_none() {
+                    return (None, rev);
+                }
+                let ks = j
+                    .get("keys")
+                    .and_then(|k| k.arr())
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|k| k.str().and_then(|s| crate::codec::unb64(s).ok()))
+                    .collect();
+                return (
+                    Some(LeaseInfo {
+                        ttl: num("TTL"),
+                        granted: num("grantedTTL"),
+                        keys: ks,
+                    }),
+                    rev,
+                );
+            }
+        }
+    }
     let m = sh.mvcc.read().unwrap();
     let Some(l) = m.leases.get(&id) else {
         return (None, m.rev);
@@ -503,14 +544,51 @@ pub fn member_remove(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
     Ok((members(sh), rev))
 }
 
-pub fn member_promote(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
+/// 提升 learner。只有主副本知道 learner 复制到了哪里（etcd 也是这样：跟随者把请求转给主副本），
+/// 所以跟随者把请求转给主副本的客户端地址，由主副本检查它追上了没有（`learner_ready`）。
+pub fn member_promote(sh: &Shared, ctx: &AuthCtx, id: u64) -> Res<(Vec<Member>, i64)> {
     let st = sh.status();
     let m = st.members.get(&id).ok_or("etcdserver: member not found")?;
     if !m.learner {
         return Err("etcdserver: can only promote a learner member".into());
     }
-    sh.member_change(Change::AddVoter, id, None)?;
+    if st.leader == 0 {
+        return Err("etcdserver: no leader".into());
+    }
+    if st.leader != sh.id {
+        crate::server::forward_to_leader(
+            sh,
+            ctx,
+            "/v3/cluster/member/promote",
+            &format!("{{\"ID\":\"{id}\"}}"),
+        )?;
+        // 等这个副本也应用了这次变更
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && sh.status().members.get(&id).is_some_and(|m| m.learner) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        sh.member_change(Change::AddVoter, id, None)?;
+    }
     let rev = sh.mvcc.read().unwrap().rev;
+    Ok((members(sh), rev))
+}
+
+/// 改成员的副本地址（etcd 的 MemberUpdate）。
+pub fn member_update(sh: &Shared, id: u64, peers: &[String]) -> Res<(Vec<Member>, i64)> {
+    let st = sh.status();
+    if !st.members.contains_key(&id) {
+        return Err("etcdserver: member not found".into());
+    }
+    let peer = peers
+        .first()
+        .map(|p| strip_scheme(p))
+        .filter(|p| !p.is_empty())
+        .ok_or("etcdserver: given member URLs are invalid")?;
+    if st.members.values().any(|m| m.id != id && m.peer == peer) {
+        return Err("etcdserver: Peer URLs already exists".into());
+    }
+    let (_, rev) = sh.write(Op::MemberUpdate { id, peer })?;
     Ok((members(sh), rev))
 }
 
@@ -518,7 +596,7 @@ pub fn member_promote(sh: &Shared, id: u64) -> Res<(Vec<Member>, i64)> {
 
 pub struct StatusInfo {
     pub rev: i64,
-    /// 状态机里的键数（状态机在内存里，没有 boltdb 那样的文件大小）
+    /// 状态机的字节数（内存里的状态机按 etcd 的 boltdb 布局估算，见 `Mvcc::approx_bytes`）
     pub db_size: i64,
     pub leader: u64,
     pub raft_index: u64,
@@ -531,7 +609,7 @@ pub fn status(sh: &Shared) -> StatusInfo {
     let st = sh.status();
     let (rev, db) = {
         let m = sh.mvcc.read().unwrap();
-        (m.rev, m.key_count())
+        (m.rev, m.approx_bytes())
     };
     StatusInfo {
         rev,
@@ -547,6 +625,312 @@ pub fn status(sh: &Shared) -> StatusInfo {
 pub fn move_leader(sh: &Shared, to: u64) -> Res<i64> {
     sh.transfer(to)?;
     Ok(sh.mvcc.read().unwrap().rev)
+}
+
+// ------------------------------------------------------------------ 认证
+
+use crate::auth::{self as au, AuthOp, Perm};
+
+/// 一个请求带来的身份：令牌（gRPC 的 `token` 元数据 / JSON 网关的 `Authorization` 头）和客户端证书的 CN
+#[derive(Debug, Clone, Default)]
+pub struct AuthCtx {
+    pub token: String,
+    pub cn: Option<String>,
+}
+
+/// 一个请求要的权限
+#[derive(Debug, Clone)]
+pub enum Need {
+    Read(Vec<u8>, Vec<u8>),
+    Write(Vec<u8>, Vec<u8>),
+    /// 管理操作：要 root 角色
+    Admin,
+    /// 要认出是谁（不管权限）
+    User,
+    /// 撤销租约：要能写它上面的每个键
+    LeaseRevoke(i64),
+    /// 看租约上的键：要能读它们
+    LeaseKeys(i64),
+}
+
+pub fn auth_enabled(sh: &Shared) -> bool {
+    sh.mvcc.read().unwrap().auth.enabled
+}
+
+/// 认出请求的用户（没开认证时是 None）
+pub fn auth_user(sh: &Shared, ctx: &AuthCtx) -> Res<Option<String>> {
+    let m = sh.mvcc.read().unwrap();
+    if !m.auth.enabled {
+        return Ok(None);
+    }
+    if !ctx.token.is_empty() {
+        let mut t = sh.ext.tokens.lock().unwrap();
+        let now = Instant::now();
+        let Some((user, rev, exp)) = t.get_mut(&ctx.token) else {
+            return Err(au::err::INVALID_TOKEN.into());
+        };
+        if *exp <= now {
+            let tok = ctx.token.clone();
+            t.remove(&tok);
+            return Err(au::err::INVALID_TOKEN.into());
+        }
+        // 用一次续一次（etcd 的 simple token 也这样）
+        *exp = now + crate::node::TOKEN_TTL;
+        if *rev < m.auth.revision {
+            return Err(au::err::OLD_REVISION.into());
+        }
+        return Ok(Some(user.clone()));
+    }
+    if let Some(cn) = &ctx.cn {
+        return Ok(Some(cn.clone()));
+    }
+    Err(au::err::USER_EMPTY.into())
+}
+
+/// 检查一个请求要的权限（没开认证时什么都不查）
+pub fn authorize(sh: &Shared, ctx: &AuthCtx, needs: &[Need]) -> Res<()> {
+    if needs.is_empty() || !auth_enabled(sh) {
+        return Ok(());
+    }
+    let user = auth_user(sh, ctx)?.unwrap_or_default();
+    let m = sh.mvcc.read().unwrap();
+    let a = &m.auth;
+    for n in needs {
+        let ok = match n {
+            Need::Read(k, e) => a.permitted(&user, au::READ, k, e),
+            Need::Write(k, e) => a.permitted(&user, au::WRITE, k, e),
+            Need::Admin => a.is_admin(&user),
+            Need::User => true,
+            Need::LeaseRevoke(id) | Need::LeaseKeys(id) => {
+                let typ = if matches!(n, Need::LeaseRevoke(_)) {
+                    au::WRITE
+                } else {
+                    au::READ
+                };
+                m.leases
+                    .get(id)
+                    .map(|l| l.keys.iter().all(|k| a.permitted(&user, typ, k, &[])))
+                    .unwrap_or(true)
+            }
+        };
+        if !ok {
+            return Err(au::err::PERMISSION_DENIED.into());
+        }
+    }
+    Ok(())
+}
+
+/// 读写请求要的权限（和 etcd 的 authApplierV3 一样：prev_kv 要读权限，事务的比较要读权限）
+pub fn needs_range(r: &RangeReq) -> Vec<Need> {
+    vec![Need::Read(r.key.clone(), r.range_end.clone())]
+}
+
+pub fn needs_put(p: &PutReq) -> Vec<Need> {
+    let mut v = vec![Need::Write(p.key.clone(), Vec::new())];
+    if p.prev_kv {
+        v.push(Need::Read(p.key.clone(), Vec::new()));
+    }
+    v
+}
+
+pub fn needs_delete(d: &DeleteReq) -> Vec<Need> {
+    let mut v = vec![Need::Write(d.key.clone(), d.range_end.clone())];
+    if d.prev_kv {
+        v.push(Need::Read(d.key.clone(), d.range_end.clone()));
+    }
+    v
+}
+
+pub fn needs_txn(t: &TxnReq) -> Vec<Need> {
+    let mut v: Vec<Need> = t
+        .compare
+        .iter()
+        .map(|c| Need::Read(c.key.clone(), c.range_end.clone()))
+        .collect();
+    for op in t.success.iter().chain(&t.failure) {
+        match op {
+            ReqOp::Range(r) => v.extend(needs_range(r)),
+            ReqOp::Put(p) => v.extend(needs_put(p)),
+            ReqOp::Delete(d) => v.extend(needs_delete(d)),
+            ReqOp::Txn(t) => v.extend(needs_txn(t)),
+        }
+    }
+    v
+}
+
+fn auth_write(sh: &Shared, op: AuthOp) -> Res<i64> {
+    let (_, rev) = sh.write(Op::Auth(op))?;
+    Ok(rev)
+}
+
+/// 认证：核对密码（在这个副本上），再经日志发一个令牌。返回令牌和修订号。
+pub fn authenticate(sh: &Shared, name: &str, password: &str) -> Res<(String, i64)> {
+    {
+        let m = sh.mvcc.read().unwrap();
+        if !m.auth.enabled {
+            return Err(au::err::NOT_ENABLED.into());
+        }
+        m.auth.check_password(name, password)?;
+    }
+    let token = au::new_token(sh.status().commit + 1);
+    let rev = auth_write(
+        sh,
+        AuthOp::Authenticate {
+            name: name.to_string(),
+            token: token.clone(),
+        },
+    )?;
+    Ok((token, rev))
+}
+
+/// 认证管理：除了 Authenticate 和 AuthStatus 都要 root（看自己的用户、自己有的角色除外）
+pub fn auth_admin(sh: &Shared, ctx: &AuthCtx) -> Res<()> {
+    authorize(sh, ctx, &[Need::Admin])
+}
+
+pub fn auth_enable(sh: &Shared) -> Res<i64> {
+    auth_write(sh, AuthOp::Enable)
+}
+
+pub fn auth_disable(sh: &Shared) -> Res<i64> {
+    auth_write(sh, AuthOp::Disable)
+}
+
+pub fn auth_status(sh: &Shared) -> (bool, u64, i64) {
+    let m = sh.mvcc.read().unwrap();
+    (m.auth.enabled, m.auth.revision, m.rev)
+}
+
+pub fn user_add(sh: &Shared, name: &str, password: &str, no_password: bool) -> Res<i64> {
+    let hash = if no_password {
+        Vec::new()
+    } else {
+        au::hash_password(password)
+    };
+    auth_write(
+        sh,
+        AuthOp::UserAdd {
+            name: name.to_string(),
+            hash,
+            no_password,
+        },
+    )
+}
+
+pub fn user_delete(sh: &Shared, name: &str) -> Res<i64> {
+    auth_write(sh, AuthOp::UserDelete(name.to_string()))
+}
+
+pub fn user_change_password(sh: &Shared, name: &str, password: &str) -> Res<i64> {
+    auth_write(
+        sh,
+        AuthOp::UserChangePassword {
+            name: name.to_string(),
+            hash: au::hash_password(password),
+        },
+    )
+}
+
+pub fn user_grant_role(sh: &Shared, user: &str, role: &str) -> Res<i64> {
+    auth_write(
+        sh,
+        AuthOp::UserGrantRole {
+            user: user.to_string(),
+            role: role.to_string(),
+        },
+    )
+}
+
+pub fn user_revoke_role(sh: &Shared, user: &str, role: &str) -> Res<i64> {
+    auth_write(
+        sh,
+        AuthOp::UserRevokeRole {
+            user: user.to_string(),
+            role: role.to_string(),
+        },
+    )
+}
+
+pub fn role_add(sh: &Shared, name: &str) -> Res<i64> {
+    auth_write(sh, AuthOp::RoleAdd(name.to_string()))
+}
+
+pub fn role_delete(sh: &Shared, name: &str) -> Res<i64> {
+    auth_write(sh, AuthOp::RoleDelete(name.to_string()))
+}
+
+pub fn role_grant(sh: &Shared, role: &str, perm: Perm) -> Res<i64> {
+    auth_write(
+        sh,
+        AuthOp::RoleGrantPermission {
+            role: role.to_string(),
+            perm,
+        },
+    )
+}
+
+pub fn role_revoke(sh: &Shared, role: &str, key: &[u8], range_end: &[u8]) -> Res<i64> {
+    auth_write(
+        sh,
+        AuthOp::RoleRevokePermission {
+            role: role.to_string(),
+            key: key.to_vec(),
+            range_end: range_end.to_vec(),
+        },
+    )
+}
+
+/// 用户的角色（线性一致读）；可以看自己的（etcd 3.5 起也这样）
+pub fn user_get(sh: &Shared, ctx: &AuthCtx, name: &str) -> Res<(Vec<String>, i64)> {
+    if auth_user(sh, ctx).ok().flatten().as_deref() != Some(name) {
+        auth_admin(sh, ctx)?;
+    }
+    sh.read_barrier()?;
+    let m = sh.mvcc.read().unwrap();
+    let u = m.auth.users.get(name).ok_or(au::err::USER_NOT_FOUND)?;
+    Ok((u.roles.iter().cloned().collect(), m.rev))
+}
+
+/// 角色的权限；root 角色回一个 [ ,  ) 的读写（和 etcd 一样）；可以看自己有的角色
+pub fn role_get(sh: &Shared, ctx: &AuthCtx, name: &str) -> Res<(Vec<Perm>, i64)> {
+    let me = auth_user(sh, ctx).ok().flatten();
+    let mine = me.as_ref().is_some_and(|u| {
+        sh.mvcc
+            .read()
+            .unwrap()
+            .auth
+            .users
+            .get(u)
+            .is_some_and(|x| x.roles.contains(name))
+    });
+    if !mine {
+        auth_admin(sh, ctx)?;
+    }
+    sh.read_barrier()?;
+    let m = sh.mvcc.read().unwrap();
+    let ps = m.auth.roles.get(name).ok_or(au::err::ROLE_NOT_FOUND)?;
+    let ps = if name == au::ROOT {
+        vec![Perm {
+            typ: au::READWRITE,
+            key: Vec::new(),
+            range_end: vec![0],
+        }]
+    } else {
+        ps.clone()
+    };
+    Ok((ps, m.rev))
+}
+
+pub fn user_list(sh: &Shared) -> Res<(Vec<String>, i64)> {
+    sh.read_barrier()?;
+    let m = sh.mvcc.read().unwrap();
+    Ok((m.auth.users.keys().cloned().collect(), m.rev))
+}
+
+pub fn role_list(sh: &Shared) -> Res<(Vec<String>, i64)> {
+    sh.read_barrier()?;
+    let m = sh.mvcc.read().unwrap();
+    Ok((m.auth.roles.keys().cloned().collect(), m.rev))
 }
 
 #[cfg(test)]

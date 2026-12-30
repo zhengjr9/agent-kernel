@@ -578,6 +578,11 @@ impl Raft {
 
     // ------------------------------------------------------------------ 配置
 
+    /// 有还没应用完的配置变更
+    pub fn pending_conf(&self) -> bool {
+        self.pending_conf_index > self.applied
+    }
+
     pub fn is_voter(&self, id: Id) -> bool {
         self.conf.voters.contains(&id)
     }

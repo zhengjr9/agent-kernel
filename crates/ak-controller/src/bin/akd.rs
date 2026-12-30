@@ -60,6 +60,10 @@ const HELP: &str = "akd [选项]
                       几个集群的模拟节点在同一台机器上时给每个集群不重叠的起点
   --fed-gateway ADDR  成员集群：联邦网关监听地址（比如 0.0.0.0:7443）。别的成员经这里访问本集群导出的 Service
                       （双向 TLS，证书由联邦签发、写在 Secret fed-system/fed-gateway 里，加入联邦之前拒绝所有连接）
+  --fed-tunnel ADDR   联邦控制面：拉模式的成员从这里连进来（TLS，证书由联邦 CA 签，名字 tunnel.fed.ak.agent）
+  --fed-pull ADDR[,ADDR…] --fed-cluster NAME --fed-pull-token T --fed-ca FILE [--fed-pull-as USER[:GROUP,…]]
+                      成员集群的拉模式：自己连到联邦的 --fed-tunnel（akctl fed join NAME --pull 给出令牌和 CA），
+                      联邦经这条连接访问本集群的 API，按 --fed-pull-as 的身份执行（默认管理员）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
   AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
@@ -95,6 +99,13 @@ fn main() {
     let mut dns_upstream: Option<std::net::SocketAddr> = None;
     let mut federation: Option<String> = None;
     let mut fed_gateway: Option<String> = None;
+    // 拉模式的联邦：联邦这边的隧道监听地址；成员这边的 (地址, 集群, 令牌, CA 文件, 身份)
+    let mut fed_tunnel: Option<String> = None;
+    let mut fed_pull: Option<String> = None;
+    let mut fed_cluster: Option<String> = None;
+    let mut fed_pull_token: Option<String> = None;
+    let mut fed_ca: Option<String> = None;
+    let mut fed_pull_as: Option<String> = None;
     let mut hook_keys = Vec::new();
     let mut image_cache: Option<PathBuf> = None;
     let mut insecure_registries: Vec<String> = Vec::new();
@@ -148,6 +159,12 @@ fn main() {
                 federation = Some(n)
             }
             "--fed-gateway" => fed_gateway = Some(val("--fed-gateway")),
+            "--fed-tunnel" => fed_tunnel = Some(val("--fed-tunnel")),
+            "--fed-pull" => fed_pull = Some(val("--fed-pull")),
+            "--fed-cluster" => fed_cluster = Some(val("--fed-cluster")),
+            "--fed-pull-token" => fed_pull_token = Some(val("--fed-pull-token")),
+            "--fed-ca" => fed_ca = Some(val("--fed-ca")),
+            "--fed-pull-as" => fed_pull_as = Some(val("--fed-pull-as")),
             "--pod-index-base" => {
                 let v: u32 = val("--pod-index-base")
                     .parse()
@@ -421,11 +438,63 @@ fn main() {
         let st = st.clone();
         thread::spawn(move || ak_controller::mcs::serve(l, st));
     }
+    if let Some(addr) = &fed_tunnel {
+        if federation.is_none() {
+            die("--fed-tunnel is for the federation control plane (--federation NAME)");
+        }
+        let l =
+            TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("--fed-tunnel {addr}: {e}")));
+        eprintln!("[akd] federation tunnel for pull-mode members on {addr}");
+        let st = st.clone();
+        thread::spawn(move || ak_controller::fed::tunnel::serve(l, st));
+    }
+    if let Some(addrs) = &fed_pull {
+        if federation.is_some() {
+            die("--fed-pull is for member clusters, not the federation control plane");
+        }
+        let need = |v: &Option<String>, f: &str| {
+            v.clone()
+                .unwrap_or_else(|| die(&format!("--fed-pull needs {f}")))
+        };
+        let cluster = need(&fed_cluster, "--fed-cluster");
+        let token = need(&fed_pull_token, "--fed-pull-token");
+        let ca_file = need(&fed_ca, "--fed-ca");
+        let ca = std::fs::read_to_string(&ca_file)
+            .unwrap_or_else(|e| die(&format!("--fed-ca {ca_file}: {e}")));
+        // --fed-pull-as user[:group,group]：联邦的请求在本集群按这个身份执行（RBAC 照常检查）
+        let user = match &fed_pull_as {
+            None => ak_controller::auth::User::admin(),
+            Some(v) => {
+                let (name, groups) = v.split_once(':').unwrap_or((v.as_str(), ""));
+                let mut groups: Vec<String> = groups
+                    .split(',')
+                    .filter(|g| !g.is_empty())
+                    .map(String::from)
+                    .collect();
+                groups.push("system:authenticated".into());
+                ak_controller::auth::User {
+                    name: name.to_string(),
+                    groups,
+                }
+            }
+        };
+        eprintln!("[akd] pull-mode member {cluster}: connecting to the federation at {addrs}");
+        ak_controller::fed::tunnel::start_member(
+            st.clone(),
+            addrs.split(',').map(|a| a.trim().to_string()).collect(),
+            cluster,
+            token,
+            ca,
+            user,
+        );
+    }
     if let Some(name) = federation {
         // 联邦控制面：没有节点，资源模板不在这里跑，由联邦控制器分发到成员集群
         eprintln!("[akd] federation control plane, API on http://{api_addr}");
         ak_controller::fed::start(st.clone(), name);
     } else {
+        // 加入联邦以后：自己生成网关私钥、向联邦请求证书、到期前轮换（fed/member.rs）
+        ak_controller::fed::member::start(st.clone());
         let gw = TcpListener::bind(&nodes).unwrap_or_else(|e| die(&format!("bind {nodes}: {e}")));
         eprintln!("[akd] node gateway on {nodes}, API on http://{api_addr}");
         {

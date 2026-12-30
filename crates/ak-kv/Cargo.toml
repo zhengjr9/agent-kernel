@@ -1,11 +1,15 @@
 [package]
 name = "ak-kv"
-description = "etcd 风格的复制键值存储：Raft（流水线复制、批量写盘、PreVote、CheckQuorum、ReadIndex、成员变更、换主）+ MVCC，接口兼容 etcd v3 的 JSON 网关（只用 std）"
+description = "etcd 风格的复制键值存储：Raft（流水线复制、批量写盘、PreVote、CheckQuorum、ReadIndex、成员变更、换主）+ MVCC，接口兼容 etcd v3 的 JSON 网关和 gRPC（除了 TLS 用 rustls，只用 std）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# 密码的 PBKDF2、令牌的随机数（rustls 本来就依赖它）
+ring = "0.17"
+# 客户端和副本之间的 TLS（ak-controller 本来就依赖它；ring 做密码学后端，不需要 cmake）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [[bin]]
 name = "akv"

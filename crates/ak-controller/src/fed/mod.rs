@@ -31,8 +31,10 @@
 //!    所有东西（对象、ServiceImport、Hook、网关证书），再删掉 Cluster 和它的凭据。
 pub mod ca;
 pub mod client;
+pub mod member;
 pub mod overrides;
 pub mod placement;
+pub mod tunnel;
 
 use crate::json::{self, Json};
 use crate::Shared;
@@ -56,11 +58,18 @@ pub const UNJOIN: &str = "fed.ak.agent/unjoin";
 pub const GATEWAY_SECRET: &str = "fed-gateway";
 const CA_SECRET: &str = "fed-ca";
 const VIP_CONFIGMAP: &str = "clusterset-ips";
+/// 联邦签过的网关证书：序列号 → `集群 notAfter [revoked]`，`revoke-handled.<集群>` → 处理过的吊销请求
+const CERTS_CONFIGMAP: &str = "fed-gateway-certs";
+/// Cluster 上的注解：网关证书的有效期（秒，默认一年）、吊销请求（值变了就吊销这个集群到现在为止的所有证书）
+pub const ANN_CERT_SECONDS: &str = "fed.ak.agent/gateway-certificate-seconds";
+pub const ANN_REVOKE: &str = "fed.ak.agent/revoke-certificates";
 const CRD_CLUSTERS: &str = "clusters.fed.ak.agent";
 const CRD_PP: &str = "propagationpolicies.fed.ak.agent";
 const CRD_CPP: &str = "clusterpropagationpolicies.fed.ak.agent";
 const CRD_OP: &str = "overridepolicies.fed.ak.agent";
 const CRD_RB: &str = "resourcebindings.fed.ak.agent";
+const CRD_COP: &str = "clusteroverridepolicies.fed.ak.agent";
+const CRD_CRB: &str = "clusterresourcebindings.fed.ak.agent";
 
 // ------------------------------------------------------------------ CRD
 
@@ -152,7 +161,88 @@ pub fn federation_crds() -> Vec<String> {
                 ("Ready", "string", ".status.ready"),
             ],
         ),
+        // 后来加的：集群范围的覆盖策略（对所有命名空间和集群范围的资源，先于 OverridePolicy 应用）、
+        // 集群范围资源和 Hook 的绑定（以前放在 fed-system 的 ResourceBinding 里）
+        crd(
+            GROUP,
+            "ClusterOverridePolicy",
+            "clusteroverridepolicies",
+            &["cop"],
+            false,
+            true,
+            &[],
+        ),
+        crd(
+            GROUP,
+            "ClusterResourceBinding",
+            "clusterresourcebindings",
+            &["crb"],
+            false,
+            true,
+            &[
+                ("Kind", "string", ".spec.resource.kind"),
+                ("Resource", "string", ".spec.resource.name"),
+                ("Scheduled", "string", ".status.placement"),
+                ("Ready", "string", ".status.ready"),
+            ],
+        ),
     ]
+}
+
+/// 绑定的路径：命名空间是空的是 ClusterResourceBinding
+fn binding_base(ns: &str) -> String {
+    if ns.is_empty() {
+        format!("/apis/{API}/clusterresourcebindings")
+    } else {
+        format!("/apis/{API}/namespaces/{ns}/resourcebindings")
+    }
+}
+
+/// 登记表里 `cluster` 的证书都标成吊销，返回新吊销的个数
+fn revoke_in(reg: &mut BTreeMap<String, String>, cluster: &str) -> usize {
+    let mut n = 0;
+    for (k, v) in reg.iter_mut() {
+        if k.starts_with("revoke-handled.") {
+            continue;
+        }
+        let f: Vec<&str> = v.split_whitespace().collect();
+        if f.first() == Some(&cluster) && f.get(2) != Some(&"revoked") {
+            *v = format!("{} {} revoked", f[0], f.get(1).unwrap_or(&"0"));
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 在成员里写联邦管的 ConfigMap（`fed-system` 里，只有一个键 `serials`）
+fn write_member_configmap(m: &Member, name: &str, fed: &str, serials: &str) -> Result<(), String> {
+    let path = format!("/api/v1/namespaces/{NS}/configmaps/{name}");
+    let body = obj(vec![
+        ("apiVersion", s("v1")),
+        ("kind", s("ConfigMap")),
+        (
+            "metadata",
+            obj(vec![
+                ("name", s(name)),
+                ("namespace", s(NS)),
+                ("labels", obj(vec![(MANAGED_BY, s(fed))])),
+            ]),
+        ),
+        ("data", obj(vec![("serials", s(serials))])),
+    ])
+    .to_string();
+    let (mut code, mut b) = m.req("PUT", &path, &body)?;
+    if code == 404 {
+        (code, b) = m.req(
+            "POST",
+            &format!("/api/v1/namespaces/{NS}/configmaps"),
+            &body,
+        )?;
+    }
+    if code >= 300 {
+        return Err(format!("write {name}: HTTP {code}: {}", client::msg(&b)));
+    }
+    Ok(())
 }
 
 /// 成员集群里的多集群服务 CRD（KEP-1645，`multicluster.x-k8s.io/v1alpha1`）。
@@ -290,33 +380,64 @@ fn hex(h: u64) -> String {
 
 // ------------------------------------------------------------------ 启动
 
-/// 联邦模式的启动：注册 CRD、准备 CA，再起控制器线程。
+/// 联邦模式的启动：起控制器线程。注册 CRD、准备 CA 在控制器线程里、当上主副本以后做
+/// （开了高可用时，启动的那一刻谁都还不是主副本，跟随者上的写也会被拒绝）。
 pub fn start(st: Shared, name: String) {
+    eprintln!("[fed] federation {name:?}: control plane for member clusters (no nodes, no workload controllers)");
+    std::thread::spawn(move || run(st, name));
+}
+
+/// 注册联邦的 CRD（没有的才建）、准备 CA。主副本上做；成功了返回 true。
+fn ensure_setup(st: &Shared, name: &str) -> bool {
+    let mut ok = true;
     for c in federation_crds() {
         let j = Json::parse(&c).expect("builtin CRD");
         let n = str_at(&j, &["metadata", "name"]).to_string();
         if api_json(
-            &st,
+            st,
             &format!("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{n}"),
         )
         .is_none()
         {
             let (code, body) = api(
-                &st,
+                st,
                 "POST",
                 "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
                 &c,
             );
-            if code >= 300 {
+            if code >= 300 && code != 409 {
                 eprintln!("[fed] register {n}: HTTP {code}: {}", client::msg(&body));
+                ok = false;
             }
         }
     }
-    if let Err(e) = ensure_ca(&st, &name) {
+    if let Err(e) = ensure_ca(st, name) {
         eprintln!("[fed] federation CA: {e}");
+        ok = false;
     }
-    eprintln!("[fed] federation {name:?}: control plane for member clusters (no nodes, no workload controllers)");
-    std::thread::spawn(move || run(st, name));
+    // 拉模式的隧道地址：akctl fed join --pull 从这里读（主副本的地址）
+    if let Some(addr) = tunnel::ADDR.lock().unwrap().clone() {
+        let body = obj(vec![
+            ("apiVersion", s("v1")),
+            ("kind", s("ConfigMap")),
+            (
+                "metadata",
+                obj(vec![("name", s(tunnel::CONFIGMAP)), ("namespace", s(NS))]),
+            ),
+            ("data", obj(vec![("address", s(&addr))])),
+        ])
+        .to_string();
+        let path = format!("/api/v1/namespaces/{NS}/configmaps/{}", tunnel::CONFIGMAP);
+        if api(st, "PUT", &path, &body).0 == 404 {
+            let _ = api(
+                st,
+                "POST",
+                &format!("/api/v1/namespaces/{NS}/configmaps"),
+                &body,
+            );
+        }
+    }
+    ok
 }
 
 fn ensure_ca(st: &Shared, fed: &str) -> Result<(), String> {
@@ -371,6 +492,9 @@ struct ClusterObj {
     zone: String,
     labels: Vec<(String, String)>,
     unjoin: bool,
+    /// 网关证书的有效期（秒）和吊销请求（注解 `fed.ak.agent/gateway-certificate-seconds` / `revoke-certificates`）
+    cert_secs: u64,
+    revoke: String,
 }
 
 fn parse_cluster(j: &Json) -> ClusterObj {
@@ -390,20 +514,36 @@ fn parse_cluster(j: &Json) -> ClusterObj {
         "" => lab(&["zone", "topology.kubernetes.io/zone"]),
         z => z.to_string(),
     };
+    // 拉模式：成员自己连进来，没有 API 地址和凭据，只有加入令牌（Secret `<集群>-pull`）
+    let pull = str_at(&spec, &["syncMode"]) == "Pull";
     ClusterObj {
-        endpoint: str_at(&spec, &["apiEndpoint"]).to_string(),
-        secret: (
-            match str_at(&spec, &["secretRef", "namespace"]) {
-                "" => NS.to_string(),
-                x => x.to_string(),
-            },
-            match str_at(&spec, &["secretRef", "name"]) {
-                "" => format!("{name}-credentials"),
-                x => x.to_string(),
-            },
-        ),
+        endpoint: if pull {
+            format!("tunnel://{name}")
+        } else {
+            str_at(&spec, &["apiEndpoint"]).to_string()
+        },
+        secret: if pull {
+            (NS.to_string(), format!("{name}-pull"))
+        } else {
+            (
+                match str_at(&spec, &["secretRef", "namespace"]) {
+                    "" => NS.to_string(),
+                    x => x.to_string(),
+                },
+                match str_at(&spec, &["secretRef", "name"]) {
+                    "" => format!("{name}-credentials"),
+                    x => x.to_string(),
+                },
+            )
+        },
         gateway: Some(str_at(&spec, &["gatewayEndpoint"]).to_string()).filter(|g| !g.is_empty()),
         unjoin: labels.iter().any(|(k, v)| k == UNJOIN && v == "true"),
+        cert_secs: str_at(j, &["metadata", "annotations", ANN_CERT_SECONDS])
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 10)
+            .unwrap_or(365 * 86400),
+        revoke: str_at(j, &["metadata", "annotations", ANN_REVOKE]).to_string(),
         name,
         region,
         zone,
@@ -495,6 +635,8 @@ struct Health {
     written_at: Option<Instant>,
     /// 上次引导（CRD、网关证书）的时间
     booted: Option<Instant>,
+    /// 上次报过的网关证书错误（一样的不再报）
+    cert_err: String,
 }
 
 impl Health {
@@ -521,6 +663,16 @@ impl Sel {
             && self.ns.as_ref().is_none_or(|n| *n == t.ns)
             && self.name.as_ref().is_none_or(|n| *n == t.name)
             && self.labels.as_ref().is_none_or(|l| l.matches(&t.labels))
+    }
+    /// 选择器有多精确（Karmada 的隐式优先级）：按名字 3、按标签 2、只按类型 1
+    fn specificity(&self) -> u8 {
+        if self.name.is_some() {
+            3
+        } else if self.labels.is_some() {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -605,6 +757,8 @@ struct Policy {
     raw: String,
     overwrite: bool,
     failover: Failover,
+    /// `propagateDeps: true`：工作负载引用的 ConfigMap、Secret、PVC、ServiceAccount 跟着分到同样的集群
+    propagate_deps: bool,
 }
 
 impl Policy {
@@ -646,6 +800,7 @@ fn parse_policy(j: &Json, cluster_scoped: bool) -> Result<Policy, String> {
         ),
         overwrite: conflict,
         failover: Failover::parse(spec.get("failover"))?,
+        propagate_deps: spec.get("propagateDeps").and_then(Json::bool) == Some(true),
     })
 }
 
@@ -735,11 +890,12 @@ struct Tmpl {
 }
 
 impl Tmpl {
+    /// 绑定的 (命名空间, 名字)：集群范围的资源和 Hook 的命名空间是空的（ClusterResourceBinding）
     fn binding_key(&self) -> (String, String) {
-        let ns = if self.namespaced {
+        let ns = if self.namespaced && self.hook.is_none() {
             self.ns.clone()
         } else {
-            NS.to_string()
+            String::new()
         };
         let base = match &self.hook {
             Some((id, ..)) => format!("hook-{id}"),
@@ -757,9 +913,123 @@ impl Tmpl {
             .collect();
         (ns, name)
     }
+    /// 能按副本划分的数：Deployment 这些是 `spec.replicas`；Job 是 `spec.parallelism`（没写是 1），
+    /// CronJob 是 `spec.jobTemplate.spec.parallelism`（completions 按同样的比例分，见 `split_job`）
     fn replicas(&self) -> Option<u64> {
-        self.obj.at(&["spec", "replicas"]).and_then(Json::u64)
+        match self.kind.as_str() {
+            "Job" => Some(
+                self.obj
+                    .at(&["spec", "parallelism"])
+                    .and_then(Json::u64)
+                    .unwrap_or(1),
+            ),
+            "CronJob" => Some(
+                self.obj
+                    .at(&["spec", "jobTemplate", "spec", "parallelism"])
+                    .and_then(Json::u64)
+                    .unwrap_or(1),
+            ),
+            _ => self.obj.at(&["spec", "replicas"]).and_then(Json::u64),
+        }
     }
+}
+
+/// 按 `shares`（每个集群分到的 parallelism）的比例分 `total`（Job 的 completions）：
+/// 每个集群都是完整的 parallelism（Duplicated）时每个集群都是完整的 completions；
+/// 否则最大余数法，余数一样时按集群名。返回 `me` 的份数。
+pub fn split_job(total: u64, shares: &[(String, u64)], full: u64, me: &str) -> u64 {
+    let sum: u64 = shares.iter().map(|x| x.1).sum();
+    if sum == 0 || shares.iter().all(|x| x.1 == full) {
+        return total;
+    }
+    let mut parts: Vec<(String, u64, u64)> = shares
+        .iter()
+        .map(|(c, r)| {
+            let exact = total as u128 * *r as u128;
+            (
+                c.clone(),
+                (exact / sum as u128) as u64,
+                (exact % sum as u128) as u64,
+            )
+        })
+        .collect();
+    let mut left = total - parts.iter().map(|p| p.1).sum::<u64>();
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|a, b| {
+        parts[*b]
+            .2
+            .cmp(&parts[*a].2)
+            .then(parts[*a].0.cmp(&parts[*b].0))
+    });
+    for i in order {
+        if left == 0 {
+            break;
+        }
+        parts[i].1 += 1;
+        left -= 1;
+    }
+    parts.iter().find(|p| p.0 == me).map(|p| p.1).unwrap_or(0)
+}
+
+/// 工作负载的 Pod 模板引用的对象：(kind, 名字)。卷（configMap / secret / persistentVolumeClaim / projected）、
+/// env 的 valueFrom、envFrom（Pod 一级和每个容器的）、serviceAccountName、imagePullSecrets。
+pub fn pod_deps(kind: &str, o: &Json) -> Vec<(String, String)> {
+    let path: &[&str] = match kind {
+        "Pod" => &["spec"],
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+            &["spec", "template", "spec"]
+        }
+        "CronJob" => &["spec", "jobTemplate", "spec", "template", "spec"],
+        _ => return vec![],
+    };
+    let Some(ps) = o.at(path) else { return vec![] };
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut add = |k: &str, n: &str| {
+        if !n.is_empty() {
+            out.insert((k.to_string(), n.to_string()));
+        }
+    };
+    let arr = |j: &Json, k: &str| j.get(k).and_then(Json::arr).unwrap_or(&[]).to_vec();
+    for v in arr(ps, "volumes") {
+        add("ConfigMap", str_at(&v, &["configMap", "name"]));
+        add("Secret", str_at(&v, &["secret", "secretName"]));
+        add(
+            "PersistentVolumeClaim",
+            str_at(&v, &["persistentVolumeClaim", "claimName"]),
+        );
+        for src in v
+            .at(&["projected", "sources"])
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+        {
+            add("ConfigMap", str_at(src, &["configMap", "name"]));
+            add("Secret", str_at(src, &["secret", "name"]));
+        }
+    }
+    let mut envs = vec![ps.clone()];
+    envs.extend(arr(ps, "containers"));
+    envs.extend(arr(ps, "initContainers"));
+    for c in &envs {
+        for e in arr(c, "env") {
+            add(
+                "ConfigMap",
+                str_at(&e, &["valueFrom", "configMapKeyRef", "name"]),
+            );
+            add("Secret", str_at(&e, &["valueFrom", "secretKeyRef", "name"]));
+        }
+        for e in arr(c, "envFrom") {
+            add("ConfigMap", str_at(&e, &["configMapRef", "name"]));
+            add("Secret", str_at(&e, &["secretRef", "name"]));
+        }
+    }
+    match str_at(ps, &["serviceAccountName"]) {
+        "" | "default" => {}
+        sa => add("ServiceAccount", sa),
+    }
+    for s in arr(ps, "imagePullSecrets") {
+        add("Secret", str_at(&s, &["name"]));
+    }
+    out.into_iter().collect()
 }
 
 /// 不分发的对象：系统自带的、联邦自己的。
@@ -981,6 +1251,8 @@ struct Binding {
     overwrite: bool,
     /// 策略解析不了时保留的上一次的 `spec.policy`（调度结果原样保留，见 `frozen`）
     frozen: Option<Json>,
+    /// 依赖分发：这个对象是被哪些工作负载带过去的（`spec.requiredBy`，见 `pod_deps`）
+    required_by: Vec<String>,
 }
 
 fn binding_spec_json(b: &Binding, t: &Tmpl, p: Option<&Policy>) -> Json {
@@ -1026,6 +1298,12 @@ fn binding_spec_json(b: &Binding, t: &Tmpl, p: Option<&Policy>) -> Json {
         spec.push(("policy", obj(pr)));
     } else if let Some(r) = &b.frozen {
         spec.push(("policy", r.clone()));
+    }
+    if !b.required_by.is_empty() {
+        spec.push((
+            "requiredBy",
+            Json::Arr(b.required_by.iter().map(|x| s(x)).collect()),
+        ));
     }
     obj(spec)
 }
@@ -1109,6 +1387,8 @@ struct Ctl {
     tick: u64,
     /// 正在退出的集群：开始清理的时间
     unjoining: BTreeMap<String, Instant>,
+    /// 写到每个成员里的吊销列表（没变不再写）
+    revoked_sent: BTreeMap<String, String>,
 }
 
 pub fn run(st: Shared, fed: String) {
@@ -1121,13 +1401,36 @@ pub fn run(st: Shared, fed: String) {
         export_status: BTreeMap::new(),
         tick: 0,
         unjoining: BTreeMap::new(),
+        revoked_sent: BTreeMap::new(),
     };
+    let mut set_up = false;
+    let mut was_leader = false;
     loop {
         let t0 = Instant::now();
-        // 联邦控制面开了高可用（--peers）时只有主副本跑控制器
+        // 联邦控制面开了高可用（--peers）时只有主副本跑控制器；跟随者什么都不做（不探测成员、不写状态）
         if !c.st.lock().unwrap().is_leader() {
+            if was_leader {
+                eprintln!(
+                    "[fed] no longer the leader: federation controllers stop on this replica"
+                );
+                was_leader = false;
+                set_up = false;
+            }
             std::thread::sleep(Duration::from_millis(500));
             continue;
+        }
+        if !was_leader {
+            eprintln!("[fed] this replica is the leader: running the federation controllers");
+            was_leader = true;
+            // 新的主副本从头开始：健康状况重新探测（容忍期从现在算），见过的成员从 Cluster 对象重新读
+            c.health.clear();
+        }
+        if !set_up {
+            set_up = ensure_setup(&c.st, &c.fed);
+            if !set_up {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
         }
         c.tick += 1;
         c.round();
@@ -1143,6 +1446,9 @@ impl Ctl {
     fn member_of(&self, c: &ClusterObj) -> Result<Member, String> {
         if c.endpoint.is_empty() {
             return Err("spec.apiEndpoint is empty".into());
+        }
+        if c.endpoint.starts_with("tunnel://") {
+            return Member::new(&c.name, &c.endpoint, None, None);
         }
         let data = secret_data(&self.st, &c.secret.0, &c.secret.1);
         let token = data.as_ref().and_then(|d| d.get("token").cloned());
@@ -1220,6 +1526,35 @@ impl Ctl {
                     Err(e) => eprintln!("[fed] bootstrap {}: {e}", c.name),
                 }
             }
+            // 网关证书（签成员发来的 CSR、吊销）每轮都看，轮换和吊销不用等 30 秒
+            let ready = self.health.get(&c.name).is_some_and(|h| h.ready);
+            if ready && !c.unjoin {
+                if let Err(e) = self.gateway_cert(c, m) {
+                    let h = self.health.get_mut(&c.name).unwrap();
+                    if h.cert_err != e {
+                        eprintln!("[fed] gateway certificate for {}: {e}", c.name);
+                        h.cert_err = e;
+                    }
+                } else if let Some(h) = self.health.get_mut(&c.name) {
+                    h.cert_err.clear();
+                }
+            }
+        }
+        // 吊销列表发到每个健康的成员
+        let revoked = self.revoked_list();
+        for c in &clusters {
+            let Some(Ok(m)) = members.get(&c.name) else {
+                continue;
+            };
+            if c.unjoin || !self.health.get(&c.name).is_some_and(|h| h.ready) {
+                continue;
+            }
+            if self.revoked_sent.get(&c.name) == Some(&revoked) {
+                continue;
+            }
+            if write_member_configmap(m, member::REVOKED_CONFIGMAP, &self.fed, &revoked).is_ok() {
+                self.revoked_sent.insert(c.name.clone(), revoked.clone());
+            }
         }
         // 3. 退出
         for c in clusters.iter().filter(|c| c.unjoin) {
@@ -1231,6 +1566,7 @@ impl Ctl {
         let tmpls = load_templates(&self.st);
         let prev: BTreeMap<(String, String), Json> = custom_objs(&self.st, CRD_RB)
             .into_iter()
+            .chain(custom_objs(&self.st, CRD_CRB))
             .map(|j| {
                 (
                     (
@@ -1252,6 +1588,47 @@ impl Ctl {
                     }
                 }
             }
+        }
+        // 依赖分发：策略写了 propagateDeps 的工作负载，它引用的对象（自己没有策略的）跟着放到同样的集群
+        let bound: BTreeSet<usize> = bindings.iter().map(|b| b.tmpl).collect();
+        let mut deps: BTreeMap<usize, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+        for b in &bindings {
+            let Some(pi) = b.policy else { continue };
+            if !policies[pi].propagate_deps {
+                continue;
+            }
+            let t = &tmpls[b.tmpl];
+            for (kind, name) in pod_deps(&t.kind, &t.obj) {
+                let Some(j) = tmpls.iter().position(|x| {
+                    x.api == "v1" && x.kind == kind && x.ns == t.ns && x.name == name
+                }) else {
+                    continue;
+                };
+                if bound.contains(&j) {
+                    continue;
+                }
+                let e = deps.entry(j).or_default();
+                e.0.insert(format!("{}/{}/{}", t.kind, t.ns, t.name));
+                e.1.extend(b.clusters.iter().map(|(c, _)| c.clone()));
+            }
+        }
+        for (j, (req, cls)) in deps {
+            let (ns, name) = tmpls[j].binding_key();
+            bindings.push(Binding {
+                ns,
+                name,
+                tmpl: j,
+                policy: None,
+                error: None,
+                clusters: cls.into_iter().map(|c| (c, 0)).collect(),
+                evicted: vec![],
+                schedule_key: String::new(),
+                tasks: vec![],
+                replicas: None,
+                overwrite: false,
+                frozen: None,
+                required_by: req.into_iter().collect(),
+            });
         }
         // 5. 每个集群要有的对象
         let infos: BTreeMap<String, ClusterInfo> = active
@@ -1361,7 +1738,11 @@ impl Ctl {
             .iter()
             .filter_map(|c| Some((c.name.clone(), c.gateway.clone()?)))
             .collect();
-        self.sync_mcs(&ready_members, &gws);
+        let topo: BTreeMap<String, (String, String)> = active
+            .iter()
+            .map(|c| (c.name.clone(), (c.region.clone(), c.zone.clone())))
+            .collect();
+        self.sync_mcs(&ready_members, &gws, &topo);
     }
 
     fn observe(&mut self, c: &ClusterObj, r: Result<Probe, String>) {
@@ -1375,6 +1756,7 @@ impl Ctl {
             written: String::new(),
             written_at: None,
             booted: None,
+            cert_err: String::new(),
         });
         let (ready, msg) = match &r {
             Ok(p) if p.ready_nodes > 0 => (
@@ -1532,20 +1914,36 @@ impl Ctl {
                 eprintln!("[fed] installed {name} in {}", c.name);
             }
         }
-        // 网关证书：联邦 CA 签，CN 是集群名
+        Ok(())
+    }
+
+    /// 网关证书：成员自己生成私钥、发 CSR（ConfigMap `fed-system/fed-gateway-csr`，见 `member.rs`），
+    /// 联邦查过 CN 以后给请求里的公钥签证书，只把证书写回成员的 Secret `fed-system/fed-gateway`。
+    /// 还没有 CSR 时先写一个没有证书的 Secret（集群名、CA、网关地址、拓扑），成员看到它才开始请求。
+    fn gateway_cert(&self, c: &ClusterObj, m: &Member) -> Result<(), String> {
         let ca = secret_data(&self.st, NS, CA_SECRET).ok_or("federation CA secret is missing")?;
         let (ca_crt, ca_key) = (
             ca.get("tls.crt").cloned().unwrap_or_default(),
             ca.get("tls.key").cloned().unwrap_or_default(),
         );
+        // 吊销请求：这个集群到现在为止签过的证书都吊销（成员看到以后换新私钥重新请求）
+        if !c.revoke.is_empty() {
+            let mut reg = self.cert_registry();
+            let hk = format!("revoke-handled.{}", c.name);
+            if reg.get(&hk) != Some(&c.revoke) {
+                let n = revoke_in(&mut reg, &c.name);
+                reg.insert(hk, c.revoke.clone());
+                self.save_registry(&reg)?;
+                eprintln!(
+                    "[fed] revoked {n} gateway certificate(s) of {} on request",
+                    c.name
+                );
+            }
+        }
         let gw = c.gateway.clone().unwrap_or_default();
-        let want_id = hex(json::fnv(&format!("{}|{gw}|{ca_crt}|{}", c.name, self.fed)));
         let path = format!("/api/v1/namespaces/{NS}/secrets/{GATEWAY_SECRET}");
         let cur = m.get(&path)?;
         if let Some(cur) = &cur {
-            if str_at(cur, &["metadata", "annotations", "fed.ak.agent/issued-for"]) == want_id {
-                return Ok(());
-            }
             if let Some(owner) = cur
                 .at(&["metadata", "labels", MANAGED_BY])
                 .and_then(Json::str)
@@ -1557,21 +1955,77 @@ impl Ctl {
                 }
             }
         }
-        let ips: Vec<[u8; 4]> = gw
-            .rsplit_once(':')
-            .and_then(|(h, _)| ak_proto::dns::parse_ipv4(h))
-            .into_iter()
-            .collect();
-        let (crt, key) = ca::issue(
-            &ca_crt,
-            &ca_key,
-            &c.name,
-            &[ca::gateway_name(&c.name)],
-            &ips,
-            crate::state::unix_now(),
-            365 * 86400,
-        )?;
+        let csr = m
+            .get(&format!(
+                "/api/v1/namespaces/{NS}/configmaps/{}",
+                member::CSR_CONFIGMAP
+            ))?
+            .map(|j| str_at(&j, &["data", "csr.pem"]).to_string())
+            .unwrap_or_default();
+        let req = if csr.is_empty() {
+            None
+        } else {
+            let d = crate::certs::pem_decode(&csr, "CERTIFICATE REQUEST")
+                .ok_or("the member's certificate request is not a PEM CERTIFICATE REQUEST")?;
+            let (_, spki, cn, _) = crate::certs::parse_request(&d)?;
+            if cn != c.name {
+                return Err(format!(
+                    "the member asked for a certificate for {cn:?}, but it joined as {:?}",
+                    c.name
+                ));
+            }
+            Some(spki)
+        };
+        let want_id = hex(json::fnv(&format!(
+            "{}|{gw}|{ca_crt}|{}|{}|{}|{}|{}",
+            c.name,
+            self.fed,
+            c.region,
+            c.zone,
+            c.cert_secs,
+            req.as_ref()
+                .map(|k| json::b64_encode(k))
+                .unwrap_or_default()
+        )));
+        // 证书被吊销了：成员换新私钥重新请求，公钥不一样，want_id 跟着变，这里就重签
+        let have = cur
+            .as_ref()
+            .map(|c| str_at(c, &["metadata", "annotations", "fed.ak.agent/issued-for"]))
+            .unwrap_or("");
+        if have == want_id {
+            return Ok(());
+        }
         let b64 = |v: &str| s(&json::b64_encode(v.as_bytes()));
+        let mut data = vec![
+            ("ca.crt", b64(&ca_crt)),
+            ("cluster", b64(&c.name)),
+            ("federation", b64(&self.fed)),
+            ("gateway", b64(&gw)),
+            // 本集群的拓扑：按拓扑选端点集群时调用方要知道自己在哪
+            ("region", b64(&c.region)),
+            ("zone", b64(&c.zone)),
+        ];
+        let mut issued = None;
+        if let Some(spki) = &req {
+            let ips: Vec<[u8; 4]> = gw
+                .rsplit_once(':')
+                .and_then(|(h, _)| ak_proto::dns::parse_ipv4(h))
+                .into_iter()
+                .collect();
+            let now = crate::state::unix_now();
+            let (crt, serial) = ca::issue_for(
+                &ca_crt,
+                &ca_key,
+                &c.name,
+                &[ca::gateway_name(&c.name)],
+                &ips,
+                spki,
+                now,
+                c.cert_secs,
+            )?;
+            data.insert(0, ("tls.crt", b64(&crt)));
+            issued = Some((serial, now + c.cert_secs));
+        }
         let mut body = obj(vec![
             ("apiVersion", s("v1")),
             ("kind", s("Secret")),
@@ -1583,23 +2037,29 @@ impl Ctl {
                     ("labels", obj(vec![(MANAGED_BY, s(&self.fed))])),
                     (
                         "annotations",
-                        obj(vec![("fed.ak.agent/issued-for", s(&want_id))]),
+                        obj(vec![(
+                            "fed.ak.agent/issued-for",
+                            s(if req.is_some() { &want_id } else { "" }),
+                        )]),
                     ),
                 ]),
             ),
-            ("type", s("kubernetes.io/tls")),
             (
-                "data",
-                obj(vec![
-                    ("tls.crt", b64(&crt)),
-                    ("tls.key", b64(&key)),
-                    ("ca.crt", b64(&ca_crt)),
-                    ("cluster", b64(&c.name)),
-                    ("federation", b64(&self.fed)),
-                    ("gateway", b64(&gw)),
-                ]),
+                "type",
+                s(cur
+                    .as_ref()
+                    .map(|c| str_at(c, &["type"]))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("Opaque")),
             ),
+            ("data", obj(data)),
         ]);
+        // 登记序列号（吊销要用）
+        if let Some((serial, not_after)) = &issued {
+            let mut reg = self.cert_registry();
+            reg.insert(serial.clone(), format!("{} {not_after}", c.name));
+            self.save_registry(&reg)?;
+        }
         let (code, b) = if let Some(cur) = cur {
             if let Some(rv) = cur.at(&["metadata", "resourceVersion"]) {
                 body.get_mut("metadata")
@@ -1620,8 +2080,95 @@ impl Ctl {
                 client::msg(&b)
             ));
         }
-        eprintln!("[fed] issued the gateway certificate for {}", c.name);
+        match &issued {
+            Some((serial, _)) => eprintln!(
+                "[fed] signed the gateway certificate request of {} (serial {serial}, {}s)",
+                c.name, c.cert_secs
+            ),
+            None => eprintln!(
+                "[fed] {}: waiting for the member's gateway certificate request",
+                c.name
+            ),
+        }
         Ok(())
+    }
+
+    /// 联邦签过的证书的登记表（联邦自己的 ConfigMap）
+    fn cert_registry(&self) -> BTreeMap<String, String> {
+        api_json(
+            &self.st,
+            &format!("/api/v1/namespaces/{NS}/configmaps/{CERTS_CONFIGMAP}"),
+        )
+        .and_then(|j| j.get("data").cloned())
+        .and_then(|d| {
+            d.obj().map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+    }
+
+    fn save_registry(&self, reg: &BTreeMap<String, String>) -> Result<(), String> {
+        // 过期了的证书不用再记（吊销列表只要还没过期的）
+        let now = crate::state::unix_now();
+        let keep: Vec<(String, Json)> = reg
+            .iter()
+            .filter(|(k, v)| {
+                k.starts_with("revoke-handled.")
+                    || v.split_whitespace()
+                        .nth(1)
+                        .and_then(|t| t.parse::<u64>().ok())
+                        .is_none_or(|t| t > now)
+            })
+            .map(|(k, v)| (k.clone(), s(v)))
+            .collect();
+        let body = obj(vec![
+            ("apiVersion", s("v1")),
+            ("kind", s("ConfigMap")),
+            (
+                "metadata",
+                obj(vec![("name", s(CERTS_CONFIGMAP)), ("namespace", s(NS))]),
+            ),
+            ("data", Json::Obj(keep)),
+        ])
+        .to_string();
+        let path = format!("/api/v1/namespaces/{NS}/configmaps/{CERTS_CONFIGMAP}");
+        let (mut code, mut b) = api(&self.st, "PUT", &path, &body);
+        if code == 404 {
+            (code, b) = api(
+                &self.st,
+                "POST",
+                &format!("/api/v1/namespaces/{NS}/configmaps"),
+                &body,
+            );
+        }
+        if code >= 300 {
+            return Err(format!(
+                "certificate registry: HTTP {code}: {}",
+                client::msg(&b)
+            ));
+        }
+        Ok(())
+    }
+
+    /// 吊销了、还没过期的序列号（一行一个，排好序）
+    fn revoked_list(&self) -> String {
+        let now = crate::state::unix_now();
+        let mut v: Vec<&String> = Vec::new();
+        let reg = self.cert_registry();
+        for (k, val) in &reg {
+            let f: Vec<&str> = val.split_whitespace().collect();
+            if f.get(2) == Some(&"revoked")
+                && f.get(1)
+                    .and_then(|t| t.parse::<u64>().ok())
+                    .is_some_and(|t| t > now)
+            {
+                v.push(k);
+            }
+        }
+        v.iter().map(|x| format!("{x}\n")).collect()
     }
 
     fn unjoin(&mut self, c: &ClusterObj, m: Option<&Member>) {
@@ -1652,6 +2199,15 @@ impl Ctl {
         };
         if !done {
             return;
+        }
+        // 退出的集群的网关证书全部吊销：别的成员的网关从此不收它
+        let mut reg = self.cert_registry();
+        let n = revoke_in(&mut reg, &c.name);
+        if n > 0 && self.save_registry(&reg).is_ok() {
+            eprintln!(
+                "[fed] unjoin {}: revoked {n} gateway certificate(s)",
+                c.name
+            );
         }
         let _ = api(
             &self.st,
@@ -1713,6 +2269,19 @@ impl Ctl {
                     ops.push((ns, name, sels, spec));
                 }
                 Err(e) => self.policy_cond("overridepolicies", &ns, &name, "False", &e),
+            }
+        }
+        // ClusterOverridePolicy：命名空间记成空的（对所有命名空间都生效），排在 OverridePolicy 前面
+        // 先应用（同一个字段两边都改时 OverridePolicy 的说了算，和 Karmada 一样）
+        for j in custom_objs(&self.st, CRD_COP) {
+            let name = str_at(&j, &["metadata", "name"]).to_string();
+            let spec = j.get("spec").cloned().unwrap_or(Json::Null);
+            match parse_selectors(&spec) {
+                Ok(sels) => {
+                    self.policy_cond("clusteroverridepolicies", "", &name, "True", "");
+                    ops.push((String::new(), name, sels, spec));
+                }
+                Err(e) => self.policy_cond("clusteroverridepolicies", "", &name, "False", &e),
             }
         }
         ops.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
@@ -1845,6 +2414,7 @@ impl Ctl {
             replicas,
             overwrite: p.overwrite,
             frozen: None,
+            required_by: vec![],
         }
     }
 
@@ -1941,6 +2511,16 @@ impl Ctl {
                         "readyReplicas",
                         "availableReplicas",
                         "updatedReplicas",
+                        // Job
+                        "active",
+                        "succeeded",
+                        "failed",
+                        // DaemonSet
+                        "desiredNumberScheduled",
+                        "currentNumberScheduled",
+                        "numberReady",
+                        "numberAvailable",
+                        "updatedNumberScheduled",
                     ] {
                         if let Some(v) = stj.get(k).and_then(Json::u64).filter(|_| healthy) {
                             *sums.entry(k).or_default() += v;
@@ -2056,7 +2636,33 @@ impl Ctl {
                     ),
                 ),
             ];
-            if b.replicas.is_some() {
+            let sum = |k: &str| sums.get(k).copied().unwrap_or(0);
+            if t.kind == "Job" {
+                // Job：各集群的 completions 加起来就是模板的 completions
+                let want = t.obj.at(&["spec", "completions"]).and_then(Json::u64);
+                status.push((
+                    "ready",
+                    s(&match want {
+                        Some(c) => format!("{}/{c}", sum("succeeded")),
+                        None => format!("{} succeeded", sum("succeeded")),
+                    }),
+                ));
+                for k in ["active", "succeeded", "failed"] {
+                    status.push((k, n(sum(k))));
+                }
+            } else if t.kind == "DaemonSet" {
+                // DaemonSet：每个选中的集群都放一份（不能划分），每个集群的每个节点一个 Pod
+                status.push((
+                    "ready",
+                    s(&format!(
+                        "{}/{}",
+                        sum("numberReady"),
+                        sum("desiredNumberScheduled")
+                    )),
+                ));
+                status.push(("numberReady", n(sum("numberReady"))));
+                status.push(("desiredNumberScheduled", n(sum("desiredNumberScheduled"))));
+            } else if b.replicas.is_some() {
                 status.push(("ready", s(&format!("{ready_total}/{desired_total}"))));
                 status.push(("readyReplicas", n(ready_total)));
             } else {
@@ -2075,7 +2681,7 @@ impl Ctl {
                 let _ = api(
                     &self.st,
                     "DELETE",
-                    &format!("/apis/{API}/namespaces/{}/resourcebindings/{}", k.0, k.1),
+                    &format!("{}/{}", binding_base(&k.0), k.1),
                     "",
                 );
             }
@@ -2083,21 +2689,28 @@ impl Ctl {
     }
 
     fn put_binding(&self, key: &(String, String), spec: Json, status: Json, prev: Option<&Json>) {
-        let base = format!("/apis/{API}/namespaces/{}/resourcebindings", key.0);
+        let base = binding_base(&key.0);
         let spec_same = prev.and_then(|p| p.get("spec")) == Some(&spec);
         let status_same = prev.and_then(|p| p.get("status")) == Some(&status);
         if prev.is_none() {
+            let mut meta = vec![
+                ("name", s(&key.1)),
+                ("labels", obj(vec![(MANAGED_BY, s(&self.fed))])),
+            ];
+            if !key.0.is_empty() {
+                meta.push(("namespace", s(&key.0)));
+            }
             let body = obj(vec![
                 ("apiVersion", s(API)),
-                ("kind", s("ResourceBinding")),
                 (
-                    "metadata",
-                    obj(vec![
-                        ("name", s(&key.1)),
-                        ("namespace", s(&key.0)),
-                        ("labels", obj(vec![(MANAGED_BY, s(&self.fed))])),
-                    ]),
+                    "kind",
+                    s(if key.0.is_empty() {
+                        "ClusterResourceBinding"
+                    } else {
+                        "ResourceBinding"
+                    }),
                 ),
+                ("metadata", obj(meta)),
                 ("spec", spec.clone()),
             ]);
             let (code, b) = api(&self.st, "POST", &base, &body.to_string());
@@ -2216,6 +2829,7 @@ fn frozen_binding(
         tasks,
         overwrite: false,
         frozen: Some(r.clone()),
+        required_by: vec![],
     })
 }
 
@@ -2234,7 +2848,17 @@ fn pick_policy(ps: &[Policy], t: &Tmpl) -> Option<usize> {
             None => Some(i),
             Some(j) => {
                 let q = &ps[j];
-                let rank = |p: &Policy| (!p.cluster_scoped, p.priority);
+                // PropagationPolicy 先于 ClusterPropagationPolicy，再看 priority，再看选中它的选择器有多精确
+                // （按名字 > 按标签 > 只按类型），最后按名字
+                let spec = |p: &Policy| {
+                    p.selectors
+                        .iter()
+                        .filter(|s| s.matches(t))
+                        .map(Sel::specificity)
+                        .max()
+                        .unwrap_or(0)
+                };
+                let rank = |p: &Policy| (!p.cluster_scoped, p.priority, spec(p));
                 if rank(p) > rank(q) || (rank(p) == rank(q) && p.name < q.name) {
                     Some(i)
                 } else {
@@ -2255,13 +2879,39 @@ fn render(
     fed: &str,
 ) -> Result<Desired, String> {
     let mut body = clean(t);
-    if b.replicas.is_some() {
-        if let Some(spec) = body.get_mut("spec") {
-            spec.set("replicas", n(replicas));
+    if let Some(full) = b.replicas {
+        match t.kind.as_str() {
+            // Job / CronJob：parallelism 按副本分，completions 按同样的比例分
+            "Job" | "CronJob" => {
+                let path: &[&str] = if t.kind == "Job" {
+                    &["spec"]
+                } else {
+                    &["spec", "jobTemplate", "spec"]
+                };
+                let total_c = t
+                    .obj
+                    .at(&[path, &["completions"]].concat())
+                    .and_then(Json::u64);
+                let mut spec = body.at(path).cloned().unwrap_or(obj(vec![]));
+                spec.set("parallelism", n(replicas));
+                if let Some(c) = total_c {
+                    spec.set(
+                        "completions",
+                        n(split_job(c, &b.clusters, full, &info.name)),
+                    );
+                }
+                set_path(&mut body, path, spec);
+            }
+            _ => {
+                if let Some(spec) = body.get_mut("spec") {
+                    spec.set("replicas", n(replicas));
+                }
+            }
         }
     }
     for (ns, _name, sels, spec) in ops {
-        if t.namespaced && *ns != t.ns {
+        // OverridePolicy 只管自己命名空间的资源；ClusterOverridePolicy（命名空间是空的）管所有的
+        if t.namespaced && !ns.is_empty() && *ns != t.ns {
             continue;
         }
         if !sels.iter().any(|s| s.matches(t)) {
@@ -2286,6 +2936,71 @@ fn render(
         hash,
         overwrite: b.overwrite,
     })
+}
+
+/// 把 `v` 放到 `path`（中间的对象没有就建）
+fn set_path(o: &mut Json, path: &[&str], v: Json) {
+    match path.split_first() {
+        None => *o = v,
+        Some((k, rest)) => {
+            if o.get(k).is_none() {
+                o.set(k, obj(vec![]));
+            }
+            if let Some(c) = o.get_mut(k) {
+                set_path(c, rest, v);
+            }
+        }
+    }
+}
+
+/// 漂移检测：`want`（发下去的内容）里的每个字段在 `have`（成员里现在的对象）里都要一样；成员自己加的
+/// 字段不算。返回不一样的字段的路径（列表按下标比，长度不一样就是整个列表不一样）。
+pub fn drift(want: &Json, have: Option<&Json>, path: &str, out: &mut Vec<String>) {
+    match (want, have) {
+        (Json::Obj(w), Some(Json::Obj(_))) => {
+            let h = have.unwrap();
+            for (k, v) in w {
+                drift(v, h.get(k), &format!("{path}.{k}"), out);
+            }
+        }
+        (Json::Arr(w), Some(Json::Arr(h))) if w.len() == h.len() => {
+            for (i, (a, b)) in w.iter().zip(h).enumerate() {
+                drift(a, Some(b), &format!("{path}[{i}]"), out);
+            }
+        }
+        (Json::Null, None) => {}
+        (w, Some(h)) if w == h => {}
+        // 数字和字符串写法不一样但值一样（"1" 和 1）
+        (Json::Num(a), Some(Json::Str(b))) | (Json::Str(b), Some(Json::Num(a)))
+            if b.parse::<f64>().ok() == Some(*a) => {}
+        _ => out.push(path.to_string()),
+    }
+}
+
+/// 发下去以后成员自己改写了的字段（规范化、默认值）：漂移检测不看这些，免得每轮都改一遍。
+/// (集群, 对象路径, 内容哈希) → 字段
+type Normalized = BTreeMap<(String, String, String), BTreeSet<String>>;
+static NORMALIZED: std::sync::Mutex<Normalized> = std::sync::Mutex::new(BTreeMap::new());
+
+/// 要比的部分：去掉服务端字段以后的内容（metadata 只比 labels 和 annotations）
+fn drift_view(j: &Json) -> Json {
+    let mut v = j.clone();
+    if let Json::Obj(items) = &mut v {
+        items.retain(|(k, _)| k != "status");
+        for (k, m) in items.iter_mut() {
+            if k == "metadata" {
+                let keep: Vec<(String, Json)> = m
+                    .obj()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|(k, _)| k == "labels" || k == "annotations")
+                    .cloned()
+                    .collect();
+                *m = Json::Obj(keep);
+            }
+        }
+    }
+    v
 }
 
 /// 联邦里注册的自定义资源（成员里回收时也要列这些）：(apiVersion, plural, 命名空间)
@@ -2412,9 +3127,28 @@ fn apply_one(m: &Member, fed: &str, d: &Desired) -> Applied {
                     if owner.is_empty() { String::new() } else { format!(" (it belongs to {owner:?})") }
                 ));
             }
+            // 漂移：哈希和副本数以外，发下去的每个字段（成员自己规范化了的除外）都要还是那样
+            let nkey = (m.name.clone(), d.path.clone(), d.hash.clone());
+            let mut diffs = Vec::new();
+            drift(&drift_view(&d.body), Some(&cur), "", &mut diffs);
+            {
+                let norm = NORMALIZED.lock().unwrap();
+                if let Some(ign) = norm.get(&nkey) {
+                    diffs.retain(|p| !ign.contains(p));
+                }
+            }
             let same = str_at(&cur, &["metadata", "annotations", ANN_HASH]) == d.hash
                 && owner == fed
-                && cur.at(&["spec", "replicas"]) == d.body.at(&["spec", "replicas"]);
+                && cur.at(&["spec", "replicas"]) == d.body.at(&["spec", "replicas"])
+                && diffs.is_empty();
+            if !diffs.is_empty() && str_at(&cur, &["metadata", "annotations", ANN_HASH]) == d.hash {
+                eprintln!(
+                    "[fed] {}: {} drifted ({}): correcting it",
+                    m.name,
+                    d.path,
+                    diffs.join(", ")
+                );
+            }
             if same {
                 return Applied {
                     ok: true,
@@ -2443,6 +3177,16 @@ fn apply_one(m: &Member, fed: &str, d: &Desired) -> Applied {
             };
             if code >= 300 {
                 return fail(format!("update: HTTP {code}: {}", client::msg(&b)));
+            }
+            // 成员把哪些字段改写了（默认值、规范化）：记下来，以后不当漂移
+            if let Ok(after) = Json::parse(&b) {
+                let mut still = Vec::new();
+                drift(&drift_view(&d.body), Some(&after), "", &mut still);
+                let mut norm = NORMALIZED.lock().unwrap();
+                norm.retain(|k, _| !(k.0 == nkey.0 && k.1 == nkey.1 && k.2 != nkey.2));
+                if !still.is_empty() {
+                    norm.entry(nkey.clone()).or_default().extend(still);
+                }
             }
             eprintln!(
                 "[fed] {}: {} {}",
@@ -2628,12 +3372,34 @@ struct Exporter {
     endpoints: u64,
     backends: u64,
     created: String,
+    /// ServiceExport 的注解 `fed.ak.agent/weight`（按权重选端点集群时用，默认 1）
+    weight: u64,
+    /// ServiceExport 的注解 `fed.ak.agent/endpoint-selection`（最早导出的那个集群的说了算）
+    selection: String,
+    region: String,
+    zone: String,
+    /// 导出的是无头服务（`clusterIP: None`）：ServiceImport 是 Headless 类型，每个集群一个地址
+    headless: bool,
+    /// 端点 Pod 的名字（无头服务的 `<pod>.<集群>.<svc>.<ns>.svc.clusterset.local` 和 SRV 用）
+    hosts: Vec<String>,
+    /// 后端 Pod 的标签（Service 的选择器）和端口（第一个端口的 targetPort）：调用方的出站策略按这个判断
+    selector: Json,
+    target_port: u64,
 }
+
+/// ServiceExport 上选端点集群的注解
+pub const ANN_WEIGHT: &str = "fed.ak.agent/weight";
+pub const ANN_SELECTION: &str = "fed.ak.agent/endpoint-selection";
 
 impl Ctl {
     /// ServiceExport → ServiceImport：每个健康成员里导出的 Service 汇总起来，在所有成员里建同名的
     /// ServiceImport（clusterset 虚拟 IP、端口、哪些集群导出了它和它们的网关地址）。
-    fn sync_mcs(&mut self, members: &[(String, Member)], gws: &BTreeMap<String, String>) {
+    fn sync_mcs(
+        &mut self,
+        members: &[(String, Member)],
+        gws: &BTreeMap<String, String>,
+        topo: &BTreeMap<String, (String, String)>,
+    ) {
         // (ns, 名字) → 导出它的集群
         let mut imports: BTreeMap<(String, String), Vec<Exporter>> = BTreeMap::new();
         let mut export_status: Vec<(String, String, String, Json)> = Vec::new();
@@ -2683,24 +3449,37 @@ impl Ctl {
                     ));
                     continue;
                 };
-                let eps = m
+                let ep_obj = m
                     .get(&format!("/api/v1/namespaces/{ns}/endpoints/{name}"))
                     .ok()
-                    .flatten()
-                    .map(|e| {
-                        e.get("subsets")
-                            .and_then(Json::arr)
-                            .unwrap_or(&[])
-                            .iter()
-                            .map(|s| {
-                                s.get("addresses")
-                                    .and_then(Json::arr)
-                                    .map(|a| a.len())
-                                    .unwrap_or(0) as u64
-                            })
-                            .sum()
+                    .flatten();
+                let mut hosts: Vec<String> = ep_obj
+                    .as_ref()
+                    .and_then(|e| e.get("subsets"))
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .flat_map(|s| s.get("addresses").and_then(Json::arr).unwrap_or(&[]).iter())
+                    .map(|a| match str_at(a, &["hostname"]) {
+                        "" => str_at(a, &["targetRef", "name"]).to_string(),
+                        h => h.to_string(),
                     })
-                    .unwrap_or(0);
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                hosts.sort();
+                let eps = ep_obj
+                    .as_ref()
+                    .and_then(|e| e.get("subsets"))
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|s| {
+                        s.get("addresses")
+                            .and_then(Json::arr)
+                            .map(|a| a.len())
+                            .unwrap_or(0) as u64
+                    })
+                    .sum();
                 let backends = svc
                     .at(&["status", "backends"])
                     .and_then(Json::arr)
@@ -2739,6 +3518,29 @@ impl Ctl {
                         endpoints: eps,
                         backends,
                         created: str_at(ex, &["metadata", "creationTimestamp"]).to_string(),
+                        weight: str_at(ex, &["metadata", "annotations", ANN_WEIGHT])
+                            .parse()
+                            .unwrap_or(1),
+                        selection: str_at(ex, &["metadata", "annotations", ANN_SELECTION])
+                            .to_string(),
+                        region: topo.get(cl).map(|t| t.0.clone()).unwrap_or_default(),
+                        zone: topo.get(cl).map(|t| t.1.clone()).unwrap_or_default(),
+                        headless: str_at(&svc, &["spec", "clusterIP"]) == "None",
+                        hosts,
+                        selector: svc
+                            .at(&["spec", "selector"])
+                            .cloned()
+                            .unwrap_or(obj(vec![])),
+                        target_port: svc
+                            .at(&["spec", "ports"])
+                            .and_then(Json::arr)
+                            .and_then(|a| a.first())
+                            .and_then(|p| {
+                                p.get("targetPort")
+                                    .and_then(Json::u64)
+                                    .or_else(|| p.get("port").and_then(Json::u64))
+                            })
+                            .unwrap_or(80),
                     });
             }
         }
@@ -2804,7 +3606,7 @@ impl Ctl {
     fn vips(
         &self,
         imports: &BTreeMap<(String, String), Vec<Exporter>>,
-    ) -> BTreeMap<(String, String), String> {
+    ) -> BTreeMap<String, String> {
         let path = format!("/api/v1/namespaces/{NS}/configmaps/{VIP_CONFIGMAP}");
         let cur = api_json(&self.st, &path);
         let mut map: BTreeMap<String, String> = cur
@@ -2816,8 +3618,20 @@ impl Ctl {
             .filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string())))
             .collect();
         let before = map.clone();
-        for (ns, name) in imports.keys() {
-            let k = format!("{ns}.{name}");
+        // 键：ClusterSetIP 的是 `<ns>.<名字>`，Headless 的每个导出集群一个 `<ns>.<名字>.<集群>`
+        let keys: Vec<String> = imports
+            .iter()
+            .flat_map(|((ns, name), exps)| {
+                if exps[0].headless {
+                    exps.iter()
+                        .map(|e| format!("{ns}.{name}.{}", e.cluster))
+                        .collect()
+                } else {
+                    vec![format!("{ns}.{name}")]
+                }
+            })
+            .collect();
+        for k in keys {
             if map.contains_key(&k) {
                 continue;
             }
@@ -2856,15 +3670,7 @@ impl Ctl {
                 );
             }
         }
-        imports
-            .keys()
-            .filter_map(|(ns, name)| {
-                Some((
-                    (ns.clone(), name.clone()),
-                    map.get(&format!("{ns}.{name}"))?.clone(),
-                ))
-            })
-            .collect()
+        map
     }
 }
 
@@ -2897,18 +3703,33 @@ fn sync_imports(
     m: &Member,
     fed: &str,
     imports: &BTreeMap<(String, String), Vec<Exporter>>,
-    vips: &BTreeMap<(String, String), String>,
+    vips: &BTreeMap<String, String>,
 ) {
     let mut want: BTreeSet<String> = BTreeSet::new();
     for ((ns, name), exps) in imports {
-        let Some(ip) = vips.get(&(ns.clone(), name.clone())) else {
-            continue;
+        let headless = exps[0].headless;
+        // Headless：每个导出集群一个地址（集群之间的 Pod 网络不通，地址是那个集群的网关入口）
+        let cluster_ip = |c: &str| vips.get(&format!("{ns}.{name}.{c}")).cloned();
+        let ips: Vec<String> = if headless {
+            exps.iter().filter_map(|e| cluster_ip(&e.cluster)).collect()
+        } else {
+            vips.get(&format!("{ns}.{name}"))
+                .cloned()
+                .into_iter()
+                .collect()
         };
+        if ips.is_empty() {
+            continue;
+        }
+        let ip = ips.join(",");
         let path = format!("/apis/{MCS_API}/namespaces/{ns}/serviceimports/{name}");
         want.insert(path.clone());
         let spec = obj(vec![
-            ("type", s("ClusterSetIP")),
-            ("ips", Json::Arr(vec![s(ip)])),
+            (
+                "type",
+                s(if headless { "Headless" } else { "ClusterSetIP" }),
+            ),
+            ("ips", Json::Arr(ips.iter().map(|i| s(i)).collect())),
             ("ports", exps[0].ports.clone()),
             ("sessionAffinity", s("None")),
         ]);
@@ -2918,13 +3739,21 @@ fn sync_imports(
                 Json::Arr(
                     exps.iter()
                         .map(|e| {
-                            obj(vec![
+                            let mut v = vec![
                                 ("cluster", s(&e.cluster)),
                                 ("gateway", s(&e.gateway)),
                                 ("endpoints", n(e.endpoints)),
                                 ("backends", n(e.backends)),
                                 ("ready", Json::Bool(e.endpoints > 0 || e.backends > 0)),
-                            ])
+                                ("weight", n(e.weight)),
+                                ("region", s(&e.region)),
+                                ("zone", s(&e.zone)),
+                                ("hosts", Json::Arr(e.hosts.iter().map(|h| s(h)).collect())),
+                            ];
+                            if let Some(ip) = cluster_ip(&e.cluster).filter(|_| headless) {
+                                v.push(("ip", s(&ip)));
+                            }
+                            obj(v)
                         })
                         .collect(),
                 ),
@@ -2936,6 +3765,22 @@ fn sync_imports(
                     .map(|e| e.cluster.as_str())
                     .collect::<Vec<_>>()
                     .join(",")),
+            ),
+            // 选端点集群的方式：最早导出的、写了注解的那个集群的说了算
+            (
+                "endpointSelection",
+                s(exps
+                    .iter()
+                    .map(|e| e.selection.as_str())
+                    .find(|x| !x.is_empty())
+                    .unwrap_or("round-robin")),
+            ),
+            (
+                "backend",
+                obj(vec![
+                    ("selector", exps[0].selector.clone()),
+                    ("port", n(exps[0].target_port)),
+                ]),
             ),
         ]);
         let mut body = obj(vec![
@@ -3073,6 +3918,33 @@ mod tests {
             pick_policy(&ps, &tmpl("StatefulSet", "default", "web", &[])),
             None
         );
+        // 同样的 priority：按名字选中的 > 按标签选中的 > 只按类型选中的（名字排序在后也一样）
+        let mut by_kind = p(
+            r#"{"spec":{"resourceSelectors":[{"apiVersion":"apps/v1","kind":"Deployment"}]}}"#,
+            false,
+            "default",
+        );
+        by_kind.name = "a-kind".into();
+        let mut by_label = p(
+            r#"{"spec":{"resourceSelectors":[{"apiVersion":"apps/v1","kind":"Deployment","labelSelector":{"matchLabels":{"app":"web"}}}]}}"#,
+            false,
+            "default",
+        );
+        by_label.name = "b-label".into();
+        let mut by_name = p(
+            r#"{"spec":{"resourceSelectors":[{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}]}}"#,
+            false,
+            "default",
+        );
+        by_name.name = "c-name".into();
+        let ps = vec![by_kind, by_label, by_name];
+        let web = tmpl("Deployment", "default", "web", &[("app", "web")]);
+        assert_eq!(pick_policy(&ps, &web), Some(2));
+        assert_eq!(pick_policy(&ps[..2], &web), Some(1));
+        assert_eq!(
+            pick_policy(&ps, &tmpl("Deployment", "default", "api", &[])),
+            Some(0)
+        );
         let bad =
             Json::parse(r#"{"metadata":{"name":"x"},"spec":{"resourceSelectors":[]}}"#).unwrap();
         assert!(parse_policy(&bad, false).is_err());
@@ -3111,5 +3983,98 @@ mod tests {
             let j = Json::parse(&c).unwrap();
             crate::crd::Crd::parse(&j, String::new(), 0).unwrap();
         }
+    }
+
+    #[test]
+    fn dependencies_of_a_pod_template() {
+        let d = Json::parse(r#"{"spec":{"template":{"spec":{
+            "serviceAccountName":"runner",
+            "env":[{"name":"T","valueFrom":{"secretKeyRef":{"name":"creds","key":"t"}}}],
+            "envFrom":[{"configMapRef":{"name":"settings"}}],
+            "volumes":[{"name":"a","configMap":{"name":"files"}},{"name":"b","persistentVolumeClaim":{"claimName":"data"}},
+                       {"name":"c","projected":{"sources":[{"secret":{"name":"proj"}}]}}],
+            "containers":[{"name":"x","envFrom":[{"secretRef":{"name":"more"}}]}],
+            "imagePullSecrets":[{"name":"pull"}]}}}}"#).unwrap();
+        let got: Vec<String> = pod_deps("Deployment", &d)
+            .into_iter()
+            .map(|(k, n)| format!("{k}/{n}"))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "ConfigMap/files",
+                "ConfigMap/settings",
+                "PersistentVolumeClaim/data",
+                "Secret/creds",
+                "Secret/more",
+                "Secret/proj",
+                "Secret/pull",
+                "ServiceAccount/runner"
+            ]
+        );
+        assert!(pod_deps("ConfigMap", &d).is_empty());
+        let cj = Json::parse(r#"{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"serviceAccountName":"default","envFrom":[{"configMapRef":{"name":"c"}}]}}}}}}"#).unwrap();
+        assert_eq!(
+            pod_deps("CronJob", &cj),
+            vec![("ConfigMap".into(), "c".into())]
+        );
+    }
+
+    #[test]
+    fn job_completions_follow_the_parallelism_split() {
+        let sh = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+            v.iter().map(|(c, r)| (c.to_string(), *r)).collect()
+        };
+        // parallelism 4 按 2:1:1 分，completions 8 也按 2:1:1 分
+        let s = sh(&[("m1", 2), ("m2", 1), ("m3", 1)]);
+        assert_eq!(split_job(8, &s, 4, "m1"), 4);
+        assert_eq!(split_job(8, &s, 4, "m2"), 2);
+        assert_eq!(split_job(8, &s, 4, "m3"), 2);
+        // 除不尽：最大余数法，余数一样按集群名，总数不变
+        let s = sh(&[("m1", 1), ("m2", 1), ("m3", 1)]);
+        let parts: Vec<u64> = ["m1", "m2", "m3"]
+            .iter()
+            .map(|c| split_job(10, &s, 3, c))
+            .collect();
+        assert_eq!(parts, vec![4, 3, 3]);
+        // Duplicated（每个集群都是完整的 parallelism）：每个集群都是完整的 completions
+        let s = sh(&[("m1", 3), ("m2", 3)]);
+        assert_eq!(split_job(10, &s, 3, "m2"), 10);
+        // 划分时没分到的集群是 0
+        let s = sh(&[("m1", 2), ("m2", 1)]);
+        assert_eq!(split_job(10, &s, 4, "m9"), 0);
+    }
+
+    #[test]
+    fn drift_compares_every_field_that_was_sent() {
+        let want = Json::parse(
+            r#"{"metadata":{"labels":{"app":"web"}},"spec":{"replicas":2,"template":{"spec":{"env":[{"name":"A","value":"1"}]}}}}"#,
+        )
+        .unwrap();
+        // 成员自己加的字段（status、uid、默认值）不算漂移
+        let have = Json::parse(
+            r#"{"metadata":{"labels":{"app":"web"},"uid":"x"},"spec":{"replicas":2,"paused":false,"template":{"spec":{"env":[{"name":"A","value":"1"}]}}},"status":{"replicas":2}}"#,
+        )
+        .unwrap();
+        let mut out = vec![];
+        drift(&drift_view(&want), Some(&drift_view(&have)), "", &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // 改了的字段报出路径；列表长度不一样就是整个列表
+        let have = Json::parse(
+            r#"{"metadata":{"labels":{"app":"x"}},"spec":{"replicas":"2","template":{"spec":{"env":[]}}}}"#,
+        )
+        .unwrap();
+        let mut out = vec![];
+        drift(&want, Some(&have), "", &mut out);
+        assert_eq!(out, vec![".metadata.labels.app", ".spec.template.spec.env"]);
+        // 缺了的字段也算
+        let mut out = vec![];
+        drift(
+            &want,
+            Some(&Json::parse(r#"{"spec":{}}"#).unwrap()),
+            "",
+            &mut out,
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
     }
 }
