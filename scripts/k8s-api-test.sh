@@ -2,7 +2,7 @@
 # Kubernetes API 机制测试：官方 kubectl + akd（HTTPS）+ 一个模拟节点 + scripts/fake-ext.py（HTTPS，测试用的 CA）。
 # ValidatingAdmissionPolicy（绑定、参数、Deny / Warn / Audit、auditAnnotations、failurePolicy）、
 # CRD 的 conversion webhook（存储版本、storedVersions、各版本的 get / list / patch / scale / watch）、
-# CBOR、每种资源的表格、API Priority and Fairness、聚合的 API 服务器（APIService）。
+# 内置类型嵌套字段的 fieldValidation（Strict / Warn / Ignore）、API Priority and Fairness、聚合的 API 服务器（APIService）。
 # 没有 kubectl 时跳过。端口在 15000–15199。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -423,5 +423,42 @@ wait $SP
 grep -q "429" <<<"$out" && grep -qi "^Retry-After: 1" <<<"$out" && grep -q '"reason":"TooManyRequests"' <<<"$out" \
   && pass "limitResponse Reject answers 429 with Retry-After while the seat is taken" || fail "reject type: $out"
 kubectl delete flowschema dev lost >/dev/null
+
+echo "== fieldValidation on nested fields of built-in kinds"
+svc() {
+  cat <<'Y'
+apiVersion: v1
+kind: Service
+metadata: {name: typo-svc}
+spec:
+  selector: {app: x}
+  ports: [{port: 80, targetport: 8080}]
+  sessionAffinityConfig: {clientIP: {timeoutSecond: 10}}
+Y
+}
+out=$(svc | kubectl apply -f - 2>&1 || true)
+grep -q 'strict decoding error: .*unknown field "spec.ports\[0\].targetport"' <<<"$out" && grep -q 'unknown field "spec.sessionAffinityConfig.clientIP.timeoutSecond"' <<<"$out" \
+  && pass "Strict rejects unknown nested Service fields and lists all of them" || fail "strict svc: $out"
+out=$(svc | kubectl apply --validate=warn -f - 2>&1)
+grep -q 'Warning: unknown field "spec.ports\[0\].targetport"' <<<"$out" && grep -q "service/typo-svc created" <<<"$out" \
+  && pass "Warn creates the object and warns about each unknown field" || fail "warn svc: $out"
+out=$(svc | kubectl apply --validate=false -f - 2>&1)
+! grep -q "unknown field" <<<"$out" && pass "Ignore does not check" || fail "ignore: $out"
+out=$(kubectl apply -f - 2>&1 <<'Y' || true
+apiVersion: v1
+kind: Pod
+metadata: {name: typo-pod}
+spec:
+  containers:
+  - name: agent
+    livenessProbe: {httpGet: {path: /, port: 80, schem: HTTP}}
+    env: [{name: X, valueFrom: {secretKeyRef: {nam: s, key: k}}}]
+  program: '"x" emit'
+Y
+)
+grep -q 'unknown field "spec.containers\[0\].livenessProbe.httpGet.schem"' <<<"$out" && grep -q 'unknown field "spec.containers\[0\].env\[0\].valueFrom.secretKeyRef.nam"' <<<"$out" \
+  && pass "probes and env sources are checked too" || fail "strict pod: $out"
+out=$(kubectl create rolebinding typo --role=x --user=y --dry-run=client -o json | python3 -c "import json,sys; o=json.load(sys.stdin); o['subjects'][0]['nmespace']='z'; print(json.dumps(o))" | kubectl apply -f - 2>&1 || true)
+grep -q 'unknown field "subjects\[0\].nmespace"' <<<"$out" && pass "RBAC subjects are checked" || fail "strict rb: $out"
 
 echo "k8s-api-test: all $N checks passed"
