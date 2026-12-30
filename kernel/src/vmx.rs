@@ -109,6 +109,9 @@ const EXCEPTION_BITMAP: u64 = 0x4004;
 const EXIT_CTLS: u64 = 0x400C;
 const ENTRY_CTLS: u64 = 0x4012;
 const ENTRY_INTR_INFO: u64 = 0x4016;
+/// VM-exit interruption information（退出原因 0：异常或 NMI）
+const EXIT_INTR_INFO: u64 = 0x4404;
+const REASON_EXCEPTION_NMI: u64 = 0;
 const PROC_CTLS2: u64 = 0x401E;
 const VM_INSTR_ERROR: u64 = 0x4400;
 const EXIT_REASON: u64 = 0x4402;
@@ -308,8 +311,13 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     let mut ok = true;
     let mut w = |f: u64, v: u64| ok &= vmwrite(f, v);
 
-    // 控制域
-    w(PIN_CTLS, adjust(0, pin_msr) as u64);
+    // 控制域：沙箱 guest 开 NMI 退出（bit 3）：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）
+    let nmi_exit = if sandbox && allowed1(pin_msr, 3) {
+        1 << 3
+    } else {
+        0
+    };
+    w(PIN_CTLS, adjust(nmi_exit, pin_msr) as u64);
     // HLT 退出（7）、所有端口 I/O 都退出（24）、二级控制（31）；不开 MSR 位图 → 所有 MSR 访问都退出
     w(
         PROC_CTLS,
@@ -676,6 +684,17 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
             }
             launched = true;
             let reason = vmread(EXIT_REASON) & 0xFFFF;
+            // NMI 退出：NMI 没有交给任何人（VMX 不会再投递它），L1 自己走一遍 NMI 处理函数（int 2，
+            // 走 IDT 的 NMI 门和它的 IST 栈），然后接着跑 guest
+            if reason == REASON_EXCEPTION_NMI {
+                let info = vmread(EXIT_INTR_INFO);
+                if info & (1 << 31) != 0 && (info >> 8) & 7 == 2 {
+                    crate::sandbox::L2_NMI_EXITS
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    asm!("int 2", options(nostack));
+                    continue;
+                }
+            }
             // guest 的串口（COM1）在这里模拟，输出转到 L1 控制台
             if reason == REASON_IO {
                 let q = vmread(EXIT_QUALIFICATION);

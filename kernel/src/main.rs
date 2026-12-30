@@ -494,6 +494,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     } else {
         println!("[smp]  {ncpus} cpu(s) online, cooperative scheduler (no timer interrupts)");
     }
+    // 打在 L2 里的 NMI（其余 CPU 起来以后才测得了）：另一个 CPU 一直往启动处理器（L2 在它上面）发 NMI，
+    // guest 里跑一段长的计算；NMI 退出到 L1 处理，guest 接着跑，结果不变
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_nmi_selftest(rt);
+            println!(
+                "[vmtest] {} (NMIs while in L2)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+        }
+    }
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
     let cp = boot.arg("cp").and_then(net::parse_endpoints);
     let net = if boot.arg("selftest") == Some("1") && cp.is_none() {
@@ -819,6 +830,57 @@ fn l2_task_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
             );
             "fail"
         }
+    }
+}
+
+fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    if sched::ncpus() < 2 || !apic::enabled() {
+        println!("[l2nmi] skipped (needs 2 cpus with a local APIC)");
+        return "pass";
+    }
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let target = sched::cpu(0).apic_id;
+    let before = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed);
+    RUNNING.store(true, Ordering::SeqCst);
+    sched::spawn("l2-nmi", 1, Some(1), move || {
+        while RUNNING.load(Ordering::SeqCst) {
+            apic::send_nmi(target);
+            SENT.fetch_add(1, Ordering::Relaxed);
+            sched::sleep_ms(2);
+        }
+    });
+    struct NoHost;
+    impl ak_vm::Host for NoHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            Err(alloc::format!("{} not available", tool.name()))
+        }
+    }
+    let src = "0 300000 0 do i + loop \"sum: \" emit .";
+    let lim = ak_vm::Limits {
+        fuel: 50_000_000,
+        ..ak_vm::Limits::default()
+    };
+    let r = rt.run(src, &[], &lim, &mut NoHost);
+    RUNNING.store(false, Ordering::SeqCst);
+    let exits = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed) - before;
+    let ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "sum: 44999850000 ") && exits > 0;
+    println!(
+        "[l2nmi] {:?}: {} NMIs sent to the L2 cpu, {exits} NMI exits handled in L1 -> {}",
+        r.as_ref().map(|e| (e.out.clone(), e.result.clone())),
+        SENT.load(Ordering::Relaxed),
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
     }
 }
 

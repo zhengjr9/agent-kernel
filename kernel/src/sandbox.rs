@@ -208,6 +208,8 @@ pub fn guest_console(b: u8) {
 #[repr(C)]
 pub struct Regs(pub [u64; 16]);
 pub static mut GUEST_REGS: Regs = Regs([0; 16]);
+/// L2 guest 跑着时来的 NMI 引起的退出数（VMX 的 NMI exiting、SVM 拦截 NMI）：NMI 由 L1 处理
+pub static L2_NMI_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// 第二层页表退出的统一表示
 pub enum Exit {

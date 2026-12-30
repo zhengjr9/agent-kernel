@@ -33,6 +33,8 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
     && echo "PASS: L2 exits hypercall -> second-level page fault (memory isolated) -> HLT"
   grep -q "\[l2task\].*-> pass" "$LOG" \
     && echo "PASS: an AgentScript task ran inside the L2 sandbox, tool calls went back to L1"
+  grep -qE "\[l2nmi\].* [1-9][0-9]* NMI exits handled in L1 -> pass" "$LOG" \
+    && echo "PASS: NMIs that hit the L2 guest exit to L1 and are handled there ($(grep -oE '[0-9]+ NMI exits' "$LOG"))"
   grep -q "\[sched-test\] PASS" "$LOG" \
     && echo "PASS: scheduler self-test on $(grep -oE '[0-9]+ cpu\(s\) online' "$LOG") ($(grep -oE 'apic=[a-z0-9]+' "$LOG" | head -1)) next to the L2 sandbox"
   exit 0
