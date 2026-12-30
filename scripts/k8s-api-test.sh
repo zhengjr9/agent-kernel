@@ -330,7 +330,7 @@ has "apiservices +apiregistration.k8s.io/v1 +false +APIService" kubectl api-reso
 has "metadata.name: Invalid value" bash -c "$(declare -f apisvc); EXT=$EXT apisvc v1.wrong.example.com wardle.example.com v1alpha1 ext '$CA' | kubectl apply -f - 2>&1" \
   && pass "an APIService whose name is not <version>.<group> is rejected" || fail "name check"
 apisvc v1alpha1.wardle.example.com wardle.example.com v1alpha1 ext "$CA" | kubectl apply -f - >/dev/null
-wait_for "the APIService becomes Available" 20 has "v1alpha1.wardle.example.com +ext +True" kubectl get apiservices
+wait_for "the APIService becomes Available" 20 has "v1alpha1.wardle.example.com +k8s-api-test/ext +True" kubectl get apiservices
 has '^Passed all checks passed$' kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status.conditions[0].reason} {.status.conditions[0].message}' \
   && pass "the Available condition says Passed" || fail "condition: $(kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status}')"
 wait_for "kubectl api-resources shows the extension server's flunders (discovery merge)" 15 has "flunders +fl +wardle.example.com/v1alpha1 +true +Flunder" kubectl api-resources

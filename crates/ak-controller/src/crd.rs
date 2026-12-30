@@ -1630,6 +1630,48 @@ fn cell(j: &Json, col: &Column) -> Json {
 
 /// meta.k8s.io/v1 Table：NAME，加上 `additionalPrinterColumns`（没写时是 AGE）。
 fn table(crd: Option<&Crd>, version: &str, items: &[View], rv: &str, ns_col: bool) -> String {
+    // 经 CRD 机制提供的内置资源（HPA、webhook 配置、APF……）：列和 kube-apiserver 一样（printers.rs）
+    if let Some(c) = crd {
+        if let Some(cols) = crate::printers::ext_columns(&c.group, &c.kind) {
+            let defs = json::arr(cols.iter().map(|(name, ty, prio)| {
+                Obj::new()
+                    .s("name", name)
+                    .s("type", ty)
+                    .s("format", if *name == "Name" { "name" } else { "" })
+                    .s("description", "")
+                    .n("priority", *prio)
+                    .finish()
+            }));
+            let rows = json::arr(items.iter().map(|v| {
+                let j = Json::parse(&v.json).unwrap_or(Json::Null);
+                let meta = j
+                    .get("metadata")
+                    .map(Json::to_string)
+                    .unwrap_or("{}".into());
+                Obj::new()
+                    .raw(
+                        "cells",
+                        &Json::Arr(crate::printers::ext_cells(&c.kind, &j)).to_string(),
+                    )
+                    .raw(
+                        "object",
+                        &Obj::new()
+                            .s("kind", "PartialObjectMetadata")
+                            .s("apiVersion", "meta.k8s.io/v1")
+                            .raw("metadata", &meta)
+                            .finish(),
+                    )
+                    .finish()
+            }));
+            return Obj::new()
+                .s("kind", "Table")
+                .s("apiVersion", "meta.k8s.io/v1")
+                .raw("metadata", &Obj::new().s("resourceVersion", rv).finish())
+                .raw("columnDefinitions", &defs)
+                .raw("rows", &rows)
+                .finish();
+        }
+    }
     let cols: Vec<Column> = match crd {
         Some(c) => {
             let v = c.version(version);

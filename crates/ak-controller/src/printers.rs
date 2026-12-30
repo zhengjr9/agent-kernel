@@ -1344,6 +1344,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crd_served_builtins_have_kubernetes_columns() {
+        let h = Json::parse(r#"{"metadata":{"name":"h"},"spec":{"scaleTargetRef":{"kind":"Deployment","name":"web"},"minReplicas":1,"maxReplicas":3,"metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":50}}}]},"status":{"currentReplicas":2,"currentMetrics":[{"type":"Resource","resource":{"name":"cpu","current":{"averageUtilization":75}}}]}}"#).unwrap();
+        let c = ext_cells("HorizontalPodAutoscaler", &h);
+        assert_eq!(c[1].str(), Some("Deployment/web"));
+        assert_eq!(c[2].str(), Some("cpu: 75%/50%"));
+        assert_eq!(c[3].str(), Some("1"));
+        let b = Json::parse(r#"{"metadata":{"name":"b"},"spec":{"policyName":"p","paramRef":{"namespace":"ns","name":"cfg"}}}"#).unwrap();
+        assert_eq!(
+            ext_cells("ValidatingAdmissionPolicyBinding", &b)[2].str(),
+            Some("ns/cfg")
+        );
+        for (g, k) in [
+            ("autoscaling", "HorizontalPodAutoscaler"),
+            ("storage.k8s.io", "CSIDriver"),
+            ("flowcontrol.apiserver.k8s.io", "PriorityLevelConfiguration"),
+            ("apiregistration.k8s.io", "APIService"),
+        ] {
+            assert_eq!(
+                ext_columns(g, k).unwrap().len(),
+                ext_cells(k, &h).len(),
+                "{k}"
+            );
+        }
+        assert!(ext_columns("gateway.networking.k8s.io", "Gateway").is_none());
+    }
+
+    #[test]
     fn human_durations_match_apimachinery() {
         for (s, want) in [
             (5, "5s"),
@@ -1388,5 +1415,343 @@ mod tests {
         assert_eq!(label_selector(Some(&sel)), "app=x,tier in (a,b),!gone");
         assert!(same_col("LAST-SEEN", "Last Seen"));
         assert!(same_col("PORT(S)", "Port(s)"));
+    }
+}
+
+// ------------------------------------------------------------------ 经 CRD 机制提供的内置资源
+
+/// extres.rs 里那些经 CRD 机制提供的内置资源（HPA、webhook 配置、CSI、ValidatingAdmissionPolicy、
+/// APF……）的 Kubernetes 列；别的（真正的 CRD、Gateway API、快照）按 CRD 的打印列
+pub fn ext_columns(group: &str, kind: &str) -> Option<&'static [Col]> {
+    Some(match (group, kind) {
+        (
+            "admissionregistration.k8s.io",
+            "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration",
+        ) => &[("Name", S, 0), ("Webhooks", I, 0), ("Age", S, 0)],
+        ("storage.k8s.io", "CSIDriver") => &[
+            ("Name", S, 0),
+            ("AttachRequired", "boolean", 0),
+            ("PodInfoOnMount", "boolean", 0),
+            ("StorageCapacity", "boolean", 0),
+            ("TokenRequests", S, 0),
+            ("RequiresRepublish", "boolean", 0),
+            ("Modes", S, 0),
+            ("Age", S, 0),
+        ],
+        ("storage.k8s.io", "CSINode") => &[("Name", S, 0), ("Drivers", I, 0), ("Age", S, 0)],
+        ("storage.k8s.io", "VolumeAttachment") => &[
+            ("Name", S, 0),
+            ("Attacher", S, 0),
+            ("PV", S, 0),
+            ("Node", S, 0),
+            ("Attached", "boolean", 0),
+            ("Age", S, 0),
+        ],
+        ("autoscaling", "HorizontalPodAutoscaler") => &[
+            ("Name", S, 0),
+            ("Reference", S, 0),
+            ("Targets", S, 0),
+            ("MinPods", S, 0),
+            ("MaxPods", I, 0),
+            ("Replicas", I, 0),
+            ("Age", S, 0),
+        ],
+        ("node.k8s.io", "RuntimeClass") => &[("Name", S, 0), ("Handler", S, 0), ("Age", S, 0)],
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => &[
+            ("Name", S, 0),
+            ("Validations", I, 0),
+            ("ParamKind", S, 0),
+            ("Age", S, 0),
+        ],
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicyBinding") => &[
+            ("Name", S, 0),
+            ("PolicyName", S, 0),
+            ("ParamRef", S, 0),
+            ("Age", S, 0),
+        ],
+        ("apiregistration.k8s.io", "APIService") => &[
+            ("Name", S, 0),
+            ("Service", S, 0),
+            ("Available", S, 0),
+            ("Age", S, 0),
+        ],
+        ("flowcontrol.apiserver.k8s.io", "FlowSchema") => &[
+            ("Name", S, 0),
+            ("PriorityLevel", S, 0),
+            ("MatchingPrecedence", S, 0),
+            ("DistinguisherMethod", S, 0),
+            ("Age", S, 0),
+            ("MissingPL", S, 0),
+        ],
+        ("flowcontrol.apiserver.k8s.io", "PriorityLevelConfiguration") => &[
+            ("Name", S, 0),
+            ("Type", S, 0),
+            ("NominalConcurrencyShares", S, 0),
+            ("Queues", S, 0),
+            ("HandSize", S, 0),
+            ("QueueLengthLimit", S, 0),
+            ("Age", S, 0),
+        ],
+        _ => return None,
+    })
+}
+
+fn bool_or(o: &Json, p: &[&str], d: bool) -> Json {
+    Json::Bool(o.at(p).and_then(Json::bool).unwrap_or(d))
+}
+
+fn num_text(o: &Json, p: &[&str]) -> Option<String> {
+    o.at(p).and_then(Json::i64).map(|n| n.to_string())
+}
+
+/// HPA 的 TARGETS（`cpu: 25%/50%`、`memory: <unknown>/100Mi`……，和 kubectl 一样最多显示 2 个，多的写 `+ N more...`）
+fn hpa_targets(o: &Json) -> String {
+    let metrics = arr(o, &["spec", "metrics"]);
+    let current = arr(o, &["status", "currentMetrics"]);
+    if metrics.is_empty() {
+        return "<none>".into();
+    }
+    let mut out = Vec::new();
+    for (i, m) in metrics.iter().enumerate() {
+        let ty = st(m, &["type"]);
+        let cur = current.get(i);
+        let text = match ty.as_str() {
+            "Resource" | "ContainerResource" => {
+                let sub = if ty == "Resource" {
+                    "resource"
+                } else {
+                    "containerResource"
+                };
+                let name = st(m, &[sub, "name"]);
+                let target = m.at(&[sub, "target"]);
+                let (want, have) = match target
+                    .and_then(|t| t.get("averageUtilization"))
+                    .and_then(Json::i64)
+                {
+                    Some(u) => (
+                        format!("{u}%"),
+                        cur.and_then(|c| c.at(&[sub, "current", "averageUtilization"]))
+                            .and_then(Json::i64)
+                            .map(|v| format!("{v}%")),
+                    ),
+                    None => (
+                        target
+                            .and_then(|t| t.get("averageValue").or_else(|| t.get("value")))
+                            .map(|v| v.str().map(String::from).unwrap_or_else(|| v.to_string()))
+                            .unwrap_or_default(),
+                        cur.and_then(|c| c.at(&[sub, "current", "averageValue"]))
+                            .map(|v| v.str().map(String::from).unwrap_or_else(|| v.to_string())),
+                    ),
+                };
+                format!(
+                    "{name}: {}/{want}",
+                    have.unwrap_or_else(|| "<unknown>".into())
+                )
+            }
+            "Pods" | "Object" | "External" => {
+                let sub = match ty.as_str() {
+                    "Pods" => "pods",
+                    "Object" => "object",
+                    _ => "external",
+                };
+                let t = m.at(&[sub, "target"]);
+                let want = t
+                    .and_then(|t| t.get("averageValue").or_else(|| t.get("value")))
+                    .map(|v| v.str().map(String::from).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_default();
+                let have = cur
+                    .and_then(|c| {
+                        c.at(&[sub, "current", "averageValue"])
+                            .or_else(|| c.at(&[sub, "current", "value"]))
+                    })
+                    .map(|v| v.str().map(String::from).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_else(|| "<unknown>".into());
+                format!("{have}/{want}")
+            }
+            _ => "<unknown type>".into(),
+        };
+        out.push(text);
+    }
+    if out.len() > 2 {
+        let n = out.len() - 2;
+        out.truncate(2);
+        return format!("{} + {n} more...", out.join(", "));
+    }
+    out.join(", ")
+}
+
+pub fn ext_cells(kind: &str, o: &Json) -> Vec<Json> {
+    let name = cell_s(st(o, &["metadata", "name"]));
+    let age = cell_s(age(o));
+    match kind {
+        "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => {
+            vec![name, cell_i(arr(o, &["webhooks"]).len() as i64), age]
+        }
+        "CSIDriver" => {
+            let tokens: Vec<String> = arr(o, &["spec", "tokenRequests"])
+                .iter()
+                .map(|t| {
+                    let a = st(t, &["audience"]);
+                    if a.is_empty() {
+                        "<api-server-audience>".into()
+                    } else {
+                        a
+                    }
+                })
+                .collect();
+            let modes: Vec<String> = arr(o, &["spec", "volumeLifecycleModes"])
+                .iter()
+                .filter_map(|m| m.str().map(String::from))
+                .collect();
+            vec![
+                name,
+                bool_or(o, &["spec", "attachRequired"], true),
+                bool_or(o, &["spec", "podInfoOnMount"], false),
+                bool_or(o, &["spec", "storageCapacity"], false),
+                cell_s(if tokens.is_empty() {
+                    "<unset>".into()
+                } else {
+                    tokens.join(",")
+                }),
+                bool_or(o, &["spec", "requiresRepublish"], false),
+                cell_s(if modes.is_empty() {
+                    "Persistent".into()
+                } else {
+                    modes.join(",")
+                }),
+                age,
+            ]
+        }
+        "CSINode" => vec![name, cell_i(arr(o, &["spec", "drivers"]).len() as i64), age],
+        "VolumeAttachment" => vec![
+            name,
+            cell_s(st(o, &["spec", "attacher"])),
+            cell_s(st(o, &["spec", "source", "persistentVolumeName"])),
+            cell_s(st(o, &["spec", "nodeName"])),
+            bool_or(o, &["status", "attached"], false),
+            age,
+        ],
+        "HorizontalPodAutoscaler" => vec![
+            name,
+            cell_s(format!(
+                "{}/{}",
+                st(o, &["spec", "scaleTargetRef", "kind"]),
+                st(o, &["spec", "scaleTargetRef", "name"])
+            )),
+            cell_s(hpa_targets(o)),
+            cell_s(num_text(o, &["spec", "minReplicas"]).unwrap_or_else(|| "<unset>".into())),
+            cell_i(num(o, &["spec", "maxReplicas"])),
+            cell_i(num(o, &["status", "currentReplicas"])),
+            age,
+        ],
+        "RuntimeClass" => vec![name, cell_s(st(o, &["handler"])), age],
+        "ValidatingAdmissionPolicy" => {
+            let pk = match o.at(&["spec", "paramKind"]) {
+                Some(p) if !matches!(p, Json::Null) => {
+                    format!("{}/{}", st(p, &["apiVersion"]), st(p, &["kind"]))
+                }
+                _ => "<unset>".into(),
+            };
+            vec![
+                name,
+                cell_i(arr(o, &["spec", "validations"]).len() as i64),
+                cell_s(pk),
+                age,
+            ]
+        }
+        "ValidatingAdmissionPolicyBinding" => {
+            let pr = match o.at(&["spec", "paramRef"]) {
+                Some(p) if !matches!(p, Json::Null) => {
+                    let n = st(p, &["name"]);
+                    let n = if n.is_empty() { "*".to_string() } else { n };
+                    let ns = st(p, &["namespace"]);
+                    if ns.is_empty() {
+                        n
+                    } else {
+                        format!("{ns}/{n}")
+                    }
+                }
+                _ => "<unset>".into(),
+            };
+            vec![
+                name,
+                cell_s(st(o, &["spec", "policyName"])),
+                cell_s(pr),
+                age,
+            ]
+        }
+        "APIService" => {
+            let svc = match o.at(&["spec", "service"]) {
+                Some(s) if !matches!(s, Json::Null) => {
+                    format!("{}/{}", st(s, &["namespace"]), st(s, &["name"]))
+                }
+                _ => "Local".into(),
+            };
+            let avail = arr(o, &["status", "conditions"])
+                .iter()
+                .find(|c| st(c, &["type"]) == "Available")
+                .map(|c| {
+                    let s = st(c, &["status"]);
+                    let r = st(c, &["reason"]);
+                    if s == "True" || r.is_empty() {
+                        s
+                    } else {
+                        format!("{s} ({r})")
+                    }
+                })
+                .unwrap_or_else(|| "Unknown".into());
+            vec![name, cell_s(svc), cell_s(avail), age]
+        }
+        "FlowSchema" => {
+            let dm = st(o, &["spec", "distinguisherMethod", "type"]);
+            let missing = arr(o, &["status", "conditions"])
+                .iter()
+                .find(|c| st(c, &["type"]) == "Dangling")
+                .map(|c| st(c, &["status"]))
+                .unwrap_or_else(|| "?".into());
+            vec![
+                name,
+                cell_s(st(o, &["spec", "priorityLevelConfiguration", "name"])),
+                cell_s(num_text(o, &["spec", "matchingPrecedence"]).unwrap_or_default()),
+                cell_s(if dm.is_empty() { "*".into() } else { dm }),
+                age,
+                cell_s(missing),
+            ]
+        }
+        "PriorityLevelConfiguration" => {
+            let ty = st(o, &["spec", "type"]);
+            let none = || "<none>".to_string();
+            let (shares, q, h, l) = if ty == "Limited" {
+                let lim = |k: &[&str]| {
+                    let mut p = vec!["spec", "limited"];
+                    p.extend_from_slice(k);
+                    num_text(o, &p).unwrap_or_else(none)
+                };
+                (
+                    lim(&["nominalConcurrencyShares"]),
+                    lim(&["limitResponse", "queuing", "queues"]),
+                    lim(&["limitResponse", "queuing", "handSize"]),
+                    lim(&["limitResponse", "queuing", "queueLengthLimit"]),
+                )
+            } else {
+                (
+                    num_text(o, &["spec", "exempt", "nominalConcurrencyShares"])
+                        .unwrap_or_else(none),
+                    none(),
+                    none(),
+                    none(),
+                )
+            };
+            vec![
+                name,
+                cell_s(ty),
+                cell_s(shares),
+                cell_s(q),
+                cell_s(h),
+                cell_s(l),
+                age,
+            ]
+        }
+        _ => vec![name, age],
     }
 }
