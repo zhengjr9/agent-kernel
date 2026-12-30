@@ -53,7 +53,7 @@ def pkg_of(proto_pkg):
 
 
 def parse_go(dirpath):
-    """Go 结构体：名字 → {proto 字段名: (json 名, 是否 inline)}；以及切片类型的名字"""
+    """Go 结构体：名字 → {字段号: (json 名, 是否 inline, 解码时省掉零值)}；以及切片类型的名字"""
     structs, slices = {}, set()
     for fn in sorted(os.listdir(dirpath)):
         if not fn.endswith(".go") or fn.endswith("_test.go"):
@@ -68,7 +68,8 @@ def parse_go(dirpath):
                 if not t:
                     continue
                 tag = t.group(1)
-                pb = re.search(r'protobuf:"[^"]*name=(\w+)', tag)
+                # 按字段号对上 .proto（内嵌的 `EphemeralContainerCommon` 这种标签里没有 name=）
+                pb = re.search(r'protobuf:"\w+,(\d+),', tag)
                 js = re.search(r'json:"([^"]*)"', tag)
                 if not pb or not js:
                     continue
@@ -79,7 +80,7 @@ def parse_go(dirpath):
                 gotype = words[1] if len(words) > 1 and not words[0].startswith("`") else ""
                 # 解码时省掉零值：Go 里不是指针、JSON 标签带 omitempty 的标量（和 encoding/json 一样）
                 omit = "omitempty" in opts and not gotype.startswith("*")
-                fields[pb.group(1)] = (jname, inline, omit)
+                fields[int(pb.group(1))] = (jname, inline, omit)
             structs[m.group(1)] = fields
     return structs, slices
 
@@ -132,7 +133,7 @@ def main():
             out = [head]
             go = structs.get(name, {})
             for label, ty, mk, mv, fname, num in fields:
-                jname, inline, omit = go.get(fname, (fname, False, False))
+                jname, inline, omit = go.get(num, (fname, False, False))
                 if mk is not None:
                     if mk != "string":
                         raise SystemExit(f"{full}.{fname}: map key {mk}")

@@ -1053,6 +1053,17 @@ mod tests {
         );
         assert!(j.at(&["spec", "program"]).is_none());
         assert_eq!(j.at(&["status", "podIP"]).unwrap().str(), Some("10.0.0.5"));
+        // EphemeralContainer 的 EphemeralContainerCommon 是内嵌的（Go 标签里没有 name=）
+        let e = roundtrip(
+            r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"ephemeralContainers":[{"name":"dbg","image":"busybox","stdin":true,"targetContainerName":"agent"}]}}"#,
+        );
+        let ec = &e
+            .at(&["spec", "ephemeralContainers"])
+            .unwrap()
+            .arr()
+            .unwrap()[0];
+        assert_eq!(ec.get("name").unwrap().str(), Some("dbg"));
+        assert_eq!(ec.get("targetContainerName").unwrap().str(), Some("agent"));
     }
 
     #[test]
