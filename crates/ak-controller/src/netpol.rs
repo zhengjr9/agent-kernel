@@ -18,7 +18,12 @@
 //! `ipBlock` 可以是 IPv6 的网段（双栈的 Pod 地址 `fd00:10:244:k::h` 由它的 IPv4 地址推出来）。
 //!
 //! 和 k8s 的区别：集群 DNS 查询总是放行（相当于默认放行 kube-dns）；集群外经 `services/proxy` 进来的
-//! 请求只有规则不限来源、或者 `ipBlock` 包含 0.0.0.0/0 时才放行；只认 TCP（Agent 只发 HTTP）。
+//! 请求只有规则不限来源、或者 `ipBlock` 包含 0.0.0.0/0 时才放行。
+//!
+//! 协议：`ports[].protocol` 是 TCP（默认）、UDP 或 SCTP，规则只放行写了的协议（不写 ports 的规则放行所有协议）。
+//! HTTP、`call`、原始 TCP 按 TCP 检查；Agent 的 `udp` 工具、UDP 的节点端口 / LoadBalancer 端口、
+//! 发往 UDP Service 的数据报按 UDP 检查；akd 的节点上没有 SCTP，写了 SCTP 的端口规则不放行别的流量。
+//! 下发给节点的出站白名单每项带上协议（`网段:端口/udp`，见 `ak_proto::policy`）。
 use crate::json::{self, Json, Obj};
 use crate::state::{Meta, State, Task};
 use std::collections::BTreeMap;
@@ -103,6 +108,8 @@ pub enum Peer {
 pub struct PortSpec {
     pub port: Option<u16>,
     pub end: Option<u16>,
+    /// `protocol`：TCP（默认）、UDP、SCTP
+    pub proto: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,13 +205,16 @@ fn parse_rules(j: Option<&Json>, peer_key: &str) -> Result<Vec<Rule>, String> {
         };
         let mut ports = Vec::new();
         for p in r.get("ports").and_then(Json::arr).unwrap_or(&[]) {
-            if let Some(proto) = p.get("protocol").and_then(Json::str) {
-                if proto != "TCP" {
+            let proto = match p.get("protocol").and_then(Json::str) {
+                None | Some("TCP") => "TCP",
+                Some("UDP") => "UDP",
+                Some("SCTP") => "SCTP",
+                Some(o) => {
                     return Err(format!(
-                        "protocol {proto} is not supported (agents only speak TCP)"
-                    ));
+                        "ports[].protocol: Unsupported value: {o:?}: supported values: \"SCTP\", \"TCP\", \"UDP\""
+                    ))
                 }
-            }
+            };
             let port = match p.get("port") {
                 Some(Json::Num(_)) => p.get("port").and_then(Json::u64).map(|x| x as u16),
                 Some(Json::Str(s)) => Some(
@@ -213,10 +223,24 @@ fn parse_rules(j: Option<&Json>, peer_key: &str) -> Result<Vec<Rule>, String> {
                 ),
                 _ => None,
             };
-            ports.push(PortSpec {
-                port,
-                end: p.get("endPort").and_then(Json::u64).map(|x| x as u16),
-            });
+            let end = p.get("endPort").and_then(Json::u64).map(|x| x as u16);
+            if let Some(e) = end {
+                match port {
+                    None => {
+                        return Err(
+                            "ports[].endPort: Required value: may not be specified when `port` is not specified"
+                                .into(),
+                        )
+                    }
+                    Some(a) if e < a => {
+                        return Err(format!(
+                            "ports[].endPort: Invalid value: {e}: must be greater than or equal to `port`"
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            ports.push(PortSpec { port, end, proto });
         }
         out.push(Rule { peers, ports });
     }
@@ -382,12 +406,15 @@ fn peer_matches(p: &Peer, policy_ns: &str, other: &End) -> bool {
     }
 }
 
-fn port_matches(ports: &[PortSpec], port: u16) -> bool {
+fn port_matches(ports: &[PortSpec], port: u16, proto: &str) -> bool {
     ports.is_empty()
-        || ports.iter().any(|p| match (p.port, p.end) {
-            (None, _) => true,
-            (Some(a), Some(b)) => (a..=b).contains(&port),
-            (Some(a), None) => a == port,
+        || ports.iter().any(|p| {
+            p.proto == proto
+                && match (p.port, p.end) {
+                    (None, _) => true,
+                    (Some(a), Some(b)) => (a..=b).contains(&port),
+                    (Some(a), None) => a == port,
+                }
         })
 }
 
@@ -410,13 +437,18 @@ fn selecting<'a>(s: &'a State, pod: &End, ingress: bool) -> Vec<&'a NetworkPolic
         .collect()
 }
 
-/// `dst` 的入站是否放行来自 `src` 的、到 `port` 的流量。
+/// `dst` 的入站是否放行来自 `src` 的、到 TCP `port` 的流量。
 pub fn ingress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
+    ingress_allowed_p(s, src, dst, port, "TCP")
+}
+
+/// 同上，协议是 `proto`（TCP / UDP / SCTP）。
+pub fn ingress_allowed_p(s: &State, src: &End, dst: &End, port: u16, proto: &str) -> bool {
     let pols = selecting(s, dst, true);
     pols.is_empty()
         || pols.iter().any(|p| {
             p.ingress.iter().any(|r| {
-                port_matches(&r.ports, port)
+                port_matches(&r.ports, port, proto)
                     && r.peers
                         .as_ref()
                         .is_none_or(|ps| ps.iter().any(|x| peer_matches(x, &p.meta.namespace, src)))
@@ -424,13 +456,18 @@ pub fn ingress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
         })
 }
 
-/// `src` 的出站是否放行到 `dst` 的 `port`。
+/// `src` 的出站是否放行到 `dst` 的 TCP `port`。
 pub fn egress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
+    egress_allowed_p(s, src, dst, port, "TCP")
+}
+
+/// 同上，协议是 `proto`。
+pub fn egress_allowed_p(s: &State, src: &End, dst: &End, port: u16, proto: &str) -> bool {
     let pols = selecting(s, src, false);
     pols.is_empty()
         || pols.iter().any(|p| {
             p.egress.iter().any(|r| {
-                port_matches(&r.ports, port)
+                port_matches(&r.ports, port, proto)
                     && r.peers
                         .as_ref()
                         .is_none_or(|ps| ps.iter().any(|x| peer_matches(x, &p.meta.namespace, dst)))
@@ -439,11 +476,21 @@ pub fn egress_allowed(s: &State, src: &End, dst: &End, port: u16) -> bool {
 }
 
 pub fn check(s: &State, src: &End, dst: &End, port: u16) -> Result<(), String> {
-    if !egress_allowed(s, src, dst, port) {
-        return Err(format!("egress to port {port} denied by NetworkPolicy"));
+    check_p(s, src, dst, port, "TCP")
+}
+
+/// 带协议的检查（UDP 的出错信息写上 `/UDP`）。
+pub fn check_p(s: &State, src: &End, dst: &End, port: u16, proto: &str) -> Result<(), String> {
+    let what = if proto == "TCP" {
+        port.to_string()
+    } else {
+        format!("{port}/{proto}")
+    };
+    if !egress_allowed_p(s, src, dst, port, proto) {
+        return Err(format!("egress to port {what} denied by NetworkPolicy"));
     }
-    if !ingress_allowed(s, src, dst, port) {
-        return Err(format!("ingress on port {port} denied by NetworkPolicy"));
+    if !ingress_allowed_p(s, src, dst, port, proto) {
+        return Err(format!("ingress on port {what} denied by NetworkPolicy"));
     }
     Ok(())
 }
@@ -463,34 +510,61 @@ fn backend_end(s: &State, ns: &str, svc: &str) -> Option<End> {
 
 /// 策略里的端口是 Pod 的端口（Service 的 targetPort），不是 Service 的端口。
 fn service_port(s: &State, ns: &str, svc: &str) -> u16 {
-    s.services
-        .get(&(ns.to_string(), svc.to_string()))
-        .and_then(|v| v.ports.first())
+    service_port_p(s, ns, svc, "TCP")
+}
+
+/// 这个协议的第一个 Service 端口的 targetPort（没有这个协议的端口时用第一个端口）。
+fn service_port_p(s: &State, ns: &str, svc: &str, proto: &str) -> u16 {
+    let v = s.services.get(&(ns.to_string(), svc.to_string()));
+    v.and_then(|v| v.ports.iter().find(|p| p.protocol == proto))
+        .or_else(|| v.and_then(|v| v.ports.first()))
         .map(|p| p.target as u16)
         .unwrap_or(80)
 }
 
 /// 任务 `caller` 调用 Service（`call` 或 ClusterIP 上的 `http`）。
 pub fn check_service(s: &State, caller: u64, ns: &str, svc: &str) -> Result<(), String> {
+    check_service_p(s, caller, ns, svc, "TCP")
+}
+
+/// 同上，协议是 `proto`（发往 UDP Service 的数据报是 UDP）。
+pub fn check_service_p(
+    s: &State,
+    caller: u64,
+    ns: &str,
+    svc: &str,
+    proto: &str,
+) -> Result<(), String> {
     let Some(src) = s.tasks.get(&caller).map(End::of_task) else {
         return Ok(());
     };
     let Some(dst) = backend_end(s, ns, svc) else {
         return Ok(());
     };
-    check(s, &src, &dst, service_port(s, ns, svc)).map_err(|e| format!("service {ns}/{svc}: {e}"))
+    check_p(s, &src, &dst, service_port_p(s, ns, svc, proto), proto)
+        .map_err(|e| format!("service {ns}/{svc}: {e}"))
 }
 
 /// 经 ClusterIP 连到 kube-proxy 选好的端点 Pod：按那个 Pod 自己的标签判断（Service 直接选中的单独 Pod，
 /// 比如自己监听端口的镜像 Pod，没有 Deployment 模板可看）。
 pub fn check_endpoint(s: &State, caller: u64, pod: u64, port: u16) -> Result<(), String> {
+    check_endpoint_p(s, caller, pod, port, "TCP")
+}
+
+pub fn check_endpoint_p(
+    s: &State,
+    caller: u64,
+    pod: u64,
+    port: u16,
+    proto: &str,
+) -> Result<(), String> {
     let (Some(src), Some(dst)) = (
         s.tasks.get(&caller).map(End::of_task),
         s.tasks.get(&pod).map(End::of_task),
     ) else {
         return Ok(());
     };
-    check(s, &src, &dst, port)
+    check_p(s, &src, &dst, port, proto)
 }
 
 /// 别的成员集群经联邦网关调用这个 Service（多集群服务，见 `mcs.rs`）：调用方是对方集群里同名命名空间
@@ -510,11 +584,22 @@ pub fn check_service_from(s: &State, src: &End, ns: &str, svc: &str) -> Result<(
 
 /// 集群外的客户端经 `services/proxy` 访问。
 pub fn check_proxy(s: &State, ns: &str, svc: &str) -> Result<(), String> {
+    check_proxy_p(s, ns, svc, "TCP")
+}
+
+/// 同上，协议是 `proto`（UDP 的节点端口、LoadBalancer 端口）。
+pub fn check_proxy_p(s: &State, ns: &str, svc: &str, proto: &str) -> Result<(), String> {
     let Some(dst) = backend_end(s, ns, svc) else {
         return Ok(());
     };
-    check(s, &End::outside(), &dst, service_port(s, ns, svc))
-        .map_err(|e| format!("service {ns}/{svc}: {e}"))
+    check_p(
+        s,
+        &End::outside(),
+        &dst,
+        service_port_p(s, ns, svc, proto),
+        proto,
+    )
+    .map_err(|e| format!("service {ns}/{svc}: {e}"))
 }
 
 /// 服务型 Pod 允许的来源（`命名空间/Pod 名`）；不受入站策略约束时是 None。
@@ -524,6 +609,12 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
         return None;
     }
     let port = server.spec.ports.first().copied().unwrap_or(80);
+    // 服务型 Pod 的第一个端口的协议
+    let proto = if server.spec.port_proto(port) == "udp" {
+        "UDP"
+    } else {
+        "TCP"
+    };
     let mut v: Vec<String> = s
         .tasks
         .values()
@@ -536,7 +627,8 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
                 ip: None,
                 ..src.clone()
             };
-            ingress_allowed(s, &by_name, &dst, port) && egress_allowed(s, &src, &dst, port)
+            ingress_allowed_p(s, &by_name, &dst, port, proto)
+                && egress_allowed_p(s, &src, &dst, port, proto)
         })
         .map(|t| {
             // 带上 Pod 的地址：节点按连接的对端地址认出它（Pod 有自己的网络命名空间，源地址就是它的）
@@ -554,7 +646,11 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
         .collect();
     // ipBlock：按对端地址放行的网段（集群外的客户端）
     for p in selecting(s, &dst, true) {
-        for r in p.ingress.iter().filter(|r| port_matches(&r.ports, port)) {
+        for r in p
+            .ingress
+            .iter()
+            .filter(|r| port_matches(&r.ports, port, proto))
+        {
             for peer in r.peers.iter().flatten() {
                 match peer {
                     Peer::IpBlock { cidr, except } => {
@@ -590,6 +686,17 @@ pub fn allow_list(s: &State, server: &Task) -> Option<Vec<String>> {
 /// 集群外的客户端从地址 `ip` 访问 Service（`externalTrafficPolicy: Local` 的 LoadBalancer 保留了客户端地址）：
 /// `ipBlock` 按这个地址判断。
 pub fn check_from_outside(s: &State, ns: &str, svc: &str, ip: Option<u32>) -> Result<(), String> {
+    check_from_outside_p(s, ns, svc, ip, "TCP")
+}
+
+/// 同上，协议是 `proto`。
+pub fn check_from_outside_p(
+    s: &State,
+    ns: &str,
+    svc: &str,
+    ip: Option<u32>,
+    proto: &str,
+) -> Result<(), String> {
     let Some(dst) = backend_end(s, ns, svc).or_else(|| {
         // 后端只有服务型 Pod（没有 Deployment）：按选中的第一个 Pod 的标签
         let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
@@ -606,8 +713,8 @@ pub fn check_from_outside(s: &State, ns: &str, svc: &str, ip: Option<u32>) -> Re
         ip,
         pod: false,
     };
-    let port = service_port(s, ns, svc);
-    if !ingress_allowed(s, &src, &dst, port) {
+    let port = service_port_p(s, ns, svc, proto);
+    if !ingress_allowed_p(s, &src, &dst, port, proto) {
         return Err(format!(
             "service {ns}/{svc}: ingress on port {port} denied by NetworkPolicy"
         ));
@@ -632,12 +739,16 @@ pub fn egress_list(s: &State, t: &Task) -> Option<Vec<String>> {
             let ports: Vec<String> = if r.ports.is_empty() {
                 vec!["*".into()]
             } else {
+                // 端口规则带上协议（`/tcp`、`/udp`、`/sctp`）；不写 ports 的规则不限协议
                 r.ports
                     .iter()
-                    .map(|x| match (x.port, x.end) {
-                        (None, _) => "*".into(),
-                        (Some(a), Some(b)) => format!("{a}-{b}"),
-                        (Some(a), None) => a.to_string(),
+                    .map(|x| {
+                        let p = match (x.port, x.end) {
+                            (None, _) => "*".to_string(),
+                            (Some(a), Some(b)) => format!("{a}-{b}"),
+                            (Some(a), None) => a.to_string(),
+                        };
+                        format!("{p}/{}", x.proto.to_ascii_lowercase())
                     })
                     .collect()
             };

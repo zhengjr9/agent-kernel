@@ -20,7 +20,7 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
         && (!crate::netsvc::image_server(t) || n.pod_ip.is_some())
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
         && fits(n, &t.spec)
-        && crate::resources::fits(n, &t.spec.resources).is_ok()
+        && crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead).is_ok()
 }
 
 /// 节点本身满足 Pod 规格的约束（不看节点忙不忙、也不看 nodeName）。DaemonSet 用它挑节点。
@@ -141,6 +141,8 @@ pub fn tick(s: &mut State) -> usize {
         .tasks
         .values()
         .filter(|t| t.phase == Phase::Pending)
+        // 有调度门的 Pod 不进调度队列（Kubernetes 的 SchedulingGated）
+        .filter(|t| t.spec.gates.is_empty())
         .map(|t| (t.spec.priority, t.id))
         .collect();
     pending.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -347,7 +349,7 @@ pub fn tick(s: &mut State) -> usize {
                 .iter()
                 .filter(|n| fits(n, &t.spec))
                 .filter_map(|n| {
-                    crate::resources::fits(n, &t.spec.resources)
+                    crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead)
                         .err()
                         .map(String::from)
                         .or_else(|| crate::resources::extended_short(s, &n.name, &t.spec.resources))
@@ -614,26 +616,56 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
             && (!serving || n.pod_ip.is_some())
             && t.spec.node.as_ref().is_none_or(|w| *w == n.name)
             && fits(n, &t.spec)
-            && crate::resources::fits(n, &t.spec.resources).is_ok()
+            && crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead).is_ok()
             && pin.is_none_or(|p| p == n.name)
-            && (!disk || n.disk_mb > 0)
-            && crate::topology::check(s, t, n).is_ok();
+            && (!disk || n.disk_mb > 0);
         if !base {
             continue;
         }
+        // Pod 间亲和 / 反亲和、拓扑分布：被这个节点上更低优先级的 Pod 挡住时，它们里面碍事的是受害者
+        let mut victims: Vec<u64> = Vec::new();
+        if crate::topology::check(s, t, n).is_err() {
+            let mut lower: Vec<u64> = s
+                .tasks
+                .values()
+                .filter(|o| {
+                    o.id != id
+                        && o.phase == Phase::Running
+                        && o.node.as_deref() == Some(n.name.as_str())
+                        && o.spec.priority < prio
+                })
+                .map(|o| o.id)
+                .collect();
+            if crate::topology::check_without(s, t, n, &lower).is_err() {
+                continue;
+            }
+            // 按优先级从高到低试着放回去，放回去还能放下的就不删
+            let mut order = lower.clone();
+            order.sort_by_key(|v| (std::cmp::Reverse(s.tasks[v].spec.priority), *v));
+            for v in order {
+                let without: Vec<u64> = lower.iter().copied().filter(|x| *x != v).collect();
+                if crate::topology::check_without(s, t, n, &without).is_ok() {
+                    lower = without;
+                }
+            }
+            victims = lower;
+        }
         // 受害者：任务槽都满了时占着槽的优先级最低的那个（普通 Pod 要槽），和占着不够用的扩展资源的低优先级 Pod
-        let mut victims: Vec<u64> = if serving || n.running.len() < n.slots.max(1) as usize {
-            Vec::new()
-        } else {
-            n.running
+        let busy = n.running.iter().filter(|r| !victims.contains(r)).count();
+        if !serving && busy >= n.slots.max(1) as usize {
+            if let Some(v) = n
+                .running
                 .iter()
                 .copied()
-                .filter(|r| s.tasks.contains_key(r))
+                .filter(|r| s.tasks.contains_key(r) && !victims.contains(r))
                 .min_by_key(|r| (s.tasks[r].spec.priority, std::cmp::Reverse(*r)))
                 .or_else(|| n.running.first().copied())
-                .into_iter()
-                .collect()
-        };
+            {
+                if !victims.contains(&v) {
+                    victims.push(v);
+                }
+            }
+        }
         let mut enough = true;
         for (k, want) in &t.spec.resources.extended {
             let mut free = crate::resources::extended_free(s, &n.name, k);

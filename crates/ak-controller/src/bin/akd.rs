@@ -30,6 +30,7 @@ const HELP: &str = "akd [选项]
   --dns-upstream ADDR 集群 DNS 的上游（默认 /etc/resolv.conf 的第一个 nameserver，端口 53）
   --ingress ADDR      Ingress 入口（HTTP，比如 0.0.0.0:8081）：按 Ingress 规则把请求转给 Service
   --ingress-https ADDR Ingress 的 HTTPS 入口：按 SNI 用 Ingress spec.tls 里 Secret 的证书
+  --gateway-address IP  Gateway API：没写 spec.addresses 的 Gateway 用的监听地址（akd 在这个地址上开监听器的端口）
   --node-ports IP     NodePort Service 的节点端口开在这个地址上（比如 0.0.0.0；不写就不开）
   --lb-pool LIST      type: LoadBalancer 的地址池（`127.13.0.10-127.13.0.20,10.0.0.0/28`，还可以写在 ConfigMap
                       kube-system/akd-loadbalancer 的 addresses 里，两处合起来用）。akd 在分到的地址上监听
@@ -197,6 +198,10 @@ fn main() {
             }
             "--ingress" => ingress = Some(val("--ingress")),
             "--ingress-https" => ingress_https = Some(val("--ingress-https")),
+            "--gateway-address" => {
+                *ak_controller::gatewayapi::DEFAULT_ADDRESS.lock().unwrap() =
+                    Some(val("--gateway-address"))
+            }
             "--lb-pool" => {
                 let v = val("--lb-pool");
                 ak_controller::lb::set_flag_pool(&v)
@@ -609,6 +614,11 @@ fn main() {
         // HorizontalPodAutoscaler 和指标采样（见 hpa.rs、metrics.rs）
         let st = st.clone();
         thread::spawn(move || ak_controller::hpa::run(st));
+    }
+    {
+        // Gateway API 的控制器（见 gatewayapi.rs）
+        let st = st.clone();
+        thread::spawn(move || ak_controller::gatewayapi::run(st));
     }
     if let Some(dir) = data_dir {
         let st = st.clone();

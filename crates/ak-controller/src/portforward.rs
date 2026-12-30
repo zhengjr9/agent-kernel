@@ -56,13 +56,13 @@ pub fn parse(path: &str) -> Option<(String, String)> {
 
 // ------------------------------------------------------------------ SPDY 帧
 
-const SYN_STREAM: u16 = 1;
-const SYN_REPLY: u16 = 2;
-const RST_STREAM: u16 = 3;
-const PING: u16 = 6;
-const GOAWAY: u16 = 7;
-const WINDOW_UPDATE: u16 = 9;
-const FLAG_FIN: u8 = 1;
+pub(crate) const SYN_STREAM: u16 = 1;
+pub(crate) const SYN_REPLY: u16 = 2;
+pub(crate) const RST_STREAM: u16 = 3;
+pub(crate) const PING: u16 = 6;
+pub(crate) const GOAWAY: u16 = 7;
+pub(crate) const WINDOW_UPDATE: u16 = 9;
+pub(crate) const FLAG_FIN: u8 = 1;
 
 #[derive(Debug, PartialEq)]
 pub enum Frame {
@@ -106,7 +106,7 @@ pub fn take_frame(buf: &mut Vec<u8>) -> Option<Frame> {
     Some(f)
 }
 
-fn control(ty: u16, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn control(ty: u16, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut f = vec![0x80, 3];
     f.extend_from_slice(&ty.to_be_bytes());
     f.push(flags);
@@ -115,7 +115,7 @@ fn control(ty: u16, flags: u8, data: &[u8]) -> Vec<u8> {
     f
 }
 
-fn data_frame(stream: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn data_frame(stream: u32, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut f = (stream & 0x7fff_ffff).to_be_bytes().to_vec();
     f.push(flags);
     f.extend_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
@@ -124,7 +124,7 @@ fn data_frame(stream: u32, flags: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// 头部块（解压后）：u32 个数，然后每对 (u32 长度, 名字, u32 长度, 值)。
-fn parse_headers(b: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
+pub(crate) fn parse_headers(b: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
     let u = |i: usize| -> Option<usize> {
         Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
     };
@@ -144,12 +144,12 @@ fn parse_headers(b: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
 }
 
 /// 服务端这一侧的 zlib 流：第一个块前面写 zlib 头，之后每个头部块是一个不压缩的 stored 块加一个空 stored 块（sync flush）。
-struct Zout {
-    started: bool,
+pub(crate) struct Zout {
+    pub(crate) started: bool,
 }
 
 impl Zout {
-    fn block(&mut self, headers: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn block(&mut self, headers: &[(&str, &str)]) -> Vec<u8> {
         let mut raw = (headers.len() as u32).to_be_bytes().to_vec();
         for (k, v) in headers {
             raw.extend_from_slice(&(k.len() as u32).to_be_bytes());

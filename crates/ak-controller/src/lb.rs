@@ -630,6 +630,7 @@ fn admit(
     name: &str,
     local: bool,
     client: IpAddr,
+    proto: &str,
 ) -> Result<Option<(u64, String, u16, &'static str, String)>, String> {
     let mut s = st.lock().unwrap();
     if local {
@@ -637,9 +638,9 @@ fn admit(
             IpAddr::V4(v) => Some(u32::from_be_bytes(v.octets())),
             IpAddr::V6(_) => None,
         };
-        crate::netpol::check_from_outside(&s, ns, name, ip)?;
+        crate::netpol::check_from_outside_p(&s, ns, name, ip, proto)?;
     } else {
-        crate::netpol::check_proxy(&s, ns, name)?;
+        crate::netpol::check_proxy_p(&s, ns, name, proto)?;
     }
     let peer = if local {
         client.to_string()
@@ -675,7 +676,7 @@ fn handle(
         return Ok(());
     };
     let who = format!("loadBalancer {ip}:{port} from {}", from.ip());
-    let picked = admit(st, &ns, &name, local, from.ip());
+    let picked = admit(st, &ns, &name, local, from.ip(), "TCP");
     if raw {
         let (pod, node, ep_port, proto, peer) = match picked {
             Ok(Some(x)) => x,
@@ -796,7 +797,8 @@ fn udp_loop(u: UdpSocket, ip: Ipv4Addr, port: u16, st: Shared, stop: Arc<AtomicB
         let Ok(reply) = reply else { continue };
         thread::spawn(move || {
             let who = format!("loadBalancer {ip}:{port}/UDP from {}", from.ip());
-            let Ok(Some((pod, node, ep_port, _, peer))) = admit(&st, &ns, &name, local, from.ip())
+            let Ok(Some((pod, node, ep_port, _, peer))) =
+                admit(&st, &ns, &name, local, from.ip(), "UDP")
             else {
                 return;
             };

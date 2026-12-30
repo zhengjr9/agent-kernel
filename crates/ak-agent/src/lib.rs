@@ -2926,7 +2926,12 @@ impl TaskHost<'_> {
                     .finish();
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
-            Tool::FileGet | Tool::FilePut | Tool::FileDel | Tool::Files => {
+            Tool::FileGet
+            | Tool::FilePut
+            | Tool::FileDel
+            | Tool::Files
+            | Tool::FileGet64
+            | Tool::FilePut64 => {
                 let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
                 // 落在节点磁盘上的卷（hostPath、local）：在这里直接读写
                 if let Some(r) = self.local_file(t, &get(0), &get(1)) {
@@ -2937,6 +2942,9 @@ impl TaskHost<'_> {
                     Tool::FileGet => "read",
                     Tool::FilePut => "write",
                     Tool::FileDel => "delete",
+                    // 二进制：控制面那边按字节读写，ANSWER / data 是 base64
+                    Tool::FileGet64 => "read64",
+                    Tool::FilePut64 => "write64",
                     _ => "list",
                 };
                 let line = self
@@ -2948,7 +2956,7 @@ impl TaskHost<'_> {
                     .finish();
                 let r = self.wait_answer(line)?;
                 Ok(match t {
-                    Tool::FilePut | Tool::FileDel => None,
+                    Tool::FilePut | Tool::FileDel | Tool::FilePut64 => None,
                     _ => Some(Value::Str(r)),
                 })
             }
@@ -3550,14 +3558,23 @@ impl TaskHost<'_> {
             .is_some_and(|o| o[0] == 10 && o[1] == 244)
     }
 
-    /// 出站白名单（IPv4 和 IPv6）。
+    /// 出站白名单（IPv4 和 IPv6，TCP）。
     fn check_egress_addr(&self, ip: &ak_proto::ipv6::IpAddr, port: u16) -> Result<(), String> {
+        self.check_egress_addr_p(ip, port, "TCP")
+    }
+
+    /// 同上，协议是 `proto`（`TCP` / `UDP`）。
+    fn check_egress_addr_p(
+        &self,
+        ip: &ak_proto::ipv6::IpAddr,
+        port: u16,
+        proto: &str,
+    ) -> Result<(), String> {
         match (self.egress, ip) {
-            (_, ak_proto::ipv6::IpAddr::V4(a)) => self.check_egress(*a, port),
-            (Some(list), a) if !ak_proto::policy::allows_addr(list, a, port) => Err(format!(
-                "connection to {}:{port} denied by NetworkPolicy",
-                a.host()
-            )),
+            (_, ak_proto::ipv6::IpAddr::V4(a)) => self.check_egress_p(*a, port, proto),
+            (Some(list), a) if !ak_proto::policy::allows_addr_p(list, a, port, proto) => Err(
+                format!("connection to {}:{port} denied by NetworkPolicy", a.host()),
+            ),
             _ => Ok(()),
         }
     }
@@ -3668,7 +3685,7 @@ impl TaskHost<'_> {
             target = IpAddr::parse(h).ok_or("malformed endpoint")?;
             port = p.and_then(|p| p.parse().ok()).ok_or("malformed endpoint")?;
         }
-        self.check_egress_addr(&target, port)?;
+        self.check_egress_addr_p(&target, port, method)?;
         if let Some(r) = self.local_call_addr(&target, port, method, "", data, &source) {
             let (code, body) = r?;
             return via_cp(code, body);
@@ -3811,7 +3828,7 @@ impl TaskHost<'_> {
         } else {
             (ip, port)
         };
-        self.check_egress(ip, port)?;
+        self.check_egress_p(ip, port, method)?;
         if let Some(r) = self.local_call(ip, port, method, "", data, &source) {
             let (code, body) = r?;
             return via_cp(code, body);
@@ -4263,13 +4280,31 @@ impl TaskHost<'_> {
             return Some(Err(format!("{path}: read-only file system")));
         }
         self.plat.fs_cred(self.uid, self.gid);
+        // file64!：先把 base64 解码成字节
+        let decoded;
+        let data: &[u8] = if t == Tool::FilePut64 {
+            match ak_proto::b64::decode(data) {
+                Some(b) => {
+                    decoded = b;
+                    &decoded
+                }
+                None => return Some(Err("file64!: content is not base64".into())),
+            }
+        } else {
+            data.as_bytes()
+        };
         Some(match t {
             Tool::FileGet => match self.plat.disk_read(&full) {
                 Ok(Some(b)) => Ok(Some(Value::Str(String::from_utf8_lossy(&b).into_owned()))),
                 Ok(None) => Err(format!("{path}: no such file")),
                 Err(e) => Err(e),
             },
-            Tool::FilePut => {
+            Tool::FileGet64 => match self.plat.disk_read(&full) {
+                Ok(Some(b)) => Ok(Some(Value::Str(ak_proto::b64::encode(&b)))),
+                Ok(None) => Err(format!("{path}: no such file")),
+                Err(e) => Err(e),
+            },
+            Tool::FilePut | Tool::FilePut64 => {
                 if rel.is_empty() {
                     return Some(Err(format!("{path}: is a directory")));
                 }
@@ -4287,7 +4322,7 @@ impl TaskHost<'_> {
                         )));
                     }
                 }
-                self.plat.disk_write(&full, data.as_bytes()).map(|_| None)
+                self.plat.disk_write(&full, data).map(|_| None)
             }
             Tool::FileDel => match self.plat.disk_delete(&full) {
                 Ok(true) => Ok(None),
@@ -4326,8 +4361,12 @@ impl TaskHost<'_> {
     }
 
     fn check_egress(&self, ip: [u8; 4], port: u16) -> Result<(), String> {
+        self.check_egress_p(ip, port, "TCP")
+    }
+
+    fn check_egress_p(&self, ip: [u8; 4], port: u16, proto: &str) -> Result<(), String> {
         match self.egress {
-            Some(list) if !ak_proto::policy::allows(list, ip, port) => Err(format!(
+            Some(list) if !ak_proto::policy::allows_p(list, ip, port, proto) => Err(format!(
                 "connection to {}.{}.{}.{}:{port} denied by NetworkPolicy",
                 ip[0], ip[1], ip[2], ip[3]
             )),

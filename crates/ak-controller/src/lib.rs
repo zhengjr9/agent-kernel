@@ -120,6 +120,16 @@ pub mod shexp;
 pub mod shell_builtin;
 pub mod shell_exec;
 pub mod shell_io;
+// kubectl exec / attach / port-forward 的老 SPDY/3.1 升级方式
+pub mod spdy;
+// Gateway API（GatewayClass、Gateway、HTTPRoute）和 akd 自带的网关控制器
+pub mod gatewayapi;
+// RuntimeClass（node.k8s.io/v1）和 Pod 开销
+pub mod runtimeclass;
+// 拓扑感知路由（EndpointSlice 的 zone / hints，trafficDistribution）
+pub mod topohints;
+// 临时容器（pods/ephemeralcontainers，kubectl debug）
+pub mod ephemeral;
 
 use std::sync::{Arc, Mutex};
 

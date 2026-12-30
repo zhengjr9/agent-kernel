@@ -126,6 +126,10 @@ pub enum Tool {
     Handoff,
     /// `delegate` ( goal options -- answer ) 建一个子 Agent（带预算）去做，等它的答案，需要 caps=delegate
     Delegate,
+    /// `file64@` ( path -- base64 ) 读文件，内容按字节、base64 编码（二进制文件用），无需授权
+    FileGet64,
+    /// `file64!` ( path base64 -- ) 写文件，内容是 base64 解码后的字节
+    FilePut64,
 }
 
 /// 全部工具（文档和测试用）。
@@ -170,6 +174,8 @@ pub const TOOLS: &[Tool] = &[
     Tool::Agents,
     Tool::Handoff,
     Tool::Delegate,
+    Tool::FileGet64,
+    Tool::FilePut64,
 ];
 
 impl Tool {
@@ -215,6 +221,8 @@ impl Tool {
             Tool::Agents => "agents",
             Tool::Handoff => "handoff",
             Tool::Delegate => "delegate",
+            Tool::FileGet64 => "file64@",
+            Tool::FilePut64 => "file64!",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -243,6 +251,7 @@ impl Tool {
             | Tool::Agents
             | Tool::Handoff => Some("bus"),
             Tool::Delegate => Some("delegate"),
+            Tool::FileGet64 | Tool::FilePut64 => None,
         }
     }
     pub fn arity(self) -> usize {
@@ -261,6 +270,8 @@ impl Tool {
             Tool::Subscribe | Tool::Agents => 1,
             Tool::Publish | Tool::Receive | Tool::Reply | Tool::Handoff | Tool::Delegate => 2,
             Tool::Request => 3,
+            Tool::FileGet64 => 1,
+            Tool::FilePut64 => 2,
         }
     }
     /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
@@ -278,6 +289,7 @@ impl Tool {
                 | Tool::Tcp
                 | Tool::Udp
                 | Tool::FilePut
+                | Tool::FilePut64
                 | Tool::FileDel
                 | Tool::Chat
                 | Tool::ChatSystem

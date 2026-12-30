@@ -390,10 +390,13 @@ pub fn usage(s: &State, ns: &str) -> Usage {
         }
         u.add("pods", 1);
         let r = &t.spec.resources;
-        u.add("requests.cpu", r.cpu_req);
-        u.add("requests.memory", r.mem_req);
-        u.add("limits.cpu", r.cpu_lim);
-        u.add("limits.memory", r.mem_lim);
+        // Pod 的开销（spec.overhead）算进请求和写了的限制（见 runtimeclass.rs）
+        let (rc, rm) = crate::runtimeclass::requests(&t.spec);
+        let (lc, lm) = crate::runtimeclass::limits(&t.spec);
+        u.add("requests.cpu", rc);
+        u.add("requests.memory", rm);
+        u.add("limits.cpu", lc);
+        u.add("limits.memory", lm);
         add_ext(&mut u, r);
     }
     let count = |n: usize| n as u64;
@@ -435,10 +438,13 @@ pub fn usage_for(s: &State, q: &ResourceQuota) -> Usage {
     }) {
         u.add("pods", 1);
         let r = &t.spec.resources;
-        u.add("requests.cpu", r.cpu_req);
-        u.add("requests.memory", r.mem_req);
-        u.add("limits.cpu", r.cpu_lim);
-        u.add("limits.memory", r.mem_lim);
+        // Pod 的开销（spec.overhead）算进请求和写了的限制（见 runtimeclass.rs）
+        let (rc, rm) = crate::runtimeclass::requests(&t.spec);
+        let (lc, lm) = crate::runtimeclass::limits(&t.spec);
+        u.add("requests.cpu", rc);
+        u.add("requests.memory", rm);
+        u.add("limits.cpu", lc);
+        u.add("limits.memory", lm);
         add_ext(&mut u, r);
     }
     u
@@ -632,12 +638,14 @@ pub fn admit_pod(s: &State, ns: &str, spec: &mut TaskSpec) -> Result<(), String>
         .iter()
         .map(|(k, v)| (format!("requests.{k}"), *v))
         .collect();
+    let (rc, rm) = crate::runtimeclass::requests(spec);
+    let (lc, lm) = crate::runtimeclass::limits(spec);
     let mut add: Vec<(&str, u64)> = vec![
         ("pods", 1),
-        ("requests.cpu", r.cpu_req),
-        ("requests.memory", r.mem_req),
-        ("limits.cpu", r.cpu_lim),
-        ("limits.memory", r.mem_lim),
+        ("requests.cpu", rc),
+        ("requests.memory", rm),
+        ("limits.cpu", lc),
+        ("limits.memory", lm),
         ("requests.ephemeral-storage", r.eph_req),
         ("limits.ephemeral-storage", r.eph_lim),
     ];

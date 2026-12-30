@@ -644,7 +644,9 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                             "service.http",
                             &format!("{} {} -> {ns}/{svc}", req.method, req.url),
                         );
-                        crate::netpol::check_service(s, id, &ns, &svc)?;
+                        // 发往 UDP Service 的数据报按 UDP 检查 NetworkPolicy
+                        let proto = if req.method == "UDP" { "UDP" } else { "TCP" };
+                        crate::netpol::check_service_p(s, id, &ns, &svc, proto)?;
                         // 后端有服务型 Pod：选一个端点（kube-proxy）。调用方和端点在同一个 Pod 网络上就让
                         // 节点直连，否则经控制面转过去；没有服务型 Pod 时按请求起一个后端 Pod（和 call 一样）。
                         // sessionAffinity: ClientIP 按发起方 Pod 的地址
@@ -657,7 +659,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                             crate::netsvc::pick_endpoint(s, &ns, &svc)
                         });
                         if let Some((pod, ep_node, ep_ip, ep_port)) = picked {
-                            crate::netpol::check_endpoint(s, id, pod, ep_port)
+                            crate::netpol::check_endpoint_p(s, id, pod, ep_port, proto)
                                 .map_err(|e| format!("service {ns}/{svc}: {e}"))?;
                             let net = |n: &str| s.nodes.get(n).and_then(|x| x.podnet.clone());
                             let same = net(node).is_some() && net(node) == net(&ep_node);
@@ -716,7 +718,13 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                                 )
                             });
                             let ok = match &ends {
-                                Some((a, b)) => crate::netpol::check(s, a, b, port),
+                                Some((a, b)) => crate::netpol::check_p(
+                                    s,
+                                    a,
+                                    b,
+                                    port,
+                                    if req.method == "UDP" { "UDP" } else { "TCP" },
+                                ),
                                 None => Ok(()),
                             };
                             s.event(
@@ -857,13 +865,19 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running
             });
             let r = if running_here {
-                crate::storage::file_op(
-                    s,
-                    id,
-                    m.get("op").unwrap_or("read"),
-                    &m.get_text("path").unwrap_or_default(),
-                    &m.get_text("data").unwrap_or_default(),
-                )
+                let path = m.get_text("path").unwrap_or_default();
+                let data = m.get_text("data").unwrap_or_default();
+                match m.get("op").unwrap_or("read") {
+                    // file64@ / file64!：按字节，base64 进出
+                    "read64" => crate::storage::file_op_bytes(s, id, "read", &path, b"")
+                        .map(|b| ak_proto::b64::encode(&b)),
+                    "write64" => match ak_proto::b64::decode(&data) {
+                        Some(b) => crate::storage::file_op_bytes(s, id, "write", &path, &b)
+                            .map(|_| String::new()),
+                        None => Err("file64!: content is not base64".into()),
+                    },
+                    op => crate::storage::file_op(s, id, op, &path, &data),
+                }
             } else {
                 Err("task is not running on this node".into())
             };

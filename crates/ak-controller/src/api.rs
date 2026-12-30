@@ -554,12 +554,20 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     if let Some((ns, name)) = crate::exec::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             crate::audit::started(200);
+            // 老的 SPDY/3.1 升级（kubectl 1.30 以前、client-go 的 SPDY executor）
+            if crate::spdy::is_spdy(&req) {
+                return crate::spdy::serve_exec(stream, &req, &st, &ns, &name);
+            }
             return crate::exec::serve(stream, &req, &st, &ns, &name);
         }
     }
     if let Some((ns, name)) = crate::exec::parse_attach(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             crate::audit::started(200);
+            // 老的 SPDY/3.1 升级（kubectl 1.30 以前、client-go 的 SPDY executor）
+            if crate::spdy::is_spdy(&req) {
+                return crate::spdy::serve_attach(stream, &req, &st, &ns, &name);
+            }
             return crate::exec::serve_attach(stream, &req, &st, &ns, &name);
         }
     }
@@ -579,6 +587,10 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
             crate::audit::started(200);
+            // 老的 SPDY/3.1 升级（kubectl 1.30 以前、client-go 的 SPDY executor）
+            if crate::spdy::is_spdy(&req) {
+                return crate::spdy::serve_portforward(stream, &req, &st, &ns, &name);
+            }
             return crate::portforward::serve(stream, &req, &st, &ns, &name);
         }
     }

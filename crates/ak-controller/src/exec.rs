@@ -793,6 +793,29 @@ pub fn serve_attach<S: Read + Write>(
     )?;
     stream.flush()?;
     let tty = query_flag(req, "tty");
+    // 临时容器（kubectl debug）：内置 shell 的在这里开，AgentScript 的接到它的伴随任务
+    if let Some(e) = req
+        .query
+        .get("container")
+        .and_then(|c| crate::ephemeral::find(st, ns, name, c))
+    {
+        let want_stdin = query_flag(req, "stdin") && e.stdin;
+        if e.task.is_none() {
+            let r = crate::shell::run(stream, st, ns, name, tty && e.tty, want_stdin);
+            crate::ephemeral::exited(st, ns, name, &e.name, 0);
+            return r;
+        }
+        let opt = Session {
+            stdin: want_stdin,
+            tty: tty && e.tty,
+            owned: false,
+            timeout: None,
+        };
+        return match session(stream, st, e.task.unwrap(), &opt)? {
+            End::Gone => Ok(()),
+            End::Done(ok, why) => finish(stream, ok, &why, opt.tty),
+        };
+    }
     let opt = Session {
         stdin: query_flag(req, "stdin") && pod_stdin,
         tty,
@@ -870,8 +893,9 @@ pub fn serve_logs_follow<S: Read + Write>(
 // ------------------------------------------------------------------ kubectl cp（tar）
 
 /// `tar cf - 路径…`（kubectl cp 从 Pod 往外拷）和 `tar xmf - -C 目录`（往 Pod 里拷）。
-/// 文件在 Pod 的卷上（ConfigMap / Secret / emptyDir / PVC，经控制面的文件工具），
-/// 节点本地的卷（hostPath、local PV）不在控制面上，拷不了。
+/// 控制面上的卷（ConfigMap / Secret / emptyDir / PVC）经控制面的文件操作按字节读写（二进制文件也行）；
+/// 节点本地的卷（hostPath、local PV）在节点上：每个文件起一个伴随任务，用 `file64@` / `file64!`
+/// 按 base64 读写（一个文件受 AgentScript 字符串上限限制，默认 64 KiB 的 base64，约 48 KiB）。
 fn tar_cmd(
     st: &Shared,
     ns: &str,
@@ -900,15 +924,14 @@ fn tar_cmd(
         }
         first = false;
     }
-    let mut s = st.lock().unwrap();
-    let task = s.find_pod(ns, name).ok_or("pod is gone")?;
+    let task = st.lock().unwrap().find_pod(ns, name).ok_or("pod is gone")?;
     if create {
         let mut out = Vec::new();
         for p in &paths {
             let mut files = Vec::new();
-            walk(&mut s, task, p, &mut files)?;
+            walk(st, ns, name, task, p, &mut files)?;
             for (path, data) in files {
-                tar_entry(&mut out, path.trim_start_matches('/'), data.as_bytes())?;
+                tar_entry(&mut out, path.trim_start_matches('/'), &data)?;
             }
         }
         out.extend_from_slice(&[0u8; 1024]);
@@ -917,19 +940,23 @@ fn tar_cmd(
         let dir = dir.unwrap_or_else(|| "/".into());
         let data =
             stdin.ok_or("tar: no input (use kubectl cp, which sends the archive on stdin)")?;
-        let mut n = 0;
         for (path, body) in untar(data)? {
             let full = format!(
                 "{}/{}",
                 dir.trim_end_matches('/'),
                 path.trim_start_matches("./")
             );
-            let text = String::from_utf8(body)
-                .map_err(|_| format!("{path}: only text files can be copied into a pod"))?;
-            crate::storage::file_op(&mut s, task, "write", &full, &text)?;
-            n += 1;
+            let r =
+                crate::storage::file_op_bytes(&mut st.lock().unwrap(), task, "write", &full, &body);
+            match r {
+                Err(e) if e.contains(crate::storage::ON_NODE) => {
+                    node_write(st, ns, name, &full, &body)?;
+                }
+                r => {
+                    r?;
+                }
+            }
         }
-        let _ = n;
         Ok(Vec::new())
     } else {
         Err("tar: only `tar cf -` and `tar xf -` (what kubectl cp runs) are supported".into())
@@ -938,26 +965,118 @@ fn tar_cmd(
 
 /// 递归列出路径下的文件：(完整路径, 内容)
 fn walk(
-    s: &mut crate::state::State,
+    st: &Shared,
+    ns: &str,
+    name: &str,
     task: u64,
     path: &str,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
-    match crate::storage::file_op(s, task, "list", path, "") {
+    let listed = crate::storage::file_op_bytes(&mut st.lock().unwrap(), task, "list", path, b"");
+    match listed {
         Ok(list) => {
-            for n in list.lines().filter(|l| !l.is_empty()) {
+            for n in String::from_utf8_lossy(&list)
+                .lines()
+                .filter(|l| !l.is_empty())
+            {
                 let child = format!("{}/{}", path.trim_end_matches('/'), n.trim_end_matches('/'));
-                walk(s, task, &child, out)?;
+                walk(st, ns, name, task, &child, out)?;
             }
             Ok(())
         }
         Err(e) if e.contains("not a directory") => {
-            let data = crate::storage::file_op(s, task, "read", path, "")?;
+            let data =
+                crate::storage::file_op_bytes(&mut st.lock().unwrap(), task, "read", path, b"")?;
             out.push((path.to_string(), data));
             Ok(())
         }
+        // 节点本地的卷：在节点上读（先当文件读，不是文件再列目录）
+        Err(e) if e.contains(crate::storage::ON_NODE) => node_walk(st, ns, name, path, out, 0),
         Err(e) => Err(format!("tar: {e}")),
     }
+}
+
+/// 节点本地卷上的一个路径：AgentScript 的字符串字面量（路径里不能有引号和反斜杠）。
+fn script_path(p: &str) -> Result<String, String> {
+    if p.contains('"') || p.contains('\\') || p.contains('\n') {
+        return Err(format!("tar: unsupported character in path {p:?}"));
+    }
+    Ok(format!("\"{p}\""))
+}
+
+/// 在 Pod 的节点上跑一小段 AgentScript（伴随任务，和 exec 一样），等它跑完，返回输出。
+fn node_run(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    src: &str,
+    stdin: Option<&str>,
+) -> Result<String, String> {
+    let id = start(st, ns, name, src, stdin, false)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = crate::stdio::read_out(&st.lock().unwrap(), id, 0);
+        match r {
+            None => return Err("tar: helper task was deleted".into()),
+            Some((text, true, ok, why)) => {
+                st.lock().unwrap().delete_pod(id);
+                return if ok {
+                    Ok(text.trim_end_matches('\n').to_string())
+                } else {
+                    // 出错信息在输出里（原因字段常常只是 task error）
+                    Err(format!("tar: {why}: {}", text.trim()))
+                };
+            }
+            Some(_) if Instant::now() > deadline => {
+                st.lock().unwrap().delete_pod(id);
+                return Err("tar: timed out on the node".into());
+            }
+            Some(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn node_walk(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    path: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err(format!("tar: {path}: directory tree too deep"));
+    }
+    let q = script_path(path)?;
+    match node_run(st, ns, name, &format!("{q} file64@ emit"), None) {
+        Ok(b64) => {
+            let data = ak_proto::b64::decode(&b64).ok_or("tar: bad data from the node")?;
+            out.push((path.to_string(), data));
+            Ok(())
+        }
+        Err(e) if e.contains("no such file") || e.contains("directory") => {
+            let list = node_run(st, ns, name, &format!("{q} files emit"), None)?;
+            for n in list.lines().filter(|l| !l.is_empty()) {
+                let child = format!("{}/{}", path.trim_end_matches('/'), n.trim_end_matches('/'));
+                node_walk(st, ns, name, &child, out, depth + 1)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn node_write(st: &Shared, ns: &str, name: &str, path: &str, data: &[u8]) -> Result<(), String> {
+    let q = script_path(path)?;
+    let b64 = ak_proto::b64::encode(data);
+    node_run(
+        st,
+        ns,
+        name,
+        &format!("{q} \"STDIN\" env@ file64!"),
+        Some(&b64),
+    )
+    .map(|_| ())
 }
 
 fn octal(field: &mut [u8], v: u64) {

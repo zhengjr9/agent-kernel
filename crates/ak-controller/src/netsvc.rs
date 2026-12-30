@@ -859,6 +859,7 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
     use crate::json::Obj;
     let ns = &svc.meta.namespace;
     let eps = endpoints(s, ns, svc);
+    let mode = crate::topohints::active(s, svc, &eps);
     let items = crate::json::arr(eps.iter().map(|(id, node, ip, _)| {
         let (name, uid) = s
             .tasks
@@ -881,6 +882,8 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
                     .s("uid", &uid)
                     .finish(),
             )
+            // zone 和 hints（见 topohints.rs）
+            .raw_items(crate::topohints::endpoint_fields(s, mode, node))
             .finish()
     }));
     let ports = match (eps.first(), svc.ports.first()) {
@@ -889,7 +892,7 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
             if !p.name.is_empty() {
                 o = o.s("name", &p.name);
             }
-            format!("[{}]", o.n("port", e.3).s("protocol", "TCP").finish())
+            format!("[{}]", o.n("port", e.3).s("protocol", &p.protocol).finish())
         }
         _ => "[]".into(),
     };
@@ -919,6 +922,9 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
 pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String, String, u16)> {
     let svc = s.services.get(&(ns.to_string(), name.to_string()))?.clone();
     let mut eps = endpoints(s, ns, &svc);
+    // 拓扑提示：调用方是集群里的 Pod 时只在提示给它的区域（节点）的端点里选（见 topohints.rs）
+    let caller = crate::topohints::caller_node(s);
+    crate::topohints::filter(s, &svc, caller.as_deref(), &mut eps);
     // NodePort 的 externalTrafficPolicy: Local 和 sessionAffinity: ClientIP（见 svcaff.rs）
     let sticky = crate::svcaff::choose(s, ns, name, &mut eps, |e| e.0, |e| e.1.clone());
     if eps.is_empty() {
