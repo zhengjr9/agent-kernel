@@ -275,4 +275,138 @@ has "^team GET" curlq -H 'Host: x.other.test' http://127.0.152.1:15302/ && has "
 kubectl delete gtw web >/dev/null
 wait_for "deleting the Gateway closes its listeners" 10 bash -c '! curl -s --noproxy "*" -m 2 http://127.0.152.1:15300/api/x >/dev/null'
 
+echo "== scheduling gates"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: gated}
+spec:
+  schedulingGates: [{name: example.com/quota}, {name: example.com/review}]
+  program: |
+    "ungated" emit
+Y
+sleep 1
+has "gated +SchedulingGated +<none>" kubectl get pod gated \
+  && has "^SchedulingGated$" kubectl get pod gated -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].reason}' \
+  && pass "a pod with scheduling gates is not scheduled (SchedulingGated)" || fail "gated: $(kubectl get pod gated -o yaml)"
+out=$(kubectl patch pod gated --type=json -p '[{"op":"add","path":"/spec/schedulingGates/-","value":{"name":"new"}}]' 2>&1) \
+  && fail "adding a gate was accepted" || { grep -q "only deletion is allowed" <<<"$out" && pass "adding a scheduling gate is refused" || fail "add gate: $out"; }
+kubectl patch pod gated --type=json -p '[{"op":"remove","path":"/spec/schedulingGates/0"}]' >/dev/null
+sleep 1
+has "^example.com/review$" kubectl get pod gated -o jsonpath='{.spec.schedulingGates[*].name}' && has "SchedulingGated" kubectl get pod gated \
+  && pass "removing one gate leaves the other in place" || fail "one gate: $(kubectl get pod gated -o jsonpath='{.spec}')"
+kubectl patch pod gated --type=json -p '[{"op":"remove","path":"/spec/schedulingGates"}]' >/dev/null
+wait_for "removing the last gate lets the scheduler place the pod" 20 has "^Succeeded$" kubectl get pod gated -o jsonpath='{.status.phase}'
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: gated-bad}
+spec:
+  nodeName: work-a
+  schedulingGates: [{name: x}]
+  program: "1 emit"
+Y
+) && fail "nodeName with gates accepted" || { grep -q "cannot be set until all schedulingGates have been cleared" <<<"$out" && pass "nodeName together with gates is refused" || fail "gated nodeName: $out"; }
+
+echo "== RuntimeClass and pod overhead"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: heavy}
+handler: runc
+overhead: {podFixed: {cpu: 300m, memory: 8Mi}}
+scheduling:
+  nodeSelector: {kubernetes.io/hostname: work-a}
+  tolerations: [{key: sandbox, operator: Exists, effect: NoSchedule}]
+Y
+has "heavy +runc" kubectl get runtimeclass && pass "RuntimeClass objects (node.k8s.io/v1) with the Handler column" || fail "runtimeclass: $(kubectl get runtimeclass 2>&1)"
+out=$(kubectl patch runtimeclass heavy --type=merge -p '{"handler":"other"}' 2>&1) && fail "handler change accepted" \
+  || { grep -q "immutable" <<<"$out" && pass "RuntimeClass handler is immutable" || fail "handler: $out"; }
+kubectl taint node work-a sandbox=yes:NoSchedule >/dev/null
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: rc-pod}
+spec:
+  runtimeClassName: heavy
+  resources: {requests: {cpu: 500m, memory: 16Mi}}
+  program: |
+    "rc" emit
+Y
+wait_for "the RuntimeClass pod runs on the class's node despite its taint" 20 has "^Succeeded work-a$" kubectl get pod rc-pod -o jsonpath='{.status.phase} {.spec.nodeName}'
+has '^\{"cpu":"300m","memory":"8Mi"\}$' kubectl get pod rc-pod -o jsonpath='{.spec.overhead}' \
+  && has "sandbox" kubectl get pod rc-pod -o jsonpath='{.spec.tolerations}' \
+  && pass "admission writes spec.overhead and the class's tolerations into the pod" || fail "overhead: $(kubectl get pod rc-pod -o jsonpath='{.spec}')"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: rc-big}
+spec:
+  runtimeClassName: heavy
+  resources: {requests: {cpu: 800m}}
+  program: |
+    "big" emit
+Y
+wait_for "requests plus overhead over the node's CPU leave the pod Pending (Insufficient cpu)" 10 has "Insufficient cpu" kubectl get pod rc-big -o jsonpath='{.status.reason}'
+kubectl delete pod rc-big --wait=false >/dev/null
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: rc-missing}
+spec:
+  runtimeClassName: nosuch
+  program: "1 emit"
+Y
+) && fail "unknown RuntimeClass accepted" || { grep -q 'RuntimeClass "nosuch" not found' <<<"$out" && pass "a pod naming an unknown RuntimeClass is refused" || fail "missing rc: $out"; }
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: rc-mine}
+spec:
+  overhead: {cpu: 1}
+  program: "1 emit"
+Y
+) && fail "overhead without class accepted" || { grep -q "Pod Overhead set without corresponding RuntimeClass" <<<"$out" && pass "overhead without a RuntimeClass is refused" || fail "own overhead: $out"; }
+kubectl create namespace rcq >/dev/null
+kubectl -n rcq create quota q --hard=requests.cpu=1,requests.memory=64Mi >/dev/null
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: rc-q, namespace: rcq}
+spec:
+  runtimeClassName: heavy
+  resources: {requests: {cpu: 100m, memory: 1Mi}}
+  containers: [{name: agent, ports: [{containerPort: 8080}]}]
+  program: |
+    "q" emit
+Y
+wait_for "ResourceQuota counts the overhead in requests" 10 has "requests.memory +9Mi +64Mi" kubectl -n rcq describe quota q
+has "requests.cpu +400m +1" kubectl -n rcq describe quota q && pass "overhead in requests.cpu too" || fail "quota cpu: $(kubectl -n rcq describe quota q)"
+kubectl taint node work-a sandbox- >/dev/null
+
+echo "== StatefulSet ordinals.start"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: ord}
+spec:
+  replicas: 2
+  ordinals: {start: 5}
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: ord}}
+  template:
+    metadata: {labels: {app: ord}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: |
+        "POD_ORDINAL" env@ emit
+Y
+wait_for "ordinals.start: 5 names the pods ord-5 and ord-6" 30 bash -c '[[ $(kubectl get pods -l app=ord -o jsonpath="{.items[*].metadata.name}" | tr " " "\n" | sort | tr "\n" " ") == "ord-5 ord-6 " ]]'
+has "^6$" kubectl get pod ord-6 -o jsonpath='{.metadata.labels.apps\.kubernetes\.io/pod-index}' && has '"start":5' kubectl get sts ord -o jsonpath='{.spec.ordinals}' \
+  && pass "pod-index label and spec.ordinals are kept" || fail "ordinals: $(kubectl get sts ord -o jsonpath='{.spec}')"
+kubectl patch sts ord --type=merge -p '{"spec":{"ordinals":{"start":6}}}' >/dev/null
+wait_for "moving ordinals.start to 6 replaces ord-5 with ord-7" 30 bash -c '[[ $(kubectl get pods -l app=ord -o jsonpath="{.items[*].metadata.name}" | tr " " "\n" | sort | tr "\n" " ") == "ord-6 ord-7 " ]]'
+out=$(kubectl patch sts ord --type=merge -p '{"spec":{"ordinals":{"start":-1}}}' 2>&1) && fail "negative start accepted" \
+  || { grep -q "greater than or equal to 0" <<<"$out" && pass "a negative ordinals.start is refused" || fail "negative: $out"; }
+
 echo "ALL PASS"

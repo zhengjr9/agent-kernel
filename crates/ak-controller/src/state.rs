@@ -245,6 +245,14 @@ pub struct TaskSpec {
     pub image: Option<crate::oci::PodImage>,
     /// 探针、preStop / postStart、terminationGracePeriodSeconds（见 `lifecycle.rs`）
     pub life: crate::lifecycle::Spec,
+    /// `schedulingGates[].name`：还有调度门时调度器不碰这个 Pod（门只能去掉，不能加）
+    pub gates: Vec<String>,
+    /// `spec.overhead`（RuntimeClass 准入时填上，见 `runtimeclass.rs`）
+    pub overhead: Option<crate::runtimeclass::Overhead>,
+    /// `runtimeClassName`（内置的 `l2` 不经 RuntimeClass 对象时是 None，名字在 `runtime` 里）
+    pub runtime_class: Option<String>,
+    /// 准入时从 RuntimeClass 查到的 handler（akd 的 `runtimeHandler` 字段；None 是还没准入）
+    pub runtime_handler: Option<String>,
 }
 
 impl TaskSpec {
@@ -844,7 +852,8 @@ impl State {
         }
         // LimitRange 的默认值和范围、ResourceQuota（API 和控制器建的 Pod 都要过这一关）
         let mut spec = spec;
-        let admitted = crate::priority::admit(self, &mut spec)
+        let admitted = crate::runtimeclass::admit(self, &mut spec)
+            .and_then(|()| crate::priority::admit(self, &mut spec))
             .and_then(|()| crate::quota::admit_pod(self, &meta.namespace, &mut spec))
             .and_then(|()| crate::governance::admit(self, &meta, &spec));
         if let Err(e) = admitted {

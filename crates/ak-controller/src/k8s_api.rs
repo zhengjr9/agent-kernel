@@ -1936,6 +1936,8 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     t.meta.name,
                     if crate::lifecycle::terminating(t) {
                         "Terminating"
+                    } else if t.phase == crate::state::Phase::Pending && !t.spec.gates.is_empty() {
+                        "SchedulingGated"
                     } else {
                         t.phase.name()
                     },
@@ -2941,6 +2943,25 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                 if t.spec.node.is_none() && new.node.is_some() && new.node == t.node {
                     new.node = None;
                 }
+                // 调度门只能去掉（还没调度时），不能加
+                let gates = new.gates.clone();
+                if gates != t.spec.gates {
+                    if gates.iter().any(|g| !t.spec.gates.contains(g)) {
+                        return Err(fail(
+                            422,
+                            "Invalid",
+                            "spec.schedulingGates: Forbidden: only deletion is allowed, but found new scheduling gate",
+                        ));
+                    }
+                    if t.node.is_some() {
+                        return Err(fail(
+                            422,
+                            "Invalid",
+                            "spec.schedulingGates: Forbidden: scheduling gates can only be removed before the pod is scheduled",
+                        ));
+                    }
+                    new.gates = t.spec.gates.clone();
+                }
                 if new != t.spec {
                     return Err(fail(
                         422,
@@ -2949,7 +2970,13 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                     ));
                 }
             }
-            s.tasks.get_mut(&id).unwrap().meta.labels = labels;
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.meta.labels = labels;
+            if let Some(g) = j.get("spec").map(|sp| parse_gates(sp).unwrap_or_default()) {
+                if g != t.spec.gates {
+                    t.spec.gates = g;
+                }
+            }
         }
         Kind::Job => {
             let job = s

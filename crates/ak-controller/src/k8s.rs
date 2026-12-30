@@ -605,6 +605,31 @@ fn parse_container_ports(spec: &Json) -> Result<ContainerPorts, String> {
     Ok((out, raw, udp))
 }
 
+/// `schedulingGates: [{name}]`：名字要写、不能重复。
+pub fn parse_gates(spec: &Json) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, g) in spec
+        .get("schedulingGates")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let name = g
+            .get("name")
+            .and_then(Json::str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("spec.schedulingGates[{i}].name: Required value"))?;
+        if out.iter().any(|x| x == name) {
+            return Err(format!(
+                "spec.schedulingGates[{i}].name: Duplicate value: {name:?}"
+            ));
+        }
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
 pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
     // 用户态程序：`binary` 是 Pod 里的路径（在 hostPath / local 卷里，或者 base64 放在 ConfigMap 里），
     // `args` 是参数；有 binary 时 program 可以不写
@@ -673,18 +698,36 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
             selector.push((k.clone(), v));
         }
     }
-    let runtime = spec
+    // runtimeClassName：内置的 `l2`，或者 RuntimeClass 对象的名字（建 Pod 时准入，见 runtimeclass.rs）；
+    // `runtimeHandler` 是准入后 akd 自己记下的 handler
+    let rc_name = spec
         .get("runtimeClassName")
         .and_then(Json::str)
         .filter(|r| !r.is_empty())
         .map(String::from);
-    if let Some(r) = &runtime {
-        if r != "l2" {
+    let runtime_handler = spec
+        .get("runtimeHandler")
+        .and_then(Json::str)
+        .map(String::from);
+    if let Some(r) = &rc_name {
+        if r.len() > 253
+            || !r
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
             return Err(format!(
-                "runtimeClassName {r:?} not supported (only \"l2\")"
+                "spec.runtimeClassName: Invalid value: {r:?}: must be a DNS subdomain"
             ));
         }
     }
+    let (runtime, runtime_class) = match (&rc_name, &runtime_handler) {
+        (Some(n), None) if n == "l2" => (Some("l2".to_string()), None),
+        (Some(n), None) => (None, Some(n.clone())),
+        (Some(n), Some(h)) => ((h == "l2").then(|| "l2".to_string()), Some(n.clone())),
+        (None, _) => (None, None),
+    };
+    let runtime_handler = runtime_handler.filter(|_| rc_name.is_some());
+    let overhead = crate::runtimeclass::parse_overhead(spec.get("overhead"), "spec.overhead")?;
     let service_account = spec
         .get("serviceAccountName")
         .and_then(Json::str)
@@ -761,6 +804,18 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         Some(Json::Num(n)) => *n as i64,
         _ => 0,
     };
+    let gates = parse_gates(spec)?;
+    if !gates.is_empty()
+        && spec
+            .get("nodeName")
+            .and_then(Json::str)
+            .is_some_and(|n| !n.is_empty())
+    {
+        return Err(
+            "spec.nodeName: Forbidden: cannot be set until all schedulingGates have been cleared"
+                .into(),
+        );
+    }
     let tolerations = crate::placement::parse_tolerations(spec)?;
     let affinity = crate::placement::parse_affinity(spec)?;
     let spread = crate::topology::parse_spread(spec)?;
@@ -797,6 +852,10 @@ pub fn parse_pod_spec(spec: &Json) -> Result<TaskSpec, String> {
         env: parse_env(spec)?,
         image,
         life: crate::lifecycle::parse(spec)?,
+        gates,
+        overhead,
+        runtime_class,
+        runtime_handler,
     })
 }
 
@@ -877,7 +936,13 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
         .raw("caps", &json::str_arr(&s.caps))
         .n("fuel", s.fuel)
         .opt_s("nodeName", s.node.as_deref().or(bound))
-        .opt_s("runtimeClassName", s.runtime.as_deref())
+        .opt_s("runtimeClassName", crate::runtimeclass::class_name(s))
+        // RuntimeClass 准入后：handler 和开销（没有时不写，模板的哈希和以前一样）
+        .opt_s("runtimeHandler", s.runtime_handler.as_deref())
+        .raw_items(
+            s.overhead
+                .map(|o| ("overhead".to_string(), crate::runtimeclass::overhead_json(&o))),
+        )
         .opt_s("priorityClassName", s.priority_class.as_deref())
         .n("priority", s.priority)
         .s(
@@ -994,6 +1059,19 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
             ),
         )
         .raw("tolerations", &crate::placement::tolerations_json(&s.tolerations))
+        // 调度门：没有时不写（模板的哈希和以前一样）
+        .raw_items(if s.gates.is_empty() {
+            vec![]
+        } else {
+            vec![(
+                "schedulingGates".to_string(),
+                json::arr(
+                    s.gates
+                        .iter()
+                        .map(|g| Obj::new().s("name", g).finish()),
+                ),
+            )]
+        })
         .raw(
             "affinity",
             &crate::placement::affinity_json(&s.affinity).unwrap_or("null".into()),
@@ -1289,7 +1367,11 @@ fn pod_conditions(t: &Task) -> String {
             "PodScheduled",
             t.node.is_some() || t.phase.finished(),
             if t.node.is_none() && !t.phase.finished() {
-                "Unschedulable"
+                if t.spec.gates.is_empty() {
+                    "Unschedulable"
+                } else {
+                    "SchedulingGated"
+                }
             } else {
                 ""
             },

@@ -80,6 +80,8 @@ const POD_SPEC: &[&str] = &[
     "env",
     "envFrom",
     "volumeMounts",
+    // RuntimeClass 准入后记下的 handler（runtimeclass.rs）
+    "runtimeHandler",
 ];
 
 const CONTAINER: &[&str] = &[

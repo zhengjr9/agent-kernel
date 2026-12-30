@@ -264,10 +264,20 @@ pub fn effective_fuel(fuel: u64, r: &Resources) -> u64 {
 
 /// 节点放得下这个请求吗；放不下时返回缺的那种资源。
 pub fn fits(n: &crate::state::Node, r: &Resources) -> Result<(), &'static str> {
-    if r.cpu_req > u64::from(n.cpus) * 1000 {
+    fits_with(n, r, None)
+}
+
+/// 同上，加上 Pod 的开销（`spec.overhead`，见 `runtimeclass.rs`）。
+pub fn fits_with(
+    n: &crate::state::Node,
+    r: &Resources,
+    o: Option<crate::runtimeclass::Overhead>,
+) -> Result<(), &'static str> {
+    let o = o.unwrap_or_default();
+    if r.cpu_req + o.cpu > u64::from(n.cpus) * 1000 {
         return Err("cpu");
     }
-    if r.mem_req > n.free_mb.saturating_mul(1 << 20) {
+    if r.mem_req + o.mem > n.free_mb.saturating_mul(1 << 20) {
         return Err("memory");
     }
     Ok(())

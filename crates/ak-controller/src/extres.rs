@@ -286,6 +286,22 @@ const DEFS: &[Def] = &[
         props: &[("spec", "object"), ("status", "object")],
         columns: &[("Hostnames", "string", ".spec.hostnames")],
     },
+    Def {
+        group: crate::runtimeclass::GROUP,
+        version: "v1",
+        plural: "runtimeclasses",
+        kind: "RuntimeClass",
+        namespaced: false,
+        short: &[],
+        categories: &[],
+        status: false,
+        props: &[
+            ("handler", "string"),
+            ("overhead", "object"),
+            ("scheduling", "object"),
+        ],
+        columns: &[("Handler", "string", ".handler")],
+    },
 ];
 
 fn crd_json(d: &Def) -> String {
@@ -426,6 +442,7 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         crate::gatewayapi::CLASS_CRD
         | crate::gatewayapi::GATEWAY_CRD
         | crate::gatewayapi::ROUTE_CRD => crate::gatewayapi::check(crd, j),
+        crate::runtimeclass::CRD => crate::runtimeclass::check(j, old),
         _ => Ok(vec![]),
     }
 }

@@ -120,6 +120,8 @@ pub mod shexp;
 pub mod spdy;
 // Gateway API（GatewayClass、Gateway、HTTPRoute）和 akd 自带的网关控制器
 pub mod gatewayapi;
+// RuntimeClass（node.k8s.io/v1）和 Pod 开销
+pub mod runtimeclass;
 
 use std::sync::{Arc, Mutex};
 

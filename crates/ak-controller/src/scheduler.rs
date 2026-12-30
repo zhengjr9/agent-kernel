@@ -20,7 +20,7 @@ pub fn feasible(n: &Node, t: &Task) -> bool {
         && (!crate::netsvc::image_server(t) || n.pod_ip.is_some())
         && t.spec.node.as_ref().map_or(true, |want| *want == n.name)
         && fits(n, &t.spec)
-        && crate::resources::fits(n, &t.spec.resources).is_ok()
+        && crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead).is_ok()
 }
 
 /// 节点本身满足 Pod 规格的约束（不看节点忙不忙、也不看 nodeName）。DaemonSet 用它挑节点。
@@ -141,6 +141,8 @@ pub fn tick(s: &mut State) -> usize {
         .tasks
         .values()
         .filter(|t| t.phase == Phase::Pending)
+        // 有调度门的 Pod 不进调度队列（Kubernetes 的 SchedulingGated）
+        .filter(|t| t.spec.gates.is_empty())
         .map(|t| (t.spec.priority, t.id))
         .collect();
     pending.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -347,7 +349,7 @@ pub fn tick(s: &mut State) -> usize {
                 .iter()
                 .filter(|n| fits(n, &t.spec))
                 .filter_map(|n| {
-                    crate::resources::fits(n, &t.spec.resources)
+                    crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead)
                         .err()
                         .map(String::from)
                         .or_else(|| crate::resources::extended_short(s, &n.name, &t.spec.resources))
@@ -614,7 +616,7 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
             && (!serving || n.pod_ip.is_some())
             && t.spec.node.as_ref().is_none_or(|w| *w == n.name)
             && fits(n, &t.spec)
-            && crate::resources::fits(n, &t.spec.resources).is_ok()
+            && crate::resources::fits_with(n, &t.spec.resources, t.spec.overhead).is_ok()
             && pin.is_none_or(|p| p == n.name)
             && (!disk || n.disk_mb > 0)
             && crate::topology::check(s, t, n).is_ok();

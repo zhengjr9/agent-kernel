@@ -549,6 +549,19 @@ pub struct StatefulSet {
     /// status.currentRevision 的模板哈希（所有 Pod 都换到新模板后才变成 updateRevision）
     pub current_rev: String,
     pub updated: u64,
+    /// `spec.ordinals.start`：第一个序号（默认 0），Pod 是 `<名>-<start>` … `<名>-<start+replicas-1>`
+    pub start: u64,
+}
+
+/// `spec.ordinals.start`（非负整数）
+fn ordinals_start(j: &Json) -> Result<u64, String> {
+    match j.at(&["spec", "ordinals", "start"]) {
+        None | Some(Json::Null) => Ok(0),
+        Some(Json::Num(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= 1e9 => Ok(*n as u64),
+        Some(v) => Err(format!(
+            "spec.ordinals.start: Invalid value: {v}: must be greater than or equal to 0"
+        )),
+    }
 }
 
 fn sts_policies(j: &Json) -> Result<(bool, bool, bool), String> {
@@ -662,10 +675,12 @@ impl StatefulSet {
             observed: 0,
             current_rev: String::new(),
             updated: 0,
+            start: ordinals_start(j)?,
         })
     }
     pub fn update(&mut self, j: &Json) -> Result<(), String> {
         let before = (
+            self.start,
             self.replicas,
             self.template.clone(),
             self.rollout.clone(),
@@ -692,8 +707,10 @@ impl StatefulSet {
             self.delete_claims_on_delete = on_delete;
             self.delete_claims_on_scale = on_scale;
             self.rollout = Rollout::parse(j)?;
+            self.start = ordinals_start(j)?;
         }
         let after = (
+            self.start,
             self.replicas,
             self.template.clone(),
             self.rollout.clone(),
@@ -727,7 +744,23 @@ impl StatefulSet {
                     .s("whenScaled", policy(self.delete_claims_on_scale))
                     .finish(),
             )
+            .raw_items(self.ordinals_item())
             .finish()
+    }
+
+    /// `ordinals`：start 不是 0 时才写
+    fn ordinals_item(&self) -> Option<(String, String)> {
+        (self.start > 0).then(|| {
+            (
+                "ordinals".to_string(),
+                Obj::new().n("start", self.start).finish(),
+            )
+        })
+    }
+
+    /// 这个序号在不在 [start, start+replicas) 里
+    pub fn wanted(&self, ordinal: u64) -> bool {
+        ordinal >= self.start && ordinal < self.start + self.replicas
     }
 
     /// 这个 StatefulSet 的 PVC 名字（`<模板名>-<名>-<序号>`）对应的序号。
@@ -793,6 +826,7 @@ impl StatefulSet {
                             .s("whenScaled", policy(self.delete_claims_on_scale))
                             .finish(),
                     )
+                    .raw_items(self.ordinals_item())
                     .raw("template", &template_json(&self.template))
                     .raw(
                         "volumeClaimTemplates",
@@ -830,7 +864,7 @@ fn replicas_of(j: &Json) -> Option<u64> {
 fn reconcile_statefulsets(s: &mut State) {
     let keys: Vec<_> = s.statefulsets.keys().cloned().collect();
     for key in keys {
-        let (meta, update_tmpl, replicas, rollout, parallel, mut cur_rev) = {
+        let (meta, update_tmpl, replicas, rollout, parallel, mut cur_rev, start) = {
             let d = &s.statefulsets[&key];
             (
                 d.meta.clone(),
@@ -839,6 +873,7 @@ fn reconcile_statefulsets(s: &mut State) {
                 d.rollout.clone(),
                 d.parallel,
                 d.current_rev.clone(),
+                d.start,
             )
         };
         let update_hash = update_tmpl.hash();
@@ -855,7 +890,7 @@ fn reconcile_statefulsets(s: &mut State) {
         // 服务型 Pod 不会自己结束：模板变了时和 k8s 的 RollingUpdate 一样，所有副本都在跑的时候
         // 从最大的序号开始一次替换一个（partition 以下的不动；OnDelete 时不替换）
         if !rollout.on_delete && !update_tmpl.spec.ports.is_empty() {
-            let pods: Vec<Option<(u64, Phase, bool)>> = (0..replicas)
+            let pods: Vec<Option<(u64, Phase, bool)>> = (start..start + replicas)
                 .map(|i| {
                     let id = s.find_pod(&key.0, &name_of(i))?;
                     let t = &s.tasks[&id];
@@ -896,6 +931,23 @@ fn reconcile_statefulsets(s: &mut State) {
         let mut ready = 0u64;
         let mut updated = 0u64;
         let mut prev_ok = true; // OrderedReady：前一个序号跑起来过，才建下一个
+                                // ordinals.start 改大以后，比它小的序号的 Pod 不要了
+        let below: Vec<u64> = owned(s, &key.0, "StatefulSet", &key.1)
+            .filter(|t| {
+                t.meta
+                    .name
+                    .strip_prefix(&format!("{}-", meta.name))
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .is_some_and(|o| o < start)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in below {
+            let serving = !s.tasks[&id].spec.ports.is_empty();
+            if s.tasks[&id].phase != Phase::Running || serving {
+                s.delete_pod(id);
+            }
+        }
         let total = {
             // 已有的最大序号（缩容时要处理到它）
             let max_existing = owned(s, &key.0, "StatefulSet", &key.1)
@@ -903,9 +955,9 @@ fn reconcile_statefulsets(s: &mut State) {
                 .max()
                 .map(|m| m + 1)
                 .unwrap_or(0);
-            max_existing.max(replicas)
+            max_existing.max(start + replicas)
         };
-        for i in 0..total {
+        for i in start..total {
             let (tmpl, hash) = if i < rollout.partition && !rollout.on_delete {
                 (cur_tmpl.clone(), cur_rev.clone())
             } else {
@@ -920,7 +972,7 @@ fn reconcile_statefulsets(s: &mut State) {
                     label_of(&t.meta.labels, "pod-template-hash") == Some(hash.as_str()),
                 )
             });
-            if i >= replicas {
+            if i >= start + replicas {
                 // 缩容：没开始跑的和已经跑完的删掉，正在跑的让它跑完（服务型 Pod 不会自己结束，直接停掉）
                 if let Some((id, phase, _, _)) = pod {
                     let serving = !s.tasks[&id].spec.ports.is_empty();
@@ -987,6 +1039,7 @@ fn reconcile_statefulsets(s: &mut State) {
                         crate::revision::name(&meta.name, &hash),
                     ),
                     ("statefulset.kubernetes.io/pod-name".to_string(), name_of(i)),
+                    ("apps.kubernetes.io/pod-index".to_string(), i.to_string()),
                 ];
                 let env = vec![
                     ("POD_NAME".to_string(), name_of(i)),
@@ -1067,7 +1120,7 @@ fn reconcile_statefulsets(s: &mut State) {
                 .filter(|(ns, _)| *ns == key.0)
                 .filter_map(|(_, n)| {
                     let i = st.claim_ordinal(n)?;
-                    (i >= replicas && s.find_pod(&key.0, &name_of(i)).is_none()).then(|| n.clone())
+                    (!st.wanted(i) && s.find_pod(&key.0, &name_of(i)).is_none()).then(|| n.clone())
                 })
                 .collect();
             for n in gone {
@@ -1079,7 +1132,8 @@ fn reconcile_statefulsets(s: &mut State) {
             cur_rev = update_hash.clone();
         }
         let st = s.statefulsets.get_mut(&key).unwrap();
-        st.sticky.retain(|i, _| *i < replicas);
+        st.sticky
+            .retain(|i, _| *i >= start && *i < start + replicas);
         st.current = current;
         st.ready = ready;
         st.updated = updated;
