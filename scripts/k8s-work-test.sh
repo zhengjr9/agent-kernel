@@ -48,7 +48,7 @@ scripts/gen-cert.sh $T/tls 127.0.0.1 >/dev/null
 PIDS+=($!)
 sleep 0.5
 for n in work-a work-b; do
-  ./target/release/ak-node-sim --name $n --server $GW 2>/dev/null &
+  ./target/release/ak-node-sim --name $n --server $GW --disk $T/disk-$n 2>/dev/null &
   PIDS+=($!)
 done
 export KUBECONFIG=$ROOT/$T/kubeconfig
@@ -539,5 +539,39 @@ spec:
 Y
 ) && fail "bad trafficDistribution accepted" || { grep -q "spec.trafficDistribution: Unsupported value" <<<"$out" && pass "an unknown trafficDistribution is refused" || fail "bad td: $out"; }
 kubectl label node work-a topology.kubernetes.io/zone- >/dev/null
+
+echo "== kubectl cp: binary files, node-local volumes, file64@ / file64!"
+python3 -c 'import os,sys; sys.stdout.buffer.write(bytes(range(256))*12 + os.urandom(1000))' > $T/cp/blob.bin
+kubectl cp $T/cp/blob.bin spdy-web:/data/blob.bin && kubectl cp spdy-web:/data/blob.bin $T/cp/blob.back >/dev/null 2>&1 \
+  && cmp -s $T/cp/blob.bin $T/cp/blob.back && pass "kubectl cp round-trips a binary file through an emptyDir (bytes intact)" \
+  || fail "binary cp: $(ls -l $T/cp)"
+[[ $(kubectl exec spdy-web -- '"/data/blob.bin" file64@ emit' | tr -d '\n') == $(base64 -w0 $T/cp/blob.bin) ]] \
+  && pass "file64@ reads the binary file as base64" || fail "file64@"
+kubectl exec spdy-web -- '"/data/hi.bin" "AAEC/w==" file64!' >/dev/null && kubectl cp spdy-web:/data/hi.bin $T/cp/hi.bin >/dev/null 2>&1 \
+  && [[ $(od -An -tx1 $T/cp/hi.bin | tr -d ' \n') == 000102ff ]] && pass "file64! writes the decoded bytes" || fail "file64!: $(od -An -tx1 $T/cp/hi.bin)"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: hp-pod}
+spec:
+  nodeName: work-a
+  containers:
+  - name: agent
+    ports: [{containerPort: 8091}]
+    volumeMounts: [{name: host, mountPath: /host}]
+  volumes: [{name: host, hostPath: {path: /hp}}]
+  program: |
+    "ok" emit
+Y
+wait_for "the hostPath pod is Running" 30 has "hp-pod +Running" kubectl get pod hp-pod
+mkdir -p $T/cp/tree/sub && echo "node text" > $T/cp/tree/a.txt && head -c 2000 $T/cp/blob.bin > $T/cp/tree/sub/b.bin
+kubectl cp $T/cp/tree hp-pod:/host/tree >/dev/null 2>&1 \
+  && has "^node text" kubectl exec hp-pod -- '"/host/tree/a.txt" file@ emit' \
+  && cmp -s $T/cp/tree/sub/b.bin $T/disk-work-a/hp/tree/sub/b.bin \
+  && pass "kubectl cp into a hostPath volume writes the files on the node's disk (binary intact)" || fail "cp to node: $(find $T/disk-work-a | head)"
+rm -rf $T/cp/tree-back
+kubectl cp hp-pod:/host/tree $T/cp/tree-back >/dev/null 2>&1 && diff -r $T/cp/tree $T/cp/tree-back >/dev/null \
+  && pass "kubectl cp out of a hostPath volume copies the directory tree back" || fail "cp from node: $(find $T/cp/tree-back 2>&1 | head)"
+kubectl delete pod hp-pod --wait=false >/dev/null
 
 echo "ALL PASS"

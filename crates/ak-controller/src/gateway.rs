@@ -865,13 +865,19 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 t.node.as_deref() == Some(node) && t.phase == crate::state::Phase::Running
             });
             let r = if running_here {
-                crate::storage::file_op(
-                    s,
-                    id,
-                    m.get("op").unwrap_or("read"),
-                    &m.get_text("path").unwrap_or_default(),
-                    &m.get_text("data").unwrap_or_default(),
-                )
+                let path = m.get_text("path").unwrap_or_default();
+                let data = m.get_text("data").unwrap_or_default();
+                match m.get("op").unwrap_or("read") {
+                    // file64@ / file64!：按字节，base64 进出
+                    "read64" => crate::storage::file_op_bytes(s, id, "read", &path, b"")
+                        .map(|b| ak_proto::b64::encode(&b)),
+                    "write64" => match ak_proto::b64::decode(&data) {
+                        Some(b) => crate::storage::file_op_bytes(s, id, "write", &path, &b)
+                            .map(|_| String::new()),
+                        None => Err("file64!: content is not base64".into()),
+                    },
+                    op => crate::storage::file_op(s, id, op, &path, &data),
+                }
             } else {
                 Err("task is not running on this node".into())
             };

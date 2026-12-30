@@ -25,6 +25,8 @@ extern crate alloc;
 
 pub mod akfs;
 pub mod akfs2;
+// base64（`file64@` / `file64!` 的二进制文件）
+pub mod b64;
 pub mod dns;
 pub mod policy;
 // 双栈：IPv6 地址、Pod 网络和 Service 的 IPv6 段

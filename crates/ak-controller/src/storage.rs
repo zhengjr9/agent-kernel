@@ -1256,6 +1256,20 @@ pub fn file_op(
     path: &str,
     data: &str,
 ) -> Result<String, String> {
+    file_op_bytes(s, task, op, path, data.as_bytes()).map(|b| match String::from_utf8(b) {
+        Ok(t) => t,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+/// 同 [`file_op`]，内容按字节（`kubectl cp` 拷二进制文件用；外部 CSI 驱动的卷仍按文本）。
+pub fn file_op_bytes(
+    s: &mut State,
+    task: u64,
+    op: &str,
+    path: &str,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
     let t = s.tasks.get(&task).ok_or("task not found")?;
     let path = clean_path(path)?;
     // 多容器 Pod 里别的容器（节点写成 `/.ak-ctr/<容器名>/路径`）：按那个容器的挂载点找卷
@@ -1283,7 +1297,7 @@ pub fn file_op(
             .unwrap_or(true)
     });
     if automount && !shadowed && (path == SA_DIR || path.starts_with(&format!("{SA_DIR}/"))) {
-        return sa_file(s, task, op, &path);
+        return sa_file(s, task, op, &path).map(String::into_bytes);
     }
     // 最长前缀匹配的挂载点
     let m = mounts
@@ -1367,7 +1381,16 @@ pub fn file_op(
                 .and_then(|v| s.pvs.get(v))
                 .cloned()
                 .ok_or("persistent volume is gone")?;
-            crate::csi::file_op(s, task, &pv, op, &rel, &path, data)
+            crate::csi::file_op(
+                s,
+                task,
+                &pv,
+                op,
+                &rel,
+                &path,
+                &String::from_utf8_lossy(data),
+            )
+            .map(String::into_bytes)
         }
         VolSource::EmptyDir { .. } | VolSource::Pvc { .. } => {
             let pod_eph_limit = t.spec.resources.eph_lim;
@@ -1454,12 +1477,12 @@ pub fn file_op(
                             "{path}: file is larger than {MAX_FILE_BYTES} bytes"
                         ));
                     }
-                    files.insert(rel, data.as_bytes().to_vec());
-                    Ok(String::new())
+                    files.insert(rel, data.to_vec());
+                    Ok(Vec::new())
                 }
                 "delete" => {
                     files.remove(&rel);
-                    Ok(String::new())
+                    Ok(Vec::new())
                 }
                 _ => {
                     let snapshot = files.clone();
@@ -1523,6 +1546,7 @@ fn sa_file(s: &mut State, task: u64, op: &str, path: &str) -> Result<String, Str
         },
         || names.clone(),
     )
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 fn files_read(
@@ -1531,12 +1555,9 @@ fn files_read(
     path: &str,
     get: impl Fn(&str) -> Option<Vec<u8>>,
     all: impl Fn() -> Vec<String>,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     match op {
-        "read" => {
-            let b = get(rel).ok_or_else(|| format!("{path}: no such file"))?;
-            Ok(String::from_utf8_lossy(&b).into_owned())
-        }
+        "read" => get(rel).ok_or_else(|| format!("{path}: no such file")),
         "list" => {
             // 只列一层：目录下的文件名和子目录名（子目录带 /）
             let prefix = if rel.is_empty() {
@@ -1558,7 +1579,7 @@ fn files_read(
             if names.is_empty() && get(rel).is_some() {
                 return Err(format!("{path}: not a directory"));
             }
-            Ok(names.join("\n"))
+            Ok(names.join("\n").into_bytes())
         }
         o => Err(format!("unknown file operation {o}")),
     }
