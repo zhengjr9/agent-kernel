@@ -635,6 +635,22 @@ pub static FIELDS: &[Field] = &[
         crate::hstore::run_json,
         crate::hstore::restore_run
     ),
+    keyed!(
+        "watchcache",
+        watch_cache,
+        key_name,
+        parse_name,
+        |k: &String, v: &String| Obj::new().s("name", k).raw("v", v).finish(),
+        |s: &mut State, x: &Json| {
+            let k = x.get("name").and_then(Json::str).ok_or("watchcache.name")?;
+            let v = x
+                .get("v")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            s.watch_cache.insert(k.to_string(), v);
+            Ok(())
+        }
+    ),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {
@@ -1698,6 +1714,8 @@ pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
     restore(&mut s, &text)?;
     // 老的状态文件里没有 uid：这里补上一次（下一次写盘时存下来，之后就不变了）
     crate::uid::ensure(&mut s);
+    // watch 缓存（rv.rs）：上次给出去的 resourceVersion 接着有效
+    crate::rv::restore(&s);
     Ok(true)
 }
 
@@ -1714,7 +1732,11 @@ pub fn flush(st: &Shared) -> bool {
     };
     // 先拿写锁再取快照：后台线程不会在这之后写一份更旧的
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let snap = snapshot(&st.lock().unwrap());
+    let snap = {
+        let mut s = st.lock().unwrap();
+        crate::rv::sync(&mut s);
+        snapshot(&s)
+    };
     match write_atomic(dir, &snap) {
         Ok(()) => true,
         Err(e) => {
@@ -1749,7 +1771,11 @@ pub fn run(st: Shared, dir: PathBuf) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = snapshot(&st.lock().unwrap());
+        let snap = {
+            let mut s = st.lock().unwrap();
+            crate::rv::sync(&mut s);
+            snapshot(&s)
+        };
         if snap != last {
             match write_atomic(&dir, &snap) {
                 Ok(()) => last = snap,

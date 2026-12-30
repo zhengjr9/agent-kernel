@@ -209,7 +209,7 @@ for n in kernel-1 kernel-2 sim-a; do
   out_of "kubectl get nodes" | grep -qE "^$n +Ready" && pass "after the restart, kubectl lists node $n as Ready over HTTPS" || fail "kubectl nodes ($n): $(out_of 'kubectl get nodes')"
 done
 out_of "deployment.yaml" | grep -qE "created|configured|unchanged" && pass "kubectl apply works" || fail "apply: $(out_of deployment.yaml)"
-out_of "kubectl get pods -w" | grep -qE "^kubectl-loop-[0-9]+ +(Pending|Running|Succeeded)" && pass "kubectl get pods -w shows the Deployment's pods" || fail "get pods -w: $(out_of 'kubectl get pods -w')"
+out_of "kubectl get pods -w" | grep -qE "^kubectl-loop-[0-9]+ +[0-9]+/[0-9]+ +(Pending|Running|Completed)" && pass "kubectl get pods -w shows the Deployment's pods" || fail "get pods -w: $(out_of 'kubectl get pods -w')"
 out_of "explain deployment.spec.strategy" | grep -qi "rollingUpdate" && pass "kubectl explain works" || fail "explain: $(out_of explain)"
 out_of "apply -f echo.yaml" | grep -q "pod/echo created" && out_of "apply -f echo.yaml" | grep -q "service/echo created" &&
   pass "kubectl apply -f echo.yaml creates the pod and the Service" || fail "echo.yaml: $(out_of 'apply -f echo.yaml')"

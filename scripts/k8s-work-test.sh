@@ -84,7 +84,7 @@ spec:
   program: |
     "REQUEST_METHOD" env@ " " cat "REQUEST_PATH" env@ cat " body=" cat "REQUEST" env@ cat emit
 POD
-wait_for "the SPDY target pod is Running" 30 has "spdy-web +Running" kubectl get pod spdy-web
+wait_for "the SPDY target pod is Running" 30 has "spdy-web +[0-9]+/[0-9]+ +Running" kubectl get pod spdy-web
 export SPDY="env KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false KUBECTL_PORT_FORWARD_WEBSOCKETS=false"
 out=$($SPDY kubectl -v=8 exec spdy-web -- '"GREETING" env@ emit' 2>$T/spdy-exec.log) || true
 [[ $out == hello* ]] && grep -qi "SPDY/3.1" $T/spdy-exec.log \
@@ -118,7 +118,7 @@ spec:
   program: |
     "waiting" emit cr begin stdin@ dup len 0 = if drop 1 else "got " swap cat emit 0 then until "bye" emit
 POD
-wait_for "the attach target is Running" 30 has "spdy-repl +Running" kubectl get pod spdy-repl
+wait_for "the attach target is Running" 30 has "spdy-repl +[0-9]+/[0-9]+ +Running" kubectl get pod spdy-repl
 out=$(python3 scripts/drive.py "$SPDY kubectl attach -i spdy-repl" '>one' '?got one' '!'); rc=$?
 [[ $rc == 0 ]] && pass "kubectl attach -i over SPDY feeds the pod's stdin and streams its output" || fail "spdy attach: rc=$rc $out"
 
@@ -286,7 +286,7 @@ spec:
     "ungated" emit
 Y
 sleep 1
-has "gated +SchedulingGated +<none>" kubectl get pod gated \
+has "gated +0/1 +SchedulingGated " kubectl get pod gated \
   && has "^SchedulingGated$" kubectl get pod gated -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].reason}' \
   && pass "a pod with scheduling gates is not scheduled (SchedulingGated)" || fail "gated: $(kubectl get pod gated -o yaml)"
 out=$(kubectl patch pod gated --type=json -p '[{"op":"add","path":"/spec/schedulingGates/-","value":{"name":"new"}}]' 2>&1) \
@@ -563,7 +563,7 @@ spec:
   program: |
     "ok" emit
 Y
-wait_for "the hostPath pod is Running" 30 has "hp-pod +Running" kubectl get pod hp-pod
+wait_for "the hostPath pod is Running" 30 has "hp-pod +[0-9]+/[0-9]+ +Running" kubectl get pod hp-pod
 mkdir -p $T/cp/tree/sub && echo "node text" > $T/cp/tree/a.txt && head -c 2000 $T/cp/blob.bin > $T/cp/tree/sub/b.bin
 kubectl cp $T/cp/tree hp-pod:/host/tree >/dev/null 2>&1 \
   && has "^node text" kubectl exec hp-pod -- '"/host/tree/a.txt" file@ emit' \
@@ -638,7 +638,7 @@ spec:
     "hp" emit
 Y
 wait_for "the high-priority pod preempts the lower-priority pod that its anti-affinity is against" 20 has "^Running work-a$" kubectl get pod hp-anti -o jsonpath='{.status.phase} {.spec.nodeName}'
-! kubectl get pod lp-a >/dev/null 2>&1 && has "lp-b +Running" kubectl get pod lp-b \
+! kubectl get pod lp-a >/dev/null 2>&1 && has "lp-b +[0-9]+/[0-9]+ +Running" kubectl get pod lp-b \
   && has "Preempted by pod default/hp-anti on node work-a" kubectl get events \
   && pass "only the lower-priority pod on the chosen node is preempted (the higher-priority one stays)" || fail "anti preemption: $(kubectl get pods -l app=lp) $(kubectl get events | grep -i preempt)"
 kubectl delete pod hp-anti lp-b --wait=false >/dev/null

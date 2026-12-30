@@ -507,7 +507,7 @@ kubectl apply -f $T/graceful.yaml >/dev/null
 wait_for "graceful, worker and forced pods run" 30 bash -c "[[ \$(kubectl get pods graceful worker forced -o jsonpath='{.items[*].status.phase}') == 'Running Running Running' && -n \$(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]]"
 T0=$(date +%s)
 kubectl delete pod graceful worker --wait=false >/dev/null
-has "graceful +Terminating" kubectl get pod graceful && pass "kubectl get shows Terminating during preStop" || fail "terminating: $(kubectl get pod graceful 2>&1)"
+has "graceful +[0-9]+/[0-9]+ +Terminating" kubectl get pod graceful && pass "kubectl get shows Terminating during preStop" || fail "terminating: $(kubectl get pod graceful 2>&1)"
 has "^20 20[0-9-]+T" jp pod/graceful '{.metadata.deletionGracePeriodSeconds} {.metadata.deletionTimestamp}' \
   && pass "deletionTimestamp and deletionGracePeriodSeconds are set" || fail "deletion fields: $(kubectl get pod graceful -o jsonpath='{.metadata}')"
 [[ -z $(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]] && pass "a terminating pod leaves the endpoints at once" || fail "terminating endpoints"
