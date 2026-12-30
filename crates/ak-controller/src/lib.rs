@@ -53,6 +53,7 @@ pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
 // type: LoadBalancer 的地址分配和转发（相当于 MetalLB）
+pub mod fieldsel;
 pub mod lb;
 pub mod llm;
 pub mod mcp;
@@ -73,6 +74,7 @@ pub mod pdb;
 pub mod persist;
 pub mod placement;
 pub mod portforward;
+pub mod printers;
 pub mod priority;
 pub mod pty;
 pub mod quota;

@@ -103,6 +103,15 @@ impl Kind {
         Kind::RoleBinding,
         Kind::ClusterRoleBinding,
     ];
+    /// 按 apiVersion 和 kind 找内置资源（watch 用）
+    pub(crate) fn of_api(api: &str, kind: &str) -> Option<Kind> {
+        if api == "events.k8s.io/v1" && kind == "Event" {
+            return Some(Kind::EventV1);
+        }
+        Kind::ALL
+            .into_iter()
+            .find(|k| k.api() == api && k.name() == kind)
+    }
     pub(crate) fn short_names(self) -> &'static [&'static str] {
         match self {
             Kind::Pod => &["po"],
@@ -3876,7 +3885,7 @@ fn version_info() -> String {
 }
 
 /// `fieldSelector`：只支持 metadata.name 和 metadata.namespace 的 = / == / !=（kubectl delete --wait 用它）
-pub struct FieldSel(Vec<(String, String, bool)>);
+pub struct FieldSel(Vec<(String, String, bool)>, Option<Kind>);
 
 impl FieldSel {
     pub fn parse(s: &str) -> Result<FieldSel, String> {
@@ -3897,7 +3906,15 @@ impl FieldSel {
             }
             v.push((k.to_string(), val.trim().to_string(), eq));
         }
-        Ok(FieldSel(v))
+        Ok(FieldSel(v, None))
+    }
+    /// 内置资源：只认这种资源能用的字段（`fieldsel.rs`），值按 Kubernetes 的写法取（默认值等）
+    pub fn with_kind(mut self, kind: Kind) -> Result<FieldSel, String> {
+        for (k, _, _) in &self.0 {
+            crate::fieldsel::check(kind, k)?;
+        }
+        self.1 = Some(kind);
+        Ok(self)
     }
     /// `metadata.name`、`metadata.namespace` 直接比较；其他字段按点分路径在对象 JSON 里找
     /// （比如 `spec.nodeName`、`status.phase`、`involvedObject.uid`），找不到当作空字符串。
@@ -3910,6 +3927,9 @@ impl FieldSel {
                 _ => {
                     let j =
                         parsed.get_or_insert_with(|| Json::parse(&v.json).unwrap_or(Json::Null));
+                    if let Some(kind) = self.1 {
+                        return (crate::fieldsel::value(kind, j, k) == *want) == *eq;
+                    }
                     let path: Vec<&str> = k.split('.').collect();
                     match j.at(&path) {
                         Some(Json::Str(s)) => s.clone(),
@@ -3928,8 +3948,12 @@ fn wants_table(req: &Req) -> bool {
     req.accept.contains("as=Table")
 }
 
-/// 把 `table()` 的文本表格转成 meta.k8s.io/v1 Table（kubectl get 默认要这个）。
+/// meta.k8s.io/v1 Table（kubectl get 默认要这个）：列和 kube-apiserver 一样（`printers.rs`），
+/// `akctl get` 的文本表格里 Kubernetes 没有的列（akd 自己的信息）作为 priority 1 的列接在后面，
+/// `kubectl get -o wide` 能看到。
 fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
+    let k8s_cols = crate::printers::columns(kind);
+    // akd 的文本表格：表头 + 按（命名空间, 名字）找行
     let text = table(s, kind, items);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<String> = lines
@@ -3941,50 +3965,81 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
         })
         .unwrap_or_default();
     let cols = header.len().max(1);
-    let name_col = header.iter().position(|h| h == "NAME").unwrap_or(0);
+    let name_col = header.iter().position(|h| h == "NAME");
     let ns_col = header.iter().position(|h| h == "NAMESPACE");
-    // NAMESPACE 列不放进表格：kubectl 自己会在 `-A` 时加上（不然会出现两列）
-    let defs = json::arr(
-        header
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != ns_col)
-            .map(|(i, h)| {
-                let mut name = h.to_lowercase();
-                if let Some(c) = name.get_mut(0..1) {
-                    c.make_ascii_uppercase();
-                }
-                Obj::new()
-                    .s("name", &name)
-                    .s("type", "string")
-                    .s("format", if i == name_col { "name" } else { "" })
-                    .s("description", "")
-                    .n("priority", 0)
-                    .finish()
-            }),
-    );
-    let rows = json::arr(lines.map(|l| {
-        let mut cells: Vec<String> = l
-            .split_whitespace()
-            .map(|c| c.replace(CELL_SPACE, " "))
-            .collect();
-        if cells.len() > cols {
-            let rest = cells.split_off(cols - 1).join(" ");
-            cells.push(rest);
+    let extra: Vec<usize> = match name_col {
+        Some(nc) => (0..header.len())
+            .filter(|&i| i != nc && Some(i) != ns_col)
+            .filter(|&i| {
+                !k8s_cols
+                    .iter()
+                    .any(|c| crate::printers::same_col(c.0, &header[i]))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut text_rows: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(nc) = name_col {
+        for l in lines {
+            let mut cells: Vec<String> = l
+                .split_whitespace()
+                .map(|c| c.replace(CELL_SPACE, " "))
+                .collect();
+            if cells.len() > cols {
+                let rest = cells.split_off(cols - 1).join(" ");
+                cells.push(rest);
+            }
+            while cells.len() < cols {
+                cells.push(String::new());
+            }
+            let name = cells[nc].clone();
+            let ns = ns_col.map(|i| cells[i].clone()).unwrap_or_default();
+            text_rows.insert((ns, name), cells);
         }
-        while cells.len() < cols {
-            cells.push(String::new());
+    }
+    let mut defs: Vec<String> = k8s_cols
+        .iter()
+        .map(|(name, ty, prio)| {
+            Obj::new()
+                .s("name", name)
+                .s("type", ty)
+                .s("format", if *name == "Name" { "name" } else { "" })
+                .s("description", "")
+                .n("priority", *prio)
+                .finish()
+        })
+        .collect();
+    for &i in &extra {
+        let mut name = header[i].to_lowercase();
+        if let Some(c) = name.get_mut(0..1) {
+            c.make_ascii_uppercase();
         }
-        let name = cells.get(name_col).cloned().unwrap_or_default();
-        let ns = ns_col.and_then(|i| cells.get(i).cloned());
-        if let Some(i) = ns_col {
-            cells.remove(i);
+        defs.push(
+            Obj::new()
+                .s("name", &name)
+                .s("type", "string")
+                .s("format", "")
+                .s("description", "akd")
+                .n("priority", 1)
+                .finish(),
+        );
+    }
+    let rows = json::arr(items.iter().map(|v| {
+        let j = Json::parse(&v.json).unwrap_or(Json::Null);
+        let mut cells = crate::printers::cells(kind, &j);
+        if !extra.is_empty() {
+            let row = text_rows
+                .get(&(v.ns.clone(), v.name.clone()))
+                .or_else(|| text_rows.get(&(String::new(), v.name.clone())));
+            for &i in &extra {
+                cells.push(Json::Str(
+                    row.and_then(|r| r.get(i).cloned()).unwrap_or_default(),
+                ));
+            }
         }
-        let obj = items
-            .iter()
-            .find(|v| v.name == name && ns.as_ref().map_or(true, |n| *n == v.ns))
-            .and_then(|v| Json::parse(&v.json).ok())
-            .and_then(|j| j.get("metadata").cloned())
+        let obj = j
+            .get("metadata")
             .map(|m| {
                 Obj::new()
                     .s("kind", "PartialObjectMetadata")
@@ -3994,7 +4049,7 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
             })
             .unwrap_or_else(|| "null".into());
         Obj::new()
-            .raw("cells", &json::str_arr(&cells))
+            .raw("cells", &Json::Arr(cells).to_string())
             .raw("object", &obj)
             .finish()
     }));
@@ -4002,7 +4057,7 @@ fn table_json(s: &State, kind: Kind, items: &[View], rv: &str) -> String {
         .s("kind", "Table")
         .s("apiVersion", "meta.k8s.io/v1")
         .raw("metadata", &Obj::new().s("resourceVersion", rv).finish())
-        .raw("columnDefinitions", &defs)
+        .raw("columnDefinitions", &json::arr(defs))
         .raw("rows", &rows)
         .finish()
 }
@@ -4327,7 +4382,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             .get("fieldSelector")
             .map(String::as_str)
             .unwrap_or(""),
-    ) {
+    )
+    .and_then(|f| f.with_kind(t.kind))
+    {
         Ok(f) => f,
         Err(e) => return bad(&e),
     };
@@ -5323,7 +5380,11 @@ pub(crate) fn watch_loop<W: Write>(
             .get("fieldSelector")
             .map(String::as_str)
             .unwrap_or(""),
-    ) {
+    )
+    .and_then(|f| match Kind::of_api(api, kind_name) {
+        Some(k) => f.with_kind(k),
+        None => Ok(f),
+    }) {
         Ok(f) => f,
         Err(e) => return crate::api::write_resp(stream, &bad(&e)),
     };
