@@ -590,4 +590,57 @@ out=$(kubectl patch pod spdy-web --subresource=ephemeralcontainers --type=json -
 out=$(kubectl patch pod spdy-web --subresource=ephemeralcontainers --type=strategic -p '{"spec":{"ephemeralContainers":[{"name":"agent","image":"x"}]}}' 2>&1) \
   && fail "duplicate name accepted" || { grep -q "Duplicate value" <<<"$out" && pass "an ephemeral container can't reuse a container name" || fail "eph dup: $out"; }
 
+echo "== preemption for inter-pod anti-affinity"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: aff-high}
+value: 1000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: aff-top}
+value: 5000
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: lp-a, labels: {app: lp}}
+spec:
+  nodeName: work-a
+  containers: [{name: agent, ports: [{containerPort: 8092}]}]
+  program: |
+    "lp" emit
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: lp-b, labels: {app: lp}}
+spec:
+  nodeName: work-b
+  priorityClassName: aff-top
+  containers: [{name: agent, ports: [{containerPort: 8092}]}]
+  program: |
+    "lp" emit
+Y
+wait_for "two app=lp pods run, one per node" 20 bash -c '[[ $(kubectl get pods -l app=lp --no-headers | grep -c Running) -eq 2 ]]'
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: hp-anti}
+spec:
+  priorityClassName: aff-high
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector: {matchLabels: {app: lp}}
+        topologyKey: kubernetes.io/hostname
+  containers: [{name: agent, ports: [{containerPort: 8093}]}]
+  program: |
+    "hp" emit
+Y
+wait_for "the high-priority pod preempts the lower-priority pod that its anti-affinity is against" 20 has "^Running work-a$" kubectl get pod hp-anti -o jsonpath='{.status.phase} {.spec.nodeName}'
+! kubectl get pod lp-a >/dev/null 2>&1 && has "lp-b +Running" kubectl get pod lp-b \
+  && has "Preempted by pod default/hp-anti on node work-a" kubectl get events \
+  && pass "only the lower-priority pod on the chosen node is preempted (the higher-priority one stays)" || fail "anti preemption: $(kubectl get pods -l app=lp) $(kubectl get events | grep -i preempt)"
+kubectl delete pod hp-anti lp-b --wait=false >/dev/null
+
 echo "ALL PASS"

@@ -14,7 +14,9 @@
 //! - `matchLabelKeys`（分布和亲和都有）：按这个 Pod 自己这些标签的值再收窄选择器（比如按
 //!   `pod-template-hash` 只算同一版本的 Pod）；`mismatchLabelKeys`（亲和）：值相同的 Pod 不算。
 //!   分布的 `nodeAffinityPolicy: Ignore` 时域来自所有节点，`nodeTaintsPolicy: Honor` 时不算不容忍其污点的节点。
-//! - 不做：抢占时为了满足亲和去删 Pod。
+//! - 抢占（`scheduler::preempt`）：节点上更低优先级的 Pod 挡住了必需的反亲和 / 亲和或拓扑分布时，
+//!   和 kube-scheduler 一样先假设它们都不在（[`check_without`]），能放下再按优先级从高到低把不碍事的放回去，
+//!   剩下的才是受害者；只删这个节点上的 Pod（域里别的节点上的不动）。
 use crate::json::{self, Json, Obj};
 use crate::netpol::Selector;
 use crate::state::{Node, Phase, State, Task};
@@ -378,10 +380,24 @@ fn term_selects(s: &State, term: &PodTerm, owner: &Task, pod: &Task) -> bool {
     ns_ok && term.selector.matches(&pod.meta.labels)
 }
 
+thread_local! {
+    /// 抢占时假设已经删掉的 Pod（[`check_without`]）
+    static IGNORE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn placed(s: &State) -> impl Iterator<Item = &Task> {
+    let ignore = IGNORE.with(|i| i.borrow().clone());
     s.tasks
         .values()
-        .filter(|o| o.phase == Phase::Running && o.node.is_some())
+        .filter(move |o| o.phase == Phase::Running && o.node.is_some() && !ignore.contains(&o.id))
+}
+
+/// 假设 `gone` 里的 Pod 都不在了，`t` 能不能放到 `n` 上（抢占用）。
+pub fn check_without(s: &State, t: &Task, n: &Node, gone: &[u64]) -> Result<(), &'static str> {
+    let prev = IGNORE.with(|i| std::mem::replace(&mut *i.borrow_mut(), gone.to_vec()));
+    let r = check(s, t, n);
+    IGNORE.with(|i| *i.borrow_mut() = prev);
+    r
 }
 
 /// 域里（和 `node` 的 `key` 值相同的节点上）有没有被 `term` 选中的 Pod。
