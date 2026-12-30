@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kubernetes 扩展功能测试：用官方 kubectl 对 akd 测 HorizontalPodAutoscaler 和指标 API（kubectl top）、
-# Job 的新功能、审计日志、OIDC 认证、OpenAPI v2、NodePort 的会话亲和和 externalTrafficPolicy、
-# 内置 shell 的 POSIX 写法等（端口 14400–14599）。
+# OIDC 认证、审计日志、Job 的新功能、探针和优雅终止、OpenAPI v2、NodePort 的会话亲和和
+# externalTrafficPolicy、内置 shell 的参数展开和 test / printf（端口 14400–14599，节点端口开在 127.0.144.1）。
 # 没有 kubectl 时跳过。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
