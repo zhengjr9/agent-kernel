@@ -8,6 +8,7 @@
 use crate::state::{Node, Phase, State, Task, TaskSpec};
 use crate::Shared;
 use ak_proto::Line;
+use std::collections::BTreeMap;
 use std::thread;
 use std::time::Duration;
 
@@ -158,6 +159,18 @@ pub fn tick(s: &mut State) -> usize {
         // 每个 Pod 有自己的 IP，同一节点上的 Pod 端口不冲突；节点的 Pod 网段用完了才放不下
         // 落在节点磁盘上的卷（hostPath、local）：只能去有磁盘的节点
         let disk = crate::storage::needs_disk(s, t);
+        // schedule Hook：每个节点跑一遍（否决、打分、输出）
+        let hooked: BTreeMap<String, crate::governance::SchedVerdict> =
+            if crate::governance::has_schedule_hooks(s) {
+                s.nodes
+                    .keys()
+                    .map(|n| (n.clone(), crate::governance::schedule_eval(s, t, n)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+        let hook_ok = |n: &str| hooked.get(n).is_none_or(|v| v.veto.is_none());
+        let hook_score = |n: &str| hooked.get(n).map_or(0, |v| v.score);
         let best = s
             .nodes
             .values()
@@ -168,7 +181,7 @@ pub fn tick(s: &mut State) -> usize {
                     && (!disk || n.disk_mb > 0)
                     && crate::topology::check(s, t, n).is_ok()
                     && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none()
-                    && crate::governance::schedule_check(s, t, &n.name).is_none()
+                    && hook_ok(&n.name)
             })
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
@@ -182,7 +195,8 @@ pub fn tick(s: &mut State) -> usize {
                             &n.user.effective_taints(),
                             &t.spec.tolerations,
                         ) as i64
-                    + crate::topology::score(s, t, n);
+                    + crate::topology::score(s, t, n)
+                    + hook_score(&n.name);
                 (pref, uplink, score(n), std::cmp::Reverse(n.name.clone()))
             })
             .map(|n| n.name.clone());
@@ -192,7 +206,13 @@ pub fn tick(s: &mut State) -> usize {
                 .nodes
                 .values()
                 .filter(|n| feasible(n, t) && crate::netsvc::has_free_pod_ip(s, &n.name))
-                .filter_map(|n| crate::governance::schedule_check(s, t, &n.name))
+                .filter_map(|n| hooked.get(&n.name).and_then(|v| v.veto))
+                .collect();
+            // 否决时 Hook 的输出进事件流（理由一变才记，和下面的审计一样）
+            let notes: Vec<(String, u64, String)> = hooked
+                .iter()
+                .filter(|(_, v)| v.veto.is_some())
+                .flat_map(|(n, v)| v.notes.iter().map(|(id, t)| (n.clone(), *id, t.clone())))
                 .collect();
             if !vetoed.is_empty() {
                 let hook = vetoed[0];
@@ -210,6 +230,14 @@ pub fn tick(s: &mut State) -> usize {
                         .map(|h| h.user.clone())
                         .unwrap_or_default();
                     crate::governance::audit(s, "schedule.deny", &user, hook, &pod, "", "", &why);
+                    for (node, id, text) in notes {
+                        s.event(
+                            "control-plane",
+                            &format!("hook:{id}"),
+                            "schedule",
+                            &format!("{pod} on {node}: {}", text.trim()),
+                        );
+                    }
                 }
                 continue;
             }

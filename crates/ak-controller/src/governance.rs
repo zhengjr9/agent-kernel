@@ -17,6 +17,13 @@
 //! `akd --hook-keys 文件`：一行一个 `名字 hmac-sha256 十六进制密钥` 或 `名字 ed25519 十六进制公钥`。
 //! 注册 Hook 时带 `sig=名字:十六进制签名`，签名覆盖 [`signed_message`]；`--require-signed-hooks`
 //! 时没签名或签名不对的 Hook 不收（也就不会下发到节点）。
+//!
+//! **身份**：签名也可以覆盖注册者的身份（[`signed_message_v2`]，`ak-hook-v2`，多了认证出来的用户名），这样的
+//! 签名只对那个用户的注册有效；密钥行后面写 `identity` 的密钥只收这种签名。
+//! **轮换和吊销**：akd 每 2 秒看一眼 `--hook-keys` 文件，改了就重新读（读不了、格式不对时留着原来的密钥，
+//! 记一条 `hook-keys` 事件）。新加的密钥马上能用；删掉的密钥不能再签新的 Hook（已经装上的照旧）；
+//! 行后面写 `revoked` 的密钥是**吊销**：它签的新 Hook 不收，已经装上的、用它签的 Hook 马上卸载（节点上也卸），
+//! 每个记一条 `hook.revoked` 审计。
 use crate::json::{self, Json, Obj};
 use crate::state::{unix_now, HookReg, ObjRef, State, Task};
 use ak_vm::{Host, Tool, Value};
@@ -257,7 +264,7 @@ pub struct AuditRec {
     pub id: u64,
     pub ts: u64,
     /// hook.deny / hook.approval / budget / approval.approved / approval.denied / approval.expired /
-    /// admission.deny / hook.add / hook.remove
+    /// admission.deny / hook.add / hook.remove / hook.revoked
     pub kind: String,
     /// 做决定的人或注册 Hook 的人
     pub user: String,
@@ -383,6 +390,67 @@ pub struct Approval {
     pub created: u64,
     pub deadline: u64,
     pub decided: u64,
+    /// 批准的几级（按顺序；每一级要这么多个不同的人批准）。没有策略时是一级、谁都行、一个人
+    pub levels: Vec<Level>,
+    /// 每个人的决定
+    pub votes: Vec<Vote>,
+    /// 现在在第几级（从 0 开始；全部批准以后等于级数）
+    pub level: usize,
+}
+
+/// 批准的一级：名字、谁能批准（用户名、`group:组名` 或 `*`）、要几个人
+#[derive(Debug, Clone, PartialEq)]
+pub struct Level {
+    pub name: String,
+    pub approvers: Vec<String>,
+    pub required: u32,
+}
+
+/// 一个人的决定
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vote {
+    pub level: usize,
+    pub user: String,
+    pub approve: bool,
+    pub note: String,
+    pub time: u64,
+}
+
+impl Level {
+    pub fn default_level() -> Level {
+        Level {
+            name: "default".into(),
+            approvers: vec!["*".into()],
+            required: 1,
+        }
+    }
+    /// 这个人能不能在这一级做决定
+    pub fn allows(&self, user: &str, groups: &[String]) -> bool {
+        self.approvers.iter().any(|a| {
+            a == "*"
+                || a == user
+                || a.strip_prefix("group:")
+                    .is_some_and(|g| groups.iter().any(|x| x == g))
+        })
+    }
+}
+
+fn level_json(l: &Level) -> String {
+    Obj::new()
+        .s("name", &l.name)
+        .raw("approvers", &json::str_arr(&l.approvers))
+        .n("required", l.required)
+        .finish()
+}
+
+fn vote_json(v: &Vote) -> String {
+    Obj::new()
+        .n("level", v.level)
+        .s("user", &v.user)
+        .b("approve", v.approve)
+        .s("note", &v.note)
+        .n("time", v.time)
+        .finish()
 }
 
 pub fn approval_json(_: &u64, a: &Approval) -> String {
@@ -410,6 +478,9 @@ pub fn approval_json(_: &u64, a: &Approval) -> String {
         .n("created", a.created)
         .n("deadline", a.deadline)
         .n("decided", a.decided)
+        .raw("levels", &json::arr(a.levels.iter().map(level_json)))
+        .raw("votes", &json::arr(a.votes.iter().map(vote_json)))
+        .n("level", a.level)
         .finish()
 }
 
@@ -436,6 +507,45 @@ pub fn restore_approval(s: &mut State, j: &Json) -> Result<(), String> {
             created: n("created"),
             deadline: n("deadline"),
             decided: n("decided"),
+            levels: {
+                let l: Vec<Level> = j
+                    .get("levels")
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|x| Level {
+                        name: x.get("name").and_then(Json::str).unwrap_or("").into(),
+                        approvers: x
+                            .get("approvers")
+                            .and_then(Json::arr)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|a| a.str().map(String::from))
+                            .collect(),
+                        required: x.get("required").and_then(Json::u64).unwrap_or(1) as u32,
+                    })
+                    .collect();
+                // 老的状态文件：一级、谁都行
+                if l.is_empty() {
+                    vec![Level::default_level()]
+                } else {
+                    l
+                }
+            },
+            votes: j
+                .get("votes")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|x| Vote {
+                    level: x.get("level").and_then(Json::u64).unwrap_or(0) as usize,
+                    user: x.get("user").and_then(Json::str).unwrap_or("").into(),
+                    approve: x.get("approve").and_then(Json::bool).unwrap_or(false),
+                    note: x.get("note").and_then(Json::str).unwrap_or("").into(),
+                    time: x.get("time").and_then(Json::u64).unwrap_or(0),
+                })
+                .collect(),
+            level: n("level") as usize,
         },
     );
     s.next_approval = s.next_approval.max(id);
@@ -493,6 +603,8 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
         return;
     }
     let timeout = m.get_u64("timeout").unwrap_or(600).clamp(1, 7 * 86_400);
+    // 几级、谁来批：命名空间的 ak-approval ConfigMap（没有时用 ak-system 的，再没有是一级、谁都行）
+    let policy = crate::approvals::policy(s, &ns);
     s.next_approval += 1;
     let id = s.next_approval;
     let now = unix_now();
@@ -513,6 +625,9 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
         created: now,
         deadline: now + timeout,
         decided: 0,
+        levels: policy.levels.clone(),
+        votes: Vec::new(),
+        level: 0,
     };
     let msg = format!(
         "approval #{id} requested: {} wants to call {} ({}{}); approve with: akctl approval approve {id}",
@@ -527,6 +642,8 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
     );
     let detail = format!("approval #{id}: {}", a.reason);
     let (tool, by) = (a.tool.clone(), a.by.clone());
+    crate::approvals::notify(s, &a, "approval.requested");
+    crate::approvals::sync(s, &a);
     s.approvals.insert(id, a);
     let obj = s.tasks.get(&task).map(ObjRef::pod);
     s.event_for(obj, node, "governance", "approval.requested", &msg);
@@ -546,12 +663,25 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
     );
 }
 
-/// 用户的决定
+/// 用户的决定（没有组信息的老接口）
 pub fn decide(
     s: &mut State,
     id: u64,
     approve: bool,
     user: &str,
+    note: &str,
+) -> Result<String, String> {
+    decide_as(s, id, approve, user, &[], note)
+}
+
+/// 一个人的决定：要是这一级能批的人、没在这条请求上决定过。拒绝马上生效；批准凑够这一级的人数
+/// 就到下一级，最后一级也够了才算批准
+pub fn decide_as(
+    s: &mut State,
+    id: u64,
+    approve: bool,
+    user: &str,
+    groups: &[String],
     note: &str,
 ) -> Result<String, String> {
     let a = s
@@ -561,17 +691,105 @@ pub fn decide(
     if a.status != "pending" {
         return Err(format!("approval {id} is already {}", a.status));
     }
+    let lv = a.level.min(a.levels.len().saturating_sub(1));
+    let level = a
+        .levels
+        .get(lv)
+        .cloned()
+        .unwrap_or_else(Level::default_level);
+    if !level.allows(user, groups) {
+        return Err(format!(
+            "forbidden: {user} may not decide level {} of approval {id} (approvers: {})",
+            level.name,
+            level.approvers.join(", ")
+        ));
+    }
+    if a.votes.iter().any(|v| v.user == user) {
+        return Err(format!(
+            "forbidden: {user} has already decided on approval {id} (each person decides once)"
+        ));
+    }
+    let now = unix_now();
     let a = s.approvals.get_mut(&id).expect("checked above");
-    a.status = if approve { "approved" } else { "denied" }.into();
-    a.decided_by = user.to_string();
-    a.note = note.to_string();
-    a.decided = unix_now();
+    a.votes.push(Vote {
+        level: lv,
+        user: user.to_string(),
+        approve,
+        note: note.to_string(),
+        time: now,
+    });
+    let yes = a
+        .votes
+        .iter()
+        .filter(|v| v.level == lv && v.approve)
+        .count() as u32;
+    let mut done = false;
+    if !approve {
+        a.status = "denied".into();
+        done = true;
+    } else if yes >= level.required {
+        a.level = lv + 1;
+        if a.level >= a.levels.len() {
+            a.status = "approved".into();
+            done = true;
+        }
+    }
+    if done {
+        a.decided_by = a
+            .votes
+            .iter()
+            .filter(|v| v.approve == approve)
+            .map(|v| v.user.clone())
+            .collect::<Vec<_>>()
+            .join(",");
+        a.note = note.to_string();
+        a.decided = now;
+    }
     let a = a.clone();
-    finish(s, &a);
+    if done {
+        finish(s, &a);
+    } else {
+        // 还要别人：事件、通知
+        let next = a
+            .levels
+            .get(a.level)
+            .cloned()
+            .unwrap_or_else(Level::default_level);
+        let msg = if a.level > lv {
+            format!(
+                "approval #{id}: level {} approved by {user}; now waiting for level {} ({} of {})",
+                level.name,
+                next.name,
+                next.required,
+                next.approvers.join(", ")
+            )
+        } else {
+            format!(
+                "approval #{id}: {user} approved level {} ({yes} of {} needed)",
+                level.name, level.required
+            )
+        };
+        let obj = s.tasks.get(&a.task).map(ObjRef::pod);
+        s.event_for(obj, &a.node, "governance", "approval.vote", &msg);
+        audit(
+            s,
+            "approval.vote",
+            user,
+            0,
+            &format!("{}/{}", a.ns, a.pod),
+            &a.node,
+            &a.tool,
+            &msg,
+        );
+        crate::approvals::notify(s, &a, "approval.vote");
+        crate::approvals::sync(s, &a);
+    }
     Ok(approval_json(&id, &a))
 }
 
 fn finish(s: &mut State, a: &Approval) {
+    crate::approvals::notify(s, a, &format!("approval.{}", a.status));
+    crate::approvals::sync(s, a);
     let line = answer_for(a).finish();
     let running = s
         .tasks
@@ -644,8 +862,11 @@ pub fn expire(s: &mut State) {
         .map(|a| a.id)
         .collect();
     for id in old {
-        s.approvals.remove(&id);
+        if let Some(a) = s.approvals.remove(&id) {
+            crate::approvals::unsync(s, &a);
+        }
     }
+    crate::approvals::ensure_crd(s);
     while s.approvals.len() > 2000 {
         let Some(id) = s
             .approvals
@@ -655,7 +876,9 @@ pub fn expire(s: &mut State) {
         else {
             break;
         };
-        s.approvals.remove(&id);
+        if let Some(a) = s.approvals.remove(&id) {
+            crate::approvals::unsync(s, &a);
+        }
     }
 }
 
@@ -671,6 +894,10 @@ pub enum KeyKind {
 pub struct HookKey {
     pub name: String,
     pub kind: KeyKind,
+    /// 吊销了：不收它的签名，用它签的 Hook 卸载
+    pub revoked: bool,
+    /// 只收覆盖注册者身份的签名（`ak-hook-v2`）
+    pub identity: bool,
 }
 
 /// `--hook-keys` 文件：`名字 hmac-sha256 十六进制密钥` / `名字 ed25519 十六进制公钥`，`#` 开头是注释
@@ -682,9 +909,18 @@ pub fn parse_keys(text: &str) -> Result<Vec<HookKey>, String> {
             continue;
         }
         let f: Vec<&str> = l.split_whitespace().collect();
-        let [name, kind, hex] = f[..] else {
-            return Err(format!("line {}: want 'name kind hex'", i + 1));
+        let [name, kind, hex, ref flags @ ..] = f[..] else {
+            return Err(format!(
+                "line {}: want 'name kind hex [revoked] [identity]'",
+                i + 1
+            ));
         };
+        if let Some(bad) = flags
+            .iter()
+            .find(|x| !matches!(**x, "revoked" | "identity"))
+        {
+            return Err(format!("line {}: unknown flag {bad:?}", i + 1));
+        }
         let bytes = ak_proto::hex_decode(hex).ok_or_else(|| format!("line {}: bad hex", i + 1))?;
         let kind = match kind {
             "hmac-sha256" | "hmac" => KeyKind::Hmac(bytes),
@@ -695,6 +931,8 @@ pub fn parse_keys(text: &str) -> Result<Vec<HookKey>, String> {
         out.push(HookKey {
             name: name.to_string(),
             kind,
+            revoked: flags.contains(&"revoked"),
+            identity: flags.contains(&"identity"),
         });
     }
     Ok(out)
@@ -706,6 +944,125 @@ pub fn signed_message(point: &str, ns: &str, owner: &str, caps: &[String], src: 
         "ak-hook-v1\n{point}\n{ns}\n{owner}\n{}\n{src}",
         caps.join(",")
     )
+}
+
+/// 覆盖注册者身份的签名内容：`user` 是认证出来的用户名（akctl 的 `--sign-identity`）
+pub fn signed_message_v2(
+    point: &str,
+    ns: &str,
+    owner: &str,
+    user: &str,
+    caps: &[String],
+    src: &str,
+) -> String {
+    format!(
+        "ak-hook-v2\n{user}\n{point}\n{ns}\n{owner}\n{}\n{src}",
+        caps.join(",")
+    )
+}
+
+/// 校验注册请求的签名：先按覆盖身份的 v2，再按 v1（密钥要求身份时不收 v1）。
+/// 返回记在 Hook 上的签名者（`密钥名`，覆盖身份的是 `密钥名 as 用户`）
+pub fn verify_hook(
+    keys: &[HookKey],
+    sig: &str,
+    v1: &str,
+    v2: &str,
+    user: &str,
+) -> Result<String, String> {
+    if let Ok(k) = verify(keys, sig, v2) {
+        return Ok(format!("{k} as {user}"));
+    }
+    let k = verify(keys, sig, v1)?;
+    if keys.iter().any(|x| x.name == k && x.identity) {
+        return Err(format!(
+            "signing key {k:?} only accepts signatures that cover the registering user (ak-hook-v2); this one does not, or it was made for another user"
+        ));
+    }
+    Ok(k)
+}
+
+/// Hook 上记的签名者里的密钥名
+pub fn signer_key(signer: &str) -> &str {
+    signer.split(' ').next().unwrap_or(signer)
+}
+
+/// 换上新的密钥：吊销的密钥签的 Hook 卸载（每个记一条审计）。返回卸载了几个
+pub fn set_keys(s: &mut State, keys: Vec<HookKey>) -> usize {
+    let revoked: Vec<String> = keys
+        .iter()
+        .filter(|k| k.revoked)
+        .map(|k| k.name.clone())
+        .collect();
+    s.hook_keys = keys;
+    let gone: Vec<(u64, String)> = s
+        .hooks
+        .values()
+        .filter_map(|h| {
+            let k = signer_key(h.signer.as_deref()?);
+            revoked
+                .iter()
+                .any(|r| r == k)
+                .then(|| (h.id, k.to_string()))
+        })
+        .collect();
+    for (id, k) in &gone {
+        let point = s.hooks.get(id).map(|h| h.point.clone()).unwrap_or_default();
+        s.remove_hook_by(*id, "akd");
+        audit(
+            s,
+            "hook.revoked",
+            "akd",
+            *id,
+            "",
+            "",
+            &point,
+            &format!("hook {id} was signed with revoked key {k:?}; uninstalled"),
+        );
+    }
+    gone.len()
+}
+
+/// 盯着 `--hook-keys` 文件：改了就重新读（轮换、吊销）
+pub fn watch_keys(st: crate::Shared, path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        let stamp = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()))
+        };
+        let mut last = stamp(&path);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = stamp(&path);
+            if now == last {
+                continue;
+            }
+            last = now;
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| parse_keys(&t));
+            let mut s = st.lock().unwrap();
+            match parsed {
+                Ok(keys) => {
+                    let n = keys.len();
+                    let r = keys.iter().filter(|k| k.revoked).count();
+                    let gone = set_keys(&mut s, keys);
+                    let msg = format!(
+                        "reloaded {}: {n} key(s), {r} revoked; {gone} hook(s) uninstalled",
+                        path.display()
+                    );
+                    eprintln!("[akd] {msg}");
+                    s.event("control-plane", "akd", "hook-keys", &msg);
+                }
+                Err(e) => {
+                    let msg = format!("{}: {e}; keeping the previous keys", path.display());
+                    eprintln!("[akd] {msg}");
+                    s.event("control-plane", "akd", "hook-keys", &msg);
+                }
+            }
+        }
+    });
 }
 
 pub fn hmac_sign(key: &[u8], msg: &str) -> String {
@@ -722,6 +1079,9 @@ pub fn verify(keys: &[HookKey], sig: &str, msg: &str) -> Result<String, String> 
         .iter()
         .find(|k| k.name == name)
         .ok_or_else(|| format!("unknown signing key {name:?}"))?;
+    if key.revoked {
+        return Err(format!("signing key {name:?} is revoked"));
+    }
     let raw = ak_proto::hex_decode(hex).ok_or("signature is not hex")?;
     let ok = match &key.kind {
         KeyKind::Hmac(secret) => {
@@ -905,9 +1265,69 @@ pub fn admit(
 
 /// 调度：`schedule` Hook 对每个候选节点判定，初始栈 ( Pod 名 节点名 )。拒绝时返回 Hook id。
 pub fn schedule_check(s: &State, t: &Task, node: &str) -> Option<u64> {
+    schedule_eval(s, t, node).veto
+}
+
+/// 一个节点上 `schedule` Hook 的结果：否决的 Hook、打分、各个 Hook 的输出（`notify` 和 `emit`）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchedVerdict {
+    pub veto: Option<u64>,
+    pub score: i64,
+    pub notes: Vec<(u64, String)>,
+}
+
+/// 打分的上下限（每个 Hook）
+pub const MAX_HOOK_SCORE: i64 = 1000;
+
+/// 有 `schedule` Hook 吗（调度器没有 Hook 时不必每个节点跑一遍）
+pub fn has_schedule_hooks(s: &State) -> bool {
+    has_hooks(s, "schedule")
+}
+
+/// `schedule` Hook 对一个节点：栈顶留 `"score N"`（N 在 ±[`MAX_HOOK_SCORE`] 之内）表示放行并给这个节点
+/// 加 N 分（负数是减分），几个 Hook 的分加起来，和节点亲和性的偏好分一起比；别的放行 / 否决的写法不变。
+pub fn schedule_eval(s: &State, t: &Task, node: &str) -> SchedVerdict {
+    let mut v = SchedVerdict::default();
     if !has_hooks(s, "schedule") {
-        return None;
+        return v;
     }
+    let (init, ev) = schedule_input(s, t, node);
+    for h in s.hooks.values().filter(|h| h.point == "schedule") {
+        if h.ns.as_deref().is_some_and(|x| x != t.meta.namespace) {
+            continue;
+        }
+        let Some(p) = &h.prog else { continue };
+        let mut host = CpHost {
+            ev: ev.clone(),
+            notes: Vec::new(),
+        };
+        let e = ak_vm::run(p, init.clone(), &CP_LIMITS, &mut host);
+        let mut text = e.out.clone();
+        for n in host.notes {
+            text.push_str(&n);
+        }
+        if let Err(err) = &e.result {
+            text.push_str(&format!("hook error: {err}"));
+        }
+        if !text.is_empty() {
+            v.notes.push((h.id, text));
+        }
+        if e.verdict() != ak_vm::Verdict::Allow {
+            v.veto = Some(h.id);
+            return v;
+        }
+        if let Some(Value::Str(top)) = e.stack.last() {
+            if let Some(n) = top.strip_prefix("score") {
+                if let Ok(n) = n.trim_start_matches([':', ' ']).trim().parse::<i64>() {
+                    v.score += n.clamp(-MAX_HOOK_SCORE, MAX_HOOK_SCORE);
+                }
+            }
+        }
+    }
+    v
+}
+
+fn schedule_input(s: &State, t: &Task, node: &str) -> (Vec<Value>, Value) {
     let labels = s
         .nodes
         .get(node)
@@ -932,9 +1352,7 @@ pub fn schedule_check(s: &State, t: &Task, node: &str) -> Option<u64> {
         ("priority", Value::Int(t.spec.priority)),
     ]);
     let init = vec![Value::str(&t.meta.name), Value::str(node)];
-    run_cp(s, "schedule", &t.meta.namespace, init, ev)
-        .0
-        .map(|(id, _)| id)
+    (init, ev)
 }
 
 /// 审计列表的 JSON（`since` 之后的）
@@ -1074,6 +1492,118 @@ mod tests {
         expire(&mut s);
         assert_eq!(s.approvals[&late].status, "expired");
     }
+    #[test]
+    fn identity_signatures_and_revocation() {
+        let keys = parse_keys("a hmac 0011\nb hmac 0022 identity\nc hmac 0033 revoked\n").unwrap();
+        assert!(keys[1].identity && keys[2].revoked && !keys[0].revoked);
+        assert!(parse_keys("a hmac 0011 sometimes").is_err());
+        let caps: Vec<String> = vec![];
+        let v1 = signed_message("heartbeat", "", "o", &caps, "1");
+        let v2 = signed_message_v2("heartbeat", "", "o", "alice", &caps, "1");
+        let sig = |k: &str, secret: &[u8], m: &str| format!("{k}:{}", hmac_sign(secret, m));
+        assert_eq!(
+            verify_hook(&keys, &sig("a", &[0, 0x11], &v1), &v1, &v2, "alice"),
+            Ok("a".into())
+        );
+        assert_eq!(
+            verify_hook(&keys, &sig("a", &[0, 0x11], &v2), &v1, &v2, "alice"),
+            Ok("a as alice".into())
+        );
+        // 给 alice 签的，bob 拿去注册：v2 对不上，也不是 v1 的签名
+        let bob = signed_message_v2("heartbeat", "", "o", "bob", &caps, "1");
+        assert!(verify_hook(&keys, &sig("a", &[0, 0x11], &v2), &v1, &bob, "bob").is_err());
+        assert!(
+            verify_hook(&keys, &sig("b", &[0, 0x22], &v1), &v1, &v2, "alice")
+                .unwrap_err()
+                .contains("only accepts signatures that cover")
+        );
+        assert!(
+            verify_hook(&keys, &sig("c", &[0, 0x33], &v1), &v1, &v2, "alice")
+                .unwrap_err()
+                .contains("revoked")
+        );
+        // 吊销一个密钥：用它签的 Hook 卸载
+        let mut s = State::default();
+        let mk = |s: &mut State, signer: &str| {
+            s.add_hook_full(crate::state::NewHook {
+                point: "admission".into(),
+                src: "1".into(),
+                signer: Some(signer.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let h1 = mk(&mut s, "a");
+        let h2 = mk(&mut s, "a as alice");
+        let h3 = mk(&mut s, "b as alice");
+        assert_eq!(
+            set_keys(
+                &mut s,
+                parse_keys("a hmac 0011 revoked\nb hmac 0022").unwrap()
+            ),
+            2
+        );
+        assert!(
+            !s.hooks.contains_key(&h1) && !s.hooks.contains_key(&h2) && s.hooks.contains_key(&h3)
+        );
+        assert_eq!(
+            s.audit
+                .values()
+                .filter(|a| a.kind == "hook.revoked")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn schedule_hook_scores_nodes() {
+        let mut s = State::default();
+        let add = |s: &mut State, src: &str| {
+            s.add_hook_full(crate::state::NewHook {
+                point: "schedule".into(),
+                owner: "placement".into(),
+                src: src.into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // 节点名以 fast- 开头的加 50 分，另一个 Hook 给所有节点减 5 分，超过上限的按上限算
+        add(
+            &mut s,
+            r#"swap drop "fast-" starts? if "score 50" else "score 0" then"#,
+        );
+        add(&mut s, r#"drop drop "score: -5""#);
+        add(&mut s, r#"drop drop "score 99999""#);
+        let t = s
+            .create_pod(
+                Meta {
+                    name: "p".into(),
+                    namespace: "default".into(),
+                    ..Meta::default()
+                },
+                TaskSpec {
+                    src: "1".into(),
+                    fuel: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let t = &s.tasks[&t];
+        let fast = schedule_eval(&s, t, "fast-1");
+        assert_eq!((fast.veto, fast.score), (None, 50 - 5 + MAX_HOOK_SCORE));
+        let slow = schedule_eval(&s, t, "slow-1");
+        assert_eq!((slow.veto, slow.score), (None, -5 + MAX_HOOK_SCORE));
+        // 否决的 Hook 的输出带回来（调度器把它记进事件流）
+        let tid = t.id;
+        let v = add(&mut s, r#"drop drop "no capacity here" emit 0"#);
+        let r = schedule_eval(&s, &s.tasks[&tid], "slow-1");
+        assert_eq!(r.veto, Some(v));
+        assert!(r
+            .notes
+            .iter()
+            .any(|(id, t)| *id == v && t.contains("no capacity here")));
+    }
+
     #[test]
     fn schedule_hook_vetoes_nodes() {
         let mut s = State::default();

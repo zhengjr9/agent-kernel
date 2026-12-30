@@ -542,6 +542,8 @@ pub const HOOK_CAPS: &[&str] = &["kv", "notify"];
 /// 节点支持的任务权限。
 pub const TASK_CAPS: &[&str] = &[
     "kv", "ask", "notify", "call", "api", "http", "tcp", "udp", "ping",
+    // 消息总线 / 发现 / 委派：在控制面做（agentbus.rs），节点只转发
+    "bus", "delegate",
 ];
 
 const HOOK_LIMITS: Limits = Limits {
@@ -609,7 +611,16 @@ pub struct TaskOpts {
     /// 留给外层的 `agent`
     pub in_model_tool: bool,
     pub deferred: VecDeque<String>,
+    /// 控制面上数的工具配额管着的工具（RUN 的 `quota=`，`*` 是全部）：调用前先问控制面
+    pub quota: Vec<String>,
+    /// 这次运行上一次发出去的检查点（seq, 状态）：下一次只发和它不同的部分（增量检查点）
+    pub ckpt_last: Option<(u64, String)>,
+    /// 这次运行发了几次检查点（每 [`CKPT_FULL_EVERY`] 次发一次整份）
+    pub ckpt_sent: u64,
 }
+
+/// 增量检查点之间每隔几次发一次整份（控制面漏了一次增量时很快补上）
+pub const CKPT_FULL_EVERY: u64 = 8;
 
 /// `a=1,b=2` → 映射
 pub fn parse_counts(s: &str) -> BTreeMap<String, u64> {
@@ -1294,6 +1305,17 @@ impl Agent {
                     run: m.get_u64("run").unwrap_or(0),
                     in_model_tool: false,
                     deferred: VecDeque::new(),
+                    quota: m
+                        .get_text("quota")
+                        .map(|q| {
+                            q.split(',')
+                                .filter(|x| !x.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    ckpt_last: None,
+                    ckpt_sent: 0,
                 };
                 self.task_uid = m.get_u64("uid").unwrap_or(0) as u32;
                 self.task_gid = m.get_u64("gid").unwrap_or(0) as u32;
@@ -2479,7 +2501,15 @@ fn returns_value(t: Tool) -> bool {
             | Tool::FilePut
             | Tool::FileDel
             | Tool::TtySet
+            | Tool::Publish
+            | Tool::Subscribe
+            | Tool::Reply
     )
+}
+
+/// 结果是 JSON（列表、映射）的工具：控制面回的文本按 JSON 解析（检查点恢复时缓存的结果也一样）
+fn returns_json(t: Tool) -> bool {
+    matches!(t, Tool::Receive | Tool::Agents)
 }
 
 /// 这次调用会不会改变外部世界（`api` / `http` 的 GET、HEAD 不算）
@@ -2554,6 +2584,14 @@ impl TaskHost<'_> {
                 }
             }
         }
+        // 跨 Pod、按时间窗的配额在控制面上数：这个工具有配额时先问一下（用完了的错误能 try 接住）
+        if self.opts.quota.iter().any(|q| q == "*" || q == t.name()) {
+            let line = Line::new("QUOTA")
+                .num("task", self.task)
+                .kv("tool", t.name())
+                .finish();
+            self.wait_answer(line)?;
+        }
         for key in [t.name(), "*"] {
             *self.opts.counts.entry(key.to_string()).or_insert(0) += 1;
         }
@@ -2605,7 +2643,13 @@ impl TaskHost<'_> {
                     t.name()
                 ));
                 Some(if st == "ok" {
-                    Ok(returns_value(t).then(|| Value::str(text)))
+                    Ok(returns_value(t).then(|| {
+                        if returns_json(t) {
+                            ak_vm::json::parse(text).unwrap_or_else(|_| Value::str(text))
+                        } else {
+                            Value::str(text)
+                        }
+                    }))
                 } else {
                     Err(text.to_string())
                 })
@@ -2875,6 +2919,65 @@ impl TaskHost<'_> {
                 self.wait_answer(line).map(|a| Some(Value::Str(a)))
             }
             Tool::ChatSystem | Tool::ChatReset => self.model_call(t, args),
+            Tool::Publish
+            | Tool::Subscribe
+            | Tool::Receive
+            | Tool::Request
+            | Tool::Reply
+            | Tool::Agents
+            | Tool::Handoff => {
+                // 消息总线和发现在控制面（见 akd 的 agentbus.rs）
+                let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+                let ms = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => (*n).clamp(1, 3_600_000) as u64,
+                    _ => 30_000,
+                };
+                let (op, topic, text, wait) = match t {
+                    Tool::Publish => ("pub", get(0), get(1), 0),
+                    Tool::Subscribe => ("sub", get(0), String::new(), 0),
+                    Tool::Receive => ("recv", get(0), String::new(), ms(1)),
+                    Tool::Request => ("request", get(0), get(1), ms(2)),
+                    // 收到的消息（映射）整个送回去，控制面从里面取回信地址
+                    Tool::Reply => ("reply", get(0), get(1), 0),
+                    Tool::Agents => ("agents", get(0), String::new(), 0),
+                    _ => ("handoff", get(0), get(1), 120_000),
+                };
+                let line = self
+                    .tag(Line::new("BUS"))
+                    .num("task", self.task)
+                    .kv("op", op)
+                    .text("topic", &topic)
+                    .text("text", &text)
+                    .num("ms", wait)
+                    .num("seq", self.opts.seq)
+                    .finish();
+                let a = self.wait_answer_for(line, wait / 1000 + 30)?;
+                Ok(if returns_json(t) {
+                    Some(ak_vm::json::parse(&a).map_err(|e| format!("bad answer: {e}"))?)
+                } else if returns_value(t) {
+                    Some(Value::Str(a))
+                } else {
+                    None
+                })
+            }
+            Tool::Delegate => {
+                // 控制面建一个子 Agent 的 Pod，等它跑完（等的时候控制面发 KEEPALIVE）
+                let goal = args.first().map(|a| a.to_string()).unwrap_or_default();
+                let opts = match args.get(1) {
+                    Some(v @ Value::Map(_)) => v.to_string(),
+                    Some(Value::Str(s)) if s.trim_start().starts_with('{') => s.clone(),
+                    _ => "{}".into(),
+                };
+                let line = self
+                    .tag(Line::new("DELEGATE"))
+                    .num("task", self.task)
+                    .text("goal", &goal)
+                    .text("opts", &opts)
+                    .num("seq", self.opts.seq)
+                    .finish();
+                self.wait_answer_for(line, MODEL_TIMEOUT_SECS)
+                    .map(|a| Some(Value::Str(a)))
+            }
             _ => Err("unsupported".into()),
         }
     }
@@ -2957,15 +3060,34 @@ impl Host for TaskHost<'_> {
             ));
             return;
         }
-        self.link.write_str(
-            &Line::new("CKPT")
-                .num("task", self.task)
-                .num("run", self.opts.run)
-                .num("seq", self.opts.seq)
-                .text("counts", &counts_wire(&self.opts.counts))
-                .text("state", &state)
-                .finish(),
-        );
+        let line = Line::new("CKPT")
+            .num("task", self.task)
+            .num("run", self.opts.run)
+            .num("seq", self.opts.seq)
+            .text("counts", &counts_wire(&self.opts.counts));
+        // 增量：和上一次发的比，只发中间变了的部分；变化太大（省不到四分之一）或者到了该发整份的时候发整份
+        let full = self.opts.ckpt_sent % CKPT_FULL_EVERY == 0;
+        let line = match &self.opts.ckpt_last {
+            Some((base, old)) if !full => {
+                // 自己先拼一遍：拼不回原样（不是 JSON 对象之类）就发整份
+                let d = ak_proto::delta::diff_obj(old, &state).filter(|d| {
+                    d.len() * 4 < state.len() * 3
+                        && ak_proto::delta::apply_obj(old, d).as_deref() == Some(state.as_str())
+                });
+                match d {
+                    Some(d) => line
+                        .num("base", *base)
+                        .num("blen", old.len() as u64)
+                        .text("mid", &d)
+                        .num("sum", ak_proto::delta::fnv64(&state)),
+                    None => line.text("state", &state),
+                }
+            }
+            _ => line.text("state", &state),
+        };
+        self.link.write_str(&line.finish());
+        self.opts.ckpt_sent += 1;
+        self.opts.ckpt_last = Some((self.opts.seq, state));
     }
     fn tick(&mut self) {
         self.heartbeat();
@@ -4179,9 +4301,16 @@ impl TaskHost<'_> {
     fn model_tool_inner(&mut self, m: &Msg) -> Result<String, String> {
         let name = m.get_text("name").unwrap_or_default();
         let n = m.get_u64("n").unwrap_or(0).min(8) as usize;
-        let args: Vec<Value> = (0..n)
-            .map(|i| Value::Str(m.get_text(&format!("a{i}")).unwrap_or_default()))
-            .collect();
+        // 带类型的参数（`j{i}=1`）是 JSON：解析成整数、布尔、列表、映射这些 AgentScript 的值
+        let mut args: Vec<Value> = Vec::new();
+        for i in 0..n {
+            let a = m.get_text(&format!("a{i}")).unwrap_or_default();
+            if m.get(&format!("j{i}")) == Some("1") {
+                args.push(ak_vm::json::parse(&a).map_err(|e| format!("argument {i}: {e}"))?);
+            } else {
+                args.push(Value::Str(a));
+            }
+        }
         let granted = |cap: &str| self.caps.iter().any(|c| c == cap);
         if let Some(rest) = name.strip_prefix("mcp:") {
             if !granted("http") {
@@ -4208,6 +4337,54 @@ impl TaskHost<'_> {
             }
             return Ok("approved".into());
         }
+        if let Some(op) = name.strip_prefix("model:") {
+            // 模型调的 ask_model / chat_send / sub_agent：控制面去问模型，这里只按 Pod 的权限和
+            // model.before / model.after Hook 授权（和程序自己调 ask 时一样）
+            if !granted("ask") {
+                return Err("capability denied: model tools need cap 'ask'".into());
+            }
+            let get = |i: usize| args.get(i).map(|a| a.to_string()).unwrap_or_default();
+            let prompt = get(0);
+            return match op {
+                "before" => {
+                    match self.fire(
+                        HookPoint::ModelBefore,
+                        alloc::vec![Value::Int(self.task as i64), Value::str(&prompt)],
+                        &[("prompt", Value::str(&prompt))],
+                    ) {
+                        Decision::Deny(h) => Err(format!("denied by hook #{h} at model.before")),
+                        Decision::Approval(h, why) => {
+                            let a = [Value::str(&prompt)];
+                            self.approval(Tool::Ask, &a, &format!("hook:{h}"), &why)?;
+                            Ok("approved".into())
+                        }
+                        Decision::Allow => Ok("approved".into()),
+                    }
+                }
+                "after" => {
+                    let answer = get(1);
+                    let ctx = alloc::vec![
+                        Value::Int(self.task as i64),
+                        Value::str(&prompt),
+                        Value::str(&answer),
+                    ];
+                    match self.fire(
+                        HookPoint::ModelAfter,
+                        ctx,
+                        &[
+                            ("prompt", Value::str(&prompt)),
+                            ("answer", Value::str(&answer)),
+                        ],
+                    ) {
+                        Decision::Allow => Ok("approved".into()),
+                        Decision::Deny(h) | Decision::Approval(h, _) => {
+                            Err(format!("answer withheld by hook #{h} at model.after"))
+                        }
+                    }
+                }
+                _ => Err(format!("unknown model operation {op}")),
+            };
+        }
         if let Some(word) = name.strip_prefix("word:") {
             // Pod 程序里定义的词：只取定义（不跑顶层代码），参数按顺序压栈，输出加栈顶作为结果
             if !word.chars().all(|c| !c.is_whitespace()) || word.is_empty() {
@@ -4232,6 +4409,8 @@ impl TaskHost<'_> {
             return Ok(out);
         }
         let t = Tool::from_word(&name).ok_or_else(|| format!("unknown tool '{name}'"))?;
+        // ask / chat / agent 由控制面做（`model:`，上面）；终端只能读一行（`stdin@`，人在终端前敲回车）和
+        // 看大小，不能改模式（原始模式下 Ctrl-C 不再停程序）、不能读单个按键
         if matches!(
             t,
             Tool::Ask
@@ -4239,10 +4418,8 @@ impl TaskHost<'_> {
                 | Tool::ChatSystem
                 | Tool::ChatReset
                 | Tool::Agent
-                | Tool::Stdin
                 | Tool::Key
                 | Tool::TtySet
-                | Tool::TtyGet
         ) {
             return Err(format!("tool '{name}' cannot be called by the model"));
         }
@@ -4541,7 +4718,7 @@ mod tests {
         a.poll(&mut p, &mut c);
         p.take();
         p.feed("WELCOME node=n1\n");
-        let prog = ": dbl ( n -- 2n ) num 2 * ;\n\"goal\" agent . \"k\" kv@ .";
+        let prog = ": dbl ( n -- 2n ) num 2 * ;\n: kind dup type swap len cat ;\n\"goal\" agent . \"k\" kv@ .";
         p.feed(
             &Line::new("RUN")
                 .num("task", 9)
@@ -4564,11 +4741,23 @@ mod tests {
         p.feed(&call(1, "kv!", &["k", "v1"]));
         p.feed(&call(2, "word:dbl", &["21"]));
         p.feed(&call(3, "http", &["GET", "http://x/", ""]));
-        p.feed(&call(4, "stdin@", &[]));
+        p.feed(&call(4, "key@", &[]));
         p.feed(&call(5, "mcp:calc/add", &[]));
+        // 带类型的参数（j0=1）按 JSON 解析成 AgentScript 的值；model:before 由 Hook 授权
+        p.feed(
+            &Line::new("TOOLCALL")
+                .num("task", 9)
+                .num("call", 6)
+                .text("name", "word:kind")
+                .num("n", 1)
+                .text("a0", "[1,2,3]")
+                .kv("j0", "1")
+                .finish(),
+        );
+        p.feed(&call(7, "model:before", &["hi"]));
         p.feed("KEEPALIVE task=9\n");
         // 控制面在最后一个工具结果回来以后才回答 `agent`（kv! 要等控制面回答，那时后面的 TOOLCALL 已经到了）
-        p.agent_answer = Some((5, "fin".into()));
+        p.agent_answer = Some((7, "fin".into()));
         a.poll(&mut p, &mut c);
         let out = p.take();
         let res: Vec<(u64, String, String)> = out
@@ -4589,6 +4778,8 @@ mod tests {
         assert!(res[2].2.contains("needs cap 'http'"), "{}", res[2].2);
         assert!(res[3].2.contains("cannot be called by the model"));
         assert!(res[4].2.contains("MCP tools need cap 'http'"));
+        assert_eq!(res[5], (6, "ok".into(), "list3".into()));
+        assert_eq!(res[6], (7, "ok".into(), "approved".into()));
         assert!(out.contains("AGENT task=9"));
         assert_eq!(result_of(&out, 9), ("ok".into(), "fin v1 ".into()));
     }
@@ -4792,8 +4983,8 @@ mod tests {
         a.poll(&mut p, &mut w);
         let hello = p.take();
         assert!(
-            hello.contains("caps=kv,ask,notify,call,api ")
-                || hello.contains("caps=kv,ask,notify,call,api\n"),
+            hello.contains("caps=kv,ask,notify,call,api,bus,delegate ")
+                || hello.contains("caps=kv,ask,notify,call,api,bus,delegate\n"),
             "{hello}"
         );
         a.info.ip = Some("10.0.2.15".into());
@@ -5735,6 +5926,46 @@ mod tests {
     }
 
     #[test]
+    fn incremental_checkpoints() {
+        let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
+        a.registered = true;
+        // 一个大的命名值一直不变：后面的检查点只带变了的字段
+        let prog =
+            r#""" 300 0 do "abcdefghij" cat loop -> big 12 0 do "hit" notify loop big len ."#;
+        p.feed(
+            &pod_run(1, "default", "notify", prog)
+                .kv("ckpt", "1")
+                .num("run", 1)
+                .finish(),
+        );
+        a.poll(&mut p, &mut c);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1).1, "3000 ");
+        let ck = lines_of(&tx, "CKPT");
+        assert_eq!(ck.len(), 12);
+        let mut state = String::new();
+        let mut full = Vec::new();
+        for (i, m) in ck.iter().enumerate() {
+            match m.get_text("state") {
+                Some(st) => {
+                    full.push(i);
+                    state = st;
+                }
+                None => {
+                    let mid = m.get_text("mid").unwrap();
+                    assert!(mid.len() < 400, "delta of {} bytes", mid.len());
+                    state = ak_proto::delta::apply_obj(&state, &mid).unwrap();
+                    assert_eq!(m.get_u64("sum"), Some(ak_proto::delta::fnv64(&state)));
+                    assert_eq!(m.get_u64("base"), Some(i as u64));
+                }
+            }
+            assert!(state.len() > 3000);
+        }
+        // 第一个和每隔 CKPT_FULL_EVERY 个是整份
+        assert_eq!(full, [0, CKPT_FULL_EVERY as usize]);
+    }
+
+    #[test]
     fn checkpoints_and_idempotent_resume() {
         let (mut a, mut p, mut c) = (agent(), Pipe::default(), Clock(0));
         a.registered = true;
@@ -5762,8 +5993,27 @@ mod tests {
         assert!(lines_of(&tx, "EVENT")
             .iter()
             .all(|m| m.get_u64("idem").is_some()));
+        // 第一个是整份，后面的是增量（和上一个比，只带中间变了的那段），拼出来和整份一样
+        assert!(ck[0].get_text("state").is_some());
+        let mut states: Vec<String> = Vec::new();
+        for (i, m) in ck.iter().enumerate() {
+            match m.get_text("state") {
+                Some(st) => states.push(st),
+                None => {
+                    assert_eq!(m.get_u64("base"), Some(seqs[i - 1]));
+                    let old = &states[i - 1];
+                    assert_eq!(m.get_u64("blen"), Some(old.len() as u64));
+                    let mid = m.get_text("mid").unwrap_or_default();
+                    assert!(mid.len() < old.len() / 2, "the delta is small");
+                    let st = ak_proto::delta::apply_obj(old, &mid).unwrap();
+                    assert_eq!(m.get_u64("sum"), Some(ak_proto::delta::fnv64(&st)));
+                    states.push(st);
+                }
+            }
+        }
+        // 小的状态（这里约 160 字节）增量省不了多少，发整份
         // 在另一个节点上从第 3 次调用之后的检查点接着跑：第 4 次调用控制面说做过了，用缓存的结果
-        let state = ck[2].get_text("state").unwrap();
+        let state = states[2].clone();
         let (mut b, mut q) = (agent(), Pipe::default());
         b.registered = true;
         q.done.insert(4, "ok\n".into());

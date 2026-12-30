@@ -53,8 +53,18 @@ pub struct Config {
     pub log_steps: bool,
     /// 配置从哪来（describe / 记录里给人看的）
     pub source: String,
-    /// `budgets` / `model.ak.dev/budgets`：按命名空间、Pod、模型，累计或按天、按月（UTC）的预算
+    /// `budgets` / `model.ak.dev/budgets`：按命名空间、Pod、模型，累计、按天、按月（UTC）、滚动窗口或账单周期的预算
     pub budgets: Vec<Budget>,
+    /// 上下文窗口是配置里写的（否则按模型的上下文长度表定）
+    pub context_explicit: bool,
+    /// 每个命名空间每分钟最多多少 token（0 不限）：发之前按估算的输入占位，回来以后按实际的输入加输出算
+    pub tokens_per_min: u64,
+    /// 账单周期从每月的第几天开始（1–28，UTC），`billing` 窗口的预算按它算
+    pub billing_day: u32,
+    /// stdio 的 MCP 服务器：（名字，命令），只有 `ak-system/ak-model` 的 `mcpStdio` 能登记
+    pub mcp_stdio: Vec<(String, String)>,
+    /// MCP 服务器发来的 `sampling/createMessage` 用这个 Pod 的模型配置回答（记 Pod 的账）
+    pub mcp_sampling: bool,
 }
 
 /// 预算管的是哪个账本
@@ -66,12 +76,16 @@ pub enum BudgetScope {
     Model,
 }
 
-/// 预算的时间窗口（UTC 的自然日、自然月）
+/// 预算的时间窗口（UTC 的自然日、自然月；最近 N 个小时的滚动窗口；从 `billingCycleDay` 开始的账单周期）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Period {
     Total,
     Daily,
     Monthly,
+    /// 最近 N 个小时（按小时计，含现在这个小时；最长 31 天）
+    Rolling(u64),
+    /// 账单周期：每月从第 `billingCycleDay` 天开始
+    Billing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,12 +114,28 @@ impl BudgetScope {
     }
 }
 impl Period {
-    pub fn name(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Period::Total => "total",
-            Period::Daily => "daily",
-            Period::Monthly => "monthly",
+            Period::Total => "total".into(),
+            Period::Daily => "daily".into(),
+            Period::Monthly => "monthly".into(),
+            Period::Rolling(h) if h % 24 == 0 => format!("rolling-{}d", h / 24),
+            Period::Rolling(h) => format!("rolling-{h}h"),
+            Period::Billing => "billing".into(),
         }
+    }
+    /// `rolling-24h` / `rolling-7d`
+    fn rolling(v: &str) -> Option<Period> {
+        let n = v.strip_prefix("rolling-")?;
+        let (num, mul) = if let Some(x) = n.strip_suffix('h') {
+            (x, 1)
+        } else if let Some(x) = n.strip_suffix('d') {
+            (x, 24)
+        } else {
+            return None;
+        };
+        let h = num.parse::<u64>().ok()?.checked_mul(mul)?;
+        (1..=31 * 24).contains(&h).then_some(Period::Rolling(h))
     }
 }
 impl Unit {
@@ -118,8 +148,20 @@ impl Unit {
     }
 }
 
+/// 时间窗口的名字：total、daily（day）、monthly（month）、billing、rolling-Nh / rolling-Nd
+pub fn parse_period(p: &str) -> Option<Period> {
+    match p {
+        "total" => Some(Period::Total),
+        "daily" | "day" => Some(Period::Daily),
+        "monthly" | "month" => Some(Period::Monthly),
+        "billing" | "cycle" => Some(Period::Billing),
+        p => Period::rolling(p),
+    }
+}
+
 /// `范围/窗口/单位=上限`，用 `,` `;` 或换行分隔：范围是 namespace（ns）、pod、model，
-/// 窗口是 total、daily（day）、monthly（month），单位是 usd、tokens、calls。
+/// 窗口是 total、daily（day）、monthly（month）、rolling-Nh / rolling-Nd（最近 N 小时 / 天，最长 31 天）、
+/// billing（账单周期，按 `billingCycleDay`），单位是 usd、tokens、calls。
 pub fn parse_budgets(v: &str) -> Result<Vec<Budget>, String> {
     let mut out = Vec::new();
     for item in v
@@ -147,7 +189,8 @@ pub fn parse_budgets(v: &str) -> Result<Vec<Budget>, String> {
             "total" => Period::Total,
             "daily" | "day" => Period::Daily,
             "monthly" | "month" => Period::Monthly,
-            _ => return Err(bad()),
+            "billing" | "cycle" => Period::Billing,
+            p => Period::rolling(p).ok_or_else(bad)?,
         };
         let unit = match *un {
             "usd" | "USD" => Unit::Usd,
@@ -190,6 +233,11 @@ impl Default for Config {
             log_steps: false,
             source: "default".into(),
             budgets: Vec::new(),
+            context_explicit: false,
+            tokens_per_min: 0,
+            billing_day: 1,
+            mcp_stdio: Vec::new(),
+            mcp_sampling: false,
         }
     }
 }
@@ -217,7 +265,17 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
         .map(str::trim)
         .filter(|x| !x.is_empty())
     {
-        let (sig, desc) = item.split_once(':').unwrap_or((item, ""));
+        // 说明在签名后面的 `:`（参数表里的 `:` 是类型）
+        let (sig, desc) = match item.find(')') {
+            Some(close) if item[..close].contains('(') => {
+                let rest = &item[close + 1..];
+                (
+                    &item[..=close],
+                    rest.trim_start().strip_prefix(':').unwrap_or(rest),
+                )
+            }
+            _ => item.split_once(':').unwrap_or((item, "")),
+        };
         let sig = sig.trim();
         let (name, params) = match sig.split_once('(') {
             Some((n, p)) => (
@@ -237,6 +295,21 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
         if params.len() > 8 {
             return Err(format!("word tool {name}: at most 8 parameters"));
         }
+        // 参数可以写类型：n:int、ratio:number、on:bool、items:list、opts:object、x:any（默认 string）
+        for p in &params {
+            if let Some((n, t)) = p.split_once(':') {
+                let ok = [
+                    "string", "str", "int", "integer", "number", "float", "bool", "boolean",
+                    "list", "array", "map", "object", "any",
+                ]
+                .contains(&t.trim());
+                if n.trim().is_empty() || !ok {
+                    return Err(format!(
+                        "word tool {name}: bad parameter {p:?} (types: string, int, number, bool, list, object, any)"
+                    ));
+                }
+            }
+        }
         out.push(WordTool {
             name: name.into(),
             params,
@@ -246,7 +319,8 @@ pub fn parse_words(v: &str) -> Result<Vec<WordTool>, String> {
     Ok(out)
 }
 
-/// `名字=URL`，逗号或换行分隔。
+/// `名字=URL`，逗号或换行分隔。URL 是 `http(s)://…`（Streamable HTTP）、`sse+http(s)://…`（老的 HTTP+SSE）
+/// 或者 `stdio:名字`（集群管理员在 `mcpStdio` 里登记的命令）。
 pub fn parse_mcp(v: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for item in v
@@ -261,8 +335,17 @@ pub fn parse_mcp(v: &str) -> Result<Vec<(String, String)>, String> {
         if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(format!("bad MCP server name {n:?}"));
         }
-        crate::model::split_url(u.trim())?;
-        out.push((n.into(), u.trim().into()));
+        let u = u.trim();
+        if let Some(cmd) = u.strip_prefix("stdio:") {
+            if cmd.is_empty() || !cmd.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return Err(format!(
+                    "bad stdio MCP server reference {u:?} (want stdio:name)"
+                ));
+            }
+        } else {
+            crate::model::split_url(u.strip_prefix("sse+").unwrap_or(u))?;
+        }
+        out.push((n.into(), u.into()));
     }
     Ok(out)
 }
@@ -337,7 +420,18 @@ pub fn apply_map(
             }
             "retries" => c.ep.retries = u64_of(k, v)?.min(10) as u32,
             "stream" => c.ep.stream = truthy(v),
-            "contextTokens" => c.context_tokens = u64_of(k, v)?.max(256),
+            "contextTokens" => {
+                c.context_tokens = u64_of(k, v)?.max(256);
+                c.context_explicit = true;
+            }
+            "tokensPerMinute" => c.tokens_per_min = u64_of(k, v)?,
+            "billingCycleDay" => {
+                let d = u64_of(k, v)?;
+                if !(1..=28).contains(&d) {
+                    return Err(format!("{k}: must be between 1 and 28, got {d}"));
+                }
+                c.billing_day = d as u32;
+            }
             "contextStrategy" => c.summarize = v.trim() == "summarize",
             "priceInputPerMTok" => c.price_in = f64_of(k, v)?,
             "priceOutputPerMTok" => c.price_out = f64_of(k, v)?,
@@ -351,6 +445,28 @@ pub fn apply_map(
             "maxSteps" => c.max_steps = u64_of(k, v)?.clamp(1, 100) as u32,
             "tools" => c.tools = list(v),
             "mcpServers" => c.mcp = parse_mcp(v)?,
+            "mcpStdio" if ns == SYSTEM_NS => {
+                c.mcp_stdio.clear();
+                for item in v.split(['\n', ';']).map(str::trim).filter(|x| !x.is_empty()) {
+                    let (n, cmd) = item
+                        .split_once('=')
+                        .ok_or_else(|| format!("bad mcpStdio entry {item:?} (want name=command)"))?;
+                    let n = n.trim();
+                    if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                        return Err(format!("bad mcpStdio name {n:?}"));
+                    }
+                    if cmd.trim().is_empty() {
+                        return Err(format!("mcpStdio {n}: empty command"));
+                    }
+                    c.mcp_stdio.push((n.into(), cmd.trim().into()));
+                }
+            }
+            "mcpStdio" => {
+                return Err(format!(
+                    "mcpStdio is only honoured in the {SYSTEM_NS}/{CONFIGMAP} ConfigMap (the command runs on the akd host)"
+                ))
+            }
+            "mcpSampling" => c.mcp_sampling = truthy(v),
             "logSteps" => c.log_steps = truthy(v),
             "command" => c.ep.cmd = Some(v.to_string()),
             _ => {}
@@ -372,12 +488,29 @@ pub fn apply_annotations(c: &mut Config, ann: &[(String, String)]) -> Result<(),
             "temperature" => c.ep.temperature = Some(f64_of(k, v)?),
             "system-prompt" => c.system = Some(v.to_string()).filter(|x| !x.trim().is_empty()),
             "stream" => c.ep.stream = truthy(v),
-            "context-tokens" => c.context_tokens = c.context_tokens.min(u64_of(k, v)?.max(256)),
+            "context-tokens" => {
+                let n = u64_of(k, v)?.max(256);
+                c.context_tokens = if c.context_explicit {
+                    c.context_tokens.min(n)
+                } else {
+                    n
+                };
+                c.context_explicit = true;
+            }
+            "tokens-per-minute" => {
+                let n = u64_of(k, v)?;
+                c.tokens_per_min = if c.tokens_per_min == 0 {
+                    n
+                } else {
+                    c.tokens_per_min.min(n)
+                };
+            }
             "context-strategy" => c.summarize = v.trim() == "summarize",
             "max-steps" => c.max_steps = c.max_steps.min(u64_of(k, v)?.max(1) as u32),
             "tools" => c.tools = list(v),
             "words" => c.words = parse_words(v)?,
             "mcp" => c.mcp = parse_mcp(v)?,
+            "mcp-sampling" => c.mcp_sampling = truthy(v),
             "budget-usd" => c.pod_budget_usd = min_opt(c.pod_budget_usd, f64_of(k, v)?),
             "budget-tokens" => c.pod_budget_tokens = min_opt(c.pod_budget_tokens, u64_of(k, v)?),
             "log-steps" => c.log_steps = truthy(v),
@@ -405,6 +538,15 @@ pub fn resolve(s: &State, id: u64) -> Result<Config, String> {
 /// 一个命名空间的配置（集群默认 + 命名空间的 ConfigMap，没有 Pod 的注解），`GET /budgets/<ns>` 用。
 pub fn resolve_ns(s: &State, ns: &str) -> Result<Config, String> {
     resolve_with(s, ns, &[])
+}
+
+/// 给定注解时的配置（决策回放用：Pod 自己的注解，或者 `model.ak.dev/config` 点名另一个 ConfigMap）
+pub fn resolve_with_annotations(
+    s: &State,
+    ns: &str,
+    ann: &[(String, String)],
+) -> Result<Config, String> {
+    resolve_with(s, ns, ann)
 }
 
 fn resolve_with(s: &State, ns: &str, ann: &[(String, String)]) -> Result<Config, String> {
@@ -459,6 +601,15 @@ fn resolve_with(s: &State, ns: &str, ann: &[(String, String)]) -> Result<Config,
     if !sources.is_empty() {
         c.source = sources.join(" + ");
     }
+    // 上下文窗口：表里有这个模型时，没写的按它的上下文长度减去回答的 token，写了的不超过它
+    if let Some(w) = crate::tokens::context_window(&c.ep.model) {
+        let usable = w.saturating_sub(c.ep.max_tokens).max(256);
+        c.context_tokens = if c.context_explicit {
+            c.context_tokens.min(usable)
+        } else {
+            usable
+        };
+    }
     if c.ep.provider == Provider::Cmd && c.ep.cmd.is_none() {
         return Err(
             "provider cmd needs a command (AK_LLM_CMD or the ConfigMap's command key)".into(),
@@ -488,9 +639,37 @@ mod tests {
         assert_eq!(w[1].params, Vec::<String>::new());
         assert_eq!(w[1].description, "says pong");
         assert!(parse_words("bad name: x").is_err());
+        let w = parse_words("scale(n:int, by:number, on:bool, xs:list): scales; z: zed").unwrap();
+        assert_eq!(
+            w[0].params,
+            vec!["n:int", "by:number", "on:bool", "xs:list"]
+        );
+        assert_eq!(w[0].description, "scales");
+        assert_eq!(w[1].description, "zed");
+        assert!(parse_words("f(n:complex)").is_err());
         let m = parse_mcp("wx=http://127.0.0.1:9/mcp, docs=https://d.example/mcp").unwrap();
         assert_eq!(m[1], ("docs".into(), "https://d.example/mcp".into()));
         assert!(parse_mcp("x").is_err());
+        let m = parse_mcp("a=stdio:fs, b=sse+http://h:1/sse").unwrap();
+        assert_eq!(m[0].1, "stdio:fs");
+        assert!(parse_mcp("a=stdio:/bin/sh").is_err());
+        let s = State::default();
+        let mut c = Config::default();
+        apply_map(
+            &s,
+            &mut c,
+            SYSTEM_NS,
+            &kv(&[("mcpStdio", "fs=python3 srv.py --stdio\ngit = git-mcp")]),
+        )
+        .unwrap();
+        assert_eq!(
+            c.mcp_stdio,
+            vec![
+                ("fs".into(), "python3 srv.py --stdio".into()),
+                ("git".into(), "git-mcp".into())
+            ]
+        );
+        assert!(apply_map(&s, &mut c, "team", &kv(&[("mcpStdio", "x=sh")])).is_err());
     }
 
     #[test]
@@ -594,5 +773,61 @@ mod tests {
         .unwrap();
         assert_eq!(c.budgets.len(), 2);
         assert!(apply_annotations(&mut c, &kv(&[("model.ak.dev/budgets", "bogus")])).is_err());
+        // 滚动窗口和账单周期
+        let b =
+            parse_budgets("ns/rolling-24h/usd=1, pod/rolling-7d/calls=5, model/billing/tokens=9")
+                .unwrap();
+        assert_eq!(b[0].period, Period::Rolling(24));
+        assert_eq!(b[1].period, Period::Rolling(168));
+        assert_eq!(b[1].period.label(), "rolling-7d");
+        assert_eq!(b[2].period, Period::Billing);
+        for bad in [
+            "ns/rolling-0h/usd=1",
+            "ns/rolling-40d/usd=1",
+            "ns/rolling-5/usd=1",
+        ] {
+            assert!(parse_budgets(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn context_window_from_the_model_table() {
+        let mut s = State::default();
+        let cm = |data: &[(&str, &str)]| crate::k8s::ConfigMap {
+            meta: Default::default(),
+            data: kv(data),
+            created: 0,
+        };
+        s.configmaps.insert(
+            ("t".into(), CONFIGMAP.into()),
+            cm(&[
+                ("provider", "openai"),
+                ("model", "gpt-4"),
+                ("maxTokens", "1000"),
+            ]),
+        );
+        let c = resolve_ns(&s, "t").unwrap();
+        assert_eq!(c.context_tokens, 8192 - 1000);
+        // 写了的不超过模型的上下文长度
+        s.configmaps.insert(
+            ("t".into(), CONFIGMAP.into()),
+            cm(&[
+                ("provider", "openai"),
+                ("model", "gpt-4"),
+                ("maxTokens", "1000"),
+                ("contextTokens", "100000"),
+                ("tokensPerMinute", "5000"),
+                ("billingCycleDay", "15"),
+            ]),
+        );
+        let c = resolve_ns(&s, "t").unwrap();
+        assert_eq!(c.context_tokens, 7192);
+        assert_eq!((c.tokens_per_min, c.billing_day), (5000, 15));
+        let mut c2 = c.clone();
+        apply_annotations(&mut c2, &kv(&[("model.ak.dev/tokens-per-minute", "9000")])).unwrap();
+        assert_eq!(c2.tokens_per_min, 5000);
+        assert!(apply_map(&s, &mut c2, "t", &kv(&[("billingCycleDay", "31")])).is_err());
+        // 不认识的模型照旧 8000
+        assert_eq!(resolve_ns(&s, "other").unwrap().context_tokens, 8000);
     }
 }

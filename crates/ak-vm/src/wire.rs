@@ -1,7 +1,8 @@
 //! 值的二进制编码：L2 沙箱的 guest 和 L1 之间用它传工具参数和结果（小端，长度前缀）。
 //!
 //! 标签：0 整数（8 字节）、1 字符串（4 字节长度 + UTF-8）、2 浮点（8 字节）、
-//! 3 列表（4 字节个数 + 元素）、4 映射（4 字节个数 + 键值对）。前两种和以前的格式一样。
+//! 3 列表（4 字节个数 + 元素）、4 映射（4 字节个数 + 键值对）、5 布尔（1 字节）、6 null。前两种和以前的格式一样。
+//! 执行令牌只在一个虚拟机里有意义，按字符串（`<xt N>`）传。
 use crate::value::Value;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -46,6 +47,15 @@ pub fn put_val(o: &mut Vec<u8>, v: &Value) {
                 put_str(o, k);
                 put_val(o, x);
             }
+        }
+        Value::Bool(b) => {
+            o.push(5);
+            o.push(*b as u8);
+        }
+        Value::Null => o.push(6),
+        Value::Xt(_) => {
+            o.push(1);
+            put_str(o, &alloc::string::ToString::to_string(v));
         }
     }
 }
@@ -116,6 +126,8 @@ impl Rd<'_> {
                 }
                 Some(Value::map(m))
             }
+            5 => Some(Value::Bool(self.u8()? != 0)),
+            6 => Some(Value::Null),
             _ => None,
         }
     }
@@ -132,6 +144,8 @@ mod tests {
             Value::Float(2.5),
             Value::str("hé"),
             Value::map_of(&[("k", Value::list(alloc::vec![Value::Int(1)]))]),
+            Value::Bool(true),
+            Value::Null,
         ]);
         let mut o = Vec::new();
         put_val(&mut o, &v);

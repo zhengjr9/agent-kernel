@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod json;
 mod machine;
+pub mod math;
 pub mod regex;
 mod snapshot;
 mod value;
@@ -109,6 +110,22 @@ pub enum Tool {
     /// `ping` ( host -- ms ) 发一个 ICMP / ICMPv6 回显请求（主机名、IPv4 或 IPv6 地址），返回往返毫秒数，
     /// 3 秒没有回答时报错，需要 caps=ping
     Ping,
+    /// `pub` ( topic message -- ) 往命名空间的消息总线上发一条，需要 caps=bus
+    Publish,
+    /// `sub` ( topic -- ) 从现在开始收这个主题，需要 caps=bus
+    Subscribe,
+    /// `recv` ( topic ms -- message ) 等下一条消息（`{"topic","id","from","data","reply"}`），超时报错，需要 caps=bus
+    Receive,
+    /// `request` ( topic message ms -- reply ) 发一条带回信地址的消息，等回答，需要 caps=bus
+    Request,
+    /// `reply` ( message reply -- ) 回答收到的请求，需要 caps=bus
+    Reply,
+    /// `agents` ( skill -- list ) 在跑的、声明了这个技能的 Agent（`""` 是全部），需要 caps=bus
+    Agents,
+    /// `handoff` ( skill message -- reply ) 交给会这个技能的 Agent，等它回答，需要 caps=bus
+    Handoff,
+    /// `delegate` ( goal options -- answer ) 建一个子 Agent（带预算）去做，等它的答案，需要 caps=delegate
+    Delegate,
 }
 
 /// 全部工具（文档和测试用）。
@@ -145,6 +162,14 @@ pub const TOOLS: &[Tool] = &[
     Tool::Time,
     Tool::Ms,
     Tool::Ping,
+    Tool::Publish,
+    Tool::Subscribe,
+    Tool::Receive,
+    Tool::Request,
+    Tool::Reply,
+    Tool::Agents,
+    Tool::Handoff,
+    Tool::Delegate,
 ];
 
 impl Tool {
@@ -182,6 +207,14 @@ impl Tool {
             Tool::Time => "time",
             Tool::Ms => "ms",
             Tool::Ping => "ping",
+            Tool::Publish => "pub",
+            Tool::Subscribe => "sub",
+            Tool::Receive => "recv",
+            Tool::Request => "request",
+            Tool::Reply => "reply",
+            Tool::Agents => "agents",
+            Tool::Handoff => "handoff",
+            Tool::Delegate => "delegate",
         }
     }
     /// 使用该工具需要的权限名；`None` 表示无需授权。
@@ -202,6 +235,14 @@ impl Tool {
             Tool::Chat | Tool::ChatSystem | Tool::ChatReset | Tool::Agent => Some("ask"),
             Tool::Sleep | Tool::Time | Tool::Ms => None,
             Tool::Ping => Some("ping"),
+            Tool::Publish
+            | Tool::Subscribe
+            | Tool::Receive
+            | Tool::Request
+            | Tool::Reply
+            | Tool::Agents
+            | Tool::Handoff => Some("bus"),
+            Tool::Delegate => Some("delegate"),
         }
     }
     pub fn arity(self) -> usize {
@@ -217,6 +258,9 @@ impl Tool {
             Tool::Chat | Tool::ChatSystem => 2,
             Tool::ChatReset | Tool::Agent => 1,
             Tool::Ping => 1,
+            Tool::Subscribe | Tool::Agents => 1,
+            Tool::Publish | Tool::Receive | Tool::Reply | Tool::Handoff | Tool::Delegate => 2,
+            Tool::Request => 3,
         }
     }
     /// 工具会不会改变外部世界（检查点恢复后要防止重复执行的那些）。
@@ -239,6 +283,13 @@ impl Tool {
                 | Tool::ChatSystem
                 | Tool::ChatReset
                 | Tool::Agent
+                | Tool::Publish
+                | Tool::Subscribe
+                | Tool::Receive
+                | Tool::Request
+                | Tool::Reply
+                | Tool::Handoff
+                | Tool::Delegate
         )
     }
     pub fn from_word(w: &str) -> Option<Tool> {
@@ -353,6 +404,14 @@ pub(crate) enum Op {
     MkMap,
     Tool(Tool),
     Halt,
+    /// 匿名词的开头：留 n 个命名值，再从栈上依次取出捕获的值放进 caps 列出的位置
+    EnterQ(usize, Vec<usize>),
+    /// `;]`：栈顶 n 个捕获的值和地址做成执行令牌
+    MkXt(usize, usize),
+    /// `execute` ( … xt -- … )
+    Exec,
+    /// 匿名词里的 `recurse`：把自己捕获的值再传一遍
+    Recurse(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -557,11 +616,16 @@ struct Def {
     jmp: usize,
     depth: usize,
     locals: BTreeMap<String, usize>,
+    /// 匿名词（`[: … ;]`）：能按值捕获外层词的命名值
+    quote: bool,
+    /// 捕获：（匿名词里的位置，外层的位置）
+    caps: Vec<(usize, usize)>,
 }
 
 const KEYWORDS: &[&str] = &[
     ":", ";", "recurse", "exit", "if", "else", "then", "begin", "until", "while", "repeat", "do",
-    "loop", "i", "for", "next", "try", "catch", "end", "[", "]", "{", "}", "->",
+    "loop", "i", "for", "next", "try", "catch", "end", "[", "]", "{", "}", "->", "[:", ";]", "'",
+    "execute", "true", "false", "null",
 ];
 
 struct Compiler {
@@ -569,8 +633,11 @@ struct Compiler {
     words: BTreeMap<String, usize>,
     globals: BTreeMap<String, usize>,
     ctl: Vec<Ctl>,
-    defining: Option<Def>,
+    /// 正在定义的词：最外层是 `:` 定义或顶层的匿名词，里面是嵌套的匿名词
+    defs: Vec<Def>,
     uses: Vec<&'static str>,
+    /// `' 内置的词` 生成的小定义（同一个词只生成一次）
+    stubs: BTreeMap<String, usize>,
     /// 标准库里的词：命名值可以和它们同名（遮住它们）
     prelude: Vec<String>,
 }
@@ -582,6 +649,58 @@ impl Compiler {
             || Tool::from_word(w).is_some()
             || w.parse::<i64>().is_ok()
             || float_literal(w).is_some()
+    }
+
+    /// 名字在第 level 层定义里的命名值位置：匿名词里用到外层词的命名值时记一个捕获
+    fn resolve(&mut self, level: usize, name: &str) -> Option<usize> {
+        if let Some(&s) = self.defs[level].locals.get(name) {
+            return Some(s);
+        }
+        if level == 0 || !self.defs[level].quote {
+            return None;
+        }
+        let outer = self.resolve(level - 1, name)?;
+        let d = &mut self.defs[level];
+        let n = d.locals.len();
+        d.locals.insert(name.to_string(), n);
+        d.caps.push((n, outer));
+        Some(n)
+    }
+
+    /// `' 名字` 的地址：定义过的词直接用；内置的词和工具生成一个只做这一件事的小定义
+    fn word_addr(&mut self, name: &str, granted: &[&str]) -> Result<usize, String> {
+        if let Some(&a) = self.words.get(name) {
+            return Ok(a);
+        }
+        if let Some(&a) = self.stubs.get(name) {
+            return Ok(a);
+        }
+        let op = if let Some(b) = words::builtin(name) {
+            Op::B(b)
+        } else if let Some(tool) = Tool::from_word(name) {
+            if let Some(cap) = tool.cap() {
+                if !granted.contains(&cap) {
+                    return Err(format!("capability denied: '{name}' needs cap '{cap}'"));
+                }
+                if !self.uses.contains(&cap) {
+                    self.uses.push(cap);
+                }
+            }
+            Op::Tool(tool)
+        } else if name == "execute" {
+            Op::Exec
+        } else {
+            return Err(format!("\"'\" needs the name of a word, got '{name}'"));
+        };
+        let jmp = self.code.len();
+        self.code.push(Op::Jmp(0));
+        let start = self.code.len();
+        self.code.push(Op::Enter(0));
+        self.code.push(op);
+        self.code.push(Op::Ret);
+        self.code[jmp] = Op::Jmp(self.code.len());
+        self.stubs.insert(name.to_string(), start);
+        Ok(start)
     }
 
     fn feed(&mut self, src: &str, granted: &[&str]) -> Result<(), String> {
@@ -609,7 +728,7 @@ impl Compiler {
             let op = match w {
                 "i" => Op::I,
                 ":" => {
-                    if self.defining.is_some() {
+                    if !self.defs.is_empty() {
                         return Err("nested definition".into());
                     }
                     let name = match toks.get(i) {
@@ -624,17 +743,26 @@ impl Compiler {
                     self.code.push(Op::Jmp(0));
                     let start = self.code.len();
                     self.code.push(Op::Enter(0));
-                    self.defining = Some(Def {
+                    self.defs.push(Def {
                         name,
                         start,
                         jmp,
                         depth: self.ctl.len(),
                         locals: BTreeMap::new(),
+                        quote: false,
+                        caps: Vec::new(),
                     });
                     continue;
                 }
                 ";" => {
-                    let d = self.defining.take().ok_or("';' without ':'")?;
+                    match self.defs.last() {
+                        None => return Err("';' without ':'".into()),
+                        Some(d) if d.quote => {
+                            return Err("';' inside '[:' (close it with ';]')".into())
+                        }
+                        _ => {}
+                    }
+                    let d = self.defs.pop().ok_or("';' without ':'")?;
                     if self.ctl.len() != d.depth {
                         return Err(format!("unbalanced control flow in '{}'", d.name));
                     }
@@ -644,15 +772,71 @@ impl Compiler {
                     self.words.insert(d.name, d.start);
                     continue;
                 }
+                "[:" => {
+                    // 匿名词：和定义一样编译在原地（跳过去），运行到这里时做成执行令牌
+                    if self.defs.len() >= 16 {
+                        return Err("'[:' nested too deeply".into());
+                    }
+                    let jmp = self.code.len();
+                    self.code.push(Op::Jmp(0));
+                    let start = self.code.len();
+                    self.code.push(Op::EnterQ(0, Vec::new()));
+                    self.defs.push(Def {
+                        name: "[: … ;]".into(),
+                        start,
+                        jmp,
+                        depth: self.ctl.len(),
+                        locals: BTreeMap::new(),
+                        quote: true,
+                        caps: Vec::new(),
+                    });
+                    continue;
+                }
+                ";]" => {
+                    if !self.defs.last().is_some_and(|d| d.quote) {
+                        return Err("';]' without '[:'".into());
+                    }
+                    let d = self.defs.pop().ok_or("';]' without '[:'")?;
+                    if self.ctl.len() != d.depth {
+                        return Err("unbalanced control flow in '[: … ;]'".into());
+                    }
+                    self.code.push(Op::Ret);
+                    self.code[d.jmp] = Op::Jmp(self.code.len());
+                    self.code[d.start] =
+                        Op::EnterQ(d.locals.len(), d.caps.iter().map(|c| c.0).collect());
+                    // 在外层：按顺序取出要捕获的值，和地址一起做成执行令牌
+                    for (_, outer) in &d.caps {
+                        self.code.push(Op::LGet(*outer));
+                    }
+                    self.code.push(Op::MkXt(d.start, d.caps.len()));
+                    continue;
+                }
+                "'" => {
+                    let name = match toks.get(i) {
+                        Some(Tok::Word(n)) => n.clone(),
+                        _ => return Err("expected a word after \"'\"".into()),
+                    };
+                    i += 1;
+                    let addr = self.word_addr(&name, granted)?;
+                    Op::Lit(Value::Xt(alloc::sync::Arc::new(value::Xt {
+                        addr,
+                        caps: Vec::new(),
+                    })))
+                }
+                "execute" => Op::Exec,
+                "true" => Op::Lit(Value::Bool(true)),
+                "false" => Op::Lit(Value::Bool(false)),
+                "null" => Op::Lit(Value::Null),
                 "recurse" => {
-                    let d = self
-                        .defining
-                        .as_ref()
-                        .ok_or("'recurse' outside definition")?;
-                    Op::Call(d.start)
+                    let d = self.defs.last().ok_or("'recurse' outside definition")?;
+                    if d.quote {
+                        Op::Recurse(d.start)
+                    } else {
+                        Op::Call(d.start)
+                    }
                 }
                 "exit" => {
-                    if self.defining.is_some() {
+                    if !self.defs.is_empty() {
                         Op::Ret
                     } else {
                         Op::Halt
@@ -764,23 +948,30 @@ impl Compiler {
                         return Err(format!("cannot bind '{name}': the name is taken"));
                     }
                     // 定义里：顶层已经有这个名字时改顶层的，否则是这个词自己的局部命名值
+                    // （匿名词里是外层词的命名值时，改的是捕获下来的那一份）
                     let global = self.globals.get(&name).copied();
-                    match self.defining.as_mut() {
-                        Some(d) if global.is_none() || d.locals.contains_key(&name) => {
-                            let n = d.locals.len();
-                            let slot = *d.locals.entry(name).or_insert(n);
-                            Op::LSet(slot)
-                        }
-                        _ => {
-                            let n = self.globals.len();
-                            let slot = *self.globals.entry(name).or_insert(n);
-                            Op::GSet(slot)
-                        }
+                    let top = self.defs.len().checked_sub(1);
+                    match top.and_then(|t| self.resolve(t, &name)) {
+                        Some(slot) => Op::LSet(slot),
+                        None => match (top, global) {
+                            (Some(t), None) => {
+                                let d = &mut self.defs[t];
+                                let n = d.locals.len();
+                                d.locals.insert(name, n);
+                                Op::LSet(n)
+                            }
+                            _ => {
+                                let n = self.globals.len();
+                                let slot = *self.globals.entry(name).or_insert(n);
+                                Op::GSet(slot)
+                            }
+                        },
                     }
                 }
                 _ => {
-                    if let Some(slot) = self.defining.as_ref().and_then(|d| d.locals.get(w)) {
-                        Op::LGet(*slot)
+                    let top = self.defs.len().checked_sub(1);
+                    if let Some(slot) = top.and_then(|t| self.resolve(t, w)) {
+                        Op::LGet(slot)
                     } else if let Some(&slot) = self.globals.get(w) {
                         Op::GGet(slot)
                     } else if let Some(&addr) = self.words.get(w) {
@@ -804,8 +995,12 @@ impl Compiler {
             };
             self.code.push(op);
         }
-        if self.defining.is_some() {
-            return Err("unterminated definition".into());
+        if let Some(d) = self.defs.last() {
+            return Err(if d.quote {
+                "unterminated '[:'".into()
+            } else {
+                "unterminated definition".into()
+            });
         }
         if !self.ctl.is_empty() {
             return Err("unbalanced control flow".into());
@@ -833,8 +1028,9 @@ pub fn compile(src: &str, granted: &[&str]) -> Result<Program, String> {
         words: BTreeMap::new(),
         globals: BTreeMap::new(),
         ctl: Vec::new(),
-        defining: None,
+        defs: Vec::new(),
         uses: Vec::new(),
+        stubs: BTreeMap::new(),
         prelude: Vec::new(),
     };
     c.feed(PRELUDE, &[]).map_err(|e| format!("prelude: {e}"))?;

@@ -22,6 +22,10 @@ pub const ATTACHMENT: &str = "volumeattachments.storage.k8s.io";
 pub const SNAP_CLASS: &str = "volumesnapshotclasses.snapshot.storage.k8s.io";
 pub const SNAPSHOT_RES: &str = "volumesnapshots.snapshot.storage.k8s.io";
 pub const SNAP_CONTENT: &str = "volumesnapshotcontents.snapshot.storage.k8s.io";
+/// Agent 的人工批准（`approvals.rs`）：控制面镜像出来的只读视图，`kubectl get approvals`；
+/// 决定写 `spec.decision`（`kubectl patch`），由 `approvals::cr_write` 处理
+pub const AGENT: &str = "agent.ak.dev";
+pub const APPROVALS: &str = "approvals.agent.ak.dev";
 
 /// 一种内置资源的定义
 struct Def {
@@ -179,6 +183,23 @@ const DEFS: &[Def] = &[
                 "string",
                 ".spec.volumeSnapshotRef.namespace",
             ),
+        ],
+    },
+    Def {
+        group: AGENT,
+        plural: "approvals",
+        kind: "Approval",
+        namespaced: true,
+        short: &["appr"],
+        categories: &["ak-agent"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Pod", "string", ".spec.pod"),
+            ("Tool", "string", ".spec.tool"),
+            ("Status", "string", ".status.phase"),
+            ("Level", "string", ".status.level"),
+            ("Waiting-For", "string", ".status.waitingFor"),
         ],
     },
 ];

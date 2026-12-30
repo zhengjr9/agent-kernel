@@ -19,7 +19,9 @@
 //! - [`uid`]：对象的 metadata.uid（创建时的随机 UUID）
 //! - [`dryrun`]：`dryRun=All`（在状态的副本上处理写请求，什么都不改）
 pub mod agent_api;
+pub mod agentbus;
 pub mod api;
+pub mod approvals;
 pub mod auth;
 pub mod cel;
 pub mod certs;
@@ -69,6 +71,7 @@ pub mod priority;
 pub mod pty;
 pub mod quota;
 pub mod regex;
+pub mod replay;
 pub mod replicaset;
 pub mod resources;
 pub mod revision;
@@ -83,6 +86,8 @@ pub mod state;
 pub mod stdio;
 pub mod storage;
 pub mod strict;
+pub mod tokens;
+pub mod toolquota;
 pub mod topology;
 pub mod track;
 pub mod tz;

@@ -29,6 +29,8 @@ pub mod dns;
 pub mod policy;
 // 双栈：IPv6 地址、Pod 网络和 Service 的 IPv6 段
 pub mod ipv6;
+// 增量检查点（CKPT 的 base= blen= mid= sum=）
+pub mod delta;
 
 use alloc::string::String;
 use alloc::vec::Vec;

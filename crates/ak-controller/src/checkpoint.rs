@@ -52,7 +52,10 @@ fn running_here(s: &State, task: u64, node: &str) -> Option<u64> {
         .map(|t| u64::from(t.attempts))
 }
 
-/// `CKPT task= run= seq= counts= state=`
+/// 拼不出来、没用上的增量检查点（测试和指标用）
+pub static DELTA_MISSED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// `CKPT task= run= seq= counts= state=`（整份），或者 `base= blen= mid= sum=`（增量）
 pub fn on_ckpt(s: &mut State, node: &str, m: &Msg) {
     let Some(task) = m.get_u64("task") else {
         return;
@@ -71,13 +74,36 @@ pub fn on_ckpt(s: &mut State, node: &str, m: &Msg) {
     {
         return;
     }
+    // 增量的检查点（base= blen= mid= sum=，见 ak_proto::delta）：按手里的那一份拼出来，对不上就不要
+    // （留着原来那个更早的检查点；节点每隔几次发一次整份）
+    let state = match m.get_text("state") {
+        Some(st) => st,
+        None => {
+            let base = m.get_u64("base");
+            let prev = s
+                .checkpoints
+                .get(&task)
+                .filter(|c| c.run == run && Some(c.seq) == base)
+                .filter(|c| Some(c.state.len() as u64) == m.get_u64("blen"));
+            let built = prev.and_then(|c| {
+                ak_proto::delta::apply_obj(&c.state, &m.get_text("mid").unwrap_or_default())
+            });
+            match built {
+                Some(st) if Some(ak_proto::delta::fnv64(&st)) == m.get_u64("sum") => st,
+                _ => {
+                    *DELTA_MISSED.lock().unwrap() += 1;
+                    return;
+                }
+            }
+        }
+    };
     s.checkpoints.insert(
         task,
         Checkpoint {
             run,
             seq,
             counts: m.get_text("counts").unwrap_or_default(),
-            state: m.get_text("state").unwrap_or_default(),
+            state,
             node: node.to_string(),
             ts: unix_now(),
         },
@@ -123,6 +149,14 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
         ),
         // 同一次运行又问一遍（控制面换了主副本，节点重发）：接着做
         Some(c) if c.run == run => l.text("text", "new"),
+        // 模型的 agent / chat：harness 自己按（任务、编号、内容）认请求，没做完的从持久状态接着做、
+        // 做完的回保存的答案，所以 Pod 重新调度以后再发一遍是安全的（工具调用的“结果未知”在 harness 里判断）
+        Some(c) if harness_run(s, task, seq, &c.tool) => {
+            if let Some(x) = s.journal.get_mut(&task).and_then(|j| j.calls.get_mut(&seq)) {
+                x.run = run;
+            }
+            l.text("text", "new")
+        }
         Some(c) => {
             let obj = s.tasks.get(&task).map(crate::state::ObjRef::pod);
             s.event_for(
@@ -155,6 +189,22 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
     s.send_after_commit(node, answer.finish());
 }
 
+/// harness 里有这个任务这个编号的 agent / chat 请求
+fn harness_run(s: &State, task: u64, seq: u64, tool: &str) -> bool {
+    // 委派和请求 / 回答也能接着等（子 Pod、回信地址按调用编号定）
+    if crate::agentbus::resumable(s, task, seq, tool) {
+        return true;
+    }
+    let verb = match tool {
+        "agent" => "AGENT",
+        "chat" | "chat-sys" | "chat-reset" => "CHAT",
+        _ => return false,
+    };
+    s.model_runs
+        .get(&(task, verb.to_string()))
+        .is_some_and(|r| r.seq == Some(seq))
+}
+
 /// `DONE task= seq= status= text=`
 pub fn on_done(s: &mut State, node: &str, m: &Msg) {
     let Some(task) = m.get_u64("task") else {
@@ -178,6 +228,8 @@ pub fn on_done(s: &mut State, node: &str, m: &Msg) {
 
 /// RUN 里的检查点字段（Pod 开了检查点时）
 pub fn run_fields(s: &State, t: &crate::state::Task, mut line: Line) -> Line {
+    // 跨 Pod、按时间窗的工具配额（toolquota.rs）：节点要先问控制面的工具
+    line = crate::toolquota::run_fields(s, t, line);
     if !t.spec.agent.checkpoint || t.spec.runtime.is_some() || !t.spec.ports.is_empty() {
         return line;
     }
@@ -375,5 +427,46 @@ mod tests {
         crate::persist::restore(&mut s2, &snap).unwrap();
         assert_eq!(*s2.checkpoints, *s.checkpoints);
         assert_eq!(*s2.journal, *s.journal);
+        // 第二次运行的增量检查点：按手里的 #1 拼出来（检查点的 run 是新的这次时）；base 对不上的不要
+        let ck = |seq: u64, base: u64, blen: u64, old: &str, new: &str| {
+            let d = ak_proto::delta::diff_obj(old, new).unwrap();
+            msg(Line::new("CKPT")
+                .num("task", id)
+                .num("run", 2)
+                .num("seq", seq)
+                .text("counts", "*=1")
+                .num("base", base)
+                .num("blen", blen)
+                .text("mid", &d)
+                .num("sum", ak_proto::delta::fnv64(new)))
+        };
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&msg(Line::new("CKPT")
+                .num("task", id)
+                .num("run", 2)
+                .num("seq", 1)
+                .text("counts", "*=1")
+                .text("state", "{}")))
+            .unwrap(),
+        );
+        let missed = *DELTA_MISSED.lock().unwrap();
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&ck(2, 7, 2, "{}", r#"{"a":1}"#)).unwrap(),
+        );
+        assert_eq!(s.checkpoints[&id].seq, 1);
+        assert_eq!(*DELTA_MISSED.lock().unwrap(), missed + 1);
+        on_ckpt(
+            &mut s,
+            "n2",
+            &Msg::parse(&ck(2, 1, 2, "{}", r#"{"a":1}"#)).unwrap(),
+        );
+        assert_eq!(
+            (s.checkpoints[&id].seq, s.checkpoints[&id].state.as_str()),
+            (2, r#"{"a":1}"#)
+        );
     }
 }

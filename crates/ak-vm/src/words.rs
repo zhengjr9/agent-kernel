@@ -76,6 +76,25 @@ pub(crate) enum B {
     IsError,
     MkError,
     Event,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Exp,
+    Ln,
+    Log10,
+    Log2,
+    Trunc,
+    Pi,
+    SortKeyed,
+    IsBool,
+    IsNull,
+    MatchNamed,
+    MatchAll,
+    ReplaceRe,
 }
 
 /// 词 → 内置操作
@@ -145,7 +164,34 @@ pub(crate) const NAMES: &[(&str, B)] = &[
     ("error?", B::IsError),
     ("error", B::MkError),
     ("event", B::Event),
+    ("sin", B::Sin),
+    ("cos", B::Cos),
+    ("tan", B::Tan),
+    ("asin", B::Asin),
+    ("acos", B::Acos),
+    ("atan", B::Atan),
+    ("atan2", B::Atan2),
+    ("exp", B::Exp),
+    ("ln", B::Ln),
+    ("log10", B::Log10),
+    ("log2", B::Log2),
+    ("trunc", B::Trunc),
+    ("pi", B::Pi),
+    ("sort-keyed", B::SortKeyed),
+    ("bool?", B::IsBool),
+    ("null?", B::IsNull),
+    ("match-named", B::MatchNamed),
+    ("match-all", B::MatchAll),
+    ("replace-re", B::ReplaceRe),
 ];
+
+fn name_of(b: B) -> &'static str {
+    NAMES
+        .iter()
+        .find(|(_, x)| *x == b)
+        .map(|(n, _)| *n)
+        .unwrap_or("?")
+}
 
 pub(crate) fn builtin(w: &str) -> Option<B> {
     NAMES.iter().find(|(n, _)| *n == w).map(|(_, b)| *b)
@@ -189,41 +235,13 @@ fn arith(a: Value, b: Value, op: B) -> R<Value> {
     }
 }
 
-/// 没有 libm：按 i64 截断，超出范围的数本来就是整数
-fn trunc(x: f64) -> f64 {
-    if x.is_finite() && x.abs() < 9.0e15 {
-        (x as i64) as f64
-    } else {
-        x
-    }
-}
-
-fn floor(x: f64) -> f64 {
-    let t = trunc(x);
-    if t > x {
-        t - 1.0
-    } else {
-        t
-    }
-}
+use crate::math::{floor, trunc};
 
 fn to_int(x: f64, what: &str) -> R<i64> {
     if !x.is_finite() || x.abs() >= 9.2e18 {
         return Err(format!("'{what}': {x} does not fit in an integer").into());
     }
     Ok(x as i64)
-}
-
-fn sqrt(x: f64) -> f64 {
-    if x <= 0.0 || !x.is_finite() {
-        return if x == 0.0 { 0.0 } else { f64::NAN };
-    }
-    // 牛顿迭代，从指数减半的初值开始
-    let mut g = f64::from_bits(((x.to_bits() >> 1) + (1023u64 << 51)) & 0x7fff_ffff_ffff_ffff);
-    for _ in 0..8 {
-        g = 0.5 * (g + x / g);
-    }
-    g
 }
 
 /// 排序和 `<` `>` 的顺序：数值按大小，字符串按字典序；数值排在字符串前面
@@ -244,6 +262,16 @@ fn sort_key(a: &Value, b: &Value) -> Ordering {
         Value::Str(_) => 1,
         _ => 2,
     };
+    // 键是列表时按元素逐个比（sort-by 用 [ 主键 次键 ] 这样的键）
+    if let (Value::List(x), Value::List(y)) = (a, b) {
+        for (p, q) in x.items().iter().zip(y.items()) {
+            match sort_key(p, q) {
+                Ordering::Equal => {}
+                o => return o,
+            }
+        }
+        return x.len().cmp(&y.len());
+    }
     order(a, b).unwrap_or_else(|| rank(a).cmp(&rank(b)))
 }
 
@@ -421,6 +449,9 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
                 Value::Float(_) => a.to_string().len() as i64,
                 Value::List(l) => l.len() as i64,
                 Value::Map(mm) => mm.len() as i64,
+                Value::Bool(_) => a.to_string().len() as i64,
+                Value::Null => 0,
+                Value::Xt(_) => return Err("'len' of an execution token".into()),
             };
             m.push(Value::Int(n))?
         }
@@ -461,8 +492,8 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
                 Value::Float(f) => {
                     let r = match b {
                         B::Floor => floor(f),
-                        B::Ceil => -floor(-f),
-                        _ => floor(f + 0.5),
+                        B::Ceil => crate::math::ceil(f),
+                        _ => crate::math::round(f),
                     };
                     Value::Int(to_int(r, "round")?)
                 }
@@ -476,7 +507,7 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
             if x < 0.0 {
                 return Err("'sqrt' of a negative number".into());
             }
-            m.push(Value::Float(sqrt(x)))?
+            m.push(Value::Float(crate::math::sqrt(x)))?
         }
         B::Pow => {
             let e = m.pop()?;
@@ -499,7 +530,12 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
                     }
                     Value::Float(if e < 0 { 1.0 / r } else { r })
                 }
-                _ => return Err("'pow': only whole exponents are supported".into()),
+                (x, e) => {
+                    let (Some(x), Some(e)) = (x.as_f64(), e.as_f64()) else {
+                        return Err("'pow' needs numbers".into());
+                    };
+                    Value::Float(crate::math::pow(x, e))
+                }
             };
             m.push(v)?
         }
@@ -803,6 +839,210 @@ pub(crate) fn apply(b: B, m: &mut M, host: &mut dyn Host) -> R<()> {
         B::MkError => {
             let s = m.pop()?.to_string();
             m.push(Value::error("throw", &s))?
+        }
+        B::Sin
+        | B::Cos
+        | B::Tan
+        | B::Asin
+        | B::Acos
+        | B::Atan
+        | B::Exp
+        | B::Ln
+        | B::Log10
+        | B::Log2
+        | B::Trunc => {
+            let a = m.pop()?;
+            let x = a
+                .as_f64()
+                .ok_or_else(|| Fault::from(format!("expected a number, got {}", a.type_name())))?;
+            use crate::math as mm;
+            let r = match b {
+                B::Sin => mm::sin(x),
+                B::Cos => mm::cos(x),
+                B::Tan => mm::tan(x),
+                B::Asin => mm::asin(x),
+                B::Acos => mm::acos(x),
+                B::Atan => mm::atan(x),
+                B::Exp => mm::exp(x),
+                B::Ln => mm::ln(x),
+                B::Log10 => mm::log10(x),
+                B::Log2 => mm::log2(x),
+                _ => mm::trunc(x),
+            };
+            if matches!(b, B::Ln | B::Log10 | B::Log2) && x <= 0.0 {
+                return Err(format!("'{}' of a number that is not positive", name_of(b)).into());
+            }
+            if matches!(b, B::Asin | B::Acos) && !(-1.0..=1.0).contains(&x) {
+                return Err(format!("'{}' needs a number between -1 and 1", name_of(b)).into());
+            }
+            m.push(Value::Float(r))?
+        }
+        B::Atan2 => {
+            let x = m.pop()?.as_f64().ok_or("'atan2' needs numbers")?;
+            let y = m.pop()?.as_f64().ok_or("'atan2' needs numbers")?;
+            m.push(Value::Float(crate::math::atan2(y, x)))?
+        }
+        B::Pi => m.push(Value::Float(crate::math::PI))?,
+        B::SortKeyed => {
+            // ( items keys -- sorted )：按对应的键稳定排序（`sort-by` 用它）
+            let keys = own_list(m.pop()?)?.into_items();
+            let items = own_list(m.pop()?)?.into_items();
+            if keys.len() != items.len() {
+                return Err("'sort-keyed': the lists differ in length".into());
+            }
+            m.burn(items.len() * 8)?;
+            let mut pairs: Vec<(Value, Value)> = keys.into_iter().zip(items).collect();
+            pairs.sort_by(|a, c| sort_key(&a.0, &c.0));
+            m.push(Value::list(pairs.into_iter().map(|p| p.1).collect()))?
+        }
+        B::MatchNamed | B::MatchAll => {
+            let pat = m.pop()?.to_string();
+            let s = m.pop()?.to_string();
+            let re = regex_of(m, &pat)?;
+            let text: Vec<char> = s.chars().collect();
+            m.burn(text.len() * (1 + pat.len() / 8))?;
+            let piece = |a: usize, e: usize| Value::Str(text[a..e].iter().collect());
+            let group_list = |c: &crate::regex::Captures| {
+                Value::list(
+                    c.iter()
+                        .map(|g| match g {
+                            Some((a, e)) => piece(*a, *e),
+                            None => Value::Str(String::new()),
+                        })
+                        .collect(),
+                )
+            };
+            if b == B::MatchNamed {
+                // { "0" 整个匹配 名字 分组 … }，没匹配上是空映射
+                let mut out = BTreeMap::new();
+                if let Some(c) = re
+                    .find(&text)
+                    .map_err(|e| Fault::from(format!("regex: {e}")))?
+                {
+                    if let Some((a, e)) = c[0] {
+                        out.insert("0".to_string(), piece(a, e));
+                    }
+                    for (name, g) in re.names() {
+                        let v = match c.get(*g).copied().flatten() {
+                            Some((a, e)) => piece(a, e),
+                            None => Value::Str(String::new()),
+                        };
+                        out.insert(name.clone(), v);
+                    }
+                }
+                m.push(Value::map(out))?
+            } else {
+                // 每个不重叠的匹配一个 [ 整个匹配 分组1 … ]
+                let mut all = Vec::new();
+                let mut at = 0;
+                while at <= text.len() {
+                    let Some(c) = re
+                        .find_at(&text, at)
+                        .map_err(|e| Fault::from(format!("regex: {e}")))?
+                    else {
+                        break;
+                    };
+                    let (a, e) = c[0].unwrap_or((at, at));
+                    all.push(group_list(&c));
+                    if all.len() > m.lim.max_items {
+                        return Err("list too long".into());
+                    }
+                    m.burn(64)?;
+                    at = if e > a { e } else { e + 1 };
+                }
+                m.push(Value::list(all))?
+            }
+        }
+        B::ReplaceRe => {
+            // ( s 模式 替换 -- s' )：全部替换；替换里 $0…$9 是分组，${名字} 是命名分组，$$ 是 $
+            let rep = m.pop()?.to_string();
+            let pat = m.pop()?.to_string();
+            let s = m.pop()?.to_string();
+            let re = regex_of(m, &pat)?;
+            let text: Vec<char> = s.chars().collect();
+            m.burn(text.len() * (1 + pat.len() / 8))?;
+            let rc: Vec<char> = rep.chars().collect();
+            let mut out = String::new();
+            let mut at = 0;
+            let mut last = 0;
+            while at <= text.len() {
+                let Some(c) = re
+                    .find_at(&text, at)
+                    .map_err(|e| Fault::from(format!("regex: {e}")))?
+                else {
+                    break;
+                };
+                let (a, e) = c[0].unwrap_or((at, at));
+                out.extend(&text[last..a]);
+                let grp = |g: usize, out: &mut String| {
+                    if let Some(Some((x, y))) = c.get(g) {
+                        out.extend(&text[*x..*y]);
+                    }
+                };
+                let mut i = 0;
+                while i < rc.len() {
+                    if rc[i] == '$' && i + 1 < rc.len() {
+                        let n = rc[i + 1];
+                        if n == '$' {
+                            out.push('$');
+                            i += 2;
+                            continue;
+                        }
+                        if let Some(d) = n.to_digit(10) {
+                            grp(d as usize, &mut out);
+                            i += 2;
+                            continue;
+                        }
+                        if n == '{' {
+                            if let Some(close) = rc[i + 2..].iter().position(|c| *c == '}') {
+                                let name: String = rc[i + 2..i + 2 + close].iter().collect();
+                                let g = name.parse::<usize>().ok().or_else(|| {
+                                    re.names().iter().find(|(x, _)| *x == name).map(|p| p.1)
+                                });
+                                match g {
+                                    Some(g) => grp(g, &mut out),
+                                    None => {
+                                        return Err(
+                                            format!("'replace-re': no group named {name}").into()
+                                        )
+                                    }
+                                }
+                                i += 3 + close;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(rc[i]);
+                    i += 1;
+                }
+                if out.len() > m.lim.max_str {
+                    return Err("string too long".into());
+                }
+                last = e;
+                if e > a {
+                    at = e;
+                } else {
+                    // 空匹配：原样带上下一个字符再往后找
+                    if e < text.len() {
+                        out.push(text[e]);
+                    }
+                    last = e + 1;
+                    at = e + 1;
+                }
+            }
+            if last < text.len() {
+                out.extend(&text[last..]);
+            }
+            m.push(Value::Str(out))?
+        }
+        B::IsBool | B::IsNull => {
+            let v = m.pop()?;
+            let r = if b == B::IsBool {
+                matches!(v, Value::Bool(_))
+            } else {
+                matches!(v, Value::Null)
+            };
+            m.push(Value::Int(r as i64))?
         }
         B::Event => {
             let v = host

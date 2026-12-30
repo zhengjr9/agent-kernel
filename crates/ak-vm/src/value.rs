@@ -1,4 +1,4 @@
-//! AgentScript 的值：整数、浮点数、字符串、列表、映射。
+//! AgentScript 的值：整数、浮点数、字符串、列表、映射、布尔、null 和执行令牌（匿名词 / 词的引用）。
 //!
 //! 列表和映射是不可变值（`Arc` 共享，改动时写时复制：只有一个引用时原地改），
 //! 每个容器记着自己占用的字节数，内存上限按它计，不用每次递归地数。
@@ -15,6 +15,19 @@ pub enum Value {
     Float(f64),
     List(Arc<List>),
     Map(Arc<Map>),
+    /// JSON 的 `true` / `false`（`true` / `false` 词）；和整数 1 / 0 用 `=` 比较相等
+    Bool(bool),
+    /// JSON 的 `null`（`null` 词）；和空串用 `=` 比较相等
+    Null,
+    /// 执行令牌：`[: … ;]` 造的匿名词（带着按值捕获的外层命名值）或 `' 名字` 取的词，`execute` 调用
+    Xt(Arc<Xt>),
+}
+
+/// 执行令牌：代码地址加上捕获的值（进入时依次放进匿名词自己的命名值里）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xt {
+    pub addr: usize,
+    pub caps: Vec<Value>,
 }
 
 /// 列表：元素加上它们占用的字节数。
@@ -38,8 +51,23 @@ pub fn value_size(v: &Value) -> usize {
         Value::Str(s) => 24 + s.len(),
         Value::List(l) => 32 + l.bytes,
         Value::Map(m) => 32 + m.bytes,
+        Value::Bool(_) | Value::Null => 16,
+        Value::Xt(x) => 32 + x.caps.iter().map(value_size).sum::<usize>(),
     }
 }
+
+/// 共享的容器（还有别的引用）：弹出它只少一个引用的开销，内容还在别处
+pub fn shared_ref(v: &Value) -> bool {
+    match v {
+        Value::List(l) => Arc::strong_count(l) > 1,
+        Value::Map(m) => Arc::strong_count(m) > 1,
+        Value::Xt(x) => Arc::strong_count(x) > 1,
+        _ => false,
+    }
+}
+
+/// 引用本身的开销（共享的容器每多一个引用算这么多）
+pub const REF_SIZE: usize = 32;
 
 fn entry_size(k: &str, v: &Value) -> usize {
     24 + k.len() + value_size(v)
@@ -124,6 +152,9 @@ impl Value {
             Value::Str(s) => !s.is_empty(),
             Value::List(l) => !l.is_empty(),
             Value::Map(m) => !m.is_empty(),
+            Value::Bool(b) => *b,
+            Value::Null => false,
+            Value::Xt(_) => true,
         }
     }
     pub fn str(s: &str) -> Value {
@@ -152,6 +183,9 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(m) if m.get("error").is_some() && m.get("kind").is_some() => "error",
             Value::Map(_) => "map",
+            Value::Bool(_) => "bool",
+            Value::Null => "null",
+            Value::Xt(_) => "xt",
         }
     }
     /// 错误值：`{"error": 消息, "kind": 来源, ...}`
@@ -187,6 +221,9 @@ impl Value {
             (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => {
                 (*a as f64) == *b
             }
+            // 以前 `json>` 把 true / false 读成 1 / 0、null 读成空串：这样比较的老程序照常工作
+            (Value::Bool(b), Value::Int(n)) | (Value::Int(n), Value::Bool(b)) => *n == *b as i64,
+            (Value::Null, Value::Str(s)) | (Value::Str(s), Value::Null) => s.is_empty(),
             _ => self == o,
         }
     }
@@ -220,6 +257,9 @@ impl fmt::Display for Value {
             Value::Str(s) => f.write_str(s),
             // 容器按 JSON 显示
             Value::List(_) | Value::Map(_) => f.write_str(&crate::json::stringify(self)),
+            Value::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
+            Value::Null => f.write_str("null"),
+            Value::Xt(x) => write!(f, "<xt {}>", x.addr),
         }
     }
 }

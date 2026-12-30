@@ -205,7 +205,8 @@ pub struct Reply {
     pub attempts: u32,
 }
 
-/// 粗略估算 token 数（约 4 字节一个）。
+/// 粗略估算 token 数（约 4 字节一个）：模拟模型用它（它的“用量”和以前一样）；
+/// 真的估算按模型家族，见 `tokens.rs`。
 pub fn estimate_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
 }
@@ -1288,22 +1289,167 @@ pub fn render_text(system: Option<&str>, messages: &[Message]) -> String {
 fn cmd(ep: &Endpoint, req: &Request) -> Result<Reply, Failure> {
     let cmd = ep.cmd.clone().unwrap_or_default();
     // 只有一条用户消息、没有系统提示词时按原来的 ask 行为：问题原样交给命令
-    let prompt = match req.messages {
-        [m] if m.role == Role::User && req.system.is_none_or(str::is_empty) => m.text(),
+    let mut prompt = match req.messages {
+        [m] if m.role == Role::User
+            && req.system.is_none_or(str::is_empty)
+            && req.tools.is_empty() =>
+        {
+            m.text()
+        }
         _ => render_text(req.system, req.messages),
     };
-    let out = crate::llm::run_cmd_timeout(&cmd, &ep.node, ep.task, &prompt, ep.timeout);
+    // Agent 循环：工具定义写进提示词，完整的请求（Anthropic Messages API 的格式）放进一个临时文件，
+    // 路径在 AK_LLM_REQUEST；工具定义的 JSON 在 AK_LLM_TOOLS。命令可以回 `TOOL 名字 {参数}` 这样的行、
+    // {"tool_calls":[…]}，或者 Anthropic / OpenAI 格式的响应
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut file: Option<std::path::PathBuf> = None;
+    if !req.tools.is_empty() {
+        let tools: Vec<String> = req
+            .tools
+            .iter()
+            .map(|t| {
+                format!(
+                    r#"{{"name":{},"description":{},"input_schema":{}}}"#,
+                    esc(&t.name),
+                    esc(&t.description),
+                    t.schema
+                )
+            })
+            .collect();
+        let tools_json = format!("[{}]", tools.join(","));
+        let mut head = String::from("Tools you can call (reply with one line per call: TOOL <name> <JSON arguments>; reply with plain text when you have the final answer):\n");
+        for t in req.tools {
+            head.push_str(&format!("- {}: {} {}\n", t.name, t.description, t.schema));
+        }
+        prompt = format!("{head}\n{prompt}");
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ak-llm-{}-{}-{}.json",
+            std::process::id(),
+            ep.task,
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let mut body = anthropic_body(ep, req);
+        if !body.contains("\"tools\"") {
+            body = format!("{},\"tools\":{tools_json}}}", body.trim_end_matches('}'));
+        }
+        if std::fs::write(&path, body).is_ok() {
+            env.push(("AK_LLM_REQUEST".into(), path.display().to_string()));
+            file = Some(path);
+        }
+        if tools_json.len() < 64 * 1024 {
+            env.push(("AK_LLM_TOOLS".into(), tools_json));
+        }
+    }
+    let max = if req.tools.is_empty() {
+        3500
+    } else {
+        64 * 1024
+    };
+    let out = crate::llm::run_cmd_env(&cmd, &ep.node, ep.task, &prompt, ep.timeout, &env, max);
+    if let Some(f) = file {
+        let _ = std::fs::remove_file(f);
+    }
     if let Some(e) = out.strip_prefix("[llm error] ") {
         let kind = if e == "timeout" { "timeout" } else { "network" };
         return Err(Failure::new(kind, format!("AK_LLM_CMD: {e}")));
     }
-    Ok(Reply {
-        input_tokens: estimate_tokens(prompt.len()),
-        output_tokens: estimate_tokens(out.len()),
-        text: out,
-        stop: "end_turn".into(),
+    let fam = crate::tokens::family(&ep.model);
+    let input_tokens = crate::tokens::count_request(&ep.model, req.system, req.messages, req.tools);
+    let mut r = if req.tools.is_empty() {
+        Reply {
+            text: out.clone(),
+            stop: "end_turn".into(),
+            ..Reply::default()
+        }
+    } else {
+        cmd_reply(&out, req.messages.len())
+    };
+    if r.input_tokens == 0 {
+        r.input_tokens = input_tokens;
+    }
+    if r.output_tokens == 0 {
+        r.output_tokens = crate::tokens::count(fam, &out);
+    }
+    Ok(r)
+}
+
+/// `AK_LLM_CMD` 在 Agent 循环里的回答：Anthropic / OpenAI 格式的响应、`{"tool_calls":[…],"text":…}`，
+/// 或者文本（`TOOL 名字 {参数}` 的行是工具调用，其余是文字）
+pub fn cmd_reply(out: &str, turn: usize) -> Reply {
+    let t = out.trim();
+    if t.starts_with('{') {
+        if let Ok(j) = Json::parse(t) {
+            if j.get("content").and_then(Json::arr).is_some() {
+                if let Ok(r) = parse_anthropic(t) {
+                    return r;
+                }
+            }
+            if j.get("choices").is_some() {
+                if let Ok(r) = parse_openai(t) {
+                    return r;
+                }
+            }
+            if let Some(calls) = j.get("tool_calls").and_then(Json::arr) {
+                let calls: Vec<(String, String, Json)> = calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let f = c.get("function").unwrap_or(c);
+                        let name = f.get("name").and_then(Json::str)?.to_string();
+                        let args = match f.get("arguments").or_else(|| f.get("input")) {
+                            Some(Json::Str(s)) => parse_args(s),
+                            Some(a) => a.clone(),
+                            None => Json::parse("{}").unwrap(),
+                        };
+                        let id = c
+                            .get("id")
+                            .and_then(Json::str)
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("cmd_call_{turn}_{i}"));
+                        Some((id, name, args))
+                    })
+                    .collect();
+                return Reply {
+                    text: j.get("text").and_then(Json::str).unwrap_or("").into(),
+                    stop: if calls.is_empty() {
+                        "end_turn"
+                    } else {
+                        "tool_use"
+                    }
+                    .into(),
+                    calls,
+                    ..Reply::default()
+                };
+            }
+        }
+    }
+    let mut text = Vec::new();
+    let mut calls = Vec::new();
+    for l in out.lines() {
+        match l.trim().strip_prefix("TOOL ") {
+            Some(rest) => {
+                let (name, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                calls.push((
+                    format!("cmd_call_{turn}_{}", calls.len()),
+                    name.trim().to_string(),
+                    parse_args(args),
+                ));
+            }
+            None => text.push(l),
+        }
+    }
+    Reply {
+        text: text.join("\n").trim().to_string(),
+        stop: if calls.is_empty() {
+            "end_turn"
+        } else {
+            "tool_use"
+        }
+        .into(),
+        calls,
         ..Reply::default()
-    })
+    }
 }
 
 /// 模拟模型：确定性的回答，方便测试和评测。
@@ -1320,6 +1466,12 @@ pub fn mock(req: &Request) -> Reply {
         stop: "end_turn".into(),
         ..Reply::default()
     };
+    // 评测的模型打分（见 eval.rs）
+    if req.system.is_some_and(|s| s == crate::eval::JUDGE_SYSTEM) {
+        r.text = crate::eval::mock_judgement(&last.map(Message::text).unwrap_or_default());
+        r.output_tokens = estimate_tokens(r.text.len());
+        return r;
+    }
     if let Some(m) = last.filter(|m| m.has_tool_results()) {
         let mut names = std::collections::BTreeMap::new();
         for msg in req.messages {
@@ -1482,6 +1634,50 @@ mod tests {
             )
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn cmd_tool_calls() {
+        let r = cmd_reply("thinking\nTOOL kv_get {\"key\":\"a\"}\nTOOL clock", 3);
+        assert_eq!(r.stop, "tool_use");
+        assert_eq!(r.calls.len(), 2);
+        assert_eq!(r.calls[0].0, "cmd_call_3_0");
+        assert_eq!(r.calls[0].2.to_string(), r#"{"key":"a"}"#);
+        assert_eq!(r.text, "thinking");
+        let r = cmd_reply(
+            r#"{"tool_calls":[{"function":{"name":"x","arguments":"{\"n\":1}"}}],"text":"hm"}"#,
+            1,
+        );
+        assert_eq!((r.calls[0].1.as_str(), r.text.as_str()), ("x", "hm"));
+        assert_eq!(r.calls[0].2.to_string(), r#"{"n":1}"#);
+        let r = cmd_reply(
+            r#"{"content":[{"type":"tool_use","id":"t1","name":"y","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":2}}"#,
+            1,
+        );
+        assert_eq!((r.calls[0].0.as_str(), r.input_tokens), ("t1", 5));
+        let r = cmd_reply("just the answer", 1);
+        assert!(r.calls.is_empty() && r.text == "just the answer");
+        // 命令看得到工具定义和完整的请求
+        let mut e = ep(Provider::Cmd, "");
+        e.cmd = Some(r#"test -f "$AK_LLM_REQUEST" && grep -q '"tools"' "$AK_LLM_REQUEST" && echo "$AK_LLM_TOOLS" | grep -q kv_get && echo 'TOOL kv_get {"key":"z"}'"#.into());
+        let tools = vec![ToolSpec {
+            name: "kv_get".into(),
+            description: "read".into(),
+            schema: Json::parse(r#"{"type":"object"}"#).unwrap(),
+        }];
+        let msgs = vec![Message::user("go")];
+        let r = cmd(
+            &e,
+            &Request {
+                system: None,
+                messages: &msgs,
+                tools: &tools,
+                trace: "t",
+            },
+        )
+        .unwrap();
+        assert_eq!(r.calls.len(), 1, "{r:?}");
+        assert!(r.input_tokens > 0);
     }
 
     #[test]

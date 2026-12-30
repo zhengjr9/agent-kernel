@@ -50,6 +50,9 @@ const DEFAULT_AGENT_SYSTEM: &str = "You are an agent running inside the AI-nativ
 Use the provided tools when they help with the task. When you are done, reply with the final answer only.";
 /// 本副本不再是同一任期的主副本：请求不再往下做，也不回答（节点会连到新的主副本重发）
 const LOST: &str = "the control plane is no longer the leader";
+/// Pod 重新调度到了别的节点（节点掉线）：这个线程停下，不回答、不记结果；新节点从检查点接着跑、
+/// 重发同一个请求时从持久状态接着做
+const MOVED: &str = "the pod moved to another node";
 
 // ------------------------------------------------------------------ 内存里的状态
 
@@ -119,6 +122,8 @@ struct Metrics {
 /// 一个正在进行的请求：节点重新注册后会把请求再发一遍，这时只换掉回答的连接
 struct Inflight {
     tx: Arc<Mutex<mpsc::Sender<String>>>,
+    /// 请求是从哪个节点来的（Pod 重新调度以后新节点会重发同一个请求）
+    node: String,
 }
 
 /// (任务, 动词, 调用编号, 内容的哈希)
@@ -194,12 +199,25 @@ fn live(st: &Shared, id: u64, text: &str) {
     }
 }
 
-fn alive(st: &Shared, pod: &Pod) -> bool {
+/// 这个请求还能不能往下做：不再是主副本（[`LOST`]）、Pod 重新调度了（[`MOVED`]）、Pod 没了
+fn liveness(st: &Shared, pod: &Pod) -> Result<(), String> {
+    use crate::state::Phase;
     let s = st.lock().unwrap();
-    hstore::writable(&s, pod.epoch)
-        && s.tasks.get(&pod.id).is_some_and(|t| {
-            t.phase == crate::state::Phase::Running && t.node.as_deref() == Some(pod.node.as_str())
-        })
+    if !hstore::writable(&s, pod.epoch) {
+        return Err(LOST.into());
+    }
+    match s.tasks.get(&pod.id) {
+        Some(t) if t.phase == Phase::Running && t.node.as_deref() == Some(pod.node.as_str()) => {
+            Ok(())
+        }
+        Some(t)
+            if matches!(t.phase, Phase::Running | Phase::Pending)
+                && t.node.as_deref() != Some(pod.node.as_str()) =>
+        {
+            Err(MOVED.into())
+        }
+        _ => Err("the pod is no longer running".into()),
+    }
 }
 
 // ------------------------------------------------------------------ 预算、限速、记账
@@ -237,6 +255,45 @@ fn rate_limit(st: &Shared, pod: &Pod, per_min: u32, deadline: Instant) -> Result
         if Instant::now() + wait > deadline {
             return Err(format!(
                 "model rate limit: namespace {ns} is limited to {per_min} calls per minute"
+            ));
+        }
+        thread::sleep(wait.min(Duration::from_millis(500)));
+    }
+}
+
+/// 每个命名空间每分钟最多 `per_min` 个 token：按估算的输入占位，满了就等（最多到 `deadline`）。
+/// 返回占位的时间（回来以后按实际用量改），不限时是 None
+fn token_limit(
+    st: &Shared,
+    pod: &Pod,
+    per_min: u64,
+    want: u64,
+    deadline: Instant,
+) -> Result<Option<u64>, String> {
+    if per_min == 0 {
+        return Ok(None);
+    }
+    let ns = pod.ns.as_str();
+    let mut counted = false;
+    loop {
+        let now = hstore::now_ms();
+        let wait = {
+            let mut s = st.lock().unwrap();
+            if !hstore::writable(&s, pod.epoch) {
+                return Err(LOST.into());
+            }
+            match hstore::token_take(&mut s, ns, per_min, want, now)? {
+                None => return Ok(Some(now)),
+                Some(ms) => Duration::from_millis(ms),
+            }
+        };
+        if !counted {
+            counted = true;
+            *h().metrics.rate_limited.entry(ns.to_string()).or_default() += 1;
+        }
+        if Instant::now() + wait > deadline {
+            return Err(format!(
+                "model rate limit: namespace {ns} is limited to {per_min} tokens per minute"
             ));
         }
         thread::sleep(wait.min(Duration::from_millis(500)));
@@ -309,6 +366,19 @@ fn model_call(
         }
         return Err(e);
     }
+    // 按 token 限速：先按估算的输入占位
+    let est_in = crate::tokens::count_request(&cfg.ep.model, system, messages, tools);
+    let reserved = match token_limit(st, pod, cfg.tokens_per_min, est_in, deadline) {
+        Ok(r) => r,
+        Err(e) => {
+            if e != LOST {
+                let mut s = step(pod, trace, "error", kind, e.clone());
+                s.ok = false;
+                record(st, pod, s);
+            }
+            return Err(e);
+        }
+    };
     let mut ep = cfg.ep.clone();
     ep.node = pod.node.clone();
     ep.task = pod.id;
@@ -353,6 +423,18 @@ fn model_call(
         .entry((prov.clone(), mdl.clone()))
         .or_default()
         .add(secs);
+    if let (Some(at), Ok(reply)) = (reserved, &r) {
+        let mut s = st.lock().unwrap();
+        if hstore::writable(&s, pod.epoch) {
+            hstore::token_settle(
+                &mut s,
+                &pod.ns,
+                at,
+                est_in,
+                reply.input_tokens + reply.output_tokens,
+            );
+        }
+    }
     match r {
         Ok(reply) => {
             let cost = cost_of(cfg, &reply);
@@ -517,7 +599,21 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
         let g = h();
         // 节点重新注册后又发了一遍同一个请求（akd 没重启）：答案改走新连接
         if let Some(f) = g.inflight.get(&key) {
-            *f.tx.lock().unwrap() = tx.clone();
+            if f.node == node {
+                *f.tx.lock().unwrap() = tx.clone();
+                return;
+            }
+            // Pod 重新调度到了这个节点、从检查点重发了同一个请求，旧节点上的那次还没停：等它停下
+            // （它看到 Pod 换了节点就不再往下做、不记结果），再让这个节点重发，从持久状态接着做
+            let (key2, tx2) = (key.clone(), tx.clone());
+            drop(g);
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while h().inflight.contains_key(&key2) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let _ = tx2.send(Line::new("RESYNC").finish());
+            });
             return;
         }
         if verb == "AGENT" && g.agents.contains(&id) {
@@ -611,8 +707,13 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
     let slot = Arc::new(Mutex::new(tx.clone()));
     {
         let mut g = h();
-        g.inflight
-            .insert(key.clone(), Inflight { tx: slot.clone() });
+        g.inflight.insert(
+            key.clone(),
+            Inflight {
+                tx: slot.clone(),
+                node: node.to_string(),
+            },
+        );
         if verb == "AGENT" {
             g.agents.insert(id);
         }
@@ -675,7 +776,7 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
         };
         done.store(true, Ordering::SeqCst);
         let kind = verb.to_lowercase();
-        let lost = matches!(&r, Err(e) if e == LOST);
+        let lost = matches!(&r, Err(e) if e == LOST || e == MOVED);
         {
             let mut g = h();
             if !lost {
@@ -694,7 +795,21 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
             }
         }
         if lost {
-            // 退位了：新的主副本手里有提交过的状态，节点会连过去重发
+            // 退位了：新的主副本手里有提交过的状态，节点会连过去重发。Pod 重新调度了：新节点从检查点
+            // 接着跑、重发同一个请求时从持久状态接着做
+            if matches!(&r, Err(e) if e == MOVED) {
+                record(
+                    &st,
+                    &pod,
+                    step(
+                        &pod,
+                        &trace,
+                        "note",
+                        &kind,
+                        format!("{MOVED}; the loop waits for the pod to resend the request from its new node"),
+                    ),
+                );
+            }
             return;
         }
         let mut s = step(
@@ -732,6 +847,81 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
 
 // ------------------------------------------------------------------ ask / chat
 
+/// 评测的模型打分（`POST /judge/<ns>`）：用命名空间的模型配置，记进命名空间的账本（Pod 账本是
+/// `eval-judge`），预算、限速照常。返回（0–1 的分数，理由，模型的原话，输入 token，输出 token）
+pub fn judge(
+    st: &Shared,
+    ns: &str,
+    task: &str,
+    rubric: &str,
+    output: &str,
+) -> Result<(f64, String, String, u64, u64), String> {
+    let (cfg, epoch) = {
+        let s = st.lock().unwrap();
+        (crate::modelcfg::resolve_ns(&s, ns)?, hstore::epoch(&s))
+    };
+    let pod = Pod {
+        id: 0,
+        ns: ns.into(),
+        name: "eval-judge".into(),
+        node: String::new(),
+        caps: vec!["ask".into()],
+        egress: None,
+        epoch,
+    };
+    let trace = trace_id();
+    let msgs = [Message::user(&crate::eval::judge_prompt(
+        task, rubric, output,
+    ))];
+    let mut cfg = cfg;
+    // 打分不要流式（Pod 的实时输出里没有它的位置）
+    cfg.ep.stream = false;
+    let r = model_call(
+        st,
+        &pod,
+        &cfg,
+        &trace,
+        "judge",
+        Some(crate::eval::JUDGE_SYSTEM),
+        &msgs,
+        &[],
+    )?;
+    let (score, reason) = crate::eval::parse_judgement(&r.text).ok_or_else(|| {
+        format!(
+            "the judge model gave no score: {}",
+            model::clip(&r.text, 200)
+        )
+    })?;
+    Ok((score, reason, r.text, r.input_tokens, r.output_tokens))
+}
+
+/// 决策回放（`replay.rs`）的一次模型调用：用给定的配置，记进命名空间的账本（Pod 账本是 `name`），
+/// 预算、限速照常；不带工具执行。
+#[allow(clippy::too_many_arguments)]
+pub fn replay_call(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    cfg: &Config,
+    trace: &str,
+    kind: &str,
+    system: Option<&str>,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> Result<Reply, String> {
+    let epoch = hstore::epoch(&st.lock().unwrap());
+    let pod = Pod {
+        id: 0,
+        ns: ns.into(),
+        name: name.into(),
+        node: String::new(),
+        caps: vec!["ask".into()],
+        egress: None,
+        epoch,
+    };
+    model_call(st, &pod, cfg, trace, kind, system, messages, tools)
+}
+
 fn run_ask(
     st: &Shared,
     pod: &Pod,
@@ -753,16 +943,25 @@ fn run_ask(
     Ok(clip_answer(&r.text))
 }
 
-fn est(system: Option<&str>, msgs: &[Message]) -> u64 {
-    model::estimate_tokens(
-        system.map(str::len).unwrap_or(0) + msgs.iter().map(Message::size).sum::<usize>(),
-    )
+/// 按模型家族估算的 token 数（`tokens.rs`）
+fn est(model: &str, system: Option<&str>, msgs: &[Message]) -> u64 {
+    crate::tokens::count_request(model, system, msgs, &[])
 }
 
 /// 对话太长时从最早的一轮开始丢（一轮 = 用户消息 + 回答），最新的一条用户消息总是留着。返回丢掉的消息。
 pub fn trim_chat(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> Vec<Message> {
+    trim_chat_for("", system, msgs, limit)
+}
+
+/// 同上，按 `model` 的分词方式估算
+pub fn trim_chat_for(
+    model: &str,
+    system: Option<&str>,
+    msgs: &mut Vec<Message>,
+    limit: u64,
+) -> Vec<Message> {
     let mut dropped = Vec::new();
-    while est(system, msgs) > limit && msgs.len() > 1 {
+    while est(model, system, msgs) > limit && msgs.len() > 1 {
         let n = if msgs.len() > 2 && msgs[1].role == Role::Assistant {
             2
         } else {
@@ -775,8 +974,18 @@ pub fn trim_chat(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> V
 
 /// Agent 循环的消息太长时：任务（第一条）留着，从最早的一步（模型的工具调用 + 工具结果）开始丢。
 pub fn trim_agent(system: Option<&str>, msgs: &mut Vec<Message>, limit: u64) -> usize {
+    trim_agent_for("", system, msgs, limit)
+}
+
+/// 同上，按 `model` 的分词方式估算
+pub fn trim_agent_for(
+    model: &str,
+    system: Option<&str>,
+    msgs: &mut Vec<Message>,
+    limit: u64,
+) -> usize {
     let mut n = 0;
-    while est(system, msgs) > limit && msgs.len() > 3 {
+    while est(model, system, msgs) > limit && msgs.len() > 3 {
         msgs.drain(1..3);
         n += 1;
     }
@@ -869,7 +1078,7 @@ fn run_chat(
     let base = sys0.or_else(|| cfg.system.clone());
     msgs.push(Message::user(text));
     let sys = system_with_summary(base.as_deref(), summary.as_deref());
-    let dropped = trim_chat(sys.as_deref(), &mut msgs, cfg.context_tokens);
+    let dropped = trim_chat_for(&cfg.ep.model, sys.as_deref(), &mut msgs, cfg.context_tokens);
     if !dropped.is_empty() {
         let mut s = step(
             pod,
@@ -964,13 +1173,58 @@ pub const BUILTIN: &[Builtin] = &[
     ("env_get", "env@", None, &["name"], "Read one of the pod's environment variables."),
     ("clock", "clock", None, &[], "Seconds since the node booted."),
     ("node_name", "node", None, &[], "The name of the node the pod runs on."),
+    // 下面这些要在 `tools` 里点名（组 `model` / `terminal`），`all` 不含它们
+    ("ask_model", "model:ask", Some("ask"), &["prompt"], "Ask the model a separate one-off question (fresh context, no tools) and return its answer."),
+    ("chat_send", "model:chat", Some("ask"), &["conversation", "message"], "Send a message in one of the pod's named chat conversations (the control plane keeps the history) and return the reply."),
+    ("sub_agent", "model:agent", Some("ask"), &["goal", "max_steps:int"], "Delegate a sub-task to a nested agent that can use the same tools; returns its final answer. max_steps (optional) caps its model calls."),
+    ("terminal_read", "stdin@", None, &[], "Read one line typed by the user at the pod's attached terminal (kubectl attach -it / exec -it). Waits until the user presses Enter; an empty string means the input ended."),
+    ("terminal_size", "tty@", None, &[], "The size of the pod's terminal as columns x rows, e.g. 120x40."),
+    ("terminal_write", "model:write", None, &["text"], "Show text to the user on the pod's live output (kubectl logs -f / attach)."),
+    // 多个 Agent（组 `agents`，见 agentbus.rs）：节点上跑对应的 AgentScript 词
+    ("find_agents", "agents", Some("bus"), &["skill"], "List the running agents in this namespace that advertise a skill (empty skill: all agents that advertise any). Returns a JSON list with pod, skills and description."),
+    ("publish_message", "pub", Some("bus"), &["topic", "text"], "Publish a message on a topic of the namespace's agent message bus."),
+    ("handoff", "handoff", Some("bus"), &["skill", "text"], "Hand a task to an agent that advertises the skill and wait (up to 120 s) for its reply."),
+    ("delegate", "delegate", Some("delegate"), &["goal", "options:object"], "Start a child agent for a sub-goal and wait for its answer. options (optional): caps, budgetUSD, budgetTokens, maxSteps, tools."),
 ];
+
+/// 不在 `all` 里、要单独点名的内置工具
+const OPT_IN: &[&str] = &[
+    "ask_model",
+    "chat_send",
+    "sub_agent",
+    "terminal_read",
+    "terminal_size",
+    "terminal_write",
+    "find_agents",
+    "publish_message",
+    "handoff",
+    "delegate",
+];
+
+/// 模型驱动的 Agent 最多嵌套几层（`sub_agent`）
+pub const MAX_AGENT_DEPTH: u32 = 2;
+
+thread_local! {
+    /// 这个线程上正在跑的 Agent 循环嵌套到第几层（0 是节点发来的那个）：嵌套的循环不写持久状态
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn depth() -> u32 {
+    DEPTH.with(|d| d.get())
+}
 
 /// 配置里的一项（组名或工具名）展开成内置工具名
 fn expand(sel: &str) -> Vec<&'static str> {
     let by = |f: &dyn Fn(&str) -> bool| BUILTIN.iter().map(|b| b.0).filter(|n| f(n)).collect();
     match sel {
-        "all" | "*" => BUILTIN.iter().map(|b| b.0).collect(),
+        "all" | "*" => BUILTIN
+            .iter()
+            .map(|b| b.0)
+            .filter(|n| !OPT_IN.contains(n))
+            .collect(),
+        "model" => vec!["ask_model", "chat_send", "sub_agent"],
+        "terminal" => vec!["terminal_read", "terminal_size", "terminal_write"],
+        "agents" => vec!["find_agents", "publish_message", "handoff", "delegate"],
         "kv" => by(&|n| n.starts_with("kv_")),
         "file" | "files" => by(&|n| n.starts_with("file_")),
         "http" => vec!["http_request"],
@@ -984,15 +1238,39 @@ fn expand(sel: &str) -> Vec<&'static str> {
     }
 }
 
+/// 参数的类型（Pod 导出的词写成 `名字:类型`）→ JSON Schema
+fn type_schema(t: &str) -> &'static str {
+    match t {
+        "int" | "integer" => r#"{"type":"integer"}"#,
+        "number" | "float" => r#"{"type":"number"}"#,
+        "bool" | "boolean" => r#"{"type":"boolean"}"#,
+        "list" | "array" => r#"{"type":"array"}"#,
+        "map" | "object" => r#"{"type":"object"}"#,
+        "any" => "{}",
+        _ => r#"{"type":"string"}"#,
+    }
+}
+
+/// `名字:类型` 拆开（没写类型是字符串）
+fn param_of(p: &str) -> (&str, &str) {
+    p.split_once(':')
+        .map(|(n, t)| (n.trim(), t.trim()))
+        .unwrap_or((p, "string"))
+}
+
 fn schema(params: &[String], optional: &[&str]) -> Json {
     let props: Vec<String> = params
         .iter()
-        .map(|p| format!(r#"{}:{{"type":"string"}}"#, esc(p)))
+        .map(|p| {
+            let (n, t) = param_of(p);
+            format!("{}:{}", esc(n), type_schema(t))
+        })
         .collect();
     let req: Vec<String> = params
         .iter()
-        .filter(|p| !optional.contains(&p.as_str()))
-        .map(|p| esc(p))
+        .map(|p| param_of(p).0)
+        .filter(|p| !optional.contains(p))
+        .map(esc)
         .collect();
     Json::parse(&format!(
         r#"{{"type":"object","properties":{{{}}},"required":[{}]}}"#,
@@ -1044,7 +1322,7 @@ pub fn builtin_specs(
         specs.push(ToolSpec {
             name: n.into(),
             description: b.4.into(),
-            schema: schema(&params, &["body"]),
+            schema: schema(&params, &["body", "max_steps"]),
         });
         routes.insert(
             n.to_string(),
@@ -1079,10 +1357,61 @@ pub fn builtin_specs(
     (specs, routes, notes)
 }
 
-/// JSON 参数按参数表排成位置参数（字符串）
+/// 带类型的参数在位置参数里的开头：后面是 JSON，节点按它解析成 AgentScript 的值（整数、布尔、列表、映射……）
+pub const TYPED: char = '\u{1}';
+
+/// 按声明的类型检查、转换一个参数：返回发给节点的 JSON 文本
+fn typed_arg(name: &str, t: &str, v: Option<&Json>) -> Result<String, String> {
+    let bad = |want: &str| format!("argument {name} must be {want}");
+    let v = v.cloned().unwrap_or(Json::Null);
+    let out = match (t, &v) {
+        (_, Json::Null) => Json::Null,
+        ("int" | "integer", Json::Num(n)) if n.fract() == 0.0 => v.clone(),
+        ("int" | "integer", Json::Str(s)) => {
+            Json::Num(s.trim().parse::<i64>().map_err(|_| bad("an integer"))? as f64)
+        }
+        ("int" | "integer", _) => return Err(bad("an integer")),
+        ("number" | "float", Json::Num(_)) => v.clone(),
+        ("number" | "float", Json::Str(s)) => {
+            Json::Num(s.trim().parse::<f64>().map_err(|_| bad("a number"))?)
+        }
+        ("number" | "float", _) => return Err(bad("a number")),
+        ("bool" | "boolean", Json::Bool(_)) => v.clone(),
+        ("bool" | "boolean", Json::Str(s)) => match s.trim() {
+            "true" => Json::Bool(true),
+            "false" => Json::Bool(false),
+            _ => return Err(bad("true or false")),
+        },
+        ("bool" | "boolean", _) => return Err(bad("true or false")),
+        ("list" | "array", Json::Arr(_)) => v.clone(),
+        ("list" | "array", _) => return Err(bad("a list")),
+        ("map" | "object", Json::Obj(_)) => v.clone(),
+        ("map" | "object", _) => return Err(bad("an object")),
+        _ => v.clone(),
+    };
+    // 整数写成不带小数点的样子（节点上是 AgentScript 的整数）
+    let text = match &out {
+        Json::Num(n) if matches!(t, "int" | "integer") => format!("{}", *n as i64),
+        Json::Num(n) if matches!(t, "number" | "float") && n.fract() == 0.0 => format!("{n:.1}"),
+        o => o.to_string(),
+    };
+    Ok(text)
+}
+
+/// JSON 参数按参数表排成位置参数（字符串；声明了类型的是 [`TYPED`] 开头的 JSON）
 fn positional(params: &[String], args: &Json) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for p in params {
+        let (name, t) = param_of(p);
+        if p.contains(':') && t != "string" {
+            let v = format!("{TYPED}{}", typed_arg(name, t, args.get(name))?);
+            if v.len() > MAX_ARG {
+                return Err(format!("argument {name} is longer than {MAX_ARG} bytes"));
+            }
+            out.push(v);
+            continue;
+        }
+        let p = &name.to_string();
         let v = match args.get(p) {
             None | Some(Json::Null) => String::new(),
             Some(Json::Str(s)) => s.clone(),
@@ -1094,6 +1423,14 @@ fn positional(params: &[String], args: &Json) -> Result<Vec<String>, String> {
         out.push(v);
     }
     Ok(out)
+}
+
+/// [`node_tool`] 的结果：Pod 重新调度了 / 不再是主副本时变成错误（往上传，循环停下、不记结果）
+fn settled(r: (bool, String)) -> Result<(bool, String), String> {
+    match r.1.strip_prefix('\u{0}') {
+        Some(e) => Err(e.to_string()),
+        None => Ok(r),
+    }
 }
 
 /// 让节点执行一个工具（发 `TOOLCALL call=编号`，等 TOOLRESULT）。
@@ -1113,7 +1450,11 @@ fn node_tool(
         .text("name", word)
         .num("n", args.len() as u64);
     for (i, a) in args.iter().enumerate() {
-        l = l.text(&format!("a{i}"), a);
+        match a.strip_prefix(TYPED) {
+            // 带类型的参数：节点按 JSON 解析
+            Some(j) => l = l.text(&format!("a{i}"), j).kv(&format!("j{i}"), "1"),
+            None => l = l.text(&format!("a{i}"), a),
+        }
     }
     let line = l.finish();
     send(slot, line);
@@ -1123,8 +1464,11 @@ fn node_tool(
             Ok(r) => break r,
             Err(mpsc::RecvTimeoutError::Disconnected) => break (false, "tool call lost".into()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !alive(st, pod) {
-                    break (false, "the pod is no longer running".into());
+                match liveness(st, pod) {
+                    Ok(()) => {}
+                    // 节点掉线、Pod 重新调度：这次调用的结果不知道，不记（恢复时按“发出去了没有结果”处理）
+                    Err(e) if e == MOVED || e == LOST => break (false, format!("\u{0}{e}")),
+                    Err(e) => break (false, e),
                 }
                 // 节点在执行中途断开又连上时这个 TOOLCALL 可能丢了：不重发（工具可能已经执行过），超时报错
                 if start.elapsed() > TOOL_TIMEOUT {
@@ -1145,6 +1489,10 @@ fn save_loop(st: &Shared, pod: &Pod, lp: &Loop) -> Result<(), String> {
     if !hstore::writable(&s, pod.epoch) {
         return Err(LOST.into());
     }
+    // 嵌套的循环（sub_agent）不记：持久的是最外层的那个
+    if depth() > 0 {
+        return Ok(());
+    }
     if let Some(r) = s.model_runs.get_mut(&(pod.id, "AGENT".to_string())) {
         r.agent = Some(lp.clone());
         r.updated = crate::state::unix_now();
@@ -1162,12 +1510,17 @@ fn begin_call(st: &Shared, pod: &Pod, lp: &mut Loop, i: usize) -> Result<u64, St
         }
         let n = hstore::alloc_call(&mut s, pod.id, "AGENT");
         lp.calls[i].call = n;
-        if let Some(r) = s.model_runs.get_mut(&(pod.id, "AGENT".to_string())) {
-            r.agent = Some(lp.clone());
-            r.updated = crate::state::unix_now();
+        if depth() == 0 {
+            if let Some(r) = s.model_runs.get_mut(&(pod.id, "AGENT".to_string())) {
+                r.agent = Some(lp.clone());
+                r.updated = crate::state::unix_now();
+            }
         }
         n
     };
+    if depth() > 0 {
+        return Ok(call);
+    }
     if lp.calls[i].effect && !hstore::durable(st) {
         if !hstore::writable(&st.lock().unwrap(), pod.epoch) {
             return Err(LOST.into());
@@ -1186,7 +1539,8 @@ fn plan_call(routes: &BTreeMap<String, Route>, id: String, name: &str, args: &Js
         Some(Route::Node { word, params }) => positional(params, args)
             .map(|a| hstore::tool_effect(word, &a))
             .unwrap_or(false),
-        Some(Route::Mcp { .. }) => true,
+        // MCP 的资源和提示词是读的；服务器的工具不知道做了什么，按有副作用算
+        Some(Route::Mcp { tool, .. }) => !tool.starts_with('\u{0}'),
         None => false,
     };
     ToolCall {
@@ -1197,6 +1551,143 @@ fn plan_call(routes: &BTreeMap<String, Route>, id: String, name: &str, args: &Js
         effect,
         result: None,
     }
+}
+
+/// 一个 MCP 服务器的工具（和它声明了 resources / prompts 时多出来的几个）加进工具定义和路由。返回加了哪些
+fn add_mcp_tools(
+    specs: &mut Vec<ToolSpec>,
+    routes: &mut BTreeMap<String, Route>,
+    name: &str,
+    idx: usize,
+    tools: &[crate::mcp::McpTool],
+    caps: &crate::mcp::ServerCaps,
+) -> Vec<String> {
+    let mut got = Vec::new();
+    let mut all: Vec<(ToolSpec, String)> = tools
+        .iter()
+        .map(|t| (crate::mcp::spec_of(name, t), t.name.clone()))
+        .collect();
+    all.extend(
+        crate::mcp::extra_specs(name, caps)
+            .into_iter()
+            .map(|(s, op)| (s, op.to_string())),
+    );
+    for (spec, tool) in all {
+        if routes.contains_key(&spec.name) {
+            continue;
+        }
+        got.push(spec.name.clone());
+        routes.insert(spec.name.clone(), Route::Mcp { server: idx, tool });
+        specs.push(spec);
+    }
+    got
+}
+
+/// 服务器说工具列表变了：重新列出，换掉这个服务器的工具；顺便把服务器发来的通知记进执行记录
+fn mcp_refresh(
+    st: &Shared,
+    pod: &Pod,
+    trace: &str,
+    sessions: &mut [crate::mcp::Session],
+    specs: &mut Vec<ToolSpec>,
+    routes: &mut BTreeMap<String, Route>,
+) {
+    for idx in 0..sessions.len() {
+        let name = sessions[idx].name.clone();
+        for n in sessions[idx].take_notes() {
+            record(st, pod, step(pod, trace, "mcp", &name, n));
+        }
+        if !sessions[idx].tools_changed() {
+            continue;
+        }
+        match sessions[idx].list_tools() {
+            Ok(tools) => {
+                let old: Vec<String> = routes
+                    .iter()
+                    .filter(|(_, r)| matches!(r, Route::Mcp { server, .. } if *server == idx))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in &old {
+                    routes.remove(k);
+                }
+                specs.retain(|s| !old.contains(&s.name));
+                let caps = sessions[idx].caps.clone();
+                let got = add_mcp_tools(specs, routes, &name, idx, &tools, &caps);
+                record(
+                    st,
+                    pod,
+                    step(
+                        pod,
+                        trace,
+                        "mcp",
+                        &name,
+                        format!(
+                            "tool list changed: {} tool(s): {}",
+                            got.len(),
+                            got.join(",")
+                        ),
+                    ),
+                );
+            }
+            Err(e) => {
+                let mut s = step(pod, trace, "error", &format!("mcp:{name}"), e);
+                s.ok = false;
+                record(st, pod, s);
+            }
+        }
+    }
+}
+
+/// MCP 服务器的 `sampling/createMessage`：用这个 Pod 的模型配置回答，记 Pod 的账、受它的预算限制
+fn sampler(
+    st: &Shared,
+    pod: &Pod,
+    cfg: &Config,
+    trace: &str,
+    server: &str,
+) -> Arc<crate::mcp::Sampler> {
+    let (st, pod, cfg, trace, server) = (
+        st.clone(),
+        pod.clone(),
+        cfg.clone(),
+        trace.to_string(),
+        server.to_string(),
+    );
+    Arc::new(move |p: &Json| {
+        let mut msgs = Vec::new();
+        for m in p.get("messages").and_then(Json::arr).unwrap_or(&[]) {
+            let role = if m.get("role").and_then(Json::str) == Some("assistant") {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            let text = m
+                .at(&["content", "text"])
+                .and_then(Json::str)
+                .unwrap_or("[non-text content]");
+            msgs.push(Message {
+                role,
+                blocks: vec![Block::Text(text.into())],
+            });
+        }
+        if msgs.is_empty() {
+            return Err("sampling request without messages".into());
+        }
+        let mut cfg = cfg.clone();
+        cfg.ep.stream = false;
+        if let Some(n) = p.get("maxTokens").and_then(Json::u64) {
+            cfg.ep.max_tokens = cfg.ep.max_tokens.min(n.max(1));
+        }
+        let system = p.get("systemPrompt").and_then(Json::str);
+        let kind = format!("mcp.sampling:{server}");
+        let r = model_call(&st, &pod, &cfg, &trace, &kind, system, &msgs, &[])?;
+        Json::parse(&format!(
+            r#"{{"role":"assistant","content":{{"type":"text","text":{}}},"model":{},"stopReason":"endTurn"}}"#,
+            esc(&r.text),
+            esc(&cfg.ep.model)
+        ))
+        .map_err(|e| e.to_string())
+    })
 }
 
 fn run_agent(
@@ -1228,26 +1719,35 @@ fn run_agent(
             continue;
         }
         let start = Instant::now();
-        let mut sess = crate::mcp::Session::new(name, url, pod.egress.clone(), trace);
+        let mut sess = match url.strip_prefix("stdio:") {
+            Some(cmd_name) => match cfg.mcp_stdio.iter().find(|(n, _)| n == cmd_name) {
+                Some((_, cmd)) => crate::mcp::Session::stdio(name, cmd, trace),
+                None => {
+                    let mut s = step(
+                        pod,
+                        trace,
+                        "error",
+                        &format!("mcp:{name}"),
+                        format!(
+                            "no stdio MCP server {cmd_name:?} is registered (mcpStdio in {}/{})",
+                            crate::modelcfg::SYSTEM_NS,
+                            crate::modelcfg::CONFIGMAP
+                        ),
+                    );
+                    s.ok = false;
+                    record(st, pod, s);
+                    continue;
+                }
+            },
+            None => crate::mcp::Session::new(name, url, pod.egress.clone(), trace),
+        };
+        if cfg.mcp_sampling {
+            sess.set_sampler(sampler(st, pod, cfg, trace, name));
+        }
         match sess.initialize().and_then(|_| sess.list_tools()) {
             Ok(tools) => {
                 let idx = sessions.len();
-                let mut got = Vec::new();
-                for t in &tools {
-                    let spec = crate::mcp::spec_of(name, t);
-                    if routes.contains_key(&spec.name) {
-                        continue;
-                    }
-                    got.push(spec.name.clone());
-                    routes.insert(
-                        spec.name.clone(),
-                        Route::Mcp {
-                            server: idx,
-                            tool: t.name.clone(),
-                        },
-                    );
-                    specs.push(spec);
-                }
+                let got = add_mcp_tools(&mut specs, &mut routes, name, idx, &tools, &sess.caps);
                 sessions.push(sess);
                 let mut s = step(
                     pod,
@@ -1307,16 +1807,14 @@ fn run_agent(
         },
     };
     save_loop(st, pod, &lp)?;
+    // 决策记录里最后一次写下的工具定义（变了才再写）
+    let mut recorded_tools: Option<String> = None;
     loop {
         // Pod 被删掉或者重排了：不再调模型
-        if !alive(st, pod) {
-            if !hstore::writable(&st.lock().unwrap(), pod.epoch) {
-                return Err(LOST.into());
-            }
-            return Err("the pod is no longer running".into());
-        }
+        liveness(st, pod)?;
         if !lp.calls.is_empty() {
-            exec_calls(st, pod, trace, slot, &routes, &sessions, &mut lp)?;
+            exec_calls(st, pod, cfg, trace, slot, &routes, &sessions, &mut lp)?;
+            mcp_refresh(st, pod, trace, &mut sessions, &mut specs, &mut routes);
             let results = lp
                 .calls
                 .iter()
@@ -1342,7 +1840,14 @@ fn run_agent(
                 cfg.max_steps
             ));
         }
-        let dropped = trim_agent(Some(&system), &mut lp.messages, cfg.context_tokens);
+        // 工具定义也占上下文
+        let tool_tokens = crate::tokens::count_request(&cfg.ep.model, None, &[], &specs);
+        let dropped = trim_agent_for(
+            &cfg.ep.model,
+            Some(&system),
+            &mut lp.messages,
+            cfg.context_tokens.saturating_sub(tool_tokens).max(256),
+        );
         if dropped > 0 {
             record(
                 st,
@@ -1391,10 +1896,35 @@ fn run_agent(
             });
             calls.push(plan_call(&routes, id, name, args));
         }
-        lp.messages.push(Message {
+        let out = Message {
             role: Role::Assistant,
             blocks,
-        });
+        };
+        // 决策记录（决策回放用，见 replay.rs）：这一步模型看到的新消息和它的回答；
+        // 第一步和工具列表变了的时候带上工具定义和系统提示词
+        {
+            let from = lp
+                .messages
+                .iter()
+                .rposition(|m| m.role == Role::Assistant)
+                .map_or(0, |i| i + 1);
+            let tj = crate::json::arr(specs.iter().map(crate::replay::spec_json));
+            let new_tools = recorded_tools.as_deref() != Some(tj.as_str());
+            let detail = crate::replay::decision_detail(
+                n,
+                depth(),
+                &format!("{}/{}", cfg.ep.provider.name(), cfg.ep.model),
+                &lp.messages[from..],
+                &out,
+                new_tools.then_some(&specs[..]),
+                new_tools.then_some(system.as_str()),
+            );
+            if new_tools {
+                recorded_tools = Some(tj);
+            }
+            record(st, pod, step(pod, trace, "decision", "agent", detail));
+        }
+        lp.messages.push(out);
         lp.step = n;
         lp.calls = calls;
         save_loop(st, pod, &lp)?;
@@ -1455,12 +1985,132 @@ fn finish_call(
     lp.calls[i].result = Some((ok, text));
 }
 
+/// 模型调的 `ask_model` / `chat_send` / `sub_agent` / `terminal_write`：控制面自己做，但先让节点按 Pod 的权限
+/// 和 model.before Hook 授权，回答再过一遍节点上的 model.after Hook（被扣下的回答不给模型）。
+/// 嵌套的 Agent 最多 [`MAX_AGENT_DEPTH`] 层，模型调用都走同一个 Pod 的预算和限速。
+#[allow(clippy::too_many_arguments)]
+fn model_tool(
+    st: &Shared,
+    pod: &Pod,
+    cfg: &Config,
+    trace: &str,
+    slot: &Arc<Mutex<mpsc::Sender<String>>>,
+    routes: &BTreeMap<String, Route>,
+    call: u64,
+    word: &str,
+    args: &[String],
+) -> Result<(bool, String), String> {
+    let arg = |i: usize| {
+        args.get(i)
+            .map(|a| a.trim_start_matches(TYPED).to_string())
+            .unwrap_or_default()
+    };
+    if word == "model:write" {
+        let mut t = arg(0);
+        if !t.ends_with('\n') {
+            t.push('\n');
+        }
+        live(st, pod.id, &t);
+        return Ok((true, "shown".into()));
+    }
+    let prompt = match word {
+        "model:chat" => arg(1),
+        _ => arg(0),
+    };
+    let (ok, why) = settled(node_tool(
+        st,
+        pod,
+        slot,
+        call,
+        "model:before",
+        &[prompt.clone()],
+    ))?;
+    if !ok {
+        return Ok((false, why));
+    }
+    let answer = match word {
+        "model:ask" => {
+            let msgs = [Message::user(&prompt)];
+            model_call(
+                st,
+                pod,
+                cfg,
+                trace,
+                "ask_model",
+                cfg.system.as_deref(),
+                &msgs,
+                &[],
+            )
+            .map(|r| clip_answer(&r.text))
+        }
+        "model:chat" => run_chat(st, pod, cfg, trace, "send", &arg(0), &prompt),
+        "model:agent" => {
+            let d = depth();
+            if d >= MAX_AGENT_DEPTH {
+                return Ok((
+                    false,
+                    format!("sub_agent: agents can be nested at most {MAX_AGENT_DEPTH} deep"),
+                ));
+            }
+            let mut sub = cfg.clone();
+            if let Ok(n) = arg(1).trim().parse::<u32>() {
+                sub.max_steps = sub.max_steps.min(n.max(1));
+            }
+            record(
+                st,
+                pod,
+                step(
+                    pod,
+                    trace,
+                    "agent",
+                    "sub_agent",
+                    format!(
+                        "nested agent (depth {}) for: {}",
+                        d + 1,
+                        model::clip(&prompt, 200)
+                    ),
+                ),
+            );
+            DEPTH.with(|x| x.set(d + 1));
+            let r = run_agent(st, pod, &sub, trace, &prompt, slot, false);
+            DEPTH.with(|x| x.set(d));
+            r
+        }
+        other => Err(format!("unknown model tool {other}")),
+    };
+    let _ = routes;
+    match answer {
+        Err(e) if e == LOST || e == MOVED => Err(e),
+        Err(e) => Ok((false, e)),
+        Ok(a) => {
+            // 回答过一遍节点上的 model.after Hook
+            let call2 = {
+                let mut s = st.lock().unwrap();
+                if !hstore::writable(&s, pod.epoch) {
+                    return Err(LOST.into());
+                }
+                hstore::alloc_call(&mut s, pod.id, "AGENT")
+            };
+            let (ok, why) = settled(node_tool(
+                st,
+                pod,
+                slot,
+                call2,
+                "model:after",
+                &[prompt, a.clone()],
+            ))?;
+            Ok(if ok { (true, a) } else { (false, why) })
+        }
+    }
+}
+
 /// 执行模型这一轮要的工具调用（恢复时跳过已经有结果的）。节点上的工具按顺序一个个执行（节点 agent
 /// 是单线程的），MCP 工具在节点授权以后各开一个线程并行执行。每个结果一有就记进持久状态。
 #[allow(clippy::too_many_arguments)]
 fn exec_calls(
     st: &Shared,
     pod: &Pod,
+    cfg: &Config,
     trace: &str,
     slot: &Arc<Mutex<mpsc::Sender<String>>>,
     routes: &BTreeMap<String, Route>,
@@ -1523,7 +2173,11 @@ fn exec_calls(
                 Err(e) => finish_call(st, pod, trace, lp, i, false, e, 0),
                 Ok(a) => {
                     let call = begin_call(st, pod, lp, i)?;
-                    let (ok, out) = node_tool(st, pod, slot, call, word, &a);
+                    let (ok, out) = if word.starts_with("model:") {
+                        model_tool(st, pod, cfg, trace, slot, routes, call, word, &a)?
+                    } else {
+                        settled(node_tool(st, pod, slot, call, word, &a))?
+                    };
                     let ms = start.elapsed().as_millis() as u64;
                     finish_call(st, pod, trace, lp, i, ok, out, ms);
                     save_loop(st, pod, lp)?;
@@ -1539,14 +2193,14 @@ fn exec_calls(
             Some(Route::Mcp { server, tool }) => {
                 let sess = &sessions[*server];
                 let call = begin_call(st, pod, lp, i)?;
-                let (ok, why) = node_tool(
+                let (ok, why) = settled(node_tool(
                     st,
                     pod,
                     slot,
                     call,
-                    &format!("mcp:{}/{tool}", sess.name),
+                    &format!("mcp:{}/{}", sess.name, tool.trim_start_matches('\u{0}')),
                     &[],
-                );
+                ))?;
                 if !ok {
                     let ms = start.elapsed().as_millis() as u64;
                     finish_call(st, pod, trace, lp, i, false, why, ms);
@@ -1556,9 +2210,17 @@ fn exec_calls(
                     let tool = tool.clone();
                     threads.push((
                         i,
-                        thread::spawn(move || match sess.call_tool(&tool, &args) {
-                            Ok((t, err)) => (!err, t),
-                            Err(e) => (false, e),
+                        thread::spawn(move || {
+                            if tool.starts_with('\u{0}') {
+                                return match sess.resource_or_prompt(&tool, &args) {
+                                    Ok(t) => (true, t),
+                                    Err(e) => (false, e),
+                                };
+                            }
+                            match sess.call_tool(&tool, &args) {
+                                Ok((t, err)) => (!err, t),
+                                Err(e) => (false, e),
+                            }
                         }),
                         start,
                     ));
@@ -2095,7 +2757,7 @@ mod tests {
         assert_eq!(dropped[0].text().split(' ').nth(1), Some("0"));
         assert_eq!(msgs.last().unwrap().text(), "latest");
         assert_eq!(msgs[0].role, Role::User);
-        assert!(est(Some("sys"), &msgs) <= 600);
+        assert!(est("", Some("sys"), &msgs) <= 600);
         // 只剩最新一条时不再丢
         let mut one = vec![Message::user(&"z".repeat(10_000))];
         assert!(trim_chat(None, &mut one, 256).is_empty());
@@ -2246,14 +2908,34 @@ mod tests {
             effect: true,
             result: None,
         });
-        let e = exec_calls(&st, &p, "t", &slot, &routes, &[], &mut lp).unwrap_err();
+        let e = exec_calls(
+            &st,
+            &p,
+            &Config::default(),
+            "t",
+            &slot,
+            &routes,
+            &[],
+            &mut lp,
+        )
+        .unwrap_err();
         assert!(
             e.starts_with("outcome unknown: tool call c1 (kv_set)"),
             "{e}"
         );
         // 读的工具：再做一次（这里路由表是空的，所以结果是 unknown tool，但不会是结果未知）
         lp.calls[0].effect = false;
-        exec_calls(&st, &p, "t", &slot, &routes, &[], &mut lp).unwrap();
+        exec_calls(
+            &st,
+            &p,
+            &Config::default(),
+            "t",
+            &slot,
+            &routes,
+            &[],
+            &mut lp,
+        )
+        .unwrap();
         assert_eq!(lp.calls[0].call, 0);
         assert!(lp.calls[0]
             .result
