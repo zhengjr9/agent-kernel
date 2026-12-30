@@ -233,10 +233,15 @@ if [[ $BCAST -eq 1 ]]; then
   ign=$(grep -o "without an enabled bank, ignored: [0-9]*" "$log" | grep -o "[0-9]*$")
   [[ ${ign:-0} -ge 1 ]] && pass "broadcast #MC (mce -b): the other cpu sees no enabled bank, ignores it and keeps running ($ign)" \
     || { tail -20 "$log"; fail "broadcast mce on the other cpu"; }
-  # Monarch 会合：两个 CPU 都到了、按顺序读银行，没有等超时
+  # Monarch 会合：两个 CPU 都到了、按顺序读银行，没有等超时。会合只在 Intel 上做（AMD 每个 CPU 自己读），
+  # TCG 下用的是 Intel 的型号；KVM 上 AMD 的机器有广播时记 SKIP
+  if [[ $KVM -eq 1 && $VENDOR == AuthenticAMD ]]; then
+    skip "broadcast #MC: the Monarch rendezvous is Intel only, this host is AMD ($(grep -o 'rendezvous rounds.*' "$log" | head -1))"
+  else
   grep -qE "rendezvous rounds [1-9][0-9]*, last round 2 of 2 cpus arrived, monarch cpu [01], timeouts 0" "$log" \
     && pass "broadcast #MC: both cpus meet before reading the banks (Monarch rendezvous): $(grep -o 'rendezvous rounds.*' "$log" | head -1)" \
     || { grep "rendezvous" "$log"; fail "mce rendezvous"; }
+  fi
 else
   skip "broadcast #MC: QEMU does not broadcast machine checks on this cpu model (only Intel family 6 model >= 14)"
 fi

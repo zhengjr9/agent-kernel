@@ -275,6 +275,9 @@ fn handle(mut c: TcpStream, port: u16, st: &Shared) -> std::io::Result<()> {
         if raw {
             return c.write_all(msg.as_bytes());
         }
+        // 先读完请求再回答：不读就关连接，接收缓冲里没读的请求会让内核回 RST，对方可能收不到回答
+        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = read_req(&mut c);
         return write_resp(
             &mut c,
             &crate::api::Resp {
