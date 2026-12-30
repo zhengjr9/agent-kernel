@@ -1612,7 +1612,7 @@ mod tests {
         let mut m = Mvcc::new();
         put(&mut m, "a", "1");
         put(&mut m, "b", "2");
-        m.apply(&Op::Delete(DeleteReq {
+        let _ = m.apply(&Op::Delete(DeleteReq {
             key: b"a".to_vec(),
             ..Default::default()
         }));
@@ -1627,7 +1627,7 @@ mod tests {
         // 压缩到 3：压缩点上算的哈希被记下来；之后的修订号上的哈希不再算 a@2（它在修订号 4 时已经
         // 被删了，etcd 的 kvindex.Keep 不留它），所以变了
         let (h3, _) = m.hash_kv(3).unwrap();
-        m.apply(&Op::Compact(3));
+        let _ = m.apply(&Op::Compact(3));
         assert_eq!(m.hash_kv(3).unwrap().0, h3);
         assert_ne!(m.hash_kv(0).unwrap().0, h4);
         assert_eq!(m.hash_kv(2).unwrap_err(), KvError::Compacted);

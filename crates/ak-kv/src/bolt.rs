@@ -599,17 +599,17 @@ mod tests {
                 ..Default::default()
             }))
         };
-        m.apply(&Op::LeaseGrant { id: 7, ttl: 30 });
+        let _ = m.apply(&Op::LeaseGrant { id: 7, ttl: 30 });
         for i in 0..300 {
-            put(&mut m, &format!("k{}", i % 40), &format!("v{i}"), 0);
+            let _ = put(&mut m, &format!("k{}", i % 40), &format!("v{i}"), 0);
         }
-        put(&mut m, "leased", "x", 7);
-        m.apply(&Op::Delete(DeleteReq {
+        let _ = put(&mut m, "leased", "x", 7);
+        let _ = m.apply(&Op::Delete(DeleteReq {
             key: b"k1".to_vec(),
             ..Default::default()
         }));
-        m.apply(&Op::Compact(200));
-        put(&mut m, "after", "y", 0);
+        let _ = m.apply(&Op::Compact(200));
+        let _ = put(&mut m, "after", "y", 0);
         let mut file = etcd_db(&m, &[], 10, 2);
         let sum = crate::grpc::sha256(&file);
         file.extend_from_slice(&sum);

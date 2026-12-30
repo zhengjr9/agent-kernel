@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # akv 的扩展检查（akv-test.sh 之外的）：gRPC 的 gzip 压缩和 watch 分片（用 Go 标准库写的小客户端，和 etcd
-# 对照）、member update、没追上的 learner 不能提升、learner 自动提升、周期压缩、DB SIZE。
+# 对照）、member update、没追上的 learner 不能提升、learner 自动提升、周期压缩、DB SIZE、大快照分块发给新成员。
 # 需要 ETCDCTL（etcd 3.6 的 etcdctl）；设了 ETCD_BIN 时对照 etcd；有 go（1.24 以上）时跑 gRPC 小客户端。
 # 端口 14600–14799。
 set -euo pipefail
@@ -168,7 +168,9 @@ leaseck() {
   stop "$l"
   local o=6; [[ $l == 6 ]] && o=7
   for ((i = 0; i < 100; i++)); do [[ "$(leader_of "$o")" != 0 && "$(leader_of "$o")" != "$l" ]] && break; sleep 0.1; done
-  left=$(ctl "$o" lease timetolive "$id" | sed -n 's/.*remaining(\([0-9-]*\)s).*/\1/p')
+  # 直接问新的主副本（跟随者转发时主副本可能正好又换了，那时跟随者按自己记的到期时间回答）
+  local nl; nl=$(leader_of "$o")
+  left=$(ctl "$nl" lease timetolive "$id" | sed -n 's/.*remaining(\([0-9-]*\)s).*/\1/p')
   for n in 6 7 8; do stop "$n"; done
   echo "$left"
 }
@@ -177,6 +179,29 @@ WITHOUT=$(leaseck)
 echo "    remaining after a leader change: $WITH s with checkpoints, $WITHOUT s without"
 [[ -n "$WITH" && "$WITH" -le 26 && "$WITH" -ge 18 ]] && pass "with lease checkpoints the new leader keeps counting down from the checkpoint" || fail "with checkpoints: $WITH"
 [[ -n "$WITHOUT" && "$WITHOUT" -ge 28 ]] && pass "without checkpoints the new leader restarts the TTL (etcd's default)" || fail "without: $WITHOUT"
+
+echo "== big snapshots go to a new member in chunks"
+for n in 1 2 3 4; do stop "$n"; done
+rm -rf "$W"/d1 "$W"/d2 "$W"/d3 "$W"/d4
+AKV_SNAPSHOT_CHUNK=65536 CLIENTS="" start 1 "$C1" --snapshot-count 30
+wait_for "a single member with --snapshot-count 30" 10 has_leader 1
+BIG=$(head -c 100000 /dev/zero | tr '\0' 'x')
+for i in $(seq 1 30); do ctl 1 put "big/$i" "$i-$BIG" >/dev/null; done
+for i in $(seq 1 30); do ctl 1 put "small/$i" "$i" >/dev/null; done
+ADD=$(ctl 1 member add two --peer-urls=http://127.0.0.1:$(pport 2))
+ID2=$(sed -n 's/^Member *\([0-9a-f]*\) added.*/\1/p' <<<"$ADD")
+"$AKV" --name "$((16#$ID2))" --data-dir "$W/d2" --listen-client-urls "http://127.0.0.1:$(cport 2)" --listen-peer-urls "http://127.0.0.1:$(pport 2)" \
+  --initial-cluster "$C1,$((16#$ID2))=http://127.0.0.1:$(pport 2)" --initial-cluster-state existing 2>>"$W/akv2.log" &
+PIDN[2]=$!; PIDS+=($!)
+got_all() { [[ "$(ctl 2 get big/ --prefix --count-only --consistency=s -w fields | sed -n 's/^"Count" : //p')" == 30 && "$(ctl 2 get small/30 --print-value-only --consistency=s)" == 30 ]]; }
+wait_for "the new member has every key (3 MB of values)" 30 got_all
+CH=$(sed -n 's/.*sent the snapshot at index [0-9]* to member [0-9a-f]*: \([0-9]*\) bytes in \([0-9]*\) chunks.*/\2/p' "$W/akv1.log" | tail -1)
+[[ -n "$CH" && "$CH" -ge 40 ]] && pass "the leader sent the snapshot in $CH chunks of 64 KiB" || fail "chunks: $(grep -i snapshot "$W/akv1.log" | tail -3)"
+grep -q "received the snapshot at index .* in $CH chunks" "$W/akv2.log" && pass "the new member put the chunks together" || fail "receiver log"
+[[ "$(ctl 2 get big/7 --print-value-only --consistency=s)" == "7-$BIG" ]] && pass "a 100 KB value is intact on the new member" || fail "value"
+ctl 1 put after-snap yes >/dev/null
+wait_for "replication goes on after the snapshot" 10 eval '[[ "$(ctl 2 get after-snap --print-value-only --consistency=s)" == yes ]]'
+stop 2; stop 1
 
 echo "== TLS for clients and peers, client certificates"
 for n in 1 2; do stop "$n" 2>/dev/null || true; done

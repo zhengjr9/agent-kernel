@@ -239,13 +239,34 @@ struct Transport {
     peers: BTreeMap<Id, SyncSender<Msg>>,
     token: String,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// 副本的地址、有没有正在发的大快照（大快照单独一条连接分块发，见 `send_snapshot`）
+    addrs: BTreeMap<Id, (String, Arc<std::sync::atomic::AtomicBool>)>,
 }
+
+/// 快照比这个大就分块、单独一条连接发（不堵住给这个副本的心跳和日志复制）。`AKV_SNAPSHOT_CHUNK` 可以改（测试用）。
+pub fn snapshot_chunk() -> usize {
+    std::env::var("AKV_SNAPSHOT_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v >= 1024)
+        .unwrap_or(1 << 20)
+}
+
+/// 分块帧的标记（普通帧的长度不会这么大）
+const CHUNK_MARK: u32 = u32::MAX;
 
 impl Transport {
     fn add(&mut self, id: Id, addr: String) {
         if self.peers.contains_key(&id) {
             return;
         }
+        self.addrs.insert(
+            id,
+            (
+                addr.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
+        );
         let (tx, rx) = mpsc::sync_channel::<Msg>(8192);
         self.peers.insert(id, tx);
         let token = self.token.clone();
@@ -257,9 +278,34 @@ impl Transport {
     }
     fn remove(&mut self, id: Id) {
         self.peers.remove(&id);
+        self.addrs.remove(&id);
     }
     fn send(&self, msgs: Vec<Msg>) {
+        let chunk = snapshot_chunk();
         for m in msgs {
+            let big = m.snapshot.as_ref().is_some_and(|s| s.data.len() > chunk);
+            if let (true, Some((addr, busy))) = (big, self.addrs.get(&m.to)) {
+                // 已经有一份在发：这份丢掉（Raft 过一会儿会重发）
+                if busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let (addr, busy) = (addr.clone(), busy.clone());
+                let (token, tls) = (self.token.clone(), self.tls.clone());
+                std::thread::spawn(move || {
+                    let to = m.to;
+                    let idx = m.snapshot.as_ref().map(|s| s.index).unwrap_or(0);
+                    match send_snapshot(&addr, &token, tls, m, chunk) {
+                        Ok((bytes, n)) => eprintln!(
+                            "[akv] sent the snapshot at index {idx} to member {to:x}: {bytes} bytes in {n} chunks"
+                        ),
+                        Err(e) => eprintln!(
+                            "[akv] sending the snapshot at index {idx} to member {to:x} failed: {e}"
+                        ),
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+                continue;
+            }
             if let Some(tx) = self.peers.get(&m.to) {
                 // 队列满了就丢：Raft 会重发
                 if let Err(TrySendError::Full(_)) = tx.try_send(m) {}
@@ -301,6 +347,68 @@ impl Write for PeerConn {
     }
 }
 
+fn connect_peer(
+    addr: &str,
+    token: &str,
+    tls: &Option<Arc<rustls::ClientConfig>>,
+) -> std::io::Result<PeerConn> {
+    let sa = addr
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("bad peer address {addr}")))?;
+    let mut s = match tls {
+        None => TcpStream::connect_timeout(&sa, Duration::from_millis(500)).map(|s| {
+            let _ = s.set_nodelay(true);
+            PeerConn::Plain(s)
+        })?,
+        Some(cfg) => PeerConn::Tls(Box::new(crate::tls::connect(
+            cfg,
+            addr,
+            Duration::from_millis(1000),
+        )?)),
+    };
+    let tcp = match &s {
+        PeerConn::Plain(t) => t,
+        PeerConn::Tls(t) => &t.sock,
+    };
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+    if !token.is_empty() {
+        s.write_all(&hello(token))?;
+    }
+    Ok(s)
+}
+
+/// 大快照：单独一条连接，先发一块块的数据（`CHUNK_MARK`、总长 u64、这块的长度 u32、数据），
+/// 最后发数据是空的快照消息，接收方把攒好的数据填进去再交给 Raft。返回 (字节数, 块数)。
+fn send_snapshot(
+    addr: &str,
+    token: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    mut m: Msg,
+    chunk: usize,
+) -> std::io::Result<(usize, usize)> {
+    let data = m
+        .snapshot
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.data))
+        .unwrap_or_default();
+    let mut c = connect_peer(addr, token, &tls)?;
+    let mut n = 0;
+    for part in data.chunks(chunk) {
+        let mut h = Vec::with_capacity(16);
+        h.extend_from_slice(&CHUNK_MARK.to_le_bytes());
+        h.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        h.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        c.write_all(&h)?;
+        c.write_all(part)?;
+        n += 1;
+    }
+    let b = encode_msg(&m);
+    c.write_all(&(b.len() as u32).to_le_bytes())?;
+    c.write_all(&b)?;
+    c.flush()?;
+    Ok((data.len(), n))
+}
+
 fn peer_sender(
     addr: String,
     token: String,
@@ -329,26 +437,11 @@ fn peer_sender(
             if Instant::now() < backoff {
                 continue; // 刚连不上：这批丢掉
             }
-            let Ok(sa) = addr.parse() else { return };
-            let c = match &tls {
-                None => TcpStream::connect_timeout(&sa, Duration::from_millis(500)).map(|s| {
-                    let _ = s.set_nodelay(true);
-                    PeerConn::Plain(s)
-                }),
-                Some(cfg) => crate::tls::connect(cfg, &addr, Duration::from_millis(1000))
-                    .map(|s| PeerConn::Tls(Box::new(s))),
-            };
-            match c {
-                Ok(mut s) => {
-                    let tcp = match &s {
-                        PeerConn::Plain(t) => t,
-                        PeerConn::Tls(t) => &t.sock,
-                    };
-                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-                    if token.is_empty() || s.write_all(&hello(&token)).is_ok() {
-                        conn = Some(s);
-                    }
-                }
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                return;
+            }
+            match connect_peer(&addr, &token, &tls) {
+                Ok(s) => conn = Some(s),
                 Err(_) => {
                     backoff = Instant::now() + Duration::from_millis(200);
                     continue;
@@ -386,6 +479,9 @@ fn peer_listener(
             let mut r = BufReader::with_capacity(1 << 20, s);
             let mut len = [0u8; 4];
             let mut body = Vec::new();
+            // 分块发来的快照数据：(总长, 已收到的)
+            let mut snap: Option<(usize, Vec<u8>)> = None;
+            let mut chunks = 0usize;
             if !token.is_empty() {
                 // 先核对令牌（固定时间比较），对不上就断开
                 let want = hello(&token);
@@ -400,6 +496,25 @@ fn peer_listener(
                 if r.read_exact(&mut len).is_err() {
                     return;
                 }
+                if u32::from_le_bytes(len) == CHUNK_MARK {
+                    let mut h = [0u8; 12];
+                    if r.read_exact(&mut h).is_err() {
+                        return;
+                    }
+                    let total = u64::from_le_bytes(h[..8].try_into().unwrap()) as usize;
+                    let n = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+                    let (t, buf) = snap.get_or_insert_with(|| (total, Vec::new()));
+                    if *t != total || buf.len() + n > total || total > 16 << 30 {
+                        return;
+                    }
+                    let at = buf.len();
+                    buf.resize(at + n, 0);
+                    if r.read_exact(&mut buf[at..]).is_err() {
+                        return;
+                    }
+                    chunks += 1;
+                    continue;
+                }
                 let n = u32::from_le_bytes(len) as usize;
                 if n > 512 << 20 {
                     return;
@@ -409,7 +524,19 @@ fn peer_listener(
                     return;
                 }
                 match decode_msg(&body) {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        // 分块的快照收齐了：数据填回消息里
+                        if let (Some((total, buf)), Some(sn)) = (snap.take(), m.snapshot.as_mut()) {
+                            if buf.len() != total || !sn.data.is_empty() {
+                                return;
+                            }
+                            eprintln!(
+                                "[akv] received the snapshot at index {} from member {:x}: {total} bytes in {chunks} chunks",
+                                sn.index, m.from
+                            );
+                            sn.data = buf;
+                            chunks = 0;
+                        }
                         if input.send(Input::Msg(m)).is_err() {
                             return;
                         }
@@ -550,6 +677,7 @@ impl Node {
             .name("peer-listener".into())
             .spawn(move || peer_listener(l, token, stls, tx))?;
         let mut transport = Transport {
+            addrs: BTreeMap::new(),
             peers: BTreeMap::new(),
             token: cfg.peer_token.clone(),
             tls: peer_tls.map(|p| p.client),
@@ -1491,4 +1619,41 @@ pub fn member_id(peer: &str) -> Id {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     (h & 0x7fff_ffff_ffff_ffff).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::MsgType;
+
+    #[test]
+    fn big_snapshots_go_in_chunks_and_arrive_whole() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel::<Input>();
+        std::thread::spawn(move || peer_listener(l, "tok".into(), None, tx));
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut m = Msg::new(MsgType::Snap, 2);
+        m.from = 1;
+        m.term = 3;
+        m.snapshot = Some(Snapshot {
+            index: 42,
+            term: 3,
+            conf: Default::default(),
+            data: data.clone(),
+        });
+        let (bytes, n) = send_snapshot(&addr, "tok", None, m, 4096).unwrap();
+        assert_eq!((bytes, n), (300_000, 74));
+        let Input::Msg(got) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a message")
+        };
+        let s = got.snapshot.unwrap();
+        assert_eq!((got.from, s.index, s.term), (1, 42, 3));
+        assert!(s.data == data, "the snapshot data arrive whole");
+        // 令牌不对的连接收不到
+        let mut m = Msg::new(MsgType::Snap, 2);
+        m.snapshot = Some(Snapshot::default());
+        let _ = send_snapshot(&addr, "wrong", None, m, 4096);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
 }
