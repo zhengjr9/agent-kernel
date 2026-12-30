@@ -334,11 +334,29 @@ impl P<'_> {
                     && name.chars().all(is_name)
                     || matches!(name.as_str(), "?" | "$" | "!" | "#")
                     || (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit()));
-                // 参数展开的表达式：开头是变量名、特殊参数或 `#名字`
-                let expr = name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| is_name(c) || matches!(c, '?' | '$' | '!' | '#' | '@' | '*'));
+                // 参数展开的表达式：`#名字`，或者开头是变量名（数字开头的只能是数字）、特殊参数，
+                // 后面跟着 `:` `-` `+` `?` `=` `#` `%` 之一
+                let expr = match name.strip_prefix('#') {
+                    Some(n) if !n.is_empty() => {
+                        n.chars().next().is_some_and(is_name_start) && n.chars().all(is_name)
+                    }
+                    _ => {
+                        let head = match name.chars().next() {
+                            Some(c) if is_name_start(c) => {
+                                name.chars().take_while(|c| is_name(*c)).count()
+                            }
+                            Some(c) if c.is_ascii_digit() => {
+                                name.chars().take_while(|c| c.is_ascii_digit()).count()
+                            }
+                            Some('?' | '$' | '!' | '#' | '@' | '*') => 1,
+                            _ => 0,
+                        };
+                        head > 0
+                            && name.chars().nth(head).is_some_and(|c| {
+                                matches!(c, ':' | '-' | '+' | '?' | '=' | '#' | '%')
+                            })
+                    }
+                };
                 if !simple && !expr {
                     return Err(format!("${{{name}}}: bad substitution"));
                 }

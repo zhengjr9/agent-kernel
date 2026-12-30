@@ -413,9 +413,11 @@ mod tests {
         let other = sign(r#"{"iss":"https://other","aud":"akd","sub":"u1","exp":1000100}"#);
         assert!(verify(&c, &other, now).unwrap().is_none());
         // 签名被改过
+        // （改签名中间的一个字符：最后一个字符里有几位是 base64 的填充位，改了可能还是同一个签名）
+        let at = ok.rfind('.').unwrap() + 5;
         let mut bad = ok.clone();
-        bad.pop();
-        bad.push(if ok.ends_with('A') { 'B' } else { 'A' });
+        let c5 = if &ok[at..=at] == "A" { "B" } else { "A" };
+        bad.replace_range(at..=at, c5);
         assert!(verify(&c, &bad, now).is_err());
         // email 声明，没有前缀
         let c2 = Config {
