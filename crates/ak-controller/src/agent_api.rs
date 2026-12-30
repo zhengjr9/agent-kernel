@@ -372,8 +372,22 @@ pub fn add_hook(req: &Req, st: &Shared) -> Resp {
         &caps,
         &req.body,
     );
+    let msg2 = crate::governance::signed_message_v2(
+        point,
+        ns.as_deref().unwrap_or(""),
+        owner,
+        &user_of(req),
+        &caps,
+        &req.body,
+    );
     let signer = match req.query.get("sig").filter(|x| !x.is_empty()) {
-        Some(sig) => match crate::governance::verify(&s.hook_keys, sig, &msg) {
+        Some(sig) => match crate::governance::verify_hook(
+            &s.hook_keys,
+            sig,
+            &msg,
+            &msg2,
+            &user_of(req),
+        ) {
             Ok(k) => Some(k),
             Err(e) => return Resp::err(403, &format!("hook signature rejected: {e}")),
         },

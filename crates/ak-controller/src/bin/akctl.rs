@@ -37,7 +37,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
       [--approve http,api] [--approve-timeout 秒] [--max-string 字节]
                                       提交 AgentScript 任务（后面几项对应 spec.agent）
   hook add <点> <文件|-> [--owner 名] [--caps kv,notify] [-n 命名空间]
-      [--sign 密钥名:十六进制 HMAC 密钥 | --sign-ed25519 密钥名:PKCS8 文件]
+      [--sign 密钥名:十六进制 HMAC 密钥 | --sign-ed25519 密钥名:PKCS8 文件] [--sign-identity 用户]
                                       注册 AI Agent Hook（节点上的点：boot task.start tool.call tool.result
                                       model.before model.after task.exit heartbeat memory.pressure；
                                       控制面上的点：admission schedule）
@@ -963,13 +963,24 @@ fn main() {
                 })
                 .unwrap_or_default();
             let owner = opt(&rest, "--owner").unwrap_or_else(|| "anonymous".into());
-            let msg = ak_controller::governance::signed_message(
-                point,
-                ns.as_deref().unwrap_or(""),
-                &owner,
-                &caps,
-                &src,
-            );
+            // --sign-identity 用户：签名也覆盖注册者（认证出来的用户名），别的用户拿去注册不收
+            let msg = match opt(&rest, "--sign-identity") {
+                Some(user) => ak_controller::governance::signed_message_v2(
+                    point,
+                    ns.as_deref().unwrap_or(""),
+                    &owner,
+                    &user,
+                    &caps,
+                    &src,
+                ),
+                None => ak_controller::governance::signed_message(
+                    point,
+                    ns.as_deref().unwrap_or(""),
+                    &owner,
+                    &caps,
+                    &src,
+                ),
+            };
             if let Some(k) = opt(&rest, "--sign") {
                 let (name, secret) = k
                     .split_once(':')

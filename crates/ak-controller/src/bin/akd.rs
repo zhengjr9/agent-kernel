@@ -96,6 +96,7 @@ fn main() {
     let mut federation: Option<String> = None;
     let mut fed_gateway: Option<String> = None;
     let mut hook_keys = Vec::new();
+    let mut hook_keys_file: Option<PathBuf> = None;
     let mut image_cache: Option<PathBuf> = None;
     let mut insecure_registries: Vec<String> = Vec::new();
     let mut require_signed = false;
@@ -117,6 +118,7 @@ fn main() {
                     std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
                 hook_keys = ak_controller::governance::parse_keys(&text)
                     .unwrap_or_else(|e| die(&format!("{f}: {e}")));
+                hook_keys_file = Some(f.into());
             }
             "--require-signed-hooks" => require_signed = true,
             "--https" => https = Some(val("--https")),
@@ -280,8 +282,12 @@ fn main() {
             }
             eprintln!("[akd] only signed hooks are accepted");
         }
-        s.hook_keys = hook_keys;
+        ak_controller::governance::set_keys(&mut s, hook_keys);
         s.require_signed_hooks = require_signed;
+    }
+    // 密钥文件改了就重新读（轮换、吊销）
+    if let Some(f) = hook_keys_file {
+        ak_controller::governance::watch_keys(st.clone(), f);
     }
     if let Some(p) = &peers {
         let peers = ha::parse_peers(p).unwrap_or_else(|e| die(&e));

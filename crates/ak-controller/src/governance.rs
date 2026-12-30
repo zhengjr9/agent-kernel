@@ -17,6 +17,13 @@
 //! `akd --hook-keys 文件`：一行一个 `名字 hmac-sha256 十六进制密钥` 或 `名字 ed25519 十六进制公钥`。
 //! 注册 Hook 时带 `sig=名字:十六进制签名`，签名覆盖 [`signed_message`]；`--require-signed-hooks`
 //! 时没签名或签名不对的 Hook 不收（也就不会下发到节点）。
+//!
+//! **身份**：签名也可以覆盖注册者的身份（[`signed_message_v2`]，`ak-hook-v2`，多了认证出来的用户名），这样的
+//! 签名只对那个用户的注册有效；密钥行后面写 `identity` 的密钥只收这种签名。
+//! **轮换和吊销**：akd 每 2 秒看一眼 `--hook-keys` 文件，改了就重新读（读不了、格式不对时留着原来的密钥，
+//! 记一条 `hook-keys` 事件）。新加的密钥马上能用；删掉的密钥不能再签新的 Hook（已经装上的照旧）；
+//! 行后面写 `revoked` 的密钥是**吊销**：它签的新 Hook 不收，已经装上的、用它签的 Hook 马上卸载（节点上也卸），
+//! 每个记一条 `hook.revoked` 审计。
 use crate::json::{self, Json, Obj};
 use crate::state::{unix_now, HookReg, ObjRef, State, Task};
 use ak_vm::{Host, Tool, Value};
@@ -257,7 +264,7 @@ pub struct AuditRec {
     pub id: u64,
     pub ts: u64,
     /// hook.deny / hook.approval / budget / approval.approved / approval.denied / approval.expired /
-    /// admission.deny / hook.add / hook.remove
+    /// admission.deny / hook.add / hook.remove / hook.revoked
     pub kind: String,
     /// 做决定的人或注册 Hook 的人
     pub user: String,
@@ -887,6 +894,10 @@ pub enum KeyKind {
 pub struct HookKey {
     pub name: String,
     pub kind: KeyKind,
+    /// 吊销了：不收它的签名，用它签的 Hook 卸载
+    pub revoked: bool,
+    /// 只收覆盖注册者身份的签名（`ak-hook-v2`）
+    pub identity: bool,
 }
 
 /// `--hook-keys` 文件：`名字 hmac-sha256 十六进制密钥` / `名字 ed25519 十六进制公钥`，`#` 开头是注释
@@ -898,9 +909,18 @@ pub fn parse_keys(text: &str) -> Result<Vec<HookKey>, String> {
             continue;
         }
         let f: Vec<&str> = l.split_whitespace().collect();
-        let [name, kind, hex] = f[..] else {
-            return Err(format!("line {}: want 'name kind hex'", i + 1));
+        let [name, kind, hex, ref flags @ ..] = f[..] else {
+            return Err(format!(
+                "line {}: want 'name kind hex [revoked] [identity]'",
+                i + 1
+            ));
         };
+        if let Some(bad) = flags
+            .iter()
+            .find(|x| !matches!(**x, "revoked" | "identity"))
+        {
+            return Err(format!("line {}: unknown flag {bad:?}", i + 1));
+        }
         let bytes = ak_proto::hex_decode(hex).ok_or_else(|| format!("line {}: bad hex", i + 1))?;
         let kind = match kind {
             "hmac-sha256" | "hmac" => KeyKind::Hmac(bytes),
@@ -911,6 +931,8 @@ pub fn parse_keys(text: &str) -> Result<Vec<HookKey>, String> {
         out.push(HookKey {
             name: name.to_string(),
             kind,
+            revoked: flags.contains(&"revoked"),
+            identity: flags.contains(&"identity"),
         });
     }
     Ok(out)
@@ -922,6 +944,125 @@ pub fn signed_message(point: &str, ns: &str, owner: &str, caps: &[String], src: 
         "ak-hook-v1\n{point}\n{ns}\n{owner}\n{}\n{src}",
         caps.join(",")
     )
+}
+
+/// 覆盖注册者身份的签名内容：`user` 是认证出来的用户名（akctl 的 `--sign-identity`）
+pub fn signed_message_v2(
+    point: &str,
+    ns: &str,
+    owner: &str,
+    user: &str,
+    caps: &[String],
+    src: &str,
+) -> String {
+    format!(
+        "ak-hook-v2\n{user}\n{point}\n{ns}\n{owner}\n{}\n{src}",
+        caps.join(",")
+    )
+}
+
+/// 校验注册请求的签名：先按覆盖身份的 v2，再按 v1（密钥要求身份时不收 v1）。
+/// 返回记在 Hook 上的签名者（`密钥名`，覆盖身份的是 `密钥名 as 用户`）
+pub fn verify_hook(
+    keys: &[HookKey],
+    sig: &str,
+    v1: &str,
+    v2: &str,
+    user: &str,
+) -> Result<String, String> {
+    if let Ok(k) = verify(keys, sig, v2) {
+        return Ok(format!("{k} as {user}"));
+    }
+    let k = verify(keys, sig, v1)?;
+    if keys.iter().any(|x| x.name == k && x.identity) {
+        return Err(format!(
+            "signing key {k:?} only accepts signatures that cover the registering user (ak-hook-v2); this one does not, or it was made for another user"
+        ));
+    }
+    Ok(k)
+}
+
+/// Hook 上记的签名者里的密钥名
+pub fn signer_key(signer: &str) -> &str {
+    signer.split(' ').next().unwrap_or(signer)
+}
+
+/// 换上新的密钥：吊销的密钥签的 Hook 卸载（每个记一条审计）。返回卸载了几个
+pub fn set_keys(s: &mut State, keys: Vec<HookKey>) -> usize {
+    let revoked: Vec<String> = keys
+        .iter()
+        .filter(|k| k.revoked)
+        .map(|k| k.name.clone())
+        .collect();
+    s.hook_keys = keys;
+    let gone: Vec<(u64, String)> = s
+        .hooks
+        .values()
+        .filter_map(|h| {
+            let k = signer_key(h.signer.as_deref()?);
+            revoked
+                .iter()
+                .any(|r| r == k)
+                .then(|| (h.id, k.to_string()))
+        })
+        .collect();
+    for (id, k) in &gone {
+        let point = s.hooks.get(id).map(|h| h.point.clone()).unwrap_or_default();
+        s.remove_hook_by(*id, "akd");
+        audit(
+            s,
+            "hook.revoked",
+            "akd",
+            *id,
+            "",
+            "",
+            &point,
+            &format!("hook {id} was signed with revoked key {k:?}; uninstalled"),
+        );
+    }
+    gone.len()
+}
+
+/// 盯着 `--hook-keys` 文件：改了就重新读（轮换、吊销）
+pub fn watch_keys(st: crate::Shared, path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        let stamp = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()))
+        };
+        let mut last = stamp(&path);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = stamp(&path);
+            if now == last {
+                continue;
+            }
+            last = now;
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| parse_keys(&t));
+            let mut s = st.lock().unwrap();
+            match parsed {
+                Ok(keys) => {
+                    let n = keys.len();
+                    let r = keys.iter().filter(|k| k.revoked).count();
+                    let gone = set_keys(&mut s, keys);
+                    let msg = format!(
+                        "reloaded {}: {n} key(s), {r} revoked; {gone} hook(s) uninstalled",
+                        path.display()
+                    );
+                    eprintln!("[akd] {msg}");
+                    s.event("control-plane", "akd", "hook-keys", &msg);
+                }
+                Err(e) => {
+                    let msg = format!("{}: {e}; keeping the previous keys", path.display());
+                    eprintln!("[akd] {msg}");
+                    s.event("control-plane", "akd", "hook-keys", &msg);
+                }
+            }
+        }
+    });
 }
 
 pub fn hmac_sign(key: &[u8], msg: &str) -> String {
@@ -938,6 +1079,9 @@ pub fn verify(keys: &[HookKey], sig: &str, msg: &str) -> Result<String, String> 
         .iter()
         .find(|k| k.name == name)
         .ok_or_else(|| format!("unknown signing key {name:?}"))?;
+    if key.revoked {
+        return Err(format!("signing key {name:?} is revoked"));
+    }
     let raw = ak_proto::hex_decode(hex).ok_or("signature is not hex")?;
     let ok = match &key.kind {
         KeyKind::Hmac(secret) => {
@@ -1348,6 +1492,69 @@ mod tests {
         expire(&mut s);
         assert_eq!(s.approvals[&late].status, "expired");
     }
+    #[test]
+    fn identity_signatures_and_revocation() {
+        let keys = parse_keys("a hmac 0011\nb hmac 0022 identity\nc hmac 0033 revoked\n").unwrap();
+        assert!(keys[1].identity && keys[2].revoked && !keys[0].revoked);
+        assert!(parse_keys("a hmac 0011 sometimes").is_err());
+        let caps: Vec<String> = vec![];
+        let v1 = signed_message("heartbeat", "", "o", &caps, "1");
+        let v2 = signed_message_v2("heartbeat", "", "o", "alice", &caps, "1");
+        let sig = |k: &str, secret: &[u8], m: &str| format!("{k}:{}", hmac_sign(secret, m));
+        assert_eq!(
+            verify_hook(&keys, &sig("a", &[0, 0x11], &v1), &v1, &v2, "alice"),
+            Ok("a".into())
+        );
+        assert_eq!(
+            verify_hook(&keys, &sig("a", &[0, 0x11], &v2), &v1, &v2, "alice"),
+            Ok("a as alice".into())
+        );
+        // 给 alice 签的，bob 拿去注册：v2 对不上，也不是 v1 的签名
+        let bob = signed_message_v2("heartbeat", "", "o", "bob", &caps, "1");
+        assert!(verify_hook(&keys, &sig("a", &[0, 0x11], &v2), &v1, &bob, "bob").is_err());
+        assert!(
+            verify_hook(&keys, &sig("b", &[0, 0x22], &v1), &v1, &v2, "alice")
+                .unwrap_err()
+                .contains("only accepts signatures that cover")
+        );
+        assert!(
+            verify_hook(&keys, &sig("c", &[0, 0x33], &v1), &v1, &v2, "alice")
+                .unwrap_err()
+                .contains("revoked")
+        );
+        // 吊销一个密钥：用它签的 Hook 卸载
+        let mut s = State::default();
+        let mk = |s: &mut State, signer: &str| {
+            s.add_hook_full(crate::state::NewHook {
+                point: "admission".into(),
+                src: "1".into(),
+                signer: Some(signer.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let h1 = mk(&mut s, "a");
+        let h2 = mk(&mut s, "a as alice");
+        let h3 = mk(&mut s, "b as alice");
+        assert_eq!(
+            set_keys(
+                &mut s,
+                parse_keys("a hmac 0011 revoked\nb hmac 0022").unwrap()
+            ),
+            2
+        );
+        assert!(
+            !s.hooks.contains_key(&h1) && !s.hooks.contains_key(&h2) && s.hooks.contains_key(&h3)
+        );
+        assert_eq!(
+            s.audit
+                .values()
+                .filter(|a| a.kind == "hook.revoked")
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn schedule_hook_scores_nodes() {
         let mut s = State::default();

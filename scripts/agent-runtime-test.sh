@@ -179,6 +179,36 @@ has "denied by hook" $A logs evil-b && fail "the team-a hook must not see the de
 out=$(printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: wants-udp}\nspec:\n  caps: [udp]\n  program: "1 ."\n' | $A apply -f - 2>&1 || true)
 grep -q "denied by admission hook" <<<"$out" && grep -q "udp is not allowed" <<<"$out" && pass "the admission hook on the control plane rejects a pod" || fail "admission: $out"
 
+echo "== hook signing keys: identity-bound signatures, rotation and revocation"
+S2=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+S3=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s\n' '1' > "$D/ok.ak"
+out=$($A hook add heartbeat "$D/ok.ak" --owner rot --sign "new:$S2" 2>&1 || true)
+grep -q 'unknown signing key .*new' <<<"$out" && pass "a key that is not in the file yet is refused" || fail "new key before rotation: $out"
+printf 'ci hmac-sha256 %s\nnew hmac-sha256 %s\nold hmac-sha256 %s\nid hmac-sha256 %s identity\n' "$SECRET" "$S2" "$S3" "$S2" > "$D/hook-keys"
+wait_for "akd reloads the key file" 10 has "reloaded .*hook-keys: 4 key\(s\), 0 revoked" $A events
+$A hook add heartbeat "$D/ok.ak" --owner rot --sign "new:$S2" >/dev/null && pass "the new key works without a restart" || fail "rotated key"
+OLD_ID=$($A hook add heartbeat "$D/ok.ak" --owner old --sign "old:$S3" | grep -o '[0-9]\+' | head -1)
+out=$($A hook add heartbeat "$D/ok.ak" --owner idk --sign "id:$S2" 2>&1 || true)
+grep -q "only accepts signatures that cover the registering user" <<<"$out" && pass "an identity key refuses a signature without the user" || fail "identity key v1: $out"
+$A hook add heartbeat "$D/ok.ak" --owner idk --sign "id:$S2" --sign-identity alice >/dev/null && pass "a signature that covers the registering user (alice) is accepted" || fail "identity v2"
+has "heartbeat +idk +alice .*id as alice" $A hook ls && pass "hook ls shows the identity the signature covers" || fail "hook ls: $($A hook ls)"
+out=$(AK_TOKEN=$BOB $A hook add heartbeat "$D/ok.ak" --owner idk --sign "id:$S2" --sign-identity alice 2>&1 || true)
+grep -q "signature rejected" <<<"$out" && pass "bob cannot register with a signature made for alice" || fail "identity replay: $out"
+printf 'ci hmac-sha256 %s\nnew hmac-sha256 %s\nold hmac-sha256 %s revoked\nid hmac-sha256 %s identity\n' "$SECRET" "$S2" "$S3" "$S2" > "$D/hook-keys"
+wait_for "akd reloads the key file with a revoked key" 10 has "4 key\(s\), 1 revoked; 1 hook\(s\) uninstalled" $A events
+has "^ *$OLD_ID " $A hook ls && fail "the hook signed with the revoked key is still there" || pass "the hook signed with the revoked key is uninstalled"
+has "hook.revoked" $A audit && pass "the revocation is audited" || fail "audit: $($A audit | tail -3)"
+out=$($A hook add heartbeat "$D/ok.ak" --owner old --sign "old:$S3" 2>&1 || true)
+grep -q 'signing key .*old.* is revoked' <<<"$out" && pass "the revoked key cannot sign new hooks" || fail "revoked key: $out"
+printf 'not a key file\n' > "$D/hook-keys"
+wait_for "a broken key file keeps the previous keys" 10 has "keeping the previous keys" $A events
+$A hook add heartbeat "$D/ok.ak" --owner rot2 --sign "new:$S2" >/dev/null && pass "the previous keys still work" || fail "keys after a broken file"
+printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
+for o in rot rot2 idk; do
+  for id in $($A hook ls | awk -v o=$o '$3 == o {print $1}'); do $A hook rm "$id" >/dev/null; done
+done
+
 echo "== budgets"
 printf '%s\n' '4 0 do try "k" kv@ drop "." emit catch error-msg emit cr end loop' > "$D/budget.ak"
 out=$($A run "$D/budget.ak" --caps kv --budget kv@=2 --wait)
