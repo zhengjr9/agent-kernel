@@ -1518,6 +1518,11 @@ impl Isolator for L2Runtime {
             .map(|h| alloc::boxed::Box::new(h) as alloc::boxed::Box<dyn Isolator>)
     }
 
+    /// 每个槽、每个 vCPU 都经句柄发出去：没有句柄可给时任务等着，不独占运行时本身
+    fn shared(&self) -> bool {
+        self.what == Use::Root
+    }
+
     /// AMD 上 guest 能在任何 CPU 上跑（每个 CPU 都开了 SVM）；Intel 上每个 CPU 都 VMXON 成功时也一样，
     /// 否则绑在启动处理器上
     fn any_cpu(&self) -> bool {

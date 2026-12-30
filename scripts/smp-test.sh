@@ -144,8 +144,10 @@ fi
 
 echo "== two L2 pods of one namespace share a 2-vCPU guest on smp-b (one guest slot, l2vcpus=2)"
 if grep -qE "\[l2\] +2 vCPU\(s\) per guest" $LOGS/smp-b.log; then
-  # 第一个 Pod 的任务在 vCPU 0 上（中间 sleep 经 hypercall 回到 L1，guest 一直在），第二个加入这个 guest、在 AP 上跑
-  L2S='"l2s:" emit node emit " " emit ms . 1500 sleep 0 200000 0 do 1 + loop drop ms ."'
+  # 第一个 Pod 的任务在 vCPU 0 上（中间 sleep 经 hypercall 回到 L1，guest 一直在），第二个加入这个 guest、在 AP 上跑；
+  # 别的命名空间的 Pod 不加入，等这个 guest 拆掉以后自己开一个
+  L2S='"\"l2s:\" emit node emit \" \" emit ms . 1500 sleep 0 200000 0 do 1 + loop drop ms ."'
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata: {name: l2-other}\n' | $A apply -f - >/dev/null
   { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-c}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n---\n' "$L2S"
     printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-d}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n' "$L2S"
   } | $A apply -f - >/dev/null
@@ -160,6 +162,18 @@ if grep -qE "\[l2\] +2 vCPU\(s\) per guest" $LOGS/smp-b.log; then
   echo "    l2-c $c0..$c1, l2-d $d0..$d1 (node ms clock)"
   [[ $c0 -lt $d1 && $d0 -lt $c1 ]] && pass "both tasks ran in the same guest at the same time (two vCPU threads on one cpu)" \
     || fail "L2 pods on smp-b did not overlap: $c0..$c1 / $d0..$d1"
+  joins=$(grep -c "a second task runs on vCPU" $LOGS/smp-b.log)
+  { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-e}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n---\n' "$L2S"
+    printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-o, namespace: l2-other}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n' "$L2S"
+  } | $A apply -f - >/dev/null
+  waitp 120 l2-e || fail "L2 pod l2-e on smp-b: $($A get pods)"
+  for _ in $(seq 1 600); do has '"phase":"Succeeded"' $A get pod l2-o -n l2-other && break; sleep 0.2; done
+  read -r _ e0 e1 <<<"$(span l2-e)"
+  read -r _ o0 o1 <<<"$($A logs l2-o -n l2-other | tr -s ' ' | sed 's/ *$//')"
+  echo "    l2-e $e0..$e1, l2-o (namespace l2-other) $o0..$o1"
+  [[ $(grep -c "a second task runs on vCPU" $LOGS/smp-b.log) -eq $joins && ( $o0 -ge $e1 || $e0 -ge $o1 ) ]] \
+    && pass "a pod of another namespace did not join the guest (it waited for its own)" \
+    || fail "l2-o shared the guest with l2-e: $e0..$e1 / $o0..$o1"
 else
   skip "2-vCPU L2 guest on smp-b: $(grep -oE '\[l2\] +(sandbox|[0-9]+ vCPU)[^$]*' $LOGS/smp-b.log | head -2 | tr '\n' ' ')"
 fi

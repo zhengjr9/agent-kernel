@@ -12,7 +12,8 @@
 //! - 同时跑的普通任务不超过任务槽数（[`Agent::slots`]），多出来的 RUN 排队，有空槽再开始。
 //!
 //! 共享状态的引用（kv、Hook、链路、平台）只在拿着锁时使用：任务线程里的 `TaskHost` 由裸指针构造，
-//! 锁外执行程序时不碰它们。L2 沙箱一次只给一个任务用，用着时别的 L2 任务等着（线程绑在启动处理器上）。
+//! 锁外执行程序时不碰它们。L2 沙箱的每个槽（一个 guest）同时给一个任务用，同一个命名空间的任务可以加入在跑的
+//! 多 vCPU guest（[`Isolator::split_for`]），都用着时别的 L2 任务等着。
 use super::*;
 use alloc::boxed::Box;
 
@@ -218,10 +219,13 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
                         (*p).agent.isolator = Some(i);
                         iso = Some(h);
                         split = true;
-                    } else {
+                        break;
+                    } else if !i.shared() {
                         iso = Some(i);
+                        break;
                     }
-                    break;
+                    // 句柄都发出去了：运行时留在原地，等有任务还回来或者能加入别的任务的实例时再要
+                    (*p).agent.isolator = Some(i);
                 }
                 Some(other) => {
                     (*p).agent.isolator = Some(other);
@@ -232,22 +236,23 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
                     if !has {
                         return failed(format!("runtime {kind} is not available on this node"));
                     }
-                    let cancel = (*p)
-                        .agent
-                        .io
-                        .mail
-                        .get(&id)
-                        .is_some_and(|q| q.iter().any(|l| l.starts_with("CANCEL ")));
-                    if cancel {
-                        return failed(CANCELLED.into());
-                    }
-                    let seen = rt.seq();
-                    rt.unlock();
-                    rt.wait(seen, 20);
-                    rt.lock();
-                    (*p).agent.io.pump(&mut (*p).link);
                 }
             }
+            // 等运行时空出来（被取消就不等了）
+            let cancel = (*p)
+                .agent
+                .io
+                .mail
+                .get(&id)
+                .is_some_and(|q| q.iter().any(|l| l.starts_with("CANCEL ")));
+            if cancel {
+                return failed(CANCELLED.into());
+            }
+            let seen = rt.seq();
+            rt.unlock();
+            rt.wait(seen, 20);
+            rt.lock();
+            (*p).agent.io.pump(&mut (*p).link);
         }
     }
     let give_back = move |iso: Option<Box<dyn Isolator>>| {
