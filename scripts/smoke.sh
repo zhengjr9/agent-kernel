@@ -549,7 +549,8 @@ L2NODE=$($A get pod sandboxed -o json | grep -oE '"nodeName":"kernel-[12]"' | gr
 grep -q "runtime=l2" "target/smoke-nodes/$L2NODE.log" && pass "node log shows the task started with runtime=l2" || fail "runtime=l2 log"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -X POST "http://$API/api/v1/namespaces/default/pods" -d '{"metadata":{"name":"bad-rt"},"spec":{"program":"1 .","runtimeClassName":"gvisor"}}')
-[[ "$code" == 400 || "$code" == 422 ]] && pass "unknown runtimeClassName is rejected ($code)" || fail "bad runtime returned $code"
+# 和 Kubernetes 的 RuntimeClass 准入一样：没有这个 RuntimeClass 时 403（pod rejected: RuntimeClass ... not found）
+[[ "$code" == 403 ]] && pass "unknown runtimeClassName is rejected ($code)" || fail "bad runtime returned $code"
 sleep 1
 has '"phase":"Pending"' $A get pod needs-intel && pass "nodeSelector virt=vmx stays Pending (no Intel nodes)" || fail "needs-intel pending"
 
