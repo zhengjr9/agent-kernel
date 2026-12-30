@@ -32,6 +32,9 @@ extern crate alloc;
 
 mod concurrent;
 pub use concurrent::serve;
+// 一个任务里的并发：`par` 和模型并行的工具调用
+mod lanes;
+pub use lanes::{lane_key, LANE_BLOCK, TOOL_LANE_SEQ};
 
 use ak_proto::{split_list, Line, Msg};
 use ak_vm::{Exec, Host, Limits, Program, Tool, Value};
@@ -839,7 +842,16 @@ impl Io {
                     ) || (m.verb == "INVOKE"
                         && m.get_u64("task").is_some_and(|t| self.images.contains(&t)))
                 })
-                .and_then(|m| m.get_u64("task"))
+                .and_then(|m| {
+                    let t = m.get_u64("task")?;
+                    // 任务里一条线（lanes.rs）的回答：进那条线的信箱（线已经结束了就进任务的）
+                    match m.get_u64("lane").filter(|k| *k > 0) {
+                        Some(k) if self.mail.contains_key(&lanes::lane_key(t, k)) => {
+                            Some(lanes::lane_key(t, k))
+                        }
+                        _ => Some(t),
+                    }
+                })
                 .filter(|t| self.mail.contains_key(t));
             match to {
                 Some(t) => {
@@ -1949,6 +1961,7 @@ impl Agent {
                         image: img.is_some(),
                         invokes: VecDeque::new(),
                         ctr_kills: VecDeque::new(),
+                        lanes: Default::default(),
                     };
                     match (bin, p) {
                         (Some((path, args)), _) => run_binary(
@@ -2587,6 +2600,8 @@ struct TaskHost<'a> {
     invokes: VecDeque<ak_vm::Invoke>,
     /// 控制面要停掉的多容器 Pod 里的容器（`KILLCTR`）：(容器名, 原因, 宽限期秒数)
     ctr_kills: VecDeque<(String, String, u64)>,
+    /// 这个任务里并发的线（`par`、模型并行的工具调用，见 lanes.rs）
+    lanes: lanes::LaneCtx,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -2673,7 +2688,7 @@ impl TaskHost<'_> {
     /// 预算：每种工具（和 `*` 全部工具）最多调用多少次
     fn charge_budget(&mut self, t: Tool) -> Result<(), String> {
         for key in [t.name(), "*"] {
-            let used = self.opts.counts.get(key).copied().unwrap_or(0);
+            let used = self.counts_mut().get(key).copied().unwrap_or(0);
             if let Some(&max) = self.opts.budget.get(key) {
                 if used >= max {
                     let what = if key == "*" { "tool calls" } else { key };
@@ -2697,8 +2712,9 @@ impl TaskHost<'_> {
                 .finish();
             self.wait_answer(line)?;
         }
+        // 几条线（lanes.rs）记在任务的同一份计数上
         for key in [t.name(), "*"] {
-            *self.opts.counts.entry(key.to_string()).or_insert(0) += 1;
+            *self.counts_mut().entry(key.to_string()).or_insert(0) += 1;
         }
         Ok(())
     }
@@ -3103,6 +3119,15 @@ impl Host for TaskHost<'_> {
         if let Some(why) = self.cancelled() {
             return Err(why);
         }
+        // 线（lanes.rs）里不能用终端；一条线的调用编号用完了也不行
+        if self.lanes.lane != 0 {
+            if matches!(t, Tool::Stdin | Tool::Key) {
+                return Err(format!("{} cannot be used inside par", t.name()));
+            }
+            if self.lanes.limit != 0 && self.opts.seq + 1 >= self.lanes.limit {
+                return Err("too many tool calls in one par lane".into());
+            }
+        }
         // 这次调用的编号（检查点恢复后重放时编号一样，控制面按它去重）
         self.opts.seq += 1;
         self.charge_budget(t)?;
@@ -3162,7 +3187,16 @@ impl Host for TaskHost<'_> {
         r
     }
     fn wants_checkpoint(&self) -> bool {
-        self.opts.ckpt && self.depth == 0
+        // 线里不做检查点（`par` 做完以后在任务上做）
+        self.opts.ckpt && self.depth == 0 && self.lanes.lane == 0
+    }
+    fn par(
+        &mut self,
+        p: &Program,
+        lanes: &[ak_vm::Lane],
+        lim: &Limits,
+    ) -> Option<Vec<ak_vm::LaneOut>> {
+        self.par_lanes(p, lanes, lim)
     }
     fn checkpoint(&mut self, state: String) {
         if state.len() > MAX_CHECKPOINT {
@@ -3207,7 +3241,10 @@ impl Host for TaskHost<'_> {
         // 算得久的任务也要看控制面发来的消息：CANCEL 停下这个任务，RESYNC 重新注册，
         // 本节点服务型 Pod 的请求就地处理（嵌套运行的不看，消息留给外层）
         if self.depth == 0 {
-            while let Some(line) = self.io.read_for(self.link, self.task) {
+            while let Some(line) = self
+                .io
+                .read_for(self.link, lanes::lane_key(self.task, self.lanes.lane))
+            {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
                         self.cancelled = true;
@@ -3223,7 +3260,7 @@ impl Host for TaskHost<'_> {
     }
 
     fn cancelled(&self) -> Option<String> {
-        self.cancelled.then(|| CANCELLED.to_string())
+        (self.cancelled || self.lane_cancelled()).then(|| CANCELLED.to_string())
     }
 
     fn cancel_grace_ms(&self) -> Option<u64> {
@@ -3944,7 +3981,14 @@ impl TaskHost<'_> {
     fn sleep(&mut self, ms: u64) -> Result<(), String> {
         let deadline = self.plat.millis().saturating_add(ms);
         loop {
-            if let Some(line) = self.io.read_for(self.link, self.task) {
+            if self.lane_cancelled() {
+                self.cancelled = true;
+                return Err(CANCELLED.into());
+            }
+            if let Some(line) = self
+                .io
+                .read_for(self.link, lanes::lane_key(self.task, self.lanes.lane))
+            {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) && self.depth == 0
                     {
@@ -3981,7 +4025,10 @@ impl TaskHost<'_> {
             return;
         }
         while self.stopped && !self.cancelled {
-            if let Some(line) = self.io.read_for(self.link, self.task) {
+            if let Some(line) = self
+                .io
+                .read_for(self.link, lanes::lane_key(self.task, self.lanes.lane))
+            {
                 if let Some(m) = Msg::parse(&line) {
                     if m.verb == "CANCEL" && m.get_u64("task") == Some(self.task) {
                         self.cancelled = true;
@@ -4223,6 +4270,7 @@ impl TaskHost<'_> {
                     image: false,
                     invokes: VecDeque::new(),
                     ctr_kills: VecDeque::new(),
+                    lanes: Default::default(),
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }
@@ -4632,9 +4680,25 @@ impl TaskHost<'_> {
     }
 
     fn wait_answer_for(&mut self, request: String, timeout: u64) -> Result<String, String> {
+        // 线（lanes.rs）发的请求带 `lane=`，回答进它自己的信箱
+        let request = self.lane_tag(request);
+        let r = self.wait_answer_inner(request, timeout);
+        // 等的是 `agent` 时模型的工具调用可能起了线：返回之前等它们都结束（出错返回时叫它们停下）
+        if self.lanes.set.is_some() {
+            self.join_lanes(r.is_err());
+            self.lanes.set = None;
+        }
+        r
+    }
+
+    fn wait_answer_inner(&mut self, request: String, timeout: u64) -> Result<String, String> {
         self.link.write_str(&request);
         let mut deadline = self.plat.uptime_secs() + timeout;
         loop {
+            if self.lane_cancelled() {
+                self.cancelled = true;
+                return Err(CANCELLED.into());
+            }
             // 嵌套运行（等回答时就地处理了本节点服务型 Pod 的请求，那个程序又等它自己的回答）时，
             // 给这个任务的 ANSWER / CANCEL（还有模型那边的 KEEPALIVE / TOOLCALL）可能已经被放进积压里了：
             // 先从积压里找（并发模式下每个任务有自己的信箱，积压里不会有）。正在执行模型的一次工具调用时，
@@ -4655,7 +4719,9 @@ impl TaskHost<'_> {
                 None if !in_tool && !self.opts.deferred.is_empty() => {
                     self.opts.deferred.pop_front()
                 }
-                None => self.io.read_for(self.link, self.task),
+                None => self
+                    .io
+                    .read_for(self.link, lanes::lane_key(self.task, self.lanes.lane)),
             };
             if let Some(line) = line {
                 if let Some(m) = Msg::parse(&line) {
@@ -4667,6 +4733,11 @@ impl TaskHost<'_> {
                     if m.verb == "TOOLCALL" && m.get_u64("task") == Some(self.task) {
                         if in_tool {
                             self.opts.deferred.push_back(line);
+                            continue;
+                        }
+                        // 并发模式下每个工具调用起一条线（lanes.rs），控制面一次发来的几个并发执行
+                        if self.tool_lane(&line) {
+                            deadline = deadline.max(self.plat.uptime_secs() + KEEPALIVE_GRACE_SECS);
                             continue;
                         }
                         let call = m.get_u64("call").unwrap_or(0);
@@ -6518,6 +6589,275 @@ mod tests {
             link.wait_for("RESULT task=5", 60);
             link.wait_for("RESULT task=6", 60);
             assert!(pong < Duration::from_secs(2), "PONG took {pong:?}");
+        }
+
+        fn start() -> Shared {
+            let rt: &'static StdRt = alloc::boxed::Box::leak(alloc::boxed::Box::new(StdRt {
+                locked: Mutex::new(false),
+                lock_cv: Condvar::new(),
+                seq: Mutex::new(0),
+                seq_cv: Condvar::new(),
+                t0: Instant::now(),
+            }));
+            let link = Shared::default();
+            let l2 = link.clone();
+            std::thread::spawn(move || {
+                let mut a = agent();
+                a.slots = 2;
+                serve(a, l2, Wall(Instant::now()), rt)
+            });
+            link.wait_for("HELLO node=n1", 5);
+            link.feed("WELCOME node=n1\n");
+            link
+        }
+
+        /// 发出去的某个动词的消息
+        fn sent<'a>(tx: &'a str, verb: &str) -> Vec<Msg<'a>> {
+            tx.lines()
+                .filter_map(Msg::parse)
+                .filter(|m| m.verb == verb)
+                .collect()
+        }
+
+        /// `par`：几条线同时问控制面（请求带 `lane=`），回答按 `lane=` 进各自的信箱，结果按线的顺序；
+        /// 两条各睡 300 ms 的线一共只要 300 ms 左右；预算记在任务的同一份计数上
+        #[test]
+        fn par_runs_lanes_concurrently() {
+            let link = start();
+            link.feed(&run(
+                1,
+                "ask",
+                "[ [: \"q1\" ask ;] [: \"q2\" ask ;] ] par >json emit",
+            ));
+            // 两条线的 ASK 都发出去了（还没有回答）
+            let t = Instant::now();
+            while sent(&link.out(), "ASK").len() < 2 {
+                assert!(t.elapsed() < Duration::from_secs(5), "{}", link.out());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let tx = link.out();
+            let asks = sent(&tx, "ASK");
+            let lane_of = |q: &str| {
+                asks.iter()
+                    .find(|m| m.get_text("prompt").as_deref() == Some(q))
+                    .and_then(|m| m.get_u64("lane"))
+                    .unwrap()
+            };
+            let (l1, l2) = (lane_of("q1"), lane_of("q2"));
+            assert_ne!(l1, l2);
+            // 调用编号按线分块，和谁先发无关
+            let seq_of = |q: &str| {
+                asks.iter()
+                    .find(|m| m.get_text("prompt").as_deref() == Some(q))
+                    .and_then(|m| m.get_u64("seq"))
+                    .unwrap()
+            };
+            assert_eq!(seq_of("q1"), 1);
+            assert_eq!(seq_of("q2"), 1 + LANE_BLOCK);
+            // 先回第二条线，再回第一条
+            for (lane, text) in [(l2, "a2"), (l1, "a1")] {
+                link.feed(
+                    &Line::new("ANSWER")
+                        .num("task", 1)
+                        .text("text", text)
+                        .num("lane", lane)
+                        .finish(),
+                );
+            }
+            link.wait_for("RESULT task=1", 5);
+            assert_eq!(
+                result_of(&link.out(), 1),
+                ("ok".into(), "[\"a1\",\"a2\"]".into())
+            );
+            // 并发地睡
+            let t0 = Instant::now();
+            link.feed(&run(
+                2,
+                "-",
+                "[ [: 300 sleep 1 ;] [: 300 sleep 2 ;] [: 300 sleep 3 ;] ] par >json emit",
+            ));
+            link.wait_for("RESULT task=2", 5);
+            let took = t0.elapsed();
+            assert_eq!(result_of(&link.out(), 2), ("ok".into(), "[1,2,3]".into()));
+            assert!(took < Duration::from_millis(800), "{took:?}");
+            // 预算：三条线各调一次 ask，只给两次：一条线失败，par 抛出它的错误
+            link.feed(
+                &Line::new("RUN")
+                    .num("task", 3)
+                    .num("fuel", 5_000_000)
+                    .kv("caps", "ask")
+                    .text("budget", "ask=2")
+                    .text(
+                        "prog",
+                        "try [ [: \"x\" ask ;] [: \"y\" ask ;] [: \"z\" ask ;] ] par drop \"none\" emit catch \"error\" get emit end",
+                    )
+                    .finish(),
+            );
+            let t = Instant::now();
+            loop {
+                let tx = link.out();
+                let n = sent(&tx, "ASK")
+                    .iter()
+                    .filter(|m| m.get_u64("task") == Some(3))
+                    .count();
+                if n == 2 {
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(5), "{tx}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let tx = link.out();
+            for m in sent(&tx, "ASK")
+                .iter()
+                .filter(|m| m.get_u64("task") == Some(3))
+            {
+                link.feed(
+                    &Line::new("ANSWER")
+                        .num("task", 3)
+                        .text("text", "ok")
+                        .num("lane", m.get_u64("lane").unwrap())
+                        .finish(),
+                );
+            }
+            link.wait_for("RESULT task=3", 5);
+            let (st, out) = result_of(&link.out(), 3);
+            assert_eq!(st, "ok");
+            assert!(out.contains("budget exceeded"), "{out}");
+            // 取消：几条线都在睡，CANCEL 让它们都停下
+            link.feed(&run(4, "-", "[ [: 5000 sleep ;] [: 5000 sleep ;] ] par"));
+            std::thread::sleep(Duration::from_millis(100));
+            link.feed(&Line::new("CANCEL").num("task", 4).finish());
+            let waited = link.wait_for("RESULT task=4", 5);
+            assert!(waited < Duration::from_secs(3), "{waited:?}");
+            assert!(result_of(&link.out(), 4).1.contains(CANCELLED));
+            // 线里不能读终端
+            link.feed(&run(
+                5,
+                "-",
+                "try [ [: stdin@ ;] [: 1 ;] ] par catch \"error\" get emit end",
+            ));
+            link.wait_for("RESULT task=5", 5);
+            assert!(result_of(&link.out(), 5).1.contains("inside par"));
+        }
+
+        /// 检查点模式下线里有副作用的调用：BEGIN / DONE 按线的编号块，`par` 做完以后才发检查点，
+        /// 检查点的编号跳过所有的块；恢复后重跑时 BEGIN 回缓存的结果，不再做一遍
+        #[test]
+        fn par_side_effects_keep_idempotency_keys() {
+            let link = start();
+            let prog = "[ [: \"a\" \"1\" kv! ;] [: \"b\" \"2\" kv! ;] ] par drop \"ok\" emit";
+            link.feed(
+                &Line::new("RUN")
+                    .num("task", 1)
+                    .num("fuel", 5_000_000)
+                    .kv("caps", "kv")
+                    .kv("ckpt", "1")
+                    .text("prog", prog)
+                    .finish(),
+            );
+            // 两条线都先问 BEGIN；第二条线（编号 1+LANE_BLOCK）恢复前已经做过
+            let t = Instant::now();
+            while sent(&link.out(), "BEGIN").len() < 2 {
+                assert!(t.elapsed() < Duration::from_secs(5), "{}", link.out());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let tx = link.out();
+            let begins = sent(&tx, "BEGIN");
+            let mut seqs: Vec<u64> = begins.iter().map(|m| m.get_u64("seq").unwrap()).collect();
+            seqs.sort();
+            assert_eq!(seqs, vec![1, 1 + LANE_BLOCK]);
+            for m in &begins {
+                let seq = m.get_u64("seq").unwrap();
+                let text = if seq == 1 { "new" } else { "ok\n" };
+                link.feed(
+                    &Line::new("ANSWER")
+                        .num("task", 1)
+                        .text("text", text)
+                        .num("lane", m.get_u64("lane").unwrap())
+                        .finish(),
+                );
+            }
+            // 第一条线接着做 kv!（控制面回答）
+            let t = Instant::now();
+            while !sent(&link.out(), "KV")
+                .iter()
+                .any(|m| m.get("op") == Some("set"))
+            {
+                assert!(t.elapsed() < Duration::from_secs(5), "{}", link.out());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let tx = link.out();
+            let kv: Vec<_> = sent(&tx, "KV");
+            assert_eq!(
+                kv.len(),
+                1,
+                "only the lane that was not done before runs kv!: {tx}"
+            );
+            assert_eq!(kv[0].get_u64("idem"), Some(1));
+            link.feed(
+                &Line::new("ANSWER")
+                    .num("task", 1)
+                    .text("text", "")
+                    .num("lane", kv[0].get_u64("lane").unwrap())
+                    .finish(),
+            );
+            link.wait_for("\nRESULT task=1", 5);
+            let tx = link.out();
+            assert_eq!(result_of(&tx, 1), ("ok".into(), "ok".into()));
+            // DONE 只有做了的那一次；par 之后的检查点编号是 2·LANE_BLOCK
+            let dones = sent(&tx, "DONE");
+            assert_eq!(dones.len(), 1);
+            assert_eq!(dones[0].get_u64("seq"), Some(1));
+            let ck = sent(&tx, "CKPT");
+            assert!(!ck.is_empty(), "{tx}");
+            assert_eq!(ck.last().unwrap().get_u64("seq"), Some(2 * LANE_BLOCK));
+        }
+
+        /// 模型一轮要了几个工具调用：控制面一次发来几个 TOOLCALL，节点并发执行，各自回 TOOLRESULT
+        #[test]
+        fn model_tool_calls_run_concurrently() {
+            let link = start();
+            link.feed(&run(1, "ask", "\"goal\" agent emit"));
+            link.wait_for("AGENT task=1", 5);
+            let t0 = Instant::now();
+            for call in 1..=3u64 {
+                link.feed(
+                    &Line::new("TOOLCALL")
+                        .num("task", 1)
+                        .num("call", call)
+                        .text("name", "sleep")
+                        .num("n", 1)
+                        .text("a0", "300")
+                        .kv("j0", "1")
+                        .finish(),
+                );
+            }
+            let t = Instant::now();
+            while sent(&link.out(), "TOOLRESULT").len() < 3 {
+                assert!(t.elapsed() < Duration::from_secs(5), "{}", link.out());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let took = t0.elapsed();
+            assert!(took < Duration::from_millis(800), "{took:?}");
+            let tx = link.out();
+            let mut calls: Vec<u64> = sent(&tx, "TOOLRESULT")
+                .iter()
+                .map(|m| {
+                    assert_eq!(m.get("status"), Some("ok"));
+                    m.get_u64("call").unwrap()
+                })
+                .collect();
+            calls.sort();
+            assert_eq!(calls, vec![1, 2, 3]);
+            link.feed(
+                &Line::new("ANSWER")
+                    .num("task", 1)
+                    .text("text", "done")
+                    .finish(),
+            );
+            link.wait_for("\nRESULT task=1", 5);
+            assert_eq!(result_of(&link.out(), 1), ("ok".into(), "done".into()));
         }
     }
 }

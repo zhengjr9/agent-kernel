@@ -387,6 +387,56 @@ pub trait Host {
     ) -> Result<Vec<u8>, String> {
         Err("no egress relay here".into())
     }
+    /// `par`：几条线（[`Lane`]）并发跑。宿主自己并发执行（每条线用 [`run_lane`]，各自一个宿主）时返回
+    /// 按线的顺序排好的结果；返回 None 时虚拟机在这个宿主上按顺序一条条跑（默认）。
+    /// `lim` 是每条线的上限（燃料、内存、输出都是 `par` 开始时剩下的）。
+    fn par(&mut self, _p: &Program, _lanes: &[Lane], _lim: &Limits) -> Option<Vec<LaneOut>> {
+        None
+    }
+}
+
+/// `par` 的一条线：一个执行令牌和 `par` 开始时命名值（全局）的一份拷贝。
+/// 每条线在自己的虚拟机里从空栈开始跑这个执行令牌，跑完以后栈顶是它的结果（空栈是 `null`）；
+/// 线里改的全局命名值不带回来。
+#[derive(Debug, Clone)]
+pub struct Lane {
+    /// 第几条（从 0 开始）
+    pub index: usize,
+    pub(crate) xt: alloc::sync::Arc<value::Xt>,
+    pub(crate) globals: Vec<Value>,
+}
+
+/// 一条线的结果
+#[derive(Debug, Clone)]
+pub struct LaneOut {
+    pub result: Result<Value, LaneError>,
+    /// 这条线的输出（`par` 结束后按线的顺序接到程序的输出后面）
+    pub out: String,
+    pub fuel_used: u64,
+}
+
+/// 线里没接住的错误：`try` 能接住的（错误映射）和接不住的（燃料、内存、取消）
+#[derive(Debug, Clone)]
+pub enum LaneError {
+    Catch(Value),
+    Fatal(String),
+}
+
+impl LaneError {
+    pub fn message(&self) -> String {
+        match self {
+            LaneError::Fatal(s) => s.clone(),
+            LaneError::Catch(v) => machine::fault_message(machine::Fault::Catch(v.clone())),
+        }
+    }
+}
+
+/// `par` 最多几条线
+pub const MAX_LANES: usize = 16;
+
+/// 在 `host` 上跑一条线（宿主并发执行 `par` 时每个线程调一次）。
+pub fn run_lane(p: &Program, lane: &Lane, lim: &Limits, host: &mut dyn Host) -> LaneOut {
+    machine::run_lane(p, lane, lim, host)
 }
 
 /// 控制面转来的一个请求（见 [`Host::take_invoke`]）
@@ -449,6 +499,8 @@ pub(crate) enum Op {
     Exec,
     /// 匿名词里的 `recurse`：把自己捕获的值再传一遍
     Recurse(usize),
+    /// `par` ( [xt …] -- [结果 …] )：几个执行令牌并发跑（宿主决定怎么并发，见 [`Host::par`]）
+    Par,
 }
 
 #[derive(Debug, Clone)]
@@ -662,7 +714,7 @@ struct Def {
 const KEYWORDS: &[&str] = &[
     ":", ";", "recurse", "exit", "if", "else", "then", "begin", "until", "while", "repeat", "do",
     "loop", "i", "for", "next", "try", "catch", "end", "[", "]", "{", "}", "->", "[:", ";]", "'",
-    "execute", "true", "false", "null",
+    "execute", "true", "false", "null", "par",
 ];
 
 struct Compiler {
@@ -726,6 +778,8 @@ impl Compiler {
             Op::Tool(tool)
         } else if name == "execute" {
             Op::Exec
+        } else if name == "par" {
+            Op::Par
         } else {
             return Err(format!("\"'\" needs the name of a word, got '{name}'"));
         };
@@ -861,6 +915,7 @@ impl Compiler {
                     })))
                 }
                 "execute" => Op::Exec,
+                "par" => Op::Par,
                 "true" => Op::Lit(Value::Bool(true)),
                 "false" => Op::Lit(Value::Bool(false)),
                 "null" => Op::Lit(Value::Null),

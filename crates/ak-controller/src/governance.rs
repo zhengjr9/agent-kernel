@@ -644,6 +644,7 @@ pub fn on_request(s: &mut State, node: &str, m: &ak_proto::Msg) {
     let (tool, by) = (a.tool.clone(), a.by.clone());
     crate::approvals::notify(s, &a, "approval.requested");
     crate::approvals::sync(s, &a);
+    crate::lanes::remember(format!("approval:{id}"));
     s.approvals.insert(id, a);
     let obj = s.tasks.get(&task).map(ObjRef::pod);
     s.event_for(obj, node, "governance", "approval.requested", &msg);
@@ -790,7 +791,8 @@ pub fn decide_as(
 fn finish(s: &mut State, a: &Approval) {
     crate::approvals::notify(s, a, &format!("approval.{}", a.status));
     crate::approvals::sync(s, a);
-    let line = answer_for(a).finish();
+    // 等批准的是任务里的一条线时，回答带上它的 `lane=`（lanes.rs）
+    let line = crate::lanes::peek(&format!("approval:{}", a.id), answer_for(a).finish());
     let running = s
         .tasks
         .get(&a.task)

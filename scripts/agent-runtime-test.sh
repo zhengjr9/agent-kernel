@@ -49,7 +49,7 @@ printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
 scripts/gen-cert.sh "$D/tls" 127.0.0.1 >/dev/null
 
 # 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数，
-# GET /slow-started 返回开始过几次 /slow
+# GET /slow-started 返回开始过几次 /slow，GET /slowpar 也慢慢回（不计数，par 的检查用）
 python3 - "$WEB" "$D/hooks.jsonl" > "$D/web.log" 2>&1 <<'PY' &
 import http.server, json, sys, time, threading
 counts = {}
@@ -71,6 +71,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/slow":
             with lock: slow[0] += 1
+            time.sleep(2.5); return self.reply("slow")
+        if self.path == "/slowpar":
             time.sleep(2.5); return self.reply("slow")
         if self.path == "/slow-started":
             with lock: return self.reply(str(slow[0]))
@@ -278,6 +280,54 @@ out=$($A approval ls --all)
 grep -qE "approved +default/needs-ok +notify +policy +bob" <<<"$out" && grep -q expired <<<"$out" \
   && pass "akctl approval ls shows the decisions and who made them" || fail "approval ls: $out"
 
+echo "== par: lanes of one task run concurrently; approvals and budgets apply per call"
+cat > "$D/par.yaml" <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: par-http}
+spec:
+  caps: [http]
+  program: |
+    ms -> t0
+    [ [: "GET" "http://127.0.0.1:$WEB/slowpar" "" http ;] [: "GET" "http://127.0.0.1:$WEB/slowpar" "" http ;] [: "POST" "http://127.0.0.1:$WEB/par/1" "" http ;] ] par >json emit
+    ms t0 - 4500 < if " concurrent" else " sequential" then emit
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: par-approve}
+spec:
+  caps: [notify]
+  program: |
+    [ [: "lane a" notify "a" ;] [: "lane b" notify "b" ;] ] par >json emit
+  agent: {approval: [notify]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: par-budget}
+spec:
+  caps: [http]
+  program: |
+    try [ [: "POST" "http://127.0.0.1:$WEB/par/b" "" http ;] [: "POST" "http://127.0.0.1:$WEB/par/b" "" http ;] ] par drop "both" emit catch error-msg emit end
+  agent: {budgets: {http: 1}}
+EOF
+$A apply -f "$D/par.yaml" >/dev/null
+wait_for "par-http finishes" 30 has "Succeeded" phase par-http
+out=$($A logs par-http)
+grep -q '\["slow","slow","posted /par/1"\] concurrent' <<<"$out" \
+  && pass "par runs two slow GETs and a POST at once, results in lane order" || fail "par-http: $out"
+# 两条线各要一次批准：两条批准请求，分别批准，回答回到各自的线
+wait_for "both lanes of par-approve wait for approval" 20 bash -c "[[ \$($A approval ls | grep -c default/par-approve) == 2 ]]"
+for id in $($A approval ls | awk '$3=="default/par-approve"{print $1}'); do
+  AK_TOKEN=$BOB $A approval approve "$id" >/dev/null
+done
+wait_for "par-approve finishes after both approvals" 20 has "Succeeded" phase par-approve
+[[ $($A logs par-approve) == '["a","b"]' ]] && pass "each lane got its own approval answer" || fail "par-approve: $($A logs par-approve)"
+wait_for "par-budget finishes" 20 has "Succeeded" phase par-budget
+out=$($A logs par-budget)
+grep -q "budget exceeded: 1 http allowed" <<<"$out" && pass "the budget counts the calls of all lanes together" || fail "par-budget: $out"
+[[ $(curl -s "http://127.0.0.1:$WEB/stats" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("/par/b", 0))') == 1 ]] \
+  && pass "only one lane's POST went out" || fail "par-budget posts: $(curl -s "http://127.0.0.1:$WEB/stats")"
+
 echo "== multi-level approvals with several approvers, webhook notifications and the Approval resource"
 cat > "$D/ops.yaml" <<EOF
 apiVersion: v1
@@ -415,6 +465,7 @@ grep -q "finished, progress=5" <<<"$out" && [[ $(grep -c "^step " <<<"$out") == 
 grep -q "step 1 done on sim-a" <<<"$out" && grep -q "step 5 done on sim-b" <<<"$out" \
   && pass "early steps ran on sim-a and the rest on sim-b (resumed, not restarted)" || fail "where: $out"
 stats=$(curl -s "http://127.0.0.1:$WEB/stats")
+stats=$(python3 -c 'import json,sys; print(json.dumps({k: v for k, v in json.loads(sys.argv[1]).items() if k.startswith("/step/")}, sort_keys=True))' "$stats")
 [[ "$stats" == '{"/step/1": 1, "/step/2": 1, "/step/3": 1, "/step/4": 1, "/step/5": 1}' ]] \
   && pass "no side-effecting call was repeated after the resume ($stats)" || fail "posts: $stats"
 # 任务编号：从原生的 /tasks 列表里按名字找（metadata.uid 是 UUID，不带编号）

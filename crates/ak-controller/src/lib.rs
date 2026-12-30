@@ -53,6 +53,8 @@ pub mod k8s;
 pub mod k8s_api;
 pub mod lease;
 // type: LoadBalancer 的地址分配和转发（相当于 MetalLB）
+pub mod lanes;
+// 模型一轮里的工具调用分批并发（harness.rs）
 pub mod lb;
 pub mod llm;
 pub mod mcp;
@@ -93,6 +95,7 @@ pub mod storage;
 pub mod strict;
 pub mod tokens;
 pub mod toolquota;
+pub mod toolwaves;
 pub mod topology;
 pub mod track;
 pub mod tz;

@@ -860,3 +860,80 @@ fn regex_words() {
         "日本語"
     );
 }
+
+/// `par`：几个执行令牌各自在新的虚拟机里跑，结果按顺序；不并发的宿主上按顺序跑。
+#[test]
+fn par_lanes() {
+    // 结果按线的顺序，栈顶是结果，空栈是 null；捕获的值带进去
+    assert_eq!(
+        out("10 -> n [ [: 1 2 + ;] [: n 2 * ;] [: ;] ] par >json emit"),
+        "[3,20,null]"
+    );
+    // ' 词也行；线的输出按顺序接上
+    assert_eq!(
+        out(": a \"A\" emit 1 ; : b \"B\" emit 2 ; [ ' a ' b ] par >json emit"),
+        "AB[1,2]"
+    );
+    // 全局命名值是拷贝：线里改的不带回来，线里看得到 par 之前的值
+    assert_eq!(
+        out("5 -> g [ [: g 1 + -> g g ;] [: g ;] ] par >json emit g ."),
+        "[6,5]5 "
+    );
+    // 线里没接住的错误：par 抛出第一条线的错误，外面的 try 能接住；线里自己接住的照常
+    assert_eq!(
+        out("try [ [: 1 ;] [: \"boom\" throw ;] [: \"second\" throw ;] ] par catch \"error\" get emit end"),
+        "boom"
+    );
+    assert_eq!(
+        out("[ [: try \"x\" throw catch drop 7 end ;] ] par >json emit"),
+        "[7]"
+    );
+    // 空列表
+    assert_eq!(out("[ ] par len ."), "0 ");
+    // 不是执行令牌、太多条线
+    assert!(err("[ 1 ] par").contains("execution tokens"));
+    assert!(err("[ 17 0 do [: ;] loop ] par").contains("at most 16"));
+    // 燃料：几条线加起来扣
+    let p = compile(
+        "[ [: 0 2000 0 do 1 + loop ;] [: 0 2000 0 do 1 + loop ;] ] par",
+        &[],
+    )
+    .unwrap();
+    let lim = Limits {
+        fuel: 6000,
+        ..Limits::default()
+    };
+    let e = run(&p, vec![], &lim, &mut NoHost);
+    assert_eq!(e.result, Err("out of fuel".into()));
+}
+
+/// 并发的宿主：par 交给宿主，宿主每条线一个自己的宿主（这里按倒序跑，结果仍按线的顺序排）
+#[test]
+fn par_host_runs_lanes() {
+    struct H(Vec<String>);
+    impl Host for H {
+        fn call(&mut self, _t: Tool, a: Vec<Value>) -> Result<Option<Value>, String> {
+            self.0.push(a[0].to_string());
+            Ok(Some(Value::str(&alloc::format!("got {}", a[0]))))
+        }
+        fn par(&mut self, p: &Program, lanes: &[Lane], lim: &Limits) -> Option<Vec<LaneOut>> {
+            let mut outs: Vec<(usize, LaneOut)> = lanes
+                .iter()
+                .rev()
+                .map(|l| (l.index, run_lane(p, l, lim, self)))
+                .collect();
+            outs.sort_by_key(|(i, _)| *i);
+            Some(outs.into_iter().map(|(_, o)| o).collect())
+        }
+    }
+    let p = compile(
+        "[ [: \"a\" ask ;] [: \"b\" ask ;] ] par >json emit",
+        &["ask"],
+    )
+    .unwrap();
+    let mut h = H(Vec::new());
+    let e = run(&p, vec![], &Limits::default(), &mut h);
+    assert_eq!(e.result, Ok(()));
+    assert_eq!(e.out, "[\"got a\",\"got b\"]");
+    assert_eq!(h.0, vec!["b".to_string(), "a".to_string()]);
+}

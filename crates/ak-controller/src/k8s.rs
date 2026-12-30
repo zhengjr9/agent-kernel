@@ -2127,6 +2127,8 @@ pub fn start_call_with(
     let id = s
         .create_pod(meta, spec)
         .map_err(|e| e.trim_start_matches("FORBIDDEN:").to_string())?;
+    // 调用方是任务里的一条线（`par`、并行的工具调用）：回答时带上 `lane=`
+    crate::lanes::remember(format!("call:{id}"));
     s.calls.insert(
         id,
         crate::state::Call {

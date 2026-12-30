@@ -110,25 +110,30 @@ fn handle(stream: TcpStream, st: Shared) {
                 if let Some(node) = s.nodes.get_mut(&n) {
                     node.last_seen = Instant::now();
                 }
-                if m.verb == "API" {
-                    api_request(&mut s, &st, &n, &m, &tx);
-                    continue;
-                }
-                if m.verb == "RESOLVE" && m.get("raw").is_some() {
-                    dns_raw(&s, &st, &n, &m, &tx);
-                    continue;
-                }
-                // 多个 Agent 之间：消息总线、发现、委派（见 agentbus.rs）
-                if matches!(m.verb, "BUS" | "DELEGATE") {
-                    crate::agentbus::on_request(&mut s, &st, &n, &m, &tx);
-                    continue;
-                }
-                // 模型：ask / chat / agent 和 Agent 循环里节点回来的工具结果（见 harness.rs）
-                if matches!(m.verb, "ASK" | "CHAT" | "AGENT" | "TOOLRESULT") {
-                    crate::harness::on_request(&mut s, &st, &n, &m, &tx);
-                    continue;
-                }
-                on_message(&mut s, &n, &m, &tx);
+                // 任务里的一条线（`par`、并行的工具调用）发的请求：回答带上同一个 `lane=`（lanes.rs）
+                let lane = crate::lanes::of(&m);
+                let tx = crate::lanes::wrap(&tx, lane);
+                crate::lanes::with(lane, || {
+                    if m.verb == "API" {
+                        api_request(&mut s, &st, &n, &m, &tx);
+                        return;
+                    }
+                    if m.verb == "RESOLVE" && m.get("raw").is_some() {
+                        dns_raw(&s, &st, &n, &m, &tx);
+                        return;
+                    }
+                    // 多个 Agent 之间：消息总线、发现、委派（见 agentbus.rs）
+                    if matches!(m.verb, "BUS" | "DELEGATE") {
+                        crate::agentbus::on_request(&mut s, &st, &n, &m, &tx);
+                        return;
+                    }
+                    // 模型：ask / chat / agent 和 Agent 循环里节点回来的工具结果（见 harness.rs）
+                    if matches!(m.verb, "ASK" | "CHAT" | "AGENT" | "TOOLRESULT") {
+                        crate::harness::on_request(&mut s, &st, &n, &m, &tx);
+                        return;
+                    }
+                    on_message(&mut s, &n, &m, &tx);
+                });
             }
         }
     }

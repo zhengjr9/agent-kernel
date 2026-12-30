@@ -159,6 +159,27 @@ expect "three MCP calls in one turn" "done: mcp_calc_sleep=slept 1s; mcp_calc_sl
 span=$(curl -s "http://127.0.0.1:$FAKE/requests" | python3 -c 'import json,sys; t=[r["t"] for r in json.load(sys.stdin) if r.get("tool")=="sleep"]; print("%.2f" % (max(t)-min(t)))')
 python3 -c "import sys; sys.exit(0 if float('$span') < 0.9 else 1)" \
   && pass "MCP calls of one turn run in parallel (started ${span}s apart)" || fail "MCP calls were sequential (${span}s)"
+# 节点上的工具也并发：三个各睡 1 秒的 http POST 在同一轮里，节点每个调用一条线
+# （三个 URL 不一样：同一个 URL 的两个 POST 会互相影响，按顺序做，见下面）
+u="http://127.0.0.1:$FAKE/tool/npar?sleep=1&i="
+out=$(run_pod oai o-nodepar ask,http '"TOOL http_request {\"method\":\"POST\",\"url\":\"'${u}1'\"}
+TOOL http_request {\"method\":\"POST\",\"url\":\"'${u}2'\"}
+TOOL http_request {\"method\":\"POST\",\"url\":\"'${u}3'\"}" agent .' '{"model.ak.dev/tools":"http"}')
+expect_re "three node tool calls in one turn, results in the model's order" "done: http_request=ok npar #[123]; http_request=ok npar #[123]; http_request=ok npar #[123]" "$out"
+span=$(curl -s "http://127.0.0.1:$FAKE/requests" | python3 -c 'import json,sys; t=[r["t"] for r in json.load(sys.stdin) if r.get("tool")=="npar"]; print("%.2f %d" % (max(t)-min(t), len(t)))')
+python3 -c "import sys; s,n='$span'.split(); sys.exit(0 if float(s) < 0.9 and n=='3' else 1)" \
+  && pass "node tool calls of one turn run concurrently (started ${span% *}s apart, each once)" || fail "node tool calls were sequential ($span)"
+t=$($A transcript o-nodepar -n oai)
+expect_re "transcript records the three calls" "tool +http_request" "$t"
+# 互相影响的调用（同一个键先写后读）按模型给的顺序一批批做，见上面 o-agent 的 kv_set / kv_get；
+# 同一个 URL 的两个 POST 也是：第二个在第一个做完以后才开始
+u="http://127.0.0.1:$FAKE/tool/nseq?sleep=1"
+out=$(run_pod oai o-nodeseq ask,http '"TOOL http_request {\"method\":\"POST\",\"url\":\"'$u'\"}
+TOOL http_request {\"method\":\"POST\",\"url\":\"'$u'\"}" agent .' '{"model.ak.dev/tools":"http"}')
+expect "two POSTs to the same URL run in order" "done: http_request=ok nseq #1; http_request=ok nseq #2" "$out"
+span=$(curl -s "http://127.0.0.1:$FAKE/requests" | python3 -c 'import json,sys; t=[r["t"] for r in json.load(sys.stdin) if r.get("tool")=="nseq"]; print("%.2f" % (max(t)-min(t)))')
+python3 -c "import sys; sys.exit(0 if float('$span') >= 0.9 else 1)" \
+  && pass "the second POST to the same URL starts after the first finished (${span}s)" || fail "same-URL POSTs overlapped (${span}s)"
 out=$(run_pod oai o-maxsteps ask,kv '"TOOL kv_get {\"key\":\"x\"}" agent .' '{"model.ak.dev/tools":"kv","model.ak.dev/max-steps":"1"}')
 expect "maxSteps stops the loop with a clear error" "agent stopped after 1 step(s) without a final answer" "$out"
 

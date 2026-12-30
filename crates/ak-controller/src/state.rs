@@ -103,6 +103,8 @@ impl Node {
         self.connected && self.last_seen.elapsed() < NODE_TIMEOUT
     }
     pub fn send(&self, line: String) -> bool {
+        // 正在处理一个任务的某条线（`lane=`）的请求时，当场发出的回答带上同一个 `lane=`（lanes.rs）
+        let line = crate::lanes::tag_current(line);
         self.tx
             .as_ref()
             .map(|t| t.send(line).is_ok())
@@ -764,6 +766,7 @@ impl State {
 
     /// 回给节点的一行：开了高可用时等这次改动提交（复制给多数副本）以后再发
     pub fn send_after_commit(&mut self, node: &str, line: String) {
+        let line = crate::lanes::tag_current(line);
         if self.ha.is_some() {
             self.held_runs.push((node.to_string(), line));
         } else if let Some(n) = self.nodes.get(node) {
@@ -1139,6 +1142,7 @@ impl State {
             return;
         }
         let (node, task) = (c.node, c.task);
+        let late = format!("call:{callee}");
         let line = ak_proto::Line::new("ANSWER").num("task", task);
         let line = if c.http {
             line.text(
@@ -1158,7 +1162,7 @@ impl State {
             )
         };
         if let Some(n) = self.nodes.get(&node) {
-            n.send(line.finish());
+            n.send(crate::lanes::recall(&late, line.finish()));
         }
     }
 
