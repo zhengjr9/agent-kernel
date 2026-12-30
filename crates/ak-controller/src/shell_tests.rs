@@ -744,3 +744,48 @@ fn errors_go_to_stderr_not_into_pipes() {
     );
     assert!(outs.contains(&Out::Fg("0\n".into(), None)), "{outs:?}");
 }
+
+#[test]
+fn terminal_readers_and_scripts() {
+    let st = state();
+    let mut t = T::new(&st);
+    // cat 读终端到 Ctrl-D；提前敲的行先给它
+    t.send("cat | tr a-z A-Z");
+    t.sh.line("one".into());
+    t.sh.line("two".into());
+    let mut o = t.tick(Duration::from_millis(30));
+    t.sh.eof_key();
+    o += &t.until("$ ");
+    assert_eq!(o, "ONE\nTWO\n$ ");
+    // 没人读的提前敲的行当下一条命令，在提示符后面再显示一次
+    t.send("sleep 0.05");
+    t.sh.line("echo typed-ahead".into());
+    assert_eq!(
+        t.until("typed-ahead\n$ "),
+        "$ echo typed-ahead\ntyped-ahead\n$ "
+    );
+    // 命令行上给的脚本（`kubectl exec POD -- sh -c …`）：没有提示符，跑完退出，退出码是脚本的
+    let mut s = Sh::new(&st, "default", "p", false, true);
+    s.items = s
+        .parse("sh -c 'echo \"$0:$1\"; read l; echo \"l=$l\"; exit 5' zero one")
+        .unwrap()
+        .into();
+    s.ctx.push_line(Some("data\n".into()));
+    s.set_eof();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.exit.is_none() {
+        s.pump(&[]);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let o: Vec<Out> = std::mem::take(&mut s.out);
+    assert_eq!(
+        o,
+        vec![
+            Out::Fg("zero:one\n".into(), None),
+            Out::Fg("l=data\n".into(), None)
+        ]
+    );
+    assert_eq!(s.exit, Some(5));
+    s.kill_all();
+}

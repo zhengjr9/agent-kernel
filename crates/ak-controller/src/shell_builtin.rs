@@ -6,7 +6,6 @@ use crate::shell_exec::{
     quote, resolve, resume_job, signal_job, stop_job, Flow, Interp, JState, SIGNALS, X,
 };
 use crate::shell_io::Fd;
-use crate::shparse::aslit;
 use std::time::Duration;
 
 pub const BUILTINS: &[&str] = &[
@@ -2110,9 +2109,4 @@ pub fn run_script(
         Err(f @ Flow::Killed(_)) => Err(f),
         _ => r,
     }
-}
-
-#[allow(dead_code)]
-fn lit(s: &str) -> String {
-    aslit(s)
 }
