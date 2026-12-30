@@ -1338,6 +1338,27 @@ pub fn pod_json(t: &Task) -> String {
         .finish()
 }
 
+/// `pod_json` 加上临时容器（`kubectl debug`，见 ephemeral.rs）：spec.ephemeralContainers 和
+/// status.ephemeralContainerStatuses。
+pub fn pod_json_in(s: &State, t: &Task) -> String {
+    let j = pod_json(t);
+    let Some((specs, statuses)) = crate::ephemeral::pod_fields(s, t) else {
+        return j;
+    };
+    let Ok(mut v) = Json::parse(&j) else { return j };
+    if let Ok(a) = Json::parse(&specs) {
+        if let Some(sp) = v.get_mut("spec") {
+            sp.set("ephemeralContainers", a);
+        }
+    }
+    if let Ok(a) = Json::parse(&statuses) {
+        if let Some(st) = v.get_mut("status") {
+            st.set("ephemeralContainerStatuses", a);
+        }
+    }
+    v.to_string()
+}
+
 fn pod_conditions(t: &Task) -> String {
     // Ready：在跑、readinessProbe / startupProbe 过了、没在终止（见 lifecycle.rs）
     let running = crate::lifecycle::ready(t);

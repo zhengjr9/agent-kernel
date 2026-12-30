@@ -574,4 +574,20 @@ kubectl cp hp-pod:/host/tree $T/cp/tree-back >/dev/null 2>&1 && diff -r $T/cp/tr
   && pass "kubectl cp out of a hostPath volume copies the directory tree back" || fail "cp from node: $(find $T/cp/tree-back 2>&1 | head)"
 kubectl delete pod hp-pod --wait=false >/dev/null
 
+echo "== kubectl debug: ephemeral containers"
+rc=0; out=$(python3 scripts/drive.py --pty "kubectl debug -it spdy-web --image=busybox --container=dbg" '?$ ' \
+  '>"GREETING" env@ emit\r' '~hello' '~$ ' '>exit 0\r') || rc=$?
+[[ $rc == 0 && $out == *"agent-kernel shell"* ]] && pass "kubectl debug -it opens the built-in shell in the pod (its env and volumes)" \
+  || fail "debug shell: rc=$rc $(printf '%q' "${out: -600}")"
+has '^dbg busybox$' kubectl get pod spdy-web -o jsonpath='{.spec.ephemeralContainers[0].name} {.spec.ephemeralContainers[0].image}' \
+  && pass "spec.ephemeralContainers lists the debug container" || fail "eph spec: $(kubectl get pod spdy-web -o jsonpath='{.spec.ephemeralContainers}')"
+wait_for "the shell container is terminated after the session" 10 has '^0$' kubectl get pod spdy-web -o jsonpath='{.status.ephemeralContainerStatuses[?(@.name=="dbg")].state.terminated.exitCode}'
+kubectl debug spdy-web --image=tools --container=dbg2 -- '"/data/blob.bin" file64@ len emit' >/dev/null 2>&1
+wait_for "a command ephemeral container runs AgentScript next to the pod and completes" 20 has '^Completed$' \
+  kubectl get pod spdy-web -o jsonpath='{.status.ephemeralContainerStatuses[?(@.name=="dbg2")].state.terminated.reason}'
+out=$(kubectl patch pod spdy-web --subresource=ephemeralcontainers --type=json -p '[{"op":"replace","path":"/spec/ephemeralContainers/0/image","value":"other"}]' 2>&1) \
+  && fail "changing an ephemeral container was accepted" || { grep -q "may not be changed" <<<"$out" && pass "existing ephemeral containers can't be changed" || fail "eph change: $out"; }
+out=$(kubectl patch pod spdy-web --subresource=ephemeralcontainers --type=strategic -p '{"spec":{"ephemeralContainers":[{"name":"agent","image":"x"}]}}' 2>&1) \
+  && fail "duplicate name accepted" || { grep -q "Duplicate value" <<<"$out" && pass "an ephemeral container can't reuse a container name" || fail "eph dup: $out"; }
+
 echo "ALL PASS"

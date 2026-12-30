@@ -124,6 +124,8 @@ pub mod gatewayapi;
 pub mod runtimeclass;
 // 拓扑感知路由（EndpointSlice 的 zone / hints，trafficDistribution）
 pub mod topohints;
+// 临时容器（pods/ephemeralcontainers，kubectl debug）
+pub mod ephemeral;
 
 use std::sync::{Arc, Mutex};
 

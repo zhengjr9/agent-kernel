@@ -1069,7 +1069,8 @@ fn views_raw(s: &State, kind: Kind, ns: Option<&str>) -> Vec<View> {
                     &t.meta.namespace,
                     &t.meta.name,
                     t.meta.labels.clone(),
-                    pod_json(t),
+                    // 带上临时容器（ephemeral.rs）
+                    pod_json_in(s, t),
                 )
             })
             .collect(),
@@ -4216,6 +4217,17 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         && req.path.trim_end_matches('/') == "/apis/authentication.k8s.io/v1/tokenreviews"
     {
         return token_review(req, st);
+    }
+    // 临时容器（kubectl debug），见 ephemeral.rs
+    if let Some(t) = parse_path(&req.path).filter(|t| {
+        t.kind == Kind::Pod && t.sub.as_deref() == Some("ephemeralcontainers") && t.name.is_some()
+    }) {
+        return crate::ephemeral::serve(
+            req,
+            st,
+            t.ns.as_deref().unwrap_or("default"),
+            t.name.as_deref().unwrap_or_default(),
+        );
     }
     // Eviction（kubectl drain）：请求体是 Eviction（JSON 或 protobuf），只看路径里的 Pod
     if req.method == "POST" {

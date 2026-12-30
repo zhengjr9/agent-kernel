@@ -789,6 +789,29 @@ pub fn serve_attach<S: Read + Write>(
     )?;
     stream.flush()?;
     let tty = query_flag(req, "tty");
+    // 临时容器（kubectl debug）：内置 shell 的在这里开，AgentScript 的接到它的伴随任务
+    if let Some(e) = req
+        .query
+        .get("container")
+        .and_then(|c| crate::ephemeral::find(st, ns, name, c))
+    {
+        let want_stdin = query_flag(req, "stdin") && e.stdin;
+        if e.task.is_none() {
+            let r = crate::shell::run(stream, st, ns, name, tty && e.tty, want_stdin);
+            crate::ephemeral::exited(st, ns, name, &e.name, 0);
+            return r;
+        }
+        let opt = Session {
+            stdin: want_stdin,
+            tty: tty && e.tty,
+            owned: false,
+            timeout: None,
+        };
+        return match session(stream, st, e.task.unwrap(), &opt)? {
+            End::Gone => Ok(()),
+            End::Done(ok, why) => finish(stream, ok, &why, opt.tty),
+        };
+    }
     let opt = Session {
         stdin: query_flag(req, "stdin") && pod_stdin,
         tty,
