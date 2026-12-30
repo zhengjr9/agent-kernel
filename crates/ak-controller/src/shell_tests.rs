@@ -82,7 +82,7 @@ impl T {
     }
 
     fn idle(&self) -> bool {
-        self.sh.fg.is_none() && self.sh.items.is_empty() && self.sh.queue.is_empty()
+        self.sh.fg.is_none() && self.sh.items.is_empty() && !self.sh.ctx.has_line()
     }
 
     /// 推，直到 shell 空下来（前台没有作业、这一行跑完了）或者超时。
@@ -549,6 +549,21 @@ fn concurrent_pipelines() {
         t.line("set -o pipefail; yes | head -n 1 >/dev/null; echo $?; set +o pipefail"),
         "141\n$ "
     );
+    // 不会结束的内置命令：Ctrl-C 停得下来，Ctrl-Z 挂起、kill 停掉
+    t.send("yes > /dev/null");
+    t.tick(Duration::from_millis(20));
+    t.sh.interrupt();
+    assert_eq!(t.settle(Duration::from_secs(2)), "$ ");
+    assert_eq!(t.sh.status, 130);
+    t.send("yes | cat > /dev/null");
+    t.tick(Duration::from_millis(20));
+    t.suspend();
+    assert_eq!(
+        t.settle(Duration::from_secs(2)),
+        "[1]+  Stopped                 yes | cat > /dev/null\n$ "
+    );
+    let o = t.line("kill %1") + &t.line("");
+    assert!(o.contains("Terminated"), "{o}");
     // while read 一边读一边写
     assert_eq!(
         t.line("seq 3 | while read n; do echo $((n * n)); done | sort -rn | head -n 1"),
@@ -683,7 +698,7 @@ fn piped_session() {
     t.sh.line("if true; then".into());
     t.sh.line("  echo multi".into());
     t.sh.line("fi".into());
-    t.sh.eof = true;
+    t.sh.set_eof();
     let o = t.settle(Duration::from_secs(5));
     assert_eq!(o, "x=piped-data\nerr\nmulti\n");
     // 标准错误单独送（不带 -t 时走 stderr 通道）

@@ -281,6 +281,8 @@ impl Fd {
         if text.is_empty() {
             return Ok(());
         }
+        // 作业挂起着（Ctrl-Z）：写之前停在这里，`yes > /dev/null` 也停得下来
+        job.wait_running().map_err(WErr::Flow)?;
         match self {
             Fd::Term => ctx.out(job, false, text, None).map_err(WErr::Flow),
             Fd::TermErr => ctx.out(job, true, text, None).map_err(WErr::Flow),

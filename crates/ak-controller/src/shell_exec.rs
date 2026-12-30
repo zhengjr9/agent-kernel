@@ -455,9 +455,12 @@ pub struct Ctx {
     pub tty: bool,
     ev: Mutex<Option<SyncSender<Event>>>,
     pub jobs: Mutex<Jobs>,
-    /// 交给读终端的命令的行（None 是 Ctrl-D / 输入结束）
-    term: Mutex<VecDeque<Option<String>>>,
+    /// 终端（或者 stdin 的管道）来的、还没人读的行：读终端的命令（`read`、`cat`、读 `stdin@` 的
+    /// AgentScript）从这里读，shell 空下来时从这里取下一条命令。(行（带换行），提前敲的)；None 是 Ctrl-D
+    term: Mutex<VecDeque<(Option<String>, bool)>>,
     term_cv: Condvar,
+    /// stdin 的管道读完了（之后读终端的命令读到结束）
+    pub eof: std::sync::atomic::AtomicBool,
     pub size: Mutex<(u16, u16)>,
     pub history: Mutex<Vec<String>>,
     /// 有作业时第一次 exit 只是警告
@@ -507,6 +510,7 @@ impl Ctx {
             }),
             term: Mutex::new(VecDeque::new()),
             term_cv: Condvar::new(),
+            eof: Default::default(),
             size: Mutex::new((80, 24)),
             history: Mutex::new(Vec::new()),
             exit_warned: Default::default(),
@@ -561,14 +565,37 @@ impl Ctx {
         self.send(Event::Changed);
     }
 
-    /// 终端那边交给读终端的命令一行（None：输入结束）。
+    /// 终端那边来了一行（None：Ctrl-D）。
     pub fn push_line(&self, l: Option<String>) {
-        self.term.lock().unwrap().push_back(l);
+        self.push_input(l, false);
+    }
+
+    /// 同上；ahead：前台在忙的时候提前敲的（当命令跑时在提示符后面再显示一次）。
+    pub fn push_input(&self, l: Option<String>, ahead: bool) {
+        self.term.lock().unwrap().push_back((l, ahead));
         self.term_cv.notify_all();
+    }
+
+    /// 程序没读走的输入放回最前面。
+    pub fn unread(&self, text: &str) {
+        let mut q = self.term.lock().unwrap();
+        for l in text.split_inclusive('\n').rev() {
+            q.push_front((Some(l.to_string()), false));
+        }
+        self.term_cv.notify_all();
+    }
+
+    /// 拿走最早的一行（shell 取命令、喂给节点上的程序）。
+    pub fn pop_input(&self) -> Option<(Option<String>, bool)> {
+        self.term.lock().unwrap().pop_front()
     }
 
     pub fn has_line(&self) -> bool {
         !self.term.lock().unwrap().is_empty()
+    }
+
+    pub fn input_eof(&self) -> bool {
+        self.eof.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 读终端的一行（`read`、`cat`）：前台时等终端那边交过来；后台作业要读终端时停下（`Stopped (tty input)`）。
@@ -594,8 +621,11 @@ impl Ctx {
                 let bg = job.m.lock().unwrap().bg;
                 let mut q = self.term.lock().unwrap();
                 if !(bg && self.tty) {
-                    if let Some(l) = q.pop_front() {
+                    if let Some((l, _)) = q.pop_front() {
                         return Ok(l.map(String::into_bytes));
+                    }
+                    if self.input_eof() {
+                        return Ok(None);
                     }
                 }
                 if !self.attached() {
@@ -2471,6 +2501,8 @@ impl Interp {
         let st = ctx.st.clone();
         let input = self.fds.get(0).cloned().unwrap_or(Fd::Null);
         let tty_in = matches!(input, Fd::TermIn) && ctx.tty;
+        // 不带 -t 时的标准输入（stdin 的管道）：程序要读时一行一行地喂
+        let term_in = matches!(input, Fd::TermIn) && !ctx.tty;
         let mut source = match &input {
             Fd::PipeR(_) | Fd::Data(_) => Some(input.clone()),
             _ => None,
@@ -2499,7 +2531,7 @@ impl Interp {
         }
         let stdin_env = (src_eof && pre.len() <= MAX_STDIN_ENV)
             .then(|| String::from_utf8_lossy(&pre).into_owned());
-        let interactive = source.is_some() || tty_in;
+        let interactive = source.is_some() || tty_in || term_in;
         let mut envv = self.g.lock().unwrap().export_env();
         envv.extend(env);
         let id = match crate::exec::start_env(
@@ -2538,7 +2570,8 @@ impl Interp {
                 crate::stdio::resize(&mut g, id, c, r);
             }
         }
-        let r = self.pod_loop(id, &mut source, &out, to_term, tty_in, gen);
+        let mut feed = term_in;
+        let r = self.pod_loop(id, &mut source, &mut feed, &out, to_term, tty_in, gen);
         // 收尾：伴随 Pod 删掉，没读的输入还给 shell
         let left = {
             let mut g = st.lock().unwrap();
@@ -2553,16 +2586,21 @@ impl Interp {
                 s.tty_pod = None;
             }
         }
+        if term_in && !left.is_empty() {
+            ctx.unread(&String::from_utf8_lossy(&left));
+        }
         if tty_in && !left.is_empty() && !self.job.m.lock().unwrap().bg {
             ctx.send(Event::Ahead(String::from_utf8_lossy(&left).into_owned()));
         }
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pod_loop(
         &mut self,
         id: u64,
         source: &mut Option<Fd>,
+        feed: &mut bool,
         out: &Fd,
         to_term: bool,
         tty_in: bool,
@@ -2661,6 +2699,23 @@ impl Interp {
                         }
                         Try::Empty => {}
                     }
+                }
+            }
+            // stdin 的管道：程序在等输入、手上的读完了才给下一行（没读走的还是 shell 的）
+            if *feed && waiting && pending == 0 {
+                match ctx.pop_input() {
+                    Some((Some(l), _)) => {
+                        crate::stdio::push(&mut st.lock().unwrap(), id, l.as_bytes())
+                    }
+                    Some((None, _)) => {
+                        crate::stdio::close(&mut st.lock().unwrap(), id);
+                        *feed = false;
+                    }
+                    None if ctx.input_eof() => {
+                        crate::stdio::close(&mut st.lock().unwrap(), id);
+                        *feed = false;
+                    }
+                    None => {}
                 }
             }
             // 后台作业要读终端：停下

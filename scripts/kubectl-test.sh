@@ -1282,7 +1282,7 @@ rc=0; out=$(python3 scripts/drive.py --pty "kubectl exec -it kubectl-web -- sh" 
   '>sleep 1 && "from" "-bg" cat emit &\r' '~[1] ' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 1 && ' '~$ ' \
   '>echo half' '~from-bg' '~$ echo half' '>way\r' '~halfway' '~[1]+  Done                    sleep 1 && ' '~$ ' \
   '>"wa" "it" cat emit stdin@ "got " swap cat emit\r' '~wait' '>\x1a' '~^Z' '~[1]+  Stopped                 "wa" "it"' '~$ ' \
-  '>jobs -l\r' '~ Stopped ' '~$ ' '>bg\r' '~[1]+ "wa" "it"' '~$ ' '>\r' '~[1]+  Stopped (tty input)' '~$ ' \
+  '>jobs -l\r' '~ Stopped ' '~$ ' '>bg\r' '~[1]+ "wa" "it"' '>\r' '~[1]+  Stopped (tty input)' '~$ ' \
   '>fg %1\r' '~stdin@' '>resumed\r' '~got resumed' '~$ ' \
   '>sleep 30 &\r' '~$ ' '>"x" emit stdin@ drop\r' '~x' '>\x03' '~^C' '~$ ' '>jobs\r' '~[1]+  Running                 sleep 30 &' '~$ ' \
   '>exit\r' '~There are running jobs.' '~$ ' '>kill %1\r' '~[1]+  Terminated              sleep 30' '~$ ' \

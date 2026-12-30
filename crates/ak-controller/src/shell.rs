@@ -140,8 +140,6 @@ struct Sh {
     fg: Option<u64>,
     /// 这一行还没跑的与或链
     items: VecDeque<AndOr>,
-    /// 还没交出去的行（第二项：提前敲的，执行时在提示符后面再显示一次，和 readline 一样）
-    queue: VecDeque<(String, bool)>,
     /// 没写完的命令（出了 `PS2` 接着读）
     pending: String,
     /// 一行跑完了，要显示提示符
@@ -176,7 +174,6 @@ impl Sh {
             status: 0,
             fg: None,
             items: VecDeque::new(),
-            queue: VecDeque::new(),
             pending: String::new(),
             need_prompt: false,
             eof: false,
@@ -276,8 +273,8 @@ impl Sh {
                 Event::Ahead(t) => {
                     for l in t.split_inclusive('\n') {
                         if let Some(l) = l.strip_suffix('\n') {
-                            self.queue
-                                .push_back((l.trim_end_matches('\r').into(), true));
+                            let l = format!("{}\n", l.trim_end_matches('\r'));
+                            self.ctx.push_input(Some(l), true);
                         }
                     }
                 }
@@ -594,7 +591,6 @@ impl Sh {
                 break;
             }
             if self.fg.is_some() {
-                self.feed_reader();
                 break;
             }
             if let Some(item) = self.items.pop_front() {
@@ -616,31 +612,34 @@ impl Sh {
                 self.quit(self.status);
                 continue;
             }
-            let Some((line, again)) = self.queue.pop_front() else {
-                if self.eof && !self.pending.is_empty() {
-                    self.unfinished();
-                    if !self.interactive() {
-                        self.quit(2);
-                    }
-                    continue;
+            match self.ctx.pop_input() {
+                Some((Some(l), again)) => {
+                    let l = l.strip_suffix('\n').unwrap_or(&l).to_string();
+                    self.take_line(l, again);
                 }
-                break;
-            };
-            self.take_line(line, again);
+                // 没人读的 Ctrl-D
+                Some((None, _)) => {}
+                None => {
+                    if self.eof && !self.pending.is_empty() {
+                        self.unfinished();
+                        if !self.interactive() {
+                            self.quit(2);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
         }
     }
 
-    /// 前台作业的内置命令在读终端：提前敲的行给它，输入读完了告诉它。
-    fn feed_reader(&mut self) {
-        let (reading, _) = self.focus_reading();
-        if !reading || self.ctx.has_line() {
-            return;
-        }
-        if let Some((l, _)) = self.queue.pop_front() {
-            self.ctx.push_line(Some(format!("{l}\n")));
-        } else if self.eof {
-            self.ctx.push_line(None);
-        }
+    /// stdin 的管道读完了。
+    fn set_eof(&mut self) {
+        self.eof = true;
+        self.ctx
+            .eof
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ctx.notify();
     }
 
     /// 敲了一行（回车，或者管道来的一行）。
@@ -654,12 +653,9 @@ impl Sh {
                 return;
             }
         }
-        if self.focus_reading().0 && self.queue.is_empty() && !self.ctx.has_line() {
-            self.ctx.push_line(Some(format!("{l}\n")));
-            return;
-        }
-        let ahead = self.tty && self.fg.is_some() && !self.script;
-        self.queue.push_back((l, ahead));
+        // 读终端的命令读它；前台在忙、没人读时留着当下一条命令（和真终端一样）
+        let ahead = self.tty && self.fg.is_some() && !self.script && !self.focus_reading().0;
+        self.ctx.push_input(Some(format!("{l}\n")), ahead);
     }
 
     /// 终端上的 Ctrl-D。
@@ -794,7 +790,7 @@ impl Sh {
     /// 都跑完了（不带终端时：输入读完、命令和后台作业都跑完就退出）。
     fn drained(&self) -> bool {
         self.eof
-            && self.queue.is_empty()
+            && !self.ctx.has_line()
             && self.items.is_empty()
             && self.pending.is_empty()
             && self.fg.is_none()
@@ -832,7 +828,9 @@ pub fn run_args<S: Read + Write>(
     let mut sh = Sh::new(st, ns, name, tty, script);
     pty.words = words(&[]);
     let mut pipe_buf: Vec<u8> = Vec::new();
-    sh.eof = !stdin;
+    if !stdin {
+        sh.set_eof();
+    }
     let mut last_input = Instant::now();
     let mut last_ping = Instant::now();
     // 写到终端：普通模式 \n → \r\n，并记下当前行（重画用）；不带 -t 时标准错误走通道 2
@@ -931,7 +929,7 @@ pub fn run_args<S: Read + Write>(
                                 String::from_utf8_lossy(&std::mem::take(&mut pipe_buf)).to_string();
                             evs.push(Ev::Line(l));
                         }
-                        sh.eof = true;
+                        sh.set_eof();
                     }
                     Some((4, data)) => {
                         if let Some((w, h)) = crate::exec::parse_resize(data) {
