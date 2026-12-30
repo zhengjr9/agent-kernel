@@ -4,9 +4,10 @@
 //! 终端（`pty.rs`）负责按键、行编辑、历史和 Tab 补全，回车后的一行按 `shparse.rs` 的语法拆开：
 //!
 //! - 列表 `a ; b`、`a && b`、`a || b`、`! a`，`$?` 是上一条的退出码；管道 `a | b | c`；
-//!   变量 `X=1`、`$X`、`${X}`、`export`、`unset`、`env`、`set`；重定向 `<`、`>`、`>>`（内置命令上）。
+//!   变量 `X=1`、`$X`、`${X}`、`export`、`unset`、`env`、`set`；重定向 `<`、`>`、`>>`（内置命令上）；
+//!   参数展开（`${X:-默认}`、`${#X}`、`${X%%.*}`……）、算术展开 `$((…))`、词首的 `~`（见 `shexp.rs`）。
 //! - 内置命令（`help`、`ls`、`cat`、`echo`、`grep`、`wc`、`head`、`tail`、`sort`、`uniq`、`tee`、`rm`、`cd`、
-//!   `pwd`、`env`、`export`、`unset`、`set`、`true`、`false`、`sleep`、`jobs`、`fg`、`bg`、`kill`、`wait`、
+//!   `pwd`、`env`、`export`、`unset`、`set`、`true`、`false`、`sleep`、`test` / `[`、`printf`、`jobs`、`fg`、`bg`、`kill`、`wait`、
 //!   `hostname`、`whoami`、`uname`、`history`、`clear`、`exit`）在控制面上直接做。读写文件的那些直接读写
 //!   控制面上的卷（emptyDir、PVC、ConfigMap、Secret）；卷在节点本地磁盘上（hostPath、local PV）时翻译成
 //!   AgentScript 的文件工具到节点上做。
@@ -55,9 +56,43 @@ pub const SHELLS: &[&str] = &[
 const IDLE: Duration = Duration::from_secs(1800);
 
 const BUILTINS: &[&str] = &[
-    "help", "exit", "logout", "clear", "history", "cd", "pwd", "ls", "cat", "echo", "rm", "env",
-    "hostname", "whoami", "uname", "export", "unset", "set", "true", "false", "sleep", "jobs",
-    "fg", "bg", "kill", "wait", "grep", "wc", "head", "tail", "sort", "uniq", "tee",
+    "help",
+    "exit",
+    "logout",
+    "clear",
+    "history",
+    "cd",
+    "pwd",
+    "ls",
+    "cat",
+    "echo",
+    "rm",
+    "env",
+    "hostname",
+    "whoami",
+    "uname",
+    "export",
+    "unset",
+    "set",
+    "true",
+    "false",
+    "sleep",
+    "jobs",
+    "fg",
+    "bg",
+    "kill",
+    "wait",
+    "grep",
+    "wc",
+    "head",
+    "tail",
+    "sort",
+    "uniq",
+    "tee",
+    "test",
+    "[",
+    "printf",
+    "\u{0}error",
 ];
 
 /// 管道送给 AgentScript 的输入最多这么多（`stdio.rs` 的输入缓冲一样大）。
@@ -83,6 +118,7 @@ fn words() -> Vec<String> {
     ];
     BUILTINS
         .iter()
+        .filter(|b| !b.starts_with('\0'))
         .chain(tools.iter())
         .chain(core.iter())
         .map(|s| s.to_string())
@@ -767,11 +803,18 @@ impl Sh {
     /// 一段管道 → 要做的几步。变量在这里（跑到这一段时）展开。
     /// `$?` 是这个作业里上一条管道的退出码（作业开始时是会话的）。
     fn build_stage(&self, cmd: &PCmd, input: Option<String>, last: bool, status: i32) -> Stage {
+        // 参数展开、算术展开出错（`${X:?}`、除以 0……）时这条命令不跑，报错，退出码 1
+        let failed: std::cell::RefCell<Option<String>> = Default::default();
         let get = |n: &str| {
             if n == "?" {
-                status.to_string()
-            } else {
-                self.get(n)
+                return status.to_string();
+            }
+            match self.expand(n, status) {
+                Ok(v) => v,
+                Err(e) => {
+                    failed.borrow_mut().get_or_insert(e);
+                    String::new()
+                }
             }
         };
         let mut ops = VecDeque::new();
@@ -831,6 +874,12 @@ impl Sh {
                 )));
             }
         }
+        if let Some(e) = failed.into_inner() {
+            ops = VecDeque::from([Op::Exec(Exec::Builtin(vec![
+                "\u{0}error".into(),
+                format!("sh: {e}"),
+            ]))]);
+        }
         Stage {
             ops,
             input,
@@ -839,6 +888,24 @@ impl Sh {
             status: 0,
             active: None,
         }
+    }
+
+    /// 一个 `$…` 的值：普通变量直接取，`${…}` 的表达式和 `$((…))` 交给 `shexp`。
+    fn expand(&self, n: &str, status: i32) -> Result<String, String> {
+        let plain = n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || matches!(n, "?" | "$" | "!" | "#");
+        if plain {
+            return Ok(self.get(n));
+        }
+        crate::shexp::expand(n, &|x: &str| {
+            if x == "?" {
+                status.to_string()
+            } else if let Some(v) = x.strip_prefix("\u{0}set:") {
+                if self.vars.contains_key(v) { "1" } else { "" }.into()
+            } else {
+                self.get(x)
+            }
+        })
     }
 
     /// 输出：收集起来（给下一段 / 写文件）或者写到终端。
@@ -1629,6 +1696,44 @@ impl Sh {
                 ok(t)
             }
             "true" => ok(String::new()),
+            // 展开出错（见 build_stage）
+            "\u{0}error" => Err(args.join(" ")),
+            "printf" => {
+                let fmt = args
+                    .first()
+                    .ok_or("printf: usage: printf format [arguments]")?;
+                ok(crate::shexp::printf(fmt, &args[1..])?)
+            }
+            "test" | "[" => {
+                let a: Vec<&str> = if name == "[" {
+                    match args.split_last() {
+                        Some((&"]", rest)) => rest.to_vec(),
+                        _ => return Err("[: missing `]'".into()),
+                    }
+                } else {
+                    args.clone()
+                };
+                // 文件测试：控制面上的卷（卷在节点本地磁盘上时当作不存在）
+                let stat = |p: &str| -> Option<(bool, usize)> {
+                    let p = path(p);
+                    match self.fs(st, "read", &p, "") {
+                        Ok(Fs::Done(t)) => return Some((false, t.len())),
+                        _ => {}
+                    }
+                    match self.fs(st, "list", &p, "") {
+                        Ok(Fs::Done(_)) => Some((true, 0)),
+                        _ => None,
+                    }
+                };
+                match crate::shexp::test(&a, &stat) {
+                    Ok(true) => ok(String::new()),
+                    Ok(false) => Ok(BOut::Res(Res {
+                        status: 1,
+                        ..Res::default()
+                    })),
+                    Err(e) => Err(e),
+                }
+            }
             "false" => Ok(BOut::Res(Res {
                 status: 1,
                 ..Res::default()
@@ -2061,12 +2166,14 @@ This is the agent-kernel shell. Lines that are not built-in commands run as Agen
 in this pod (same ServiceAccount, env, capabilities and volumes), for example:
   \"hello\" emit          node emit          \"GREETING\" env@ emit
 Shell syntax: a | b   a ; b   a && b   a || b   ! a   a &   X=1   $X ${X} $? $!
+  ${X:-dflt} ${X:+alt} ${X:?msg} ${#X} ${X#pat} ${X%pat} ${X:1:2}   $((N + 1))   ~
   'single' \"double $X\" \\x   < FILE   > FILE   >> FILE (on built-in commands)
   Pipeline stages run one after another; AgentScript reads its input with stdin@.
 Built-in commands:
   ls [dir]   cat [FILE…]   echo [-n] TEXT   rm FILE…   cd [dir|-]   pwd   tee [-a] FILE…
   grep [-vicnqF] PAT   wc [-lwc]   head|tail [-n N]   sort [-rnu]   uniq [-c]
   env   export [NAME[=V]…]   unset NAME…   set   true   false   sleep SECS
+  test EXPR   [ EXPR ]   printf FORMAT [ARG…]
   jobs [-lp]   fg [%n]   bg [%n]   kill [-SIG] %n|pid   wait [%n…]
   hostname   whoami   uname [-a]   history   clear   help   exit [code]
 Keys: arrows and Home/End edit the line, Up/Down walk the history, Tab completes,
@@ -2418,6 +2525,45 @@ mod tests {
         // exit 的退出码；不带参数时是 $?
         line(&mut sh, &st, "false; exit");
         assert_eq!(sh.exit, Some(1));
+    }
+
+    #[test]
+    fn expansions_test_and_printf() {
+        let st = state();
+        let mut sh = shell(&st);
+        assert_eq!(
+            line(
+                &mut sh,
+                &st,
+                "F=report.tar.gz; N=4; echo ${F%%.*} ${F#*.} ${#F} ${U:-none} ${N:+set} $((N * 3 + 1)) ${F:0:6}"
+            ),
+            "report tar.gz 13 none set 13 report\n$ "
+        );
+        assert_eq!(
+            line(
+                &mut sh,
+                &st,
+                "[ $N -gt 3 ] && echo big; test -z \"$U\" || echo no; [ a = b ]; echo $?"
+            ),
+            "big\n1\n$ "
+        );
+        assert_eq!(
+            line(&mut sh, &st, "printf '%s=%03d\\n' a 7 b 42 | cat"),
+            "a=007\nb=042\n$ "
+        );
+        assert_eq!(
+            line(
+                &mut sh,
+                &st,
+                "echo ${U:?is required}; echo $? $((1 / 0)); echo after"
+            ),
+            "sh: U: is required\nsh: division by 0\nafter\n$ "
+        );
+        assert_eq!(
+            line(&mut sh, &st, "HOME=/data; echo ~ ~/x '~'"),
+            "/data /data/x ~\n$ "
+        );
+        assert_eq!(line(&mut sh, &st, "[ 1 -lt 2"), "[: missing `]'\n$ ");
     }
 
     #[test]

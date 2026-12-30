@@ -108,6 +108,8 @@ pub mod lifecycle;
 pub mod svcaff;
 // OpenAPI v2（由 v3 的文档合成）
 pub mod openapi2;
+// 内置 shell 的参数展开、算术展开、test、printf
+pub mod shexp;
 
 use std::sync::{Arc, Mutex};
 

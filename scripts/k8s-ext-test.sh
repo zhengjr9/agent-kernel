@@ -628,4 +628,20 @@ has "^406$" curl -sk --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorizat
   && pass "a protobuf-only request for /openapi/v2 gets 406" || fail "v2 protobuf"
 kubectl delete crd widgets.example.com >/dev/null
 
+echo "== built-in shell: parameter and arithmetic expansion, test, printf"
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: shellpod}\nspec:\n  containers: [{name: agent, ports: [{containerPort: 8080}]}]\n  program: x emit\n' | kubectl apply -f - >/dev/null
+wait_for "shellpod runs" 30 has "^Running$" jp pod/shellpod '{.status.phase}'
+cat > $T/script.sh <<'SH'
+F=backup.tar.gz
+echo "${F%%.*} ${F##*.} ${#F} ${MISSING:-default} $((6 * 7))" ~
+N=3
+[ $N -lt 5 ] && printf '%s:%03d\n' small $N
+test "$F" = x || echo "not x"
+echo ${MISSING:?must be set}
+SH
+out=$(kubectl exec -i shellpod -- sh < $T/script.sh 2>&1) || true
+[[ $out == *"backup gz 13 default 42 /root"*"small:003"*"not x"*"MISSING: must be set"* ]] \
+  && pass "sh: \${X%%pat} \${X##pat} \${#X} \${X:-d} \$((…)) ~ [ ] test printf \${X:?}" || fail "shell expansions: $out"
+kubectl delete pod shellpod --wait=false >/dev/null
+
 echo "k8s extensions test passed"
