@@ -268,7 +268,7 @@ spec:
   program: |
     "team " "REQUEST_METHOD" env@ cat emit
 Y
-wait_for "the team backend is Running" 30 has "gw-team +Running" kubectl -n team get pod gw-team
+wait_for "the team backend is Running" 30 has "gw-team +[0-9]+/[0-9]+ +Running" kubectl -n team get pod gw-team
 wait_for "a route from another namespace attaches to a listener with from: All" 10 bash -c \
   '[[ $(kubectl get gtw web -o jsonpath="{.status.listeners[2].attachedRoutes}") == 1 ]]'
 has "^team GET" curlq -H 'Host: x.other.test' http://127.0.152.1:15302/ && has "no matching HTTPRoute rule" curlq -H 'Host: y.other.test' http://127.0.152.1:15302/ && pass "the route's hostnames restrict which hosts it serves" || fail "route hostnames"
