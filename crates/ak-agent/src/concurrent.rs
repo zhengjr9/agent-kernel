@@ -336,6 +336,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         own6: job.ip6.as_deref(),
         image: job.img.is_some(),
         invokes: alloc::collections::VecDeque::new(),
+        ctr_kills: alloc::collections::VecDeque::new(),
     };
     // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777，都属于 root
     host.plat.fs_cred(0, 0);
@@ -435,6 +436,12 @@ impl Host for Released<'_, '_> {
     fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
         self.rt.lock();
         let r = self.host.take_invoke();
+        self.rt.unlock();
+        r
+    }
+    fn take_ctr_kill(&mut self) -> Option<(String, String, u64)> {
+        self.rt.lock();
+        let r = self.host.take_ctr_kill();
         self.rt.unlock();
         r
     }

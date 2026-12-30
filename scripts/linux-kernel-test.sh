@@ -465,6 +465,61 @@ spec:
 waitdone one-prev 600
 phase_is one-prev Succeeded && has '^first run' kubectl logs one-prev --previous && has '^second run' kubectl logs one-prev \
   && pass "a single-container pod: kubectl logs --previous after a restart" || fail "one-prev: $(kubectl logs one-prev --previous 2>&1)"
+
+# 按容器的探针：第二个容器（sidecar 镜像）的 readinessProbe 前 6 次 503，它 Ready 之前 Pod 不 Ready、它的 ready 是 false、
+# 第一个容器的 ready 是 true
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-ready}
+spec:
+  containers:
+  - {name: web, image: $IMG, command: [ktest, serve, '9300', mc-r]}
+  - name: api
+    image: $SIDE
+    command: [ktest, httpd, '9301', '1000000', '6']
+    ports: [{name: api, containerPort: 9301}]
+    readinessProbe: {httpGet: {path: /ready, port: api}, periodSeconds: 1, failureThreshold: 1}"
+wait_for "a container's own readinessProbe: while it fails, the pod is not Ready, that container is not ready and the other one is" 120 \
+  bash -c "[[ \$(kubectl get pod mc-ready -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status} {.status.containerStatuses[*].ready} {.status.containerStatuses[1].state.running.startedAt}') == 'False true false 20'* ]]"
+wait_for "once the second container's probe passes, the pod is Ready with both containers ready" 90 \
+  bash -c "[[ \$(kubectl get pod mc-ready -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status} {.status.containerStatuses[*].ready}') == 'True true true' ]]"
+has 'Readiness probe failed \(container api\): HTTP probe failed with statuscode: 503' kubectl get events --field-selector involvedObject.name=mc-ready \
+  && pass "the Unhealthy events name the container" || fail "events: $(kubectl get events --field-selector involvedObject.name=mc-ready 2>&1 | tail -5)"
+kubectl delete pod mc-ready --wait=false >/dev/null
+
+# 按容器的 liveness 和 preStop：live 的 livenessProbe 前 3 次 200 然后 500，节点只重启这个容器（Pod 不重新调度，
+# 另一个容器不重启）；删 Pod 时第二个容器的 preStop（sleep 4）先做完，然后两个容器收到 SIGTERM
+apply "apiVersion: v1
+kind: Pod
+metadata: {name: mc-live}
+spec:
+  terminationGracePeriodSeconds: 20
+  containers:
+  - {name: steady, image: $IMG, command: [ktest, serve, '9310', mc-l]}
+  - name: live
+    image: $SIDE
+    command: [ktest, httpd, '9311', '3', '0']
+    ports: [{containerPort: 9311}]
+    livenessProbe: {httpGet: {path: /live, port: 9311}, periodSeconds: 1, failureThreshold: 2}
+    lifecycle: {preStop: {sleep: {seconds: 4}}}"
+UID0=$(jp mc-live '{.metadata.uid}')
+wait_for "a failing livenessProbe on the second container restarts only that container, on the node" 150 \
+  bash -c "[[ \$(kubectl get pod mc-live -o jsonpath='{.status.containerStatuses[0].restartCount} {.status.containerStatuses[1].restartCount}') == '0 '[1-9]* ]]"
+[[ $(jp mc-live '{.metadata.uid} {.status.phase}') == "$UID0 Running" ]] && has '^httpd: GET /live HTTP/1.. -> 500' kubectl logs mc-live -c live --previous \
+  && pass "the pod is not rescheduled (same uid, Running); kubectl logs --previous shows the failing answers before the restart" \
+  || fail "mc-live: $(jp mc-live '{.metadata.uid} {.status.phase}') / $UID0 $(kubectl logs mc-live -c live --previous 2>&1 | tail -3)"
+has 'Container live failed liveness probe, will be restarted' kubectl get events --field-selector involvedObject.name=mc-live \
+  && grep -q '\[pod\] stopping container live: container live failed liveness probe' "$OUT/lk-node.log" \
+  && pass "a Killing event names the container and the node stops it" || fail "killing: $(kubectl get events --field-selector involvedObject.name=mc-live 2>&1 | tail -5)"
+wait_for "the restarted container runs again" 60 bash -c "[[ \$(kubectl get pod mc-live -o jsonpath='{.status.containerStatuses[1].state.running.startedAt}') == 20* ]]"
+L0=$(wc -l <"$OUT/lk-node.log")
+T0=$(date +%s)
+kubectl delete pod mc-live --wait=false >/dev/null
+wait_for "deleting the pod: Terminating while the second container's preStop sleeps" 10 has "mc-live +[0-9/]+ +Terminating" kubectl get pod mc-live
+wait_for "after the preStop both containers get SIGTERM and the pod is gone" 60 bash -c "! kubectl get pod mc-live >/dev/null 2>&1"
+D=$(( $(date +%s) - T0 ))
+tail -n +$L0 "$OUT/lk-node.log" | tr -d '\r' | grep -qE '\[pod\] container steady \(main\) exited with code 0$' && (( D >= 4 && D <= 30 )) \
+  && pass "the pod went away after the 4s preStop (${D}s), its containers exiting 0 from SIGTERM" || fail "preStop: ${D}s $(tail -n +$L0 "$OUT/lk-node.log" | grep '\[pod\]' | tail -5)"
 fi
 
 if section relay "egress through the control plane (a node without an uplink: serial link)"; then

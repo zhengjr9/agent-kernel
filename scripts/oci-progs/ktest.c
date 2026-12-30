@@ -16,6 +16,8 @@
  *   ktest tcp IP PORT / ktest udp IP PORT  连集群外的地址（节点做源地址转换）：发一行，读回显，打印结果或者 errno
  *   ktest serve PORT NAME  多容器 Pod 的 sidecar：在 TCP PORT 和抽象名字 @NAME 的 AF_UNIX 上，每条连接读一行、
  *                     回 `side:<那一行>`；SIGTERM 时打印 `serve: SIGTERM` 退出 0
+ *   ktest httpd PORT LIVE READY  按容器的探针用的 HTTP 服务器：GET /live 前 LIVE 次回 200、以后回 500，
+ *                     GET /ready 前 READY 次回 503、以后回 200，别的路径回 200；SIGTERM 时打印 `httpd: SIGTERM` 退出 0
  *   ktest uconn NAME  连抽象名字 @NAME 的 AF_UNIX socket，发一行，打印回答
  *   ktest bulk IP PORT N  连过去发一行 `N`，用 poll + 非阻塞 read 读到对方关闭，打印收到的字节数和按字节的和
  *                     （测经控制面转出去的连接上的大块数据）
@@ -478,6 +480,39 @@ static int serve(int port, const char *name) {
   return 0;
 }
 
+static int httpd(int port, long live, long ready) {
+  struct sigaction sa = {.sa_handler = on_term};
+  sigaction(SIGTERM, &sa, 0);
+  int t = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+  CHECK(bind(t, (struct sockaddr *)&a, sizeof a) == 0 && listen(t, 8) == 0, "listen on %d", port);
+  printf("httpd: listening on %d (pid %d)\n", port, getpid());
+  long nlive = 0, nready = 0;
+  while (!got_term) {
+    struct pollfd p = {.fd = t, .events = POLLIN};
+    if (poll(&p, 1, -1) <= 0 || !(p.revents & POLLIN)) continue;
+    int c = accept(t, 0, 0);
+    if (c < 0) continue;
+    char buf[512] = {0};
+    ssize_t k = read(c, buf, sizeof buf - 1);
+    if (k > 0) {
+      int code = 200;
+      if (!strncmp(buf, "GET /live", 9)) code = nlive++ < live ? 200 : 500;
+      else if (!strncmp(buf, "GET /ready", 10)) code = nready++ < ready ? 503 : 200;
+      char out[200];
+      int n = snprintf(out, sizeof out, "HTTP/1.0 %d X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n%d\n", code,
+                       code / 100);
+      if (write(c, out, n) < 0) printf("httpd: write error %d\n", errno);
+      buf[strcspn(buf, "\r\n")] = 0;
+      printf("httpd: %s -> %d\n", buf, code);
+    }
+    close(c);
+  }
+  printf("httpd: SIGTERM\n");
+  return 0;
+}
+
 static int uconn(const char *name) {
   int u = socket(AF_UNIX, SOCK_STREAM, 0);
   struct sockaddr_un ua = {.sun_family = AF_UNIX};
@@ -580,6 +615,7 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "tcp") || !strcmp(argv[1], "udp")) return egress(argv[1][0] == 't', argv[2], atoi(argv[3]));
   if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   if (!strcmp(argv[1], "serve")) return serve(atoi(argv[2]), argc > 3 ? argv[3] : "ktest");
+  if (!strcmp(argv[1], "httpd")) return httpd(atoi(argv[2]), atol(argv[3]), atol(argv[4]));
   if (!strcmp(argv[1], "uconn")) return uconn(argv[2]);
   if (!strcmp(argv[1], "fsgsbase")) return fsgsbase();
   if (!strcmp(argv[1], "bulk")) return bulk(argv[2], atoi(argv[3]), atol(argv[4]));

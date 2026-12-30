@@ -39,6 +39,8 @@ pub struct Ctr {
     pub ports: Vec<(u16, bool)>,
     /// 容器的 securityContext（没写时是 Pod 级的）
     pub run_as: Option<(u32, u32)>,
+    /// 这个容器的探针和 `lifecycle` 钩子（控制面跑，见 lifecycle.rs）
+    pub life: crate::lifecycle::Spec,
     /// 原样的 JSON（Pod 的 spec 里原样输出）
     pub raw: String,
 }
@@ -134,6 +136,23 @@ fn parse_one(spec: &Json, c: &Json, kind: &str, what: &str) -> Result<Ctr, Strin
             p.get("protocol").and_then(Json::str) == Some("UDP"),
         ));
     }
+    // 探针和钩子：用 lifecycle.rs 的解析（把这个容器当成 containers[0]），报错时换成这个容器的路径。
+    // 普通的 init 容器不能写（和 k8s 一样），sidecar 可以
+    let life = crate::lifecycle::parse(&one).map_err(|e| e.replace("spec.containers[0]", what))?;
+    if kind == "init" {
+        for k in [
+            "readinessProbe",
+            "livenessProbe",
+            "startupProbe",
+            "lifecycle",
+        ] {
+            if c.get(k).is_some_and(|v| *v != Json::Null) {
+                return Err(format!(
+                    "{what}.{k}: Forbidden: may not be set for init containers without restartPolicy=Always"
+                ));
+            }
+        }
+    }
     match (kind, c.get("restartPolicy").and_then(Json::str)) {
         (_, None) | ("sidecar", Some("Always")) => {}
         (_, Some(p)) => {
@@ -155,6 +174,7 @@ fn parse_one(spec: &Json, c: &Json, kind: &str, what: &str) -> Result<Ctr, Strin
         mem_lim: res.mem_lim,
         ports,
         run_as: run_as(Some(c), spec)?,
+        life,
         raw: c.to_string(),
     })
 }
@@ -386,6 +406,16 @@ pub fn on_ctr(s: &mut State, node: &str, m: &ak_proto::Msg) {
 }
 
 /// 是不是多容器的 Pod
+/// 每个容器现在的状态：(名字, 状态 waiting / running / terminated, restartCount)
+pub fn ctr_states(t: &Task) -> Option<Vec<(String, String, u32)>> {
+    Some(
+        snapshot(t)?
+            .into_iter()
+            .map(|c| (c.name, c.state, c.restarts))
+            .collect(),
+    )
+}
+
 pub fn is_multi(t: &Task) -> bool {
     t.spec.image.as_ref().is_some_and(|p| !p.more.is_empty())
 }
@@ -482,6 +512,7 @@ fn one_status(t: &Task, c: &CState) -> String {
         }
     };
     let running = state == "running";
+    let ctr_ok = crate::lifecycle::ctr_flags(t, &c.name);
     let last = c
         .last
         .as_ref()
@@ -511,15 +542,9 @@ fn one_status(t: &Task, c: &CState) -> String {
                 format!("oci://task-{}/{}", t.id, c.name)
             },
         )
-        .raw(
-            "ready",
-            if running && c.kind != "init" {
-                "true"
-            } else {
-                "false"
-            },
-        )
-        .raw("started", if running { "true" } else { "false" })
+        // ready / started 还要看这个容器的 readinessProbe / startupProbe（lifecycle.rs）
+        .b("ready", running && ctr_ok.0)
+        .b("started", running && ctr_ok.1)
         .n("restartCount", c.restarts as u64)
         .raw("state", &st)
         .raw("lastState", &last);
@@ -624,6 +649,58 @@ pub fn ctr_mounts(t: &Task, path: &str) -> Option<(Vec<Mount>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_and_hooks_per_container() {
+        use crate::lifecycle::Handler;
+        let spec = Json::parse(
+            r#"{"initContainers":[{"name":"proxy","image":"r/b:1","restartPolicy":"Always","ports":[{"name":"p","containerPort":9000}],
+                                   "readinessProbe":{"tcpSocket":{"port":"p"}}}],
+                "containers":[{"name":"app","image":"r/a:1"},
+                              {"name":"api","image":"r/c:1","ports":[{"name":"web","containerPort":8080}],
+                               "livenessProbe":{"httpGet":{"path":"/live","port":"web"},"failureThreshold":2},
+                               "lifecycle":{"preStop":{"sleep":{"seconds":4}}}}]}"#,
+        )
+        .unwrap();
+        let v = parse(&spec, "app").unwrap();
+        // 端口名按这个容器自己的端口找
+        assert_eq!(
+            v[0].life.readiness.as_ref().unwrap().handler,
+            Handler::Tcp { port: 9000 }
+        );
+        let l = v[1].life.liveness.as_ref().unwrap();
+        assert_eq!(
+            (l.handler.clone(), l.failure),
+            (
+                Handler::Http {
+                    path: "/live".into(),
+                    port: 8080,
+                    scheme: "HTTP".into()
+                },
+                2
+            )
+        );
+        assert_eq!(v[1].life.pre_stop, Some(Handler::Sleep(4)));
+        // 错误带这个容器的路径；普通的 init 容器不能写探针和钩子
+        let bad = Json::parse(
+            r#"{"containers":[{"name":"app","image":"r/a:1"},{"name":"b","image":"r/a:1","readinessProbe":{"httpGet":{"port":"nope"}}}]}"#,
+        )
+        .unwrap();
+        let e = parse(&bad, "app").unwrap_err();
+        assert!(
+            e.starts_with("spec.containers[1].readinessProbe.httpGet.port"),
+            "{e}"
+        );
+        let init = Json::parse(
+            r#"{"initContainers":[{"name":"i","image":"r/a:1","livenessProbe":{"tcpSocket":{"port":1}}}],"containers":[{"name":"app","image":"r/a:1"}]}"#,
+        )
+        .unwrap();
+        let e = parse(&init, "app").unwrap_err();
+        assert!(
+            e.contains("spec.initContainers[0].livenessProbe: Forbidden"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn parse_containers() {

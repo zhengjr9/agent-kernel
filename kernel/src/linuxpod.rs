@@ -100,6 +100,8 @@ struct CtrHost {
     last_log: u64,
     stop: Option<String>,
     grace_ms: u64,
+    /// 控制面因为探针失败要停这个容器（`KILLCTR`）时给的宽限期：这一次运行用它代替 Pod 的
+    kill_grace_ms: Option<u64>,
 }
 
 impl CtrHost {
@@ -175,7 +177,7 @@ impl Host for CtrHost {
         if self.real().cancelled().is_some() {
             return self.real().cancel_grace_ms();
         }
-        Some(self.grace_ms)
+        Some(self.kill_grace_ms.unwrap_or(self.grace_ms))
     }
     fn pod_ip(&self) -> Option<String> {
         self.real().pod_ip()
@@ -273,6 +275,7 @@ fn start(sh: *mut Shared, c: &mut Ctr, caps: &[String], fuel: u64, max_out: usiz
     c.running = true;
     c.started = crate::clock::millis().max(1);
     c.host.stop = None;
+    c.host.kill_grace_ms = None;
     report(c, "running", "", None, "");
     let caps: Vec<String> = caps.to_vec();
     let ptr = SendPtr(sh, c as *mut Ctr);
@@ -415,6 +418,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
                     last_log: 0,
                     stop: None,
                     grace_ms,
+                    kill_grace_ms: None,
                 },
                 def,
                 st: St::Waiting,
@@ -533,6 +537,17 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
                 if c.def.kind == Kind::Init && code != 0 && init_failed.is_none() {
                     init_failed = Some((c.def.name.clone(), code, msg));
                 }
+            }
+        }
+        // 控制面要停掉的容器（liveness / startup 探针失败）：停这一次运行，结束后按重启策略重启
+        while let Some((name, why, grace)) = unsafe { (*(*sh).real).take_ctr_kill() } {
+            match ctrs.iter_mut().find(|c| c.def.name == name) {
+                Some(c) if c.running && c.host.stop.is_none() => {
+                    crate::println!("[pod] stopping container {name}: {why}");
+                    c.host.kill_grace_ms = Some(grace.saturating_mul(1000));
+                    c.host.stop = Some(why);
+                }
+                _ => crate::println!("[pod] KILLCTR for container {name}, which is not running"),
             }
         }
         let running = ctrs.iter().filter(|c| c.running).count();

@@ -358,6 +358,11 @@ pub trait Host {
     /// 多容器 Pod 里一个容器的报告（节点的运行时发给控制面）：`what` 是 `state`（状态一行）或
     /// `log`（新的一段输出），`ctr` 是容器名。只有节点 agent 的任务宿主实现
     fn ctr_report(&mut self, _ctr: &str, _what: &str, _text: &str) {}
+    /// 控制面要停掉多容器 Pod 里的一个容器（它的 liveness / startup 探针失败了）：(容器名, 原因, 宽限期秒数)。
+    /// 节点的运行时在编排时取走，停掉那个容器、按重启策略重启。只有节点 agent 的任务宿主实现
+    fn take_ctr_kill(&mut self) -> Option<(String, String, u64)> {
+        None
+    }
     /// 集群外的 TCP 连接经控制面转出去（节点没有上联网卡时，Linux 镜像容器的 `connect`）：`op` 是
     /// `open`（`data` 是 `地址:端口`，回连接号）、`send`、`recv`（最多等 `wait_ms` 毫秒，回收到的字节，
     /// 对方关了时回 Err("eof")）、`shut`（关写方向）、`close`。只有节点 agent 的任务宿主实现

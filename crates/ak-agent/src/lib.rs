@@ -810,7 +810,14 @@ impl Io {
                 .filter(|m| {
                     matches!(
                         m.verb,
-                        "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM" | "KEEPALIVE" | "TOOLCALL"
+                        "ANSWER"
+                            | "CANCEL"
+                            | "STOP"
+                            | "CONT"
+                            | "STREAM"
+                            | "KEEPALIVE"
+                            | "TOOLCALL"
+                            | "KILLCTR"
                     ) || (m.verb == "INVOKE"
                         && m.get_u64("task").is_some_and(|t| self.images.contains(&t)))
                 })
@@ -1204,7 +1211,14 @@ impl Agent {
         if self.io.routed
             && matches!(
                 m.verb,
-                "ANSWER" | "CANCEL" | "STOP" | "CONT" | "STREAM" | "KEEPALIVE" | "TOOLCALL"
+                "ANSWER"
+                    | "CANCEL"
+                    | "STOP"
+                    | "CONT"
+                    | "STREAM"
+                    | "KEEPALIVE"
+                    | "TOOLCALL"
+                    | "KILLCTR"
             )
             || (m.verb == "INVOKE"
                 && m.get_u64("task")
@@ -1915,6 +1929,7 @@ impl Agent {
                         own6: own6.as_deref(),
                         image: img.is_some(),
                         invokes: VecDeque::new(),
+                        ctr_kills: VecDeque::new(),
                     };
                     match (bin, p) {
                         (Some((path, args)), _) => run_binary(
@@ -2551,6 +2566,8 @@ struct TaskHost<'a> {
     /// 跑的是 Linux 镜像容器：控制面转给这个 Pod 的 INVOKE 交给它自己监听的端口（[`Host::take_invoke`]）
     image: bool,
     invokes: VecDeque<ak_vm::Invoke>,
+    /// 控制面要停掉的多容器 Pod 里的容器（`KILLCTR`）：(容器名, 原因, 宽限期秒数)
+    ctr_kills: VecDeque<(String, String, u64)>,
 }
 
 /// `stdin@` 等一行输入最多等多久（有人在终端前慢慢打字）
@@ -3196,6 +3213,10 @@ impl Host for TaskHost<'_> {
 
     fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
         self.invokes.pop_front()
+    }
+
+    fn take_ctr_kill(&mut self) -> Option<(String, String, u64)> {
+        self.ctr_kills.pop_front()
     }
 
     fn invoked(&mut self, call: u64, code: u16, body: &str) {
@@ -3958,6 +3979,14 @@ impl TaskHost<'_> {
                         });
                     }
                     handled = true;
+                } else if m.verb == "KILLCTR" && m.get_u64("task") == Some(self.task) {
+                    // 多容器 Pod 的一个容器的探针失败了：运行时下一次编排时取走（kernel/src/linuxpod.rs）
+                    self.ctr_kills.push_back((
+                        m.get("name").unwrap_or("").to_string(),
+                        m.get_text("why").unwrap_or_default(),
+                        m.get_u64("grace").unwrap_or(1),
+                    ));
+                    handled = true;
                 } else if m.verb == "STREAM" && m.get_u64("task") == Some(self.task) {
                     // 有人要实时看这个任务的输出：下一次 flush 把到目前为止的都送出去
                     self.stream = true;
@@ -4157,6 +4186,7 @@ impl TaskHost<'_> {
                     own6: Some(srv.ip6.as_str()).filter(|x| !x.is_empty()),
                     image: false,
                     invokes: VecDeque::new(),
+                    ctr_kills: VecDeque::new(),
                 };
                 ak_vm::run(&p, Vec::new(), &lim, &mut host)
             }

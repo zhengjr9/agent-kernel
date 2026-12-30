@@ -1278,7 +1278,9 @@ fn pod_conditions(t: &Task) -> String {
         ""
     };
     // 多容器 Pod：init 容器都跑完才 Initialized，主容器和 sidecar 都在跑才 Ready
-    let (initialized, ready) = crate::oci::multi::conditions(t).unwrap_or((true, running));
+    // 多容器 Pod 的 Ready 也看每个容器的 readinessProbe（lifecycle::ready）
+    let initialized = crate::oci::multi::conditions(t).is_none_or(|c| c.0);
+    let ready = running;
     json::arr([
         cond("Initialized", initialized, ""),
         cond("Ready", ready, done),

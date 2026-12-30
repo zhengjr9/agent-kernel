@@ -71,13 +71,23 @@ pub struct Spec {
 /// Pod 运行时的生命周期状态（持久化的只有 `deleting`）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PodLife {
+    /// 每个容器的探针结果，按容器的下标（0 是 containers[0]，多容器 Pod 里 `PodImage::more[i]` 是 i+1）
+    pub ctrs: BTreeMap<u16, CtrLife>,
+    pub deleting: Option<Deleting>,
+}
+
+/// 一个容器的探针结果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CtrLife {
+    /// 结果属于容器的哪一次运行（单容器 Pod 是 Task::attempts；多容器 Pod 里高 32 位是
+    /// Task::attempts、低 32 位是节点报的这个容器的 restartCount）
+    pub gen: u64,
     /// readinessProbe 的结果（没有 readinessProbe 时看 `started`）
     pub ready: bool,
     /// startupProbe 过了（没有 startupProbe 时一跑起来就是）
     pub started: bool,
-    /// 探针结果属于哪一次运行（Task::attempts）
-    pub run: u32,
-    pub deleting: Option<Deleting>,
+    /// 这一次运行已经因为 liveness / startup 失败叫节点停掉了（多容器 Pod），等它重启
+    pub killed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,12 +104,14 @@ pub struct Deleting {
 /// 控制面进程里的探针状态（不持久化：换了主副本从头探）
 #[derive(Default)]
 pub struct Runtime {
-    probes: BTreeMap<(u64, u8), ProbeRt>,
-    hooks: BTreeMap<u64, (mpsc::Receiver<(u16, String)>, Instant)>,
+    /// (Pod, 容器下标, 探针种类；9 是 postStart)
+    probes: BTreeMap<(u64, u16, u8), ProbeRt>,
+    /// preStop 的 httpGet：(Pod, 容器下标) → 等着的回答和最晚的时刻；None 是已经做完了
+    hooks: BTreeMap<(u64, u16), Option<(mpsc::Receiver<(u16, String)>, Instant)>>,
 }
 
 struct ProbeRt {
-    run: u32,
+    gen: u64,
     next: Instant,
     succ: u32,
     fail: u32,
@@ -355,21 +367,110 @@ pub fn container_fields(s: &Spec) -> String {
 
 // ------------------------------------------------------------------ 状态
 
-/// Pod 现在算不算 Ready（Ready 条件、containerStatuses[].ready、Service 端点、Deployment 的可用副本）
+/// 跑探针和钩子的一个容器
+struct Target {
+    /// 0 是 containers[0]；多容器 Pod 里 `PodImage::more[i]` 是 i+1
+    idx: u16,
+    name: String,
+    /// `main`、`sidecar`、`init`
+    kind: String,
+    life: Spec,
+    /// 这个容器现在的这一次运行（见 [`CtrLife::gen`]）
+    gen: u64,
+    running: bool,
+}
+
+fn has_probes(l: &Spec) -> bool {
+    l.readiness.is_some() || l.liveness.is_some() || l.startup.is_some()
+}
+
+/// Pod 里要跑探针和钩子的容器。单容器 Pod 只有一个（AgentScript 的 Pod 也是）；多容器 Pod 每个容器
+/// 各自的探针和钩子（`PodImage::more[i].life`），在不在跑看节点报的容器状态（oci/multi.rs）。
+fn targets(t: &Task) -> Vec<Target> {
+    let running = t.phase == Phase::Running;
+    let Some(pi) = t.spec.image.as_ref().filter(|p| !p.more.is_empty()) else {
+        return vec![Target {
+            idx: 0,
+            name: "agent".into(),
+            kind: "main".into(),
+            life: t.spec.life.clone(),
+            gen: t.attempts as u64,
+            running,
+        }];
+    };
+    let states = crate::oci::multi::ctr_states(t).unwrap_or_default();
+    let one = |idx: u16, name: &str, kind: &str, life: &Spec| {
+        let st = states.iter().find(|c| c.0 == name);
+        Target {
+            idx,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            life: life.clone(),
+            gen: ((t.attempts as u64) << 32) | st.map_or(0, |c| c.2 as u64),
+            running: running && st.is_some_and(|c| c.1 == "running"),
+        }
+    };
+    let mut out = vec![one(0, &pi.name, "main", &t.spec.life)];
+    for (i, c) in pi.more.iter().enumerate() {
+        out.push(one(i as u16 + 1, &c.name, &c.kind, &c.life));
+    }
+    out
+}
+
+/// 一个容器算不算 Ready：在跑，readinessProbe / startupProbe 过了（这一次运行的结果）
+fn ctr_ready(t: &Task, tg: &Target) -> bool {
+    if !tg.running {
+        return false;
+    }
+    let l = &tg.life;
+    if l.readiness.is_none() && l.startup.is_none() {
+        return true;
+    }
+    t.life
+        .ctrs
+        .get(&tg.idx)
+        .is_some_and(|c| c.gen == tg.gen && c.started && (l.readiness.is_none() || c.ready))
+}
+
+fn ctr_started(t: &Task, tg: &Target) -> bool {
+    tg.running
+        && (tg.life.startup.is_none()
+            || t.life
+                .ctrs
+                .get(&tg.idx)
+                .is_some_and(|c| c.gen == tg.gen && c.started))
+}
+
+/// Pod 现在算不算 Ready（Ready 条件、containerStatuses[].ready、Service 端点、Deployment 的可用副本）。
+/// 多容器 Pod：init 容器都跑完了，主容器和 sidecar 都在跑、都 Ready。
 pub fn ready(t: &Task) -> bool {
     if t.phase != Phase::Running || t.life.deleting.is_some() {
         return false;
     }
-    let l = &t.spec.life;
-    if l.readiness.is_none() && l.startup.is_none() {
-        return true;
+    if !crate::oci::multi::is_multi(t) {
+        return targets(t).first().is_some_and(|tg| ctr_ready(t, tg));
     }
-    t.life.run == t.attempts && t.life.started && (l.readiness.is_none() || t.life.ready)
+    let initialized = crate::oci::multi::conditions(t).is_none_or(|c| c.0);
+    initialized
+        && targets(t)
+            .iter()
+            .filter(|tg| tg.kind != "init")
+            .all(|tg| ctr_ready(t, tg))
 }
 
 pub fn started(t: &Task) -> bool {
-    t.phase == Phase::Running
-        && (t.spec.life.startup.is_none() || (t.life.run == t.attempts && t.life.started))
+    t.phase == Phase::Running && targets(t).first().is_some_and(|tg| ctr_started(t, tg))
+}
+
+/// 多容器 Pod 里一个容器的 `ready` 和 `started`（containerStatuses）
+pub fn ctr_flags(t: &Task, name: &str) -> (bool, bool) {
+    match targets(t).iter().find(|tg| tg.name == name) {
+        Some(tg) => (
+            tg.kind != "init" && t.life.deleting.is_none() && ctr_ready(t, tg),
+            ctr_started(t, tg),
+        ),
+        None => (false, false),
+    }
 }
 
 pub fn terminating(t: &Task) -> bool {
@@ -414,7 +515,13 @@ pub fn delete(s: &mut State, id: u64, grace: Option<u64>) -> bool {
     let Some(t) = s.tasks.get(&id) else {
         return false;
     };
-    let wants = t.spec.life.grace.is_some() || t.spec.life.pre_stop.is_some();
+    // 写了宽限期，或者哪个容器写了 preStop
+    let wants = t.spec.life.grace.is_some()
+        || t.spec.life.pre_stop.is_some()
+        || t.spec
+            .image
+            .as_ref()
+            .is_some_and(|p| p.more.iter().any(|c| c.life.pre_stop.is_some()));
     let spec_grace = t
         .spec
         .life
@@ -498,7 +605,7 @@ fn tick_deleting(s: &mut State) {
         let t = s.tasks[&id].clone();
         let d = t.life.deleting.clone().unwrap();
         if t.phase != Phase::Running || now >= d.since + d.grace {
-            s.life_rt.hooks.remove(&id);
+            s.life_rt.hooks.retain(|k, _| k.0 != id);
             if t.phase == Phase::Running {
                 s.event_for(
                     Some(ObjRef::pod(&t)),
@@ -515,44 +622,56 @@ fn tick_deleting(s: &mut State) {
             continue;
         }
         if !d.hook_done {
-            let done = match &t.spec.life.pre_stop {
-                None | Some(Handler::Exec(_)) | Some(Handler::Grpc { .. }) => true,
-                Some(Handler::Tcp { .. }) => true,
-                Some(Handler::Sleep(n)) => now >= d.since + n,
-                Some(Handler::Http { path, port, .. }) => match s.life_rt.hooks.get(&id) {
-                    None => match http(s, &t, path, *port) {
-                        Some(rx) => {
-                            let until = Instant::now() + Duration::from_secs(d.grace);
-                            s.life_rt.hooks.insert(id, (rx, until));
-                            false
-                        }
-                        None => true,
-                    },
-                    Some((rx, until)) => match rx.try_recv() {
-                        Ok((code, body)) => {
-                            if !(200..400).contains(&code) {
-                                s.event_for(
-                                    Some(ObjRef::pod(&t)),
-                                    "control-plane",
-                                    "kubelet",
-                                    "FailedPreStopHook",
-                                    &format!(
-                                        "PreStopHook failed: HTTP {code} {}",
-                                        body.chars().take(100).collect::<String>()
-                                    ),
-                                );
+            // 每个在跑的容器（不算 init 容器）的 preStop 一起跑，都做完了才往下
+            let mut all = true;
+            for tg in targets(&t) {
+                if !tg.running || tg.kind == "init" {
+                    continue;
+                }
+                let key = (id, tg.idx);
+                let done = match &tg.life.pre_stop {
+                    None | Some(Handler::Exec(_)) | Some(Handler::Grpc { .. }) => true,
+                    Some(Handler::Tcp { .. }) => true,
+                    Some(Handler::Sleep(n)) => now >= d.since + n,
+                    Some(Handler::Http { path, port, .. }) => match s.life_rt.hooks.get(&key) {
+                        None => match http(s, &t, path, *port) {
+                            Some(rx) => {
+                                let until = Instant::now() + Duration::from_secs(d.grace);
+                                s.life_rt.hooks.insert(key, Some((rx, until)));
+                                false
                             }
-                            true
-                        }
-                        Err(mpsc::TryRecvError::Empty) => Instant::now() >= *until,
-                        Err(_) => true,
+                            None => true,
+                        },
+                        Some(None) => true,
+                        Some(Some((rx, until))) => match rx.try_recv() {
+                            Ok((code, body)) => {
+                                if !(200..400).contains(&code) {
+                                    s.event_for(
+                                        Some(ObjRef::pod(&t)),
+                                        "control-plane",
+                                        "kubelet",
+                                        "FailedPreStopHook",
+                                        &format!(
+                                            "PreStopHook failed: HTTP {code} {}",
+                                            body.chars().take(100).collect::<String>()
+                                        ),
+                                    );
+                                }
+                                // 做完了：留着记号，别的容器的钩子还没做完时不再发一次
+                                s.life_rt.hooks.insert(key, None);
+                                true
+                            }
+                            Err(mpsc::TryRecvError::Empty) => Instant::now() >= *until,
+                            Err(_) => true,
+                        },
                     },
-                },
-            };
-            if !done {
+                };
+                all &= done;
+            }
+            if !all {
                 continue;
             }
-            s.life_rt.hooks.remove(&id);
+            s.life_rt.hooks.retain(|k, _| k.0 != id);
             if let Some(d) = s.tasks.get_mut(&id).and_then(|t| t.life.deleting.as_mut()) {
                 d.hook_done = true;
             }
@@ -599,6 +718,49 @@ fn restart(s: &mut State, id: u64, why: &str) {
     s.requeue(id, &format!("container agent {why}"));
 }
 
+/// 多容器 Pod 的一个容器 liveness / startup 失败：叫节点停掉这个容器（SIGTERM，1 秒后 SIGKILL），
+/// 节点按重启策略重启它（和 kubelet 一样只重启这个容器，Pod 不重新调度）
+fn kill_ctr(s: &mut State, t: &Task, tg: &Target, why: &str) {
+    s.event_for(
+        Some(ObjRef::pod(t)),
+        "control-plane",
+        "kubelet",
+        "Killing",
+        &format!("Container {} {why}, will be restarted", tg.name),
+    );
+    if let Some(n) = t.node.as_ref().and_then(|n| s.nodes.get(n)) {
+        n.send(
+            ak_proto::Line::new("KILLCTR")
+                .num("task", t.id)
+                .kv("name", &tg.name)
+                .num("grace", 1)
+                .text("why", &format!("container {} {why}", tg.name))
+                .finish(),
+        );
+    }
+    if let Some(c) = s
+        .tasks
+        .get_mut(&t.id)
+        .and_then(|t| t.life.ctrs.get_mut(&tg.idx))
+    {
+        c.killed = true;
+        c.ready = false;
+    }
+    s.life_rt
+        .probes
+        .retain(|k, _| !(k.0 == t.id && k.1 == tg.idx && k.2 != 9));
+}
+
+fn ctr_life(s: &mut State, id: u64, idx: u16) -> &mut CtrLife {
+    s.tasks
+        .get_mut(&id)
+        .unwrap()
+        .life
+        .ctrs
+        .entry(idx)
+        .or_default()
+}
+
 fn tick_probes(s: &mut State) {
     let now = Instant::now();
     let ids: Vec<u64> = s
@@ -607,154 +769,227 @@ fn tick_probes(s: &mut State) {
         .filter(|t| {
             t.phase == Phase::Running
                 && t.life.deleting.is_none()
-                && (t.spec.life.readiness.is_some()
-                    || t.spec.life.liveness.is_some()
-                    || t.spec.life.startup.is_some())
+                && (has_probes(&t.spec.life)
+                    || t.spec
+                        .image
+                        .as_ref()
+                        .is_some_and(|p| p.more.iter().any(|c| has_probes(&c.life))))
         })
         .map(|t| t.id)
         .collect();
-    // 不在跑了的 Pod 的探针状态扔掉
+    // 不在跑了的 Pod 的探针状态扔掉（postStart 的记号另外管）
     let live: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
-    s.life_rt.probes.retain(|(id, _), _| live.contains(id));
+    s.life_rt
+        .probes
+        .retain(|k, _| k.2 == 9 || live.contains(&k.0));
     for id in ids {
         let t = s.tasks[&id].clone();
-        if t.life.run != t.attempts {
-            let l = &mut s.tasks.get_mut(&id).unwrap().life;
-            l.run = t.attempts;
-            l.started = t.spec.life.startup.is_none();
-            l.ready = false;
-        }
-        for (k, name) in KINDS {
-            let p = match k {
-                0 => &t.spec.life.startup,
-                1 => &t.spec.life.liveness,
-                _ => &t.spec.life.readiness,
-            };
-            let Some(p) = p.clone() else { continue };
-            let started = s.tasks[&id].life.started;
-            // startup 成功之前只跑 startup；之后不再跑 startup
-            if (k == 0) == started {
+        let multi = crate::oci::multi::is_multi(&t);
+        'ctr: for tg in targets(&t) {
+            if !tg.running || !has_probes(&tg.life) {
                 continue;
             }
-            let fresh = || ProbeRt {
-                run: t.attempts,
-                next: now + Duration::from_secs(p.initial),
-                succ: 0,
-                fail: 0,
-                inflight: None,
+            // 容器的新一次运行：探针从头来
+            let fresh_life = CtrLife {
+                gen: tg.gen,
+                ready: false,
+                started: tg.life.startup.is_none(),
+                killed: false,
             };
-            let rt = s.life_rt.probes.entry((id, k)).or_insert_with(fresh);
-            if rt.run != t.attempts {
-                *rt = fresh();
-            }
-            // 这一轮有没有结果：Some(Ok) / Some(Err(原因))；launch：该发下一次了
-            let mut result: Option<Result<(), String>> = None;
-            let mut launch = false;
-            if let Some((rx, until)) = &rt.inflight {
-                match rx.try_recv() {
-                    Ok((code, _)) if (200..400).contains(&code) => result = Some(Ok(())),
-                    Ok((code, _)) => {
-                        result = Some(Err(format!("HTTP probe failed with statuscode: {code}")))
+            let l = &mut s.tasks.get_mut(&id).unwrap().life;
+            match l.ctrs.get(&tg.idx) {
+                Some(c) if c.gen == tg.gen => {
+                    if c.killed {
+                        continue;
                     }
-                    Err(mpsc::TryRecvError::Empty) if now >= *until => {
-                        result = Some(Err(format!(
-                            "Get \"http://{}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
-                            t.pod_ip.as_deref().unwrap_or("pod")
-                        )))
-                    }
-                    Err(mpsc::TryRecvError::Empty) => continue,
-                    Err(_) => result = Some(Err("probe connection closed".into())),
                 }
-                rt.inflight = None;
-            } else if now >= rt.next {
-                rt.next = now + Duration::from_secs(p.period);
-                launch = true;
+                _ => {
+                    l.ctrs.insert(tg.idx, fresh_life);
+                }
             }
-            if launch {
-                match &p.handler {
-                    Handler::Http { path, port, .. } => match http(s, &t, path, *port) {
-                        Some(rx) => {
-                            let rt = s.life_rt.probes.get_mut(&(id, k)).unwrap();
-                            rt.inflight = Some((rx, now + Duration::from_secs(p.timeout)));
-                            continue;
+            for (k, name) in KINDS {
+                let p = match k {
+                    0 => &tg.life.startup,
+                    1 => &tg.life.liveness,
+                    _ => &tg.life.readiness,
+                };
+                let Some(p) = p.clone() else { continue };
+                let started = s.tasks[&id].life.ctrs[&tg.idx].started;
+                // startup 成功之前只跑 startup；之后不再跑 startup
+                if (k == 0) == started {
+                    continue;
+                }
+                let key = (id, tg.idx, k);
+                let fresh = || ProbeRt {
+                    gen: tg.gen,
+                    next: now + Duration::from_secs(p.initial),
+                    succ: 0,
+                    fail: 0,
+                    inflight: None,
+                };
+                let rt = s.life_rt.probes.entry(key).or_insert_with(fresh);
+                if rt.gen != tg.gen {
+                    *rt = fresh();
+                }
+                // 这一轮有没有结果：Some(Ok) / Some(Err(原因))；launch：该发下一次了
+                let mut result: Option<Result<(), String>> = None;
+                let mut launch = false;
+                if let Some((rx, until)) = &rt.inflight {
+                    match rx.try_recv() {
+                        Ok((code, _)) if (200..400).contains(&code) => result = Some(Ok(())),
+                        Ok((code, _)) => {
+                            result =
+                                Some(Err(format!("HTTP probe failed with statuscode: {code}")))
                         }
-                        None => {
+                        Err(mpsc::TryRecvError::Empty) if now >= *until => {
                             result = Some(Err(format!(
-                                "Get \"http://pod:{port}{path}\": dial tcp: connect: connection refused"
+                                "Get \"http://{}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+                                t.pod_ip.as_deref().unwrap_or("pod")
                             )))
                         }
-                    },
-                    Handler::Tcp { port } => {
-                        result = Some(if serves(&t, *port) {
-                            Ok(())
-                        } else {
-                            Err(format!("dial tcp :{port}: connect: connection refused"))
-                        })
+                        Err(mpsc::TryRecvError::Empty) => continue,
+                        Err(_) => result = Some(Err("probe connection closed".into())),
                     }
-                    _ => result = Some(Ok(())),
+                    rt.inflight = None;
+                } else if now >= rt.next {
+                    rt.next = now + Duration::from_secs(p.period);
+                    launch = true;
                 }
-            }
-            let Some(result) = result else { continue };
-            let rt = s.life_rt.probes.get_mut(&(id, k)).unwrap();
-            match &result {
-                Ok(()) => {
-                    rt.succ += 1;
-                    rt.fail = 0;
+                if launch {
+                    match &p.handler {
+                        Handler::Http { path, port, .. } => match http(s, &t, path, *port) {
+                            Some(rx) => {
+                                let rt = s.life_rt.probes.get_mut(&key).unwrap();
+                                rt.inflight = Some((rx, now + Duration::from_secs(p.timeout)));
+                                continue;
+                            }
+                            None => {
+                                result = Some(Err(format!(
+                                    "Get \"http://pod:{port}{path}\": dial tcp: connect: connection refused"
+                                )))
+                            }
+                        },
+                        Handler::Tcp { port } => {
+                            result = Some(if serves(&t, *port) {
+                                Ok(())
+                            } else {
+                                Err(format!("dial tcp :{port}: connect: connection refused"))
+                            })
+                        }
+                        _ => result = Some(Ok(())),
+                    }
                 }
-                Err(_) => {
-                    rt.fail += 1;
-                    rt.succ = 0;
+                let Some(result) = result else { continue };
+                let rt = s.life_rt.probes.get_mut(&key).unwrap();
+                match &result {
+                    Ok(()) => {
+                        rt.succ += 1;
+                        rt.fail = 0;
+                    }
+                    Err(_) => {
+                        rt.fail += 1;
+                        rt.succ = 0;
+                    }
                 }
-            }
-            let (succ, fail) = (rt.succ, rt.fail);
-            if let Err(e) = &result {
-                s.event_for(
-                    Some(ObjRef::pod(&t)),
-                    "control-plane",
-                    "kubelet",
-                    "Unhealthy",
-                    &format!("{name} probe failed: {e}"),
-                );
-            }
-            match k {
-                0 if succ >= 1 => s.tasks.get_mut(&id).unwrap().life.started = true,
-                0 if fail >= p.failure => {
-                    restart(s, id, "failed startup probe");
-                    break;
+                let (succ, fail) = (rt.succ, rt.fail);
+                if let Err(e) = &result {
+                    s.event_for(
+                        Some(ObjRef::pod(&t)),
+                        "control-plane",
+                        "kubelet",
+                        "Unhealthy",
+                        &if multi {
+                            format!("{name} probe failed (container {}): {e}", tg.name)
+                        } else {
+                            format!("{name} probe failed: {e}")
+                        },
+                    );
                 }
-                1 if fail >= p.failure => {
-                    restart(s, id, "failed liveness probe");
-                    break;
+                match k {
+                    0 if succ >= 1 => ctr_life(s, id, tg.idx).started = true,
+                    0 | 1 if fail >= p.failure => {
+                        let why = if k == 0 {
+                            "failed startup probe"
+                        } else {
+                            "failed liveness probe"
+                        };
+                        if multi {
+                            kill_ctr(s, &t, &tg, why);
+                            continue 'ctr;
+                        }
+                        restart(s, id, why);
+                        break 'ctr;
+                    }
+                    2 if succ >= p.success => ctr_life(s, id, tg.idx).ready = true,
+                    2 if fail >= p.failure => ctr_life(s, id, tg.idx).ready = false,
+                    _ => {}
                 }
-                2 if succ >= p.success => s.tasks.get_mut(&id).unwrap().life.ready = true,
-                2 if fail >= p.failure => s.tasks.get_mut(&id).unwrap().life.ready = false,
-                _ => {}
             }
         }
     }
 }
 
-/// postStart：容器一跑起来就调一次（不等结果，失败记事件）
+/// postStart：容器的每一次运行一跑起来就调一次（不等它做完，失败记事件）
 fn tick_post_start(s: &mut State) {
+    // 记号：(Pod, 容器下标, 9) 的 gen 是已经调过的那一次运行
     let ids: Vec<u64> = s
         .tasks
         .values()
+        .filter(|t| t.phase == Phase::Running && t.life.deleting.is_none())
         .filter(|t| {
-            t.phase == Phase::Running
-                && matches!(t.spec.life.post_start, Some(Handler::Http { .. }))
-                && !s.life_rt.probes.contains_key(&(t.id, 9))
+            matches!(t.spec.life.post_start, Some(Handler::Http { .. }))
+                || t.spec.image.as_ref().is_some_and(|p| {
+                    p.more
+                        .iter()
+                        .any(|c| matches!(c.life.post_start, Some(Handler::Http { .. })))
+                })
         })
         .map(|t| t.id)
         .collect();
+    let live: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    s.life_rt
+        .probes
+        .retain(|k, _| k.2 != 9 || live.contains(&k.0));
     for id in ids {
         let t = s.tasks[&id].clone();
-        if let Some(Handler::Http { path, port, .. }) = &t.spec.life.post_start {
+        for tg in targets(&t) {
+            let Some(Handler::Http { path, port, .. }) = &tg.life.post_start else {
+                continue;
+            };
+            let key = (id, tg.idx, 9);
+            // 上一次调的回答：不是 2xx / 3xx 记 FailedPostStartHook
+            if let Some(rt) = s.life_rt.probes.get_mut(&key) {
+                if let Some((rx, _)) = &rt.inflight {
+                    match rx.try_recv() {
+                        Ok((code, body)) => {
+                            rt.inflight = None;
+                            if !(200..400).contains(&code) {
+                                s.event_for(
+                                    Some(ObjRef::pod(&t)),
+                                    "control-plane",
+                                    "kubelet",
+                                    "FailedPostStartHook",
+                                    &format!(
+                                        "PostStartHook failed: HTTP {code} {}",
+                                        body.chars().take(100).collect::<String>()
+                                    ),
+                                );
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(_) => rt.inflight = None,
+                    }
+                }
+            }
+            if !tg.running || s.life_rt.probes.get(&key).is_some_and(|r| r.gen == tg.gen) {
+                continue;
+            }
             let rx = http(s, &t, path, *port);
             let now = Instant::now();
             s.life_rt.probes.insert(
-                (id, 9),
+                key,
                 ProbeRt {
-                    run: t.attempts,
+                    gen: tg.gen,
                     next: now,
                     succ: 0,
                     fail: 0,
