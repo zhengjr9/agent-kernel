@@ -330,7 +330,9 @@ data:
   priceInputPerMTok: "3"              # 每百万 token 的美元价，用来算费用
   priceOutputPerMTok: "15"
   budgetUSD: "5"                      # 每个命名空间；podBudgetUSD / podBudgetTokens 是每个 Pod
-  budgets: "namespace/daily/usd=2, model/monthly/tokens=5000000"   # 范围/窗口/单位=上限，按 UTC 的天和月
+  budgets: "namespace/daily/usd=2, model/monthly/tokens=5000000, pod/rolling-24h/calls=200"   # 范围/窗口/单位=上限：total、daily、monthly、rolling-Nh/Nd、billing
+  billingCycleDay: "15"               # billing 窗口从每月这一天（UTC）开始
+  tokensPerMinute: "40000"            # 每个命名空间每分钟估算的 token 数，和 rateLimitPerMinute 一起管
   contextTokens: "16000"
   contextStrategy: summarize          # 丢掉最早的几轮，或者总结它们
   tools: kv,file,notify               # 模型可以调用的内置工具
@@ -341,7 +343,7 @@ Pod 用注解决定模型能用什么（注解只能把上限往小改，不能�
 ```yaml
 metadata:
   annotations:
-    model.ak.dev/words: "triple(n): multiplies n by three"   # 导出给模型的 AgentScript 词
+    model.ak.dev/words: "triple(n:int): multiplies n by three"   # 导出给模型的 AgentScript 词
     model.ak.dev/mcp: "docs=http://mcp.internal:8080/mcp"    # MCP 服务器（Streamable HTTP）
 spec:
   caps: [ask, kv, http]
@@ -362,7 +364,14 @@ curl -s 127.0.0.1:8080/metrics       # Prometheus：请求、错误、重试、t
 akctl eval examples/evals/agent.eval # 跑一组 Agent 任务并打分（模拟模型也能跑）
 ```
 
-会话、执行记录（有 `transcriptMaxSteps` / `transcriptRetentionSeconds` 的上限）、用量账本、预算和限速窗口都是控制面状态的一部分：`--data-dir` 时落盘、高可用时复制，用完的预算在重启和切换主副本以后还是用完的。`akd` 重启或切换主副本时正在跑的 Agent 循环，在节点重发请求以后从最后做完的一步接着做；有副作用的工具调用先提交再发出，绝不做两遍，结果丢了的那次让循环以 `outcome unknown` 的错误结束，程序可以用 `try` 接住。限制：预算按 UTC 的自然日和自然月，不是账单周期；每次模型调用和有副作用的工具调用都要等一次写盘或提交；调用之前的 token 数是估算的；MCP 只支持 Streamable HTTP；节点上的工具调用一个一个地跑。完整的清单见 docs/DESIGN.md 的“模型与 Agent harness”。`examples/manifests/model-config.yaml` 和 `examples/manifests/agent-loop.yaml` 可以直接 apply。
+会话、执行记录（有 `transcriptMaxSteps` / `transcriptRetentionSeconds` 的上限）、用量账本、预算和限速窗口都是控制面状态的一部分：`--data-dir` 时落盘、高可用时复制，用完的预算在重启和切换主副本以后还是用完的。`akd` 重启或切换主副本时正在跑的 Agent 循环，在节点重发请求以后从最后做完的一步接着做；有副作用的工具调用先提交再发出，绝不做两遍，结果丢了的那次让循环以 `outcome unknown` 的错误结束，程序可以用 `try` 接住。token 数按模型家族估算（cl100k、o200k、Claude、Llama、Qwen、Gemma、DeepSeek……），上下文窗口按模型的上下文长度表定；MCP 服务器还可以用老的 HTTP+SSE 传输，或者是在 `ak-system` 里登记的 stdio 命令，服务器的通知、资源、提示词和 sampling 请求都有处理；`tools: model, terminal, agents` 时模型能另问模型、跑嵌套的 Agent、用终端、找别的 Agent；`akctl eval` 可以让模型打分（LLM-as-judge）、跑几次做统计。Pod 用 `agent.ak.dev/skills` 声明会什么，用 `agents` 互相发现，经每个命名空间一条的消息总线说话（`pub`、`sub`、`recv`、`request`、`reply`、工作队列），用 `handoff` 交出任务，`delegate` 起一个从父 Pod 的预算里分出预算的子 Agent。每一步模型调用都记成一条决策，`akctl replay` 用同样的历史再问一次模型，看换一个模型或提示词会在哪一步做出不同的决定。人工批准可以有几级、几个人，带签名的 webhook 通知和 `kubectl get approvals` 资源；`ak-tools` ConfigMap 设跨 Pod、按时间窗的工具配额。限制：预算不和提供方的账单对账；每次模型调用和有副作用的工具调用都要等一次写盘或提交；token 数是估算的；节点上的工具调用一个一个地跑；回放用的是记录下来的工具结果。
+```bash
+akctl agents --skill summarize                 # 声明了这个技能（agent.ak.dev/skills）、在跑的 Agent
+akctl bus publish news "hello"                 # 命名空间的消息总线；akctl bus [主题] 读
+akctl replay agent-loop --config other-model   # 用另一份模型配置回放记录下来的决策，不执行工具
+akctl toolquotas                               # 跨 Pod、按时间窗的工具配额（ak-tools ConfigMap）
+kubectl get approvals                          # 几级的人工批准；kubectl patch approval approval-5 做决定
+```完整的清单见 docs/DESIGN.md 的“模型与 Agent harness”。`examples/manifests/model-config.yaml` 和 `examples/manifests/agent-loop.yaml` 可以直接 apply。
 
 ## 跨宿主机的 Pod
 
@@ -569,8 +578,9 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/csi-test.sh` | 57 项：对着经 TCP 和 unix 套接字说 gRPC 的假 CSI 驱动：建卷、Pod 读写卷、经 VolumeAttachment 的 attach 和 detach、替节点做 NodeStage 和 NodePublish、在线扩容、快照、恢复和克隆、回收策略、驱动出错时的事件，以及 `akd` 重启 |
 | `scripts/oci-test.sh` | 120 项，测 OCI 镜像（官方 `kubectl` + QEMU 里的内核节点）：只用 Python 标准库的仓库，带多架构索引、Docker manifest list、有 whiteout 的多层和 Bearer 认证，镜像由测试里现场编译的 C 和 Rust 程序，以及本机的 busybox、工具、`ld.so` 和库做成；拉取、imageID、事件、command/args/env/workingDir 覆盖、日志、退出码、带管道和 fork/execve/wait4 的小 shell、ConfigMap/Secret/emptyDir/hostPath 卷、imagePullSecrets、凭据不对、摘要不对、tag 不存在、拉取策略和缓存、OnFailure/Always 重启、`kubectl run/create job/create deployment --image`、调度器的 `feat.oci` 约束、busybox 的 `sh -c` 加十几个工具、两个 CPU 上的 Rust std 线程和 pthread、信号处理函数、删 Pod 时 SIGTERM 正常退出和过了宽限期 SIGKILL、动态链接的 C 和 Rust 程序，在 Service 后面的 TCP/UDP 服务端镜像，经 ClusterIP、Pod IP（IPv4 和 IPv6）、nc、AgentScript 调用方、`services/proxy` 和 `port-forward` 连它，以及 NetworkPolicy；名字解析（生成的 `resolv.conf` 和 `hosts`，带 `dnsConfig`、`hostAliases`、`dnsPolicy` None 和 Default；静态和动态链接的 glibc 用 `getaddrinfo` 解析 Service、无头服务、双栈 Service 和 ExternalName，SRV 和 PTR，TCP 上的 DNS，`getent`，Rust 的 `TcpStream::connect` 按名字连，按名字连镜像服务端和 AgentScript 服务型 Pod，AgentScript Pod 按名字调 Service）；AF_UNIX（socketpair、进程之间的 SCM_RIGHTS、路径和抽象名字的 socket、数据报、seqpacket、SCM_CREDENTIALS）、eventfd、timerfd、signalfd 和 Pod 里的回环 |
 | `scripts/quickstart-test.sh` | 36 项：本 README 快速开始、kubectl 和 akv 三节里的每条命令，像读者那样原样按顺序跑一遍（终端会话也是），检查每一步的结果，最后停掉它们起的每个进程；还检查中文、日文 README 的命令和英文的一样 |
-| `scripts/agent-runtime-test.sh` | 43 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
+| `scripts/agent-runtime-test.sh` | 72 项，两个模拟节点：AgentScript 的新值类型和 `try`/`catch`，按 Pod 隔离和共享的记忆（控制面重启后还在），签了名、带命名空间、看得到全部参数的 Hook，Hook 的密钥不重启就能重新读、轮换和吊销，签名绑定注册者，admission Hook，预算，用 akctl 和 `kubectl create --raw` 做人工批准、超时，几个人的两级批准、带签名的 webhook 和 `kubectl get`/`patch approvals`，几个 Pod 共用的工具配额，审计记录，以及跑到一半节点被杀掉的 Pod 在另一个节点上从检查点接着跑、POST 一次都没重做 |
 | `scripts/agent-harness-test.sh` | 模型这一侧的 62 项检查，对着本地假的 Anthropic、OpenAI 兼容和 MCP 服务器（不连真的 API）：密钥从 Secret 来、不进日志，SSE 流式进 `logs -f`，429 / 超时重试，5xx，预算，限速，上下文总结，Agent 循环里的内置工具、导出的词和 MCP 工具（MCP 并行调用），模型驱动的调用照样受 caps、Hook 和 NetworkPolicy 约束，HTTPS，执行记录，`/metrics`，`akctl eval` |
+| `scripts/agent-multi-test.sh` | 95 项，两个模拟节点：节点上的高阶词、布尔、libm 和正则的反向引用，导出的词的带类型参数，模型调的 ask / 嵌套 Agent / 终端工具，stdio 和老的 SSE 的 MCP 服务器（资源、提示词、sampling、通知），`AK_LLM_CMD` 的工具调用，按 token 限速，滚动窗口和账单周期的预算，模型打分的评测，按技能发现、消息总线、交出任务和带预算的委派，换一份模型配置的决策回放，重新调度后接着做的 Agent 循环，打分的 schedule Hook，增量检查点，Pod 模板的注解 |
 | `scripts/harness-persist-test.sh` | 模型 harness 状态的 45 项检查，中途 `kill -9` 杀掉 `akd`，三副本时杀掉主副本：chat 历史接着用，用量和用完的按天预算还在，Agent 循环接着做完、每个有副作用的工具（一个数调用次数的假接口）只执行一次，做到一半被打断的调用以 `outcome unknown` 结束、不再做，执行记录的上限和保留时间删掉旧的步，删 Pod 和命名空间时清干净，增量复制和整个状态对得上 |
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复，对象的 uid 一直不变 |
@@ -587,7 +597,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 
 agent-kernel 实现了 Kubernetes 里很大、并且测过的一部分，但不是它的替代品。工作负载是 AgentScript、由节点内核运行的静态 ELF 程序，或者 OCI 镜像（里面的 Linux 程序在内核的 Linux 系统调用层上跑，有线程、信号、TCP、UDP 和 AF_UNIX socket、回环、按 `/etc/resolv.conf` 的名字解析、eventfd / timerfd / signalfd 和动态链接，但没有写时复制的 fork 和 vDSO，也连不到 Pod 网络以外的地址）；控制面高可用只有一个 Raft 组，副本可以在线增减（一次一个），但新副本的地址不会自动告诉节点和客户端；控制器做的改动每 200 ms 提交一次，在主副本上提交前就能看到；`exec -it` 里的 shell 是控制面内置的，不是 POSIX sh：有管道、`;` `&&` `||`、变量、内置命令上的重定向和作业控制（`&`、`jobs`、`fg`、`bg`、`kill`、`wait`、Ctrl-Z），但没有通配符、子 shell、命令替换、函数和 `if` / `for` / `while`，管道的各段依次执行而不是并发。准入 webhook 只看 API 请求，`akd` 里的控制器建的对象不经过它；内核节点跑不了外部 CSI 驱动的节点插件，所以节点插件要跑在 `akd` 能看到它挂载目录的地方：`akd` 替节点调 NodeStage 和 NodePublish，Pod 对卷的读写也由 `akd` 在那里完成。多集群联邦是一个没有高可用的联邦控制面按推模式管理成员，跨集群的流量只有经网关的 `call` 和 `http`。模型这一侧的 harness 的状态会持久化，但 Agent 循环只有同一个节点重发请求时才接着做，预算按 UTC 的天和月而不是账单周期。检查点不覆盖 L2 沙箱里的 Pod 和服务型 Pod；AgentScript 还没有匿名词，所以没有高阶的 `map` / `filter`。一个节点上几个 Pod 的程序是并行跑的，但它们的工具调用、网络栈和 agent 的状态共用一把大锁，服务型 Pod 的请求在节点的分发线程上一个一个地跑，L2 Pod 一次一个、只在启动处理器上跑。哪些覆盖了、哪些还没有，docs/DESIGN.md 第 3 到 6 节如实列着。
 
-**最新进展**：这一轮让容器镜像里的程序能按名字找到 Service、能用 Unix socket 通信。每个镜像容器都有 kubelet 那样的 `/etc/resolv.conf`（`dnsPolicy`、`dnsConfig`）、带 `hostAliases` 的 `/etc/hosts`，缺的时候还有 `nsswitch.conf`；发往节点本地名字服务器 `169.254.20.10` 的 UDP 或 TCP 查询由集群 DNS 回答，所以静态和动态链接的 glibc、`getent` 和 Rust 的 `TcpStream::connect("web:80")` 都能解析 Service、无头服务、ExternalName，以及 SRV 和 PTR 记录。`akd` 没开 `--dns` 时，内核节点上的 AgentScript Pod 现在也能按名字找到 Service。AF_UNIX 的流、数据报和 seqpacket socket 能用路径和抽象名字空间，有 `socketpair`、`SCM_RIGHTS`、`SCM_CREDENTIALS` 和 `SO_PEERCRED`；`eventfd`、`timerfd` 和 `signalfd` 能放进 `epoll`；`127.0.0.1`、`::1` 和 Pod 自己的地址在 Pod 的网络命名空间里也连得通了。在这之前：上一轮让内核的 Linux 层能跑常见的容器镜像。每个地址空间的低半区整个归用户程序，内核在高半区的别名上，每次进出内核都和 Linux 的 KPTI 一样换 CR3，所以链接在 0x400000 的非 PIE 程序（比如 busybox）能装了。Linux 线程是内核线程，在节点的所有 CPU 上跑（pthread、Rust 的 `std::thread`、带超时的 futex），管道里的几个进程同时跑。信号经 Linux 的信号帧和 `rt_sigreturn` 交给处理函数，删掉 Pod 时先给 1 号进程发 SIGTERM，过了宽限期再 SIGKILL。TCP 和 UDP 的 socket 在 Pod 自己的网络命名空间里，所以带 `containerPort` 的镜像 Pod 能在 Service、NetworkPolicy、`services/proxy` 和 `kubectl port-forward` 后面提供服务。动态链接的程序用镜像自己的 `ld.so` 装载，`/proc`、`/dev` 和 `/etc/hosts` 也是程序期望的样子。在这之前：OCI 镜像、每个 Pod 的网络命名空间和双栈集群、状态经得起主副本切换的模型 harness、内核的偏执入口、准入 webhook 和外部 CSI 驱动一起合入。再之前：Agent harness、Agent 运行时、多核内核、内核的内存管理和用户态、多集群联邦一起合入。再之前：akv 的 etcd v3 gRPC 接口、只记改动对象并能在线增减副本的高可用、加密的跨宿主机 Pod 网络、`exec -it` shell 的管道和作业控制、快速开始的每条命令在 CI 里跑。再之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
+**最新进展**：这一轮让 Agent 能一起干活：Pod 声明技能、互相发现，经每个命名空间一条的消息总线说话，把任务交出去、委派给从自己的预算里分出预算的子 Agent，`akctl replay` 用记录下来的历史再问一次模型，看换一个模型或提示词会在哪里做出不同的决定；一起来的还有几级的人工批准（带签名的 webhook 和 `kubectl get approvals`）、跨 Pod 按时间窗的工具配额、滚动窗口和账单周期的预算和按 token 的限速、按模型的 token 估算、stdio 和老的 SSE 的 MCP 和 sampling、模型打分的评测、AgentScript 的高阶词和更完整的正则、增量检查点、能打分的 schedule Hook、能轮换的 Hook 密钥，以及从 Pod 模板继承的模型配置。这一轮还让容器镜像里的程序能按名字找到 Service、能用 Unix socket 通信。每个镜像容器都有 kubelet 那样的 `/etc/resolv.conf`（`dnsPolicy`、`dnsConfig`）、带 `hostAliases` 的 `/etc/hosts`，缺的时候还有 `nsswitch.conf`；发往节点本地名字服务器 `169.254.20.10` 的 UDP 或 TCP 查询由集群 DNS 回答，所以静态和动态链接的 glibc、`getent` 和 Rust 的 `TcpStream::connect("web:80")` 都能解析 Service、无头服务、ExternalName，以及 SRV 和 PTR 记录。`akd` 没开 `--dns` 时，内核节点上的 AgentScript Pod 现在也能按名字找到 Service。AF_UNIX 的流、数据报和 seqpacket socket 能用路径和抽象名字空间，有 `socketpair`、`SCM_RIGHTS`、`SCM_CREDENTIALS` 和 `SO_PEERCRED`；`eventfd`、`timerfd` 和 `signalfd` 能放进 `epoll`；`127.0.0.1`、`::1` 和 Pod 自己的地址在 Pod 的网络命名空间里也连得通了。在这之前：上一轮让内核的 Linux 层能跑常见的容器镜像。每个地址空间的低半区整个归用户程序，内核在高半区的别名上，每次进出内核都和 Linux 的 KPTI 一样换 CR3，所以链接在 0x400000 的非 PIE 程序（比如 busybox）能装了。Linux 线程是内核线程，在节点的所有 CPU 上跑（pthread、Rust 的 `std::thread`、带超时的 futex），管道里的几个进程同时跑。信号经 Linux 的信号帧和 `rt_sigreturn` 交给处理函数，删掉 Pod 时先给 1 号进程发 SIGTERM，过了宽限期再 SIGKILL。TCP 和 UDP 的 socket 在 Pod 自己的网络命名空间里，所以带 `containerPort` 的镜像 Pod 能在 Service、NetworkPolicy、`services/proxy` 和 `kubectl port-forward` 后面提供服务。动态链接的程序用镜像自己的 `ld.so` 装载，`/proc`、`/dev` 和 `/etc/hosts` 也是程序期望的样子。在这之前：OCI 镜像、每个 Pod 的网络命名空间和双栈集群、状态经得起主副本切换的模型 harness、内核的偏执入口、准入 webhook 和外部 CSI 驱动一起合入。再之前：Agent harness、Agent 运行时、多核内核、内核的内存管理和用户态、多集群联邦一起合入。再之前：akv 的 etcd v3 gRPC 接口、只记改动对象并能在线增减副本的高可用、加密的跨宿主机 Pod 网络、`exec -it` shell 的管道和作业控制、快速开始的每条命令在 CI 里跑。再之前：控制面高可用搬到了 akv 上，`kubectl exec -it` 有了真正的终端，跨宿主机的 Pod 网络（VXLAN 叠加网络）、实时交互的 `exec`/`attach`、基于 Raft 的强一致存储都已合入。
 
 ## 许可证
 
