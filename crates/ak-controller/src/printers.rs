@@ -348,7 +348,8 @@ fn since(s: &str) -> String {
 /// 没能调度的 Pod 和 Kubernetes 一样显示 Pending
 fn waiting_reason(r: &str) -> String {
     let w = r.split(':').next().unwrap_or("").trim();
-    if w.contains(char::is_whitespace) || w == "Unschedulable" {
+    // akd 给还没调度的容器写的 `Pending` 也不是 Kubernetes 的等待原因（那时还没有容器状态）
+    if w.contains(char::is_whitespace) || w == "Unschedulable" || w == "Pending" {
         String::new()
     } else {
         w.to_string()
@@ -454,6 +455,13 @@ fn pod_status(p: &Json) -> (String, String, String) {
     let r = waiting_reason(&st(p, &["status", "reason"]));
     if !r.is_empty() {
         reason = r;
+    }
+    // 有调度门的 Pod：SchedulingGated（Kubernetes 1.27 起）
+    if arr(p, &["status", "conditions"])
+        .iter()
+        .any(|c| st(c, &["type"]) == "PodScheduled" && st(c, &["reason"]) == "SchedulingGated")
+    {
+        reason = "SchedulingGated".into();
     }
     let mut restarts = 0i64;
     let mut last_restart: Option<i64> = None;
