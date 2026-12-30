@@ -428,6 +428,13 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
 thread_local! {
     /// 这次请求的回答要编码成 CBOR（cbor.rs）
     static WANT_CBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 这次请求的回答要编码成 protobuf（pbx.rs）：0 不要，1 优先，2 只收 protobuf
+    static WANT_PB: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// 这次请求的客户端要 protobuf（watch 用来决定事件流的格式）
+pub fn wants_protobuf() -> bool {
+    WANT_PB.with(|w| w.get() > 0)
 }
 
 fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std::io::Result<()> {
@@ -439,6 +446,14 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     let resource_path =
         (req.path.starts_with("/api/") && segs > 2) || (req.path.starts_with("/apis/") && segs > 3);
     WANT_CBOR.with(|w| w.set(resource_path && crate::cbor::wanted(&req.accept)));
+    // protobuf（pbx.rs）：client-go 和 kubectl 的 typed 客户端发 `application/vnd.kubernetes.protobuf, */*`
+    WANT_PB.with(|w| {
+        w.set(match (resource_path, crate::pbx::wanted(&req.accept)) {
+            (true, true) if crate::pbx::only(&req.accept) => 2,
+            (true, true) => 1,
+            _ => 0,
+        })
+    });
     let ct = req.ctype.to_ascii_lowercase();
     if (ct.starts_with("application/cbor") || ct.starts_with("application/apply-patch+cbor"))
         && !req.raw.is_empty()
@@ -881,6 +896,34 @@ pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<
     // API Priority and Fairness 的请求头（apf.rs）
     for (k, v) in crate::apf::take_headers() {
         warnings.push_str(&format!("{k}: {v}\r\n"));
+    }
+    // protobuf（pbx.rs）：有 protobuf 编码的类型按 Accept 编码，没有的照旧发 JSON
+    // （客户端只收 protobuf 时回 406，和 Kubernetes 对自定义资源的做法一样）
+    let pb = WANT_PB.with(|c| c.replace(0));
+    if pb > 0 && resp.ctype == "application/json" {
+        if let Some(b) = crate::pbx::encode_text(&resp.body) {
+            WANT_CBOR.with(|c| c.set(false));
+            write!(
+                w,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n",
+                resp.code,
+                reason,
+                crate::pbx::MEDIA,
+                b.len()
+            )?;
+            w.write_all(&b)?;
+            return w.flush();
+        }
+        if pb == 2 {
+            WANT_CBOR.with(|c| c.set(false));
+            let body = r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"the server does not support protobuf for this resource; accept application/json","reason":"NotAcceptable","code":406}"#;
+            write!(
+                w,
+                "HTTP/1.1 406 Not Acceptable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+            return w.flush();
+        }
     }
     // CBOR（cbor.rs）：JSON 的回答按 Accept 编码
     if WANT_CBOR.with(|c| c.replace(false)) && resp.ctype == "application/json" {

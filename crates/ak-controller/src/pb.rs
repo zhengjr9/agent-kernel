@@ -599,7 +599,13 @@ pub fn to_json(body: &[u8]) -> Option<Result<String, String>> {
         Ok(e) => e,
         Err(e) => return Some(Err(e)),
     };
-    let s = schema(&kind)?;
+    let Some(s) = schema(&kind) else {
+        // 这里没有手写的解码：按 Kubernetes 的消息表通用地解（pbx.rs），表里也没有时 None
+        if !crate::pbx::known(&api_version, &kind) {
+            return None;
+        }
+        return Some(crate::pbx::decode_envelope(body));
+    };
     Some(decode(raw, s).map(|j| {
         let mut obj = vec![
             ("apiVersion".to_string(), Json::Str(api_version)),

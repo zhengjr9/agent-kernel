@@ -4288,18 +4288,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 "NotFound",
                 "the server could not find the requested resource",
             ),
-            None if matches!(
-                crate::pb::kind_of(&req.raw).as_deref(),
-                Some("DaemonSet" | "StatefulSet" | "ReplicaSet")
-            ) => status_err(
-                415,
-                "UnsupportedMediaType",
-                "protobuf request bodies for this workload kind are not decoded; write a manifest and use kubectl apply -f (Deployment, Job, CronJob and Pod are decoded, so kubectl create deployment|job|cronjob --image work)",
-            ),
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, HorizontalPodAutoscaler, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for the built-in Kubernetes kinds; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -5368,7 +5360,17 @@ pub(crate) fn watch_loop<W: Write>(
     let matches = |v: &View| sel.matches(&v.labels) && fsel.matches(v);
     let in_ns = |v: &View| ns.as_deref().is_none_or(|n| v.ns == n);
     let ident = |v: &View| (v.ns.clone(), v.name.clone());
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    // protobuf 的事件流（pbx.rs）：客户端要 protobuf、这类资源有 protobuf 编码、不是表格时
+    let pb = crate::api::wants_protobuf()
+        && crate::pbx::known(api, kind_name)
+        && !req.accept.contains("as=Table");
+    WATCH_PB.with(|w| w.set(pb));
+    let ctype = if pb {
+        "application/vnd.kubernetes.protobuf;stream=watch"
+    } else {
+        "application/json"
+    };
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     stream.flush()?;
     let bookmark = |stream: &mut W, rv: u64, end: bool| -> std::io::Result<()> {
         let mut meta = Obj::new().s("resourceVersion", &rv.to_string());
@@ -5528,7 +5530,20 @@ pub fn go_duration_secs(v: &str) -> Option<u64> {
     Some(total.ceil() as u64)
 }
 
+thread_local! {
+    /// 这个线程上的 watch 发 protobuf 帧（`watch_loop` 开始时定下）
+    static WATCH_PB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Result<()> {
+    if WATCH_PB.with(|w| w.get()) {
+        if let Some(f) = crate::pbx::watch_frame(kind, obj) {
+            write!(stream, "{:x}\r\n", f.len())?;
+            stream.write_all(&f)?;
+            stream.write_all(b"\r\n")?;
+            return stream.flush();
+        }
+    }
     let line = format!("{{\"type\":\"{kind}\",\"object\":{obj}}}\n");
     write!(stream, "{:x}\r\n{}\r\n", line.len(), line)?;
     stream.flush()

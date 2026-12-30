@@ -68,6 +68,7 @@ pub mod openapi;
 pub mod overlay;
 pub mod overlay_crypto;
 pub mod pb;
+pub mod pbx;
 pub mod pdb;
 pub mod persist;
 pub mod placement;
