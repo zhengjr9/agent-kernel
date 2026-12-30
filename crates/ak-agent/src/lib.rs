@@ -35,6 +35,8 @@ pub use concurrent::serve;
 // 一个任务里的并发：`par` 和模型并行的工具调用
 mod lanes;
 pub use lanes::{lane_key, LANE_BLOCK, TOOL_LANE_SEQ};
+// 节点自己的地址上的 NodePort
+mod nodeport;
 
 use ak_proto::{split_list, Line, Msg};
 use ak_vm::{Exec, Host, Limits, Program, Tool, Value};
@@ -157,6 +159,13 @@ pub trait Platform {
     }
     fn unlisten(&mut self, _ip: &str, _port: u16) {}
     /// 取一个已经收完的入站请求。
+    /// 在节点自己的地址上开一个节点端口（NodePort，见 nodeport.rs）：内核节点是上联网卡的地址和 Pod 网络上
+    /// 节点的地址，模拟节点是 `--node-ip`。返回开在了哪些地址上；收到的请求照样从 [`Platform::accept`] 来，
+    /// `Incoming::ip` 是这些地址之一，回答照样用 [`Platform::respond`]（可以晚一点回）
+    fn node_port_open(&mut self, _port: u16, _proto: Proto) -> Result<Vec<String>, String> {
+        Err("this node cannot open node ports".into())
+    }
+    fn node_port_close(&mut self, _port: u16, _udp: bool) {}
     fn accept(&mut self) -> Option<Incoming> {
         None
     }
@@ -784,6 +793,8 @@ pub struct Agent {
     task_img: Option<ImageRun>,
     /// 隔离运行时能在任何 CPU 上跑（[`Isolator::any_cpu`]；运行时被任务拿走时也记得）
     iso_any_cpu: bool,
+    /// 节点自己的地址上的节点端口（nodeport.rs）
+    nodeports: nodeport::NodePorts,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -927,6 +938,7 @@ impl Agent {
             task_ip6: None,
             task_img: None,
             iso_any_cpu: false,
+            nodeports: Default::default(),
         }
     }
 
@@ -1101,12 +1113,13 @@ impl Agent {
         }
         // 服务型 Pod 的入站请求：单线程模式下在两个任务之间处理；并发模式下由分发线程处理，
         // 和正在跑的任务同时进行
-        if !self.servers.is_empty() {
+        if !self.servers.is_empty() || !self.nodeports.open.is_empty() {
             while let Some(req) = plat.accept() {
                 handled = true;
                 self.serve(req, link, plat);
             }
         }
+        self.node_port_expire(plat);
         // 并发模式：有空槽了就开始排队的任务
         if self.rt.is_some() {
             while self.running.len() < self.slots as usize {
@@ -1133,6 +1146,12 @@ impl Agent {
 
     fn serve(&mut self, mut req: Incoming, link: &mut dyn Link, plat: &mut dyn Platform) {
         raw_source(&mut req);
+        // 节点自己的地址上的节点端口：交给控制面选端点（nodeport.rs）
+        if find_server(&self.servers, &req.ip, req.port).is_none()
+            && self.node_port_request(&req, link, plat)
+        {
+            return;
+        }
         let Some(i) = find_server(&self.servers, &req.ip, req.port) else {
             plat.respond(req.conn, 404, "no pod is serving this port\n");
             return;
@@ -1623,6 +1642,9 @@ impl Agent {
                     ));
                 }
             }
+            // 节点端口的表、控制面对节点端口上的请求的回答（nodeport.rs）
+            "NODEPORTS" => self.on_nodeports(&m, plat),
+            "NPDONE" => self.on_npdone(&m, plat),
             "UNSERVE" => {
                 let Some(id) = m.get_u64("task") else { return };
                 if let Some(i) = self.servers.iter().position(|s| s.id == id) {
@@ -3947,7 +3969,14 @@ impl TaskHost<'_> {
             return None;
         }
         let text = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
-        let Some(idx) = find_server(self.local, &text, port) else {
+        let node_addr = self.pod_ip.is_some_and(mine) && !self.local.iter().any(|s| mine(&s.ip));
+        let found = find_server(self.local, &text, port);
+        // 节点自己的地址上没有服务型 Pod 的端口（比如节点端口，nodeport.rs）：并发模式下分发线程在接，
+        // 经网络连过去（单线程模式下 agent 不能自己连自己）
+        if found.is_none() && node_addr && self.rt.is_some() {
+            return None;
+        }
+        let Some(idx) = found else {
             return Some(Err(format!(
                 "connection to {}.{}.{}.{}:{port} refused",
                 ip[0], ip[1], ip[2], ip[3]

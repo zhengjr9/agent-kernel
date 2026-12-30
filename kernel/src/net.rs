@@ -212,6 +212,11 @@ impl Net {
         self.sockets.get_mut::<tcp::Socket>(h)
     }
 
+    /// socket 表（上联网卡上的节点端口用，见 uplinkport.rs）
+    pub(crate) fn sockets(&mut self) -> &mut SocketSet<'static> {
+        &mut self.sockets
+    }
+
     pub fn close(&mut self, h: SocketHandle) {
         self.tcp(h).abort();
         self.poll();

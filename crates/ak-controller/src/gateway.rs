@@ -132,6 +132,11 @@ fn handle(stream: TcpStream, st: Shared) {
                         crate::harness::on_request(&mut s, &st, &n, &m, &tx);
                         return;
                     }
+                    // 节点自己的地址上的节点端口收到的请求（nodeports.rs）
+                    if m.verb == "NPFWD" {
+                        crate::nodeports::on_forward(&st, &n, &m, &tx);
+                        return;
+                    }
                     on_message(&mut s, &n, &m, &tx);
                 });
             }

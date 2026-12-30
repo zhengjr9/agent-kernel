@@ -56,6 +56,7 @@ pub mod lease;
 pub mod lanes;
 // 模型一轮里的工具调用分批并发（harness.rs）
 pub mod lb;
+// 每个节点自己的地址上的 NodePort（节点转来的请求在这里选端点）
 pub mod llm;
 pub mod mcp;
 pub mod mcs;
@@ -65,6 +66,7 @@ pub mod modelcfg;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;
+pub mod nodeports;
 pub mod oci;
 pub mod openapi;
 pub mod overlay;

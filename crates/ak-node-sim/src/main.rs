@@ -141,6 +141,8 @@ struct PodNet {
     /// 对方看到的源地址就是 Pod IP。模拟节点没有真正的网络命名空间（端口空间、回环和宿主机共用），
     /// 只做到源地址这一点
     current: Option<std::net::Ipv4Addr>,
+    /// 节点自己的地址（`--node-ip`）：NodePort 的节点端口开在这里（没有就不开）
+    node_ip: Option<std::net::Ipv4Addr>,
 }
 
 /// 发往模拟 Pod 网络（127.10.0.0/16）时用的源地址：选了 Pod 而且目标在 Pod 网络上才绑。
@@ -574,6 +576,20 @@ impl Platform for Host {
             .udp
             .retain(|(a, p, _)| !(*p == port && Some(*a) == want));
     }
+    fn node_port_open(&mut self, port: u16, proto: Proto) -> Result<Vec<String>, String> {
+        // 没有自己的地址的模拟节点不开：和 akd 自己的 `--node-ports 127.0.0.1` 抢同一个地址
+        let ip = self
+            .4
+            .node_ip
+            .ok_or("no node address of its own (start the simulated node with --node-ip)")?;
+        self.listen(&ip.to_string(), port, proto)?;
+        Ok(vec![ip.to_string()])
+    }
+    fn node_port_close(&mut self, port: u16, _udp: bool) {
+        if let Some(ip) = self.4.node_ip {
+            self.unlisten(&ip.to_string(), port);
+        }
+    }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
         let pn = &mut self.4;
         // UDP：每个数据报一个请求
@@ -825,6 +841,8 @@ fn main() {
     let mut virt: Option<String> = None;
     let mut token: Option<String> = std::env::var("AK_NODE_TOKEN").ok();
     let mut disk: Option<std::path::PathBuf> = None;
+    // 节点自己的地址（NodePort 的节点端口开在这里，HELLO 的 ip= 也报它），比如 127.20.0.11
+    let mut node_ip: Option<std::net::Ipv4Addr> = None;
     // 任务槽：同时跑几个普通 Pod（默认 1，和老的模拟节点一样；`--slots N` 或 AK_SLOTS=N）
     let mut slots: u32 = std::env::var("AK_SLOTS")
         .ok()
@@ -862,6 +880,10 @@ fn main() {
             "--virt" => virt = Some(args.next().expect("--virt vmx|svm|none")),
             "--token" => token = Some(args.next().expect("--token TOKEN")),
             "--disk" => disk = Some(args.next().expect("--disk DIR").into()),
+            "--node-ip" => {
+                let v = args.next().expect("--node-ip IPv4");
+                node_ip = Some(v.parse().expect("--node-ip: an IPv4 address"));
+            }
             "--slots" => slots = args.next().and_then(|v| v.parse().ok()).expect("--slots N"),
             "--host-id" => {
                 let h = args.next().expect("--host-id ID");
@@ -873,7 +895,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR] [--host-id ID] [--slots N]"
+                    "ak-node-sim [--name sim-0] [--server 127.0.0.1:7000] [--vmx on|unsupported] [--virt vmx|svm|none] [--disk DIR] [--host-id ID] [--slots N] [--node-ip IPv4]"
                 );
                 std::process::exit(2);
             }
@@ -907,10 +929,15 @@ fn main() {
     let disk_mb = if disk.is_some() { 1024 } else { 0 };
     let plat = Host(
         Instant::now(),
-        link.local.clone(),
+        node_ip
+            .map(|a| a.to_string())
+            .or_else(|| link.local.clone()),
         peer,
         None,
-        PodNet::default(),
+        PodNet {
+            node_ip,
+            ..PodNet::default()
+        },
         disk,
     );
     let info = NodeInfo {

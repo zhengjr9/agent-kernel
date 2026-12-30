@@ -446,6 +446,11 @@ fn main() {
         let st = st.clone();
         thread::spawn(move || ak_controller::nodeport::serve(ip, st));
     }
+    // 每个节点自己的地址上的节点端口：把节点端口的表发给节点（nodeports.rs）
+    {
+        let st = st.clone();
+        thread::spawn(move || ak_controller::nodeports::serve(st));
+    }
     if let Some(addr) = &ingress {
         let l = std::net::TcpListener::bind(addr)
             .unwrap_or_else(|e| die(&format!("--ingress {addr}: {e}")));

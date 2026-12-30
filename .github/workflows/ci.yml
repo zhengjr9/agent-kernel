@@ -72,6 +72,8 @@ jobs:
         run: ./scripts/podnet-crypto-test.sh
       - name: pod network namespaces, IPv6 dual-stack, LoadBalancer (QEMU kernel nodes on two switches)
         run: ./scripts/netns-test.sh
+      - name: NodePort on every node's own address (simulated nodes on their own loopback addresses, a QEMU kernel node via hostfwd)
+        run: ./scripts/nodeport-test.sh
       - name: e2e test (hooks, ask, agent loop, failover)
         run: ./scripts/e2e.sh
       - name: agent runtime (memory scopes, signed hooks, approvals, budgets, checkpoint resume)
@@ -114,6 +116,7 @@ jobs:
             target/k8s-work/*.log
             target/k8s-api-test/*.log
             target/netns-test/
+            target/nodeport-test/
             target/oci-test/*.log
             target/linux-kernel-test/*.log
             target/swap-test/*.log
