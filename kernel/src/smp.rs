@@ -160,6 +160,8 @@ extern "C" fn ak_ap_main(cpu: u64) -> ! {
     crate::entry::cpu_init(c);
     // 启动处理器开了 AMD-V 的话这个 CPU 也开：L2 guest 能在任何 CPU 上跑（sandbox.rs）
     crate::svm::enable_ap();
+    // Intel 也一样（每个 CPU 都 VMXON 成功时 L2 guest 不绑 CPU，见 vmx.rs）
+    crate::vmx::enable_ap();
     crate::process::init();
     crate::apic::init_local();
     sched::NCPUS.fetch_max(c + 1, Ordering::AcqRel);

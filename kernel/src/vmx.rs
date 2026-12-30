@@ -98,6 +98,8 @@ const HOST_FS_SEL: u64 = 0x0C08;
 const HOST_GS_SEL: u64 = 0x0C0A;
 const HOST_TR_SEL: u64 = 0x0C0C;
 const EPT_POINTER: u64 = 0x201A;
+/// VPID（16 位控制字段）
+const VPID_FIELD: u64 = 0x0000;
 const GUEST_PHYS_ADDR: u64 = 0x2400;
 const VMCS_LINK_PTR: u64 = 0x2800;
 const GUEST_DEBUGCTL: u64 = 0x2802;
@@ -251,8 +253,11 @@ enum Mode<'a> {
     Selftest,
     Sandbox {
         e: &'a crate::sandbox::Entry,
-        base: u64,
-        size: u64,
+        /// 这个 vCPU 的 VMCS（物理地址）、EPTP、VPID（0 是不开）、开不开抢占定时器
+        vmcs: u64,
+        eptp: u64,
+        vpid: u16,
+        ptimer: bool,
     },
 }
 
@@ -289,7 +294,10 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     }
     let load_host_efer = allowed1(exit_msr, 21);
 
-    let vmcs = &mut *core::ptr::addr_of_mut!(VMCS);
+    let vmcs: &mut Region = match &mode {
+        Mode::Sandbox { vmcs, .. } => &mut *(*vmcs as *mut Region),
+        Mode::Selftest => &mut *core::ptr::addr_of_mut!(VMCS),
+    };
     vmcs.0.fill(0);
     vmcs.0[..4].copy_from_slice(&revision.to_le_bytes());
     let pa: u64 = vmcs.0.as_ptr() as u64;
@@ -306,7 +314,11 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
 
     let ept = match &mode {
         Mode::Selftest => build_ept(l2::prepare(true), wb),
-        Mode::Sandbox { base, size, .. } => build_sandbox_ept(*base, *size, wb),
+        Mode::Sandbox { eptp, .. } => *eptp,
+    };
+    let (vpid, ptimer) = match &mode {
+        Mode::Sandbox { vpid, ptimer, .. } => (*vpid, *ptimer),
+        Mode::Selftest => (0, false),
     };
     let mut ok = true;
     let mut w = |f: u64, v: u64| ok &= vmwrite(f, v);
@@ -322,14 +334,19 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
         1
     } else {
         0
-    };
+    } | if ptimer { 1 << 6 } else { 0 };
     w(PIN_CTLS, adjust(nmi_exit, pin_msr) as u64);
     // HLT 退出（7）、所有端口 I/O 都退出（24）、二级控制（31）；不开 MSR 位图 → 所有 MSR 访问都退出
     w(
         PROC_CTLS,
         adjust((1 << 7) | (1 << 24) | (1 << 31), proc_msr) as u64,
     );
-    w(PROC_CTLS2, adjust(1 << 1, IA32_VMX_PROCBASED_CTLS2) as u64);
+    // EPT（1）；沙箱的 vCPU 有 VPID 时开 VPID（5）：guest 的 TLB 项带着自己的标签，进出 guest 不用全刷
+    let ctls2 = (1 << 1) | if vpid != 0 { 1 << 5 } else { 0 };
+    w(PROC_CTLS2, adjust(ctls2, IA32_VMX_PROCBASED_CTLS2) as u64);
+    if vpid != 0 {
+        w(VPID_FIELD, vpid as u64);
+    }
     // 退出后宿主是 64 位（9）；能的话退出时恢复宿主 EFER（21）
     let exit_ctls = (1 << 9) | if load_host_efer { 1 << 21 } else { 0 };
     w(EXIT_CTLS, adjust(exit_ctls, exit_msr) as u64);
@@ -342,7 +359,7 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     w(CR0_MASK, 0);
     w(CR4_MASK, 0);
 
-    // 宿主状态：VM exit 回到这里
+    // 宿主状态：VM exit 回到这里（沙箱的 vCPU 换了 CPU 时 write_host_state 再写一遍每个 CPU 不同的那些）
     let hs = host_segments();
     let sel = |s: u16| (s & !7) as u64;
     w(HOST_CS_SEL, sel(hs.cs));
@@ -565,17 +582,264 @@ pub fn run_selftest(st: &VmxStatus) -> l2::Report {
 }
 
 // ------------------------------------------------------------------ L2 沙箱（sandbox.rs 的 Intel 后端）
+//
+// 每个 vCPU（sandbox.rs 的槽 × vcpu.rs 的 MAX_VCPUS）一个 VMCS、一个 VPID，每个槽一张 EPT（sandbox.rs 维护）。
+// 每个 CPU 都 VMXON 成功时（[`multi`]），vCPU 的线程不绑 CPU：一个 VMCS 只在跑它的线程所在的 CPU 上是 active 的——
+// 调度器把这个线程换下去时（`sched_out`，在原来的 CPU 上、关着中断）VMCLEAR 它，线程在别的 CPU 上接着跑时
+// VMPTRLD、重写每个 CPU 不同的宿主状态（TR、GDTR、GS 基址……）、VMLAUNCH（VMCLEAR 以后 launch 状态是 clear），
+// 并且 INVVPID / INVEPT（这个 CPU 上可能还有这个 vCPU 以前留下的 TLB 项）。不是每个 CPU 都开了 VMX 时
+// 退回老的做法：一个槽、线程绑在启动处理器上（几个 vCPU 的话在那个 CPU 上轮流跑，VMPTRLD 换着用）。
 
 const REASON_IO: u64 = 30;
 const REASON_EXTERNAL_INTERRUPT: u64 = 1;
+const REASON_INTERRUPT_WINDOW: u64 = 7;
 const REASON_RDMSR: u64 = 31;
 const REASON_WRMSR: u64 = 32;
+const REASON_PREEMPTION_TIMER: u64 = 52;
 const EXIT_QUALIFICATION: u64 = 0x6400;
+/// IDT-vectoring information（退出时正在送的事件）和它的错误码
+const IDT_VECTORING_INFO: u64 = 0x4408;
+const IDT_VECTORING_ERROR: u64 = 0x440A;
+const ENTRY_EXCEPTION_ERROR: u64 = 0x4018;
+const ENTRY_INSTR_LEN: u64 = 0x401A;
+/// VMX 抢占定时器的值（32 位 guest 状态字段）
+const PREEMPTION_TIMER_VALUE: u64 = 0x482E;
+const IA32_VMX_MISC: u32 = 0x485;
+const INTR_VALID: u64 = 1 << 31;
+const NONE: usize = usize::MAX;
 
-/// EPT：第二层页表由 sandbox 维护（写时复制，4 KiB 粒度），这里只拼 EPTP。
-unsafe fn build_sandbox_ept(_base: u64, _size: u64, wb: bool) -> u64 {
-    let memtype = if wb { 6u64 } else { 0 };
-    crate::sandbox::slpt_root(0) | (3 << 3) | memtype
+use crate::vcpu::NV;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+static mut SB_VMCS: [Region; NV] = [const { Region([0; 4096]) }; NV];
+/// 每个 vCPU：VMCS 现在 active 在哪个 CPU 上（NONE 是 clear 的）、launch 过没有、下次进入前要不要刷 TLB
+static LOADED: [AtomicUsize; NV] = [const { AtomicUsize::new(NONE) }; NV];
+static LAUNCHED: [AtomicBool; NV] = [const { AtomicBool::new(false) }; NV];
+static NEED_FLUSH: [AtomicBool; NV] = [const { AtomicBool::new(true) }; NV];
+/// 最近一次退出的指令长度（线程被换下去、VMCS 被 VMCLEAR 以后再跳过指令时用）
+static LAST_LEN: [AtomicU64; NV] = [const { AtomicU64::new(0) }; NV];
+/// 每个 CPU 当前的（VMPTRLD 过的）沙箱 VMCS 的物理地址（0 是没有）
+static CUR: [AtomicU64; crate::sched::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::sched::MAX_CPUS];
+/// 每个 CPU 上每个槽刷到了第二层页表的哪个版本（sandbox::slpt_gen）
+static FLUSHED: [[AtomicU64; crate::sandbox::MAX_SLOTS]; crate::sched::MAX_CPUS] =
+    [const { [const { AtomicU64::new(u64::MAX) }; crate::sandbox::MAX_SLOTS] };
+        crate::sched::MAX_CPUS];
+
+/// 启动处理器 VMXON 成功了、VMCS 的版本号
+static VMX_ON: AtomicBool = AtomicBool::new(false);
+static REVISION: AtomicU32 = AtomicU32::new(0);
+/// VMXON 成功的应用处理器数
+pub static VMX_APS: AtomicUsize = AtomicUsize::new(0);
+/// 每个 CPU 都开了 VMX：L2 guest 能在任何 CPU 上跑（见上）
+static MULTI: AtomicBool = AtomicBool::new(false);
+static VPID_ON: AtomicBool = AtomicBool::new(false);
+/// 抢占定时器的初值（0 是不用）
+static PTIMER: AtomicU32 = AtomicU32::new(0);
+
+fn vmcs_pa(v: usize) -> u64 {
+    unsafe { core::ptr::addr_of!(SB_VMCS[v]) as u64 }
+}
+
+/// 启动处理器 VMXON 成功以后（main.rs）记下来，应用处理器上线时照着开
+pub fn note_on(st: &VmxStatus) {
+    if st.state == "on" {
+        REVISION.store(st.revision, Ordering::Relaxed);
+        VMX_ON.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 应用处理器上线时（smp.rs）：启动处理器开了 VMX 的话这个 CPU 也开（IA32_FEATURE_CONTROL、
+/// CR0 / CR4 的固定位、自己的 VMXON 区域）
+pub fn enable_ap() {
+    if !VMX_ON.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let fc = rdmsr(IA32_FEATURE_CONTROL);
+        if fc & 1 != 0 {
+            if fc & 4 == 0 {
+                return;
+            }
+        } else {
+            wrmsr(IA32_FEATURE_CONTROL, fc | 1 | 4);
+        }
+        let revision = (rdmsr(IA32_VMX_BASIC) & 0x7fff_ffff) as u32;
+        if revision != REVISION.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(region) = crate::mm::alloc_zeroed() else {
+            return;
+        };
+        (region as *mut u32).write(revision);
+        write_cr0((read_cr0() | rdmsr(IA32_VMX_CR0_FIXED0)) & rdmsr(IA32_VMX_CR0_FIXED1));
+        write_cr4(
+            ((read_cr4() | CR4_VMXE) | rdmsr(IA32_VMX_CR4_FIXED0)) & rdmsr(IA32_VMX_CR4_FIXED1),
+        );
+        let failed: u8;
+        asm!("vmxon [{p}]", "setbe {f}", p = in(reg) &region, f = out(reg_byte) failed, options(nostack));
+        if failed == 0 {
+            VMX_APS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn invept_ok() -> bool {
+    let cap = unsafe { rdmsr(IA32_VMX_EPT_VPID_CAP) };
+    cap & (1 << 20) != 0 && cap & (3 << 25) != 0
+}
+
+/// 其余 CPU 都起来以后（main.rs）：每个 CPU 都 VMXON 成功、能 INVEPT 时打开多槽、任何 CPU 的模式；
+/// `single` 为真（命令行 `l2vmx=single`）时强制用老的做法。返回说明用的一行。
+pub fn smp_ready(single: bool, ptimer: bool) -> alloc::string::String {
+    if !VMX_ON.load(Ordering::SeqCst) {
+        return "off".into();
+    }
+    let n = crate::sched::ncpus();
+    let aps = VMX_APS.load(Ordering::SeqCst);
+    unsafe {
+        let cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+        // VPID 要能 INVVPID（单个上下文或全部）
+        let vpid =
+            allowed1(IA32_VMX_PROCBASED_CTLS2, 5) && cap & (1 << 32) != 0 && cap & (3 << 41) != 0;
+        VPID_ON.store(vpid, Ordering::SeqCst);
+        let true_ctls = rdmsr(IA32_VMX_BASIC) & (1 << 55) != 0;
+        let pin = if true_ctls {
+            IA32_VMX_TRUE_PINBASED_CTLS
+        } else {
+            IA32_VMX_PINBASED_CTLS
+        };
+        if ptimer && allowed1(pin, 6) {
+            // 大约 10 ms：TSC 每 2^X 个周期减一（X 是 IA32_VMX_MISC 的低 5 位）
+            let shift = rdmsr(IA32_VMX_MISC) & 0x1F;
+            let ticks = crate::clock::tsc_per_ms().max(1_000_000) * 10;
+            PTIMER.store(
+                (ticks >> shift).clamp(1000, u32::MAX as u64) as u32,
+                Ordering::SeqCst,
+            );
+        }
+    }
+    let multi = !single && aps + 1 >= n && invept_ok();
+    MULTI.store(multi, Ordering::SeqCst);
+    alloc::format!(
+        "{} on {}/{} cpu(s), vpid={}, preemption timer={}",
+        if multi {
+            "L2 guests on any cpu (VMCS migrates with VMCLEAR/VMPTRLD)"
+        } else {
+            "L2 guests on the boot cpu only"
+        },
+        aps + 1,
+        n,
+        if VPID_ON.load(Ordering::Relaxed) {
+            "on"
+        } else {
+            "off"
+        },
+        if PTIMER.load(Ordering::Relaxed) != 0 {
+            "on"
+        } else {
+            "off"
+        },
+    )
+}
+
+/// 每个 CPU 都开了 VMX、沙箱 guest 能在任何 CPU 上跑
+pub fn multi() -> bool {
+    MULTI.load(Ordering::Relaxed)
+}
+
+unsafe fn vmclear(pa: u64) -> bool {
+    let bad: u8;
+    asm!("vmclear [{p}]", "setbe {b}", p = in(reg) &pa, b = out(reg_byte) bad, options(nostack));
+    bad == 0
+}
+
+unsafe fn vmptrld(pa: u64) -> bool {
+    let bad: u8;
+    asm!("vmptrld [{p}]", "setbe {b}", p = in(reg) &pa, b = out(reg_byte) bad, options(nostack));
+    bad == 0
+}
+
+/// 调度器换下当前线程之前（sched.rs，原来的 CPU 上、关着中断）：这个 CPU 当前的沙箱 VMCS 是这个线程的，
+/// VMCLEAR 它（数据写回内存、launch 状态变成 clear），线程到哪个 CPU 上都能再 VMPTRLD
+pub fn sched_out() {
+    if !MULTI.load(Ordering::Relaxed) {
+        return;
+    }
+    let c = crate::sched::this_cpu();
+    let pa = CUR[c].swap(0, Ordering::SeqCst);
+    if pa == 0 {
+        return;
+    }
+    unsafe { vmclear(pa) };
+    let base = vmcs_pa(0);
+    let v = ((pa - base) / 4096) as usize;
+    if v < NV {
+        LOADED[v].store(NONE, Ordering::SeqCst);
+        LAUNCHED[v].store(false, Ordering::SeqCst);
+    }
+}
+
+/// vCPU `v` 不再有线程运行它（任务结束、bring-up 线程停下）：在这个 CPU 上 VMCLEAR，
+/// 以后哪个 CPU 上的线程都能接着用它（老的做法里也一样，下次在启动处理器上重新 VMPTRLD）
+pub fn sandbox_release(v: usize) {
+    let irq = crate::sync::irq_save();
+    let c = crate::sched::this_cpu();
+    if LOADED[v].load(Ordering::SeqCst) == c {
+        let pa = vmcs_pa(v);
+        unsafe { vmclear(pa) };
+        let _ = CUR[c].compare_exchange(pa, 0, Ordering::SeqCst, Ordering::SeqCst);
+        LOADED[v].store(NONE, Ordering::SeqCst);
+        LAUNCHED[v].store(false, Ordering::SeqCst);
+    }
+    crate::sync::irq_restore(irq);
+}
+
+/// 宿主状态里每个 CPU 不同的字段（vCPU 第一次在这个 CPU 上进入前写）
+unsafe fn write_host_state() {
+    vmwrite(HOST_CR0, read_cr0());
+    vmwrite(HOST_CR3, read_cr3());
+    vmwrite(HOST_CR4, read_cr4());
+    vmwrite(HOST_FS_BASE, rdmsr(IA32_FS_BASE));
+    vmwrite(HOST_GS_BASE, rdmsr(IA32_GS_BASE));
+    vmwrite(HOST_TR_BASE, crate::gdt::tss_addr());
+    vmwrite(HOST_GDTR_BASE, descriptor_table_base(false));
+    vmwrite(HOST_IDTR_BASE, descriptor_table_base(true));
+}
+
+/// 关着中断调用：让 vCPU `v` 的 VMCS 成为这个 CPU 的当前 VMCS。别的 CPU 上 active 的话报错（不该发生：
+/// 换下线程时已经 VMCLEAR 了）
+unsafe fn ensure(v: usize) -> Result<(), u64> {
+    let c = crate::sched::this_cpu();
+    let pa = vmcs_pa(v);
+    let at = LOADED[v].load(Ordering::SeqCst);
+    if at == c {
+        if CUR[c].load(Ordering::SeqCst) != pa {
+            if !vmptrld(pa) {
+                return Err(0x3_0001);
+            }
+            CUR[c].store(pa, Ordering::SeqCst);
+        }
+        return Ok(());
+    }
+    if at != NONE {
+        return Err(0x3_0002);
+    }
+    if !vmptrld(pa) {
+        return Err(0x3_0003);
+    }
+    CUR[c].store(pa, Ordering::SeqCst);
+    LOADED[v].store(c, Ordering::SeqCst);
+    LAUNCHED[v].store(false, Ordering::SeqCst);
+    NEED_FLUSH[v].store(true, Ordering::SeqCst);
+    write_host_state();
+    Ok(())
+}
+
+/// 槽的 EPTP
+fn eptp(slot: usize) -> u64 {
+    let memtype = if ept_wb() { 6u64 } else { 0 };
+    crate::sandbox::slpt_root(slot) | (3 << 3) | memtype
 }
 
 /// EPT 支持回写内存类型吗
@@ -583,36 +847,71 @@ pub fn ept_wb() -> bool {
     unsafe { rdmsr(IA32_VMX_EPT_VPID_CAP) & (1 << 14) != 0 }
 }
 
-/// 让缓存的 guest 物理地址映射失效（改了 EPT 之后、换任务时）。
-pub fn invept() {
-    unsafe {
-        let cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
-        if cap & (1 << 20) == 0 {
-            return; // 不支持 INVEPT：EPT 违例本身会让出错地址的映射失效
-        }
-        let all = cap & (1 << 26) != 0;
-        let desc: [u64; 2] = [
-            crate::sandbox::slpt_root(0) | (3 << 3) | if ept_wb() { 6 } else { 0 },
-            0,
-        ];
-        let kind: u64 = if all { 2 } else { 1 };
-        asm!("invept {k}, [{d}]", k = in(reg) kind, d = in(reg) desc.as_ptr(), options(nostack));
+/// 让这个 CPU 上缓存的槽 `slot` 的 guest 物理地址映射失效（改了 EPT 之后、换了 CPU、换了 guest）。
+unsafe fn invept(slot: usize) {
+    let cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+    if cap & (1 << 20) == 0 {
+        return; // 不支持 INVEPT（这时不开多槽，见 smp_ready）
+    }
+    let kind: u64 = if cap & (1 << 25) != 0 { 1 } else { 2 };
+    let desc: [u64; 2] = [eptp(slot), 0];
+    asm!("invept {k}, [{d}]", k = in(reg) kind, d = in(reg) desc.as_ptr(), options(nostack));
+}
+
+/// 让这个 CPU 上 VPID `vpid` 的线性地址映射失效（vCPU 换到这个 CPU 上时）
+unsafe fn invvpid(vpid: u16) {
+    let cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+    let kind: u64 = if cap & (1 << 41) != 0 { 1 } else { 2 };
+    let desc: [u64; 2] = [vpid as u64, 0];
+    asm!("invvpid {k}, [{d}]", k = in(reg) kind, d = in(reg) desc.as_ptr(), options(nostack));
+}
+
+fn vpid_of(v: usize) -> u16 {
+    if VPID_ON.load(Ordering::Relaxed) {
+        1 + v as u16
+    } else {
+        0
     }
 }
 
+/// 准备 vCPU `v`（槽 `slot` 的 guest）：在这个 CPU 上 VMCLEAR、VMPTRLD、写好全部字段
 pub unsafe fn sandbox_setup(
     revision: u32,
+    v: usize,
+    slot: usize,
     e: &crate::sandbox::Entry,
-    base: u64,
-    size: u64,
 ) -> Result<(), u64> {
-    setup_vmcs(revision, Mode::Sandbox { e, base, size })
+    let irq = crate::sync::irq_save();
+    let c = crate::sched::this_cpu();
+    let pa = vmcs_pa(v);
+    let r = if LOADED[v].load(Ordering::SeqCst) != NONE && LOADED[v].load(Ordering::SeqCst) != c {
+        Err(0x3_0004)
+    } else {
+        let r = setup_vmcs(
+            revision,
+            Mode::Sandbox {
+                e,
+                vmcs: pa,
+                eptp: eptp(slot),
+                vpid: vpid_of(v),
+                ptimer: PTIMER.load(Ordering::Relaxed) != 0,
+            },
+        );
+        // setup_vmcs 做了 VMCLEAR + VMPTRLD：现在是这个 CPU 的当前 VMCS
+        CUR[c].store(pa, Ordering::SeqCst);
+        LOADED[v].store(c, Ordering::SeqCst);
+        LAUNCHED[v].store(false, Ordering::SeqCst);
+        NEED_FLUSH[v].store(true, Ordering::SeqCst);
+        r
+    };
+    crate::sync::irq_restore(irq);
+    r
 }
 
 /// VMLAUNCH / VMRESUME，进入前放回 guest 的全部通用寄存器（含 RAX），退出后存下来。
 /// 返回 false 表示进入失败（没进 guest）。
-unsafe fn enter_regs(launched: bool) -> bool {
-    let regs = crate::sandbox::regs_ptr(0) as u64;
+unsafe fn enter_regs(v: usize, launched: bool) -> bool {
+    let regs = crate::sandbox::regs_ptr(v) as u64;
     asm!(
         "push rbp",
         "push rbx",
@@ -678,29 +977,98 @@ unsafe fn enter_regs(launched: bool) -> bool {
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         out("r12") _, out("r13") _, out("r14") _, out("r15") _,
     );
-    (*crate::sandbox::regs_ptr(0)).0[7] == 0
+    (*crate::sandbox::regs_ptr(v)).0[7] == 0
 }
 
-pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
+/// 中断窗口退出（基于处理器的控制 bit 2）开关
+unsafe fn window(on: bool) {
+    let p = vmread(PROC_CTLS);
+    let n = if on { p | (1 << 2) } else { p & !(1 << 2) };
+    if n != p {
+        vmwrite(PROC_CTLS, n);
+    }
+}
+
+/// 进入前：有待送的中断而 guest 能接（IF=1、没有 STI / MOV SS 的阻断）就注入；接不了就开中断窗口退出
+unsafe fn inject(v: usize) {
+    if vmread(ENTRY_INTR_INFO) & INTR_VALID != 0 {
+        return; // 退出时没送完的事件已经放回去了
+    }
+    let Some(vec) = crate::vcpu::pending(v) else {
+        window(false);
+        return;
+    };
+    if vmread(GUEST_RFLAGS) & 0x200 != 0 && vmread(GUEST_INTERRUPTIBILITY) & 3 == 0 {
+        // 类型 0（外部中断）
+        vmwrite(ENTRY_INTR_INFO, vec as u64 | INTR_VALID);
+        crate::vcpu::accept(v, vec);
+        window(false);
+    } else {
+        window(true);
+    }
+}
+
+/// 运行 vCPU `v` 直到一次 sandbox.rs 要处理的退出（NMI、串口、中断窗口在这里处理掉）。
+/// 返回时中断是关着的，调用方按进来之前的样子恢复。
+pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
     use crate::sandbox::Exit;
-    let mut launched = !first;
+    let slot = v / crate::vcpu::MAX_VCPUS;
     unsafe {
+        crate::sync::irq_save();
         loop {
-            if !enter_regs(launched) {
+            if let Err(e) = ensure(v) {
+                return Exit::Other(e);
+            }
+            // 先置上 in_guest 再看第二层页表的版本：改表项的一方先加版本再看 in_guest（见 vcpu::shootdown）
+            let moved = crate::vcpu::enter(v);
+            let c = crate::sched::this_cpu();
+            let gen = crate::sandbox::slpt_gen(slot);
+            let fresh = NEED_FLUSH[v].swap(false, Ordering::SeqCst);
+            if fresh || FLUSHED[c][slot].load(Ordering::SeqCst) != gen {
+                invept(slot);
+                FLUSHED[c][slot].store(gen, Ordering::SeqCst);
+            }
+            if (fresh || moved) && VPID_ON.load(Ordering::Relaxed) {
+                invvpid(vpid_of(v));
+            }
+            inject(v);
+            let pt = PTIMER.load(Ordering::Relaxed);
+            if pt != 0 {
+                vmwrite(PREEMPTION_TIMER_VALUE, pt as u64);
+            }
+            // 线程的 FS 基址可能变了（宿主退出时装回这个值）
+            vmwrite(HOST_FS_BASE, rdmsr(IA32_FS_BASE));
+            let ok = enter_regs(v, LAUNCHED[v].load(Ordering::SeqCst));
+            crate::vcpu::exit(v);
+            if !ok {
                 return Exit::Other(0x1_0000 | vmread(VM_INSTR_ERROR));
             }
-            launched = true;
+            LAUNCHED[v].store(true, Ordering::SeqCst);
+            // 注入的中断（或 guest 自己的异常）送到一半退出了（比如压栈时碰到只读的模板页）：下次进入时重送
+            let idt = vmread(IDT_VECTORING_INFO);
+            if idt & INTR_VALID != 0 {
+                vmwrite(ENTRY_INTR_INFO, idt & (INTR_VALID | 0xFFF));
+                if idt & (1 << 11) != 0 {
+                    vmwrite(ENTRY_EXCEPTION_ERROR, vmread(IDT_VECTORING_ERROR));
+                }
+                vmwrite(ENTRY_INSTR_LEN, vmread(EXIT_INSTR_LEN));
+            }
             let reason = vmread(EXIT_REASON) & 0xFFFF;
+            LAST_LEN[v].store(vmread(EXIT_INSTR_LEN), Ordering::Relaxed);
             // NMI 退出：NMI 没有交给任何人（VMX 不会再投递它），L1 自己走一遍 NMI 处理函数（int 2，
             // 走 IDT 的 NMI 门和它的 IST 栈），然后接着跑 guest
             if reason == REASON_EXCEPTION_NMI {
                 let info = vmread(EXIT_INTR_INFO);
                 if info & (1 << 31) != 0 && (info >> 8) & 7 == 2 {
-                    crate::sandbox::L2_NMI_EXITS
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    crate::sandbox::L2_NMI_EXITS.fetch_add(1, Ordering::Relaxed);
                     asm!("int 2", options(nostack));
                     continue;
                 }
+            }
+            // 中断窗口开了：回到循环开头注入
+            if reason == REASON_INTERRUPT_WINDOW {
+                window(false);
+                continue;
             }
             // guest 的串口（COM1）在这里模拟，输出转到 L1 控制台
             if reason == REASON_IO {
@@ -708,10 +1076,10 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
                 let port = q >> 16 & 0xFFFF;
                 let input = q & 8 != 0;
                 if (0x3F8..0x400).contains(&port) && q & 0x30 == 0 {
-                    let regs = &mut (*crate::sandbox::regs_ptr(0)).0;
+                    let regs = &mut (*crate::sandbox::regs_ptr(v)).0;
                     if input {
-                        let v = if port == 0x3FD { 0x60 } else { 0 };
-                        regs[0] = (regs[0] & !0xFF) | v;
+                        let x = if port == 0x3FD { 0x60 } else { 0 };
+                        regs[0] = (regs[0] & !0xFF) | x;
                     } else if port == 0x3F8 {
                         crate::sandbox::guest_console(regs[0] as u8);
                     }
@@ -722,10 +1090,11 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
                 return Exit::Io(port);
             }
             return match reason {
-                REASON_EXTERNAL_INTERRUPT => Exit::Interrupt,
+                REASON_EXTERNAL_INTERRUPT | REASON_PREEMPTION_TIMER => Exit::Interrupt,
                 REASON_VMCALL => Exit::Hypercall,
                 REASON_HLT => Exit::Hlt,
-                REASON_RDMSR | REASON_WRMSR => Exit::Msr,
+                REASON_RDMSR => Exit::Msr(false),
+                REASON_WRMSR => Exit::Msr(true),
                 REASON_EPT_VIOLATION => Exit::Fault(vmread(GUEST_PHYS_ADDR)),
                 REASON_TRIPLE_FAULT => Exit::Shutdown,
                 r => Exit::Other(r),
@@ -734,9 +1103,19 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
     }
 }
 
-pub fn sandbox_skip_hypercall() {
+/// 跳过刚退出的那条指令（VMCALL、HLT、RDMSR / WRMSR），清掉 STI / MOV SS 的阻断
+pub fn sandbox_skip(v: usize) {
+    let irq = crate::sync::irq_save();
     unsafe {
-        let rip = vmread(GUEST_RIP);
-        vmwrite(GUEST_RIP, rip + vmread(EXIT_INSTR_LEN));
+        // 线程在两次退出之间可能被换下去过（VMCS 被 VMCLEAR 了）：先装回来
+        if ensure(v).is_ok() {
+            let rip = vmread(GUEST_RIP);
+            vmwrite(GUEST_RIP, rip + LAST_LEN[v].load(Ordering::Relaxed));
+            let s = vmread(GUEST_INTERRUPTIBILITY);
+            if s & 3 != 0 {
+                vmwrite(GUEST_INTERRUPTIBILITY, s & !3);
+            }
+        }
     }
+    crate::sync::irq_restore(irq);
 }

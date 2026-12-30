@@ -14,6 +14,16 @@
 //! 程序在 guest 里编译和执行；每次工具调用（kv、ask、call、notify……）guest 把请求写进自己的
 //! 邮箱，执行 hypercall 退出到 L1，L1 交给 ak-agent 的 TaskHost 处理（tool.call Hook 照常生效），
 //! 把结果写回 guest 的邮箱再继续运行。任务结束时 guest 发 DONE hypercall 交回结果。
+//!
+//! **几个 vCPU**（`l2vcpus=N`，默认 1）：guest 开机时 vCPU 0 跑 `guest_main`，它像真正的内核那样用
+//! x2APIC 的 ICR 给其余 vCPU 发 INIT + SIPI（L1 在 `vcpu.rs` 里模拟 guest 的本地 APIC：RDMSR / WRMSR 全部退出、
+//! trap-and-emulate）。SIPI 的向量页里放的不是实模式代码，而是启动记录（入口、栈）：L1 让这个 vCPU 直接从 64 位
+//! 长模式进入（半虚拟化的启动约定），为它起一个调度器线程（bring-up 线程）。AP 上线后给 vCPU 0 发一个固定投递的
+//! IPI，进自己的空闲循环（`sti; hlt`，HLT 退出时 L1 把这个 vCPU 停下、线程结束）。之后同一个命名空间的另一个
+//! L2 任务可以**加入**这个 guest（[`Isolator::split_for`]）：任务线程接着运行那个 AP，L1 把任务写进它的任务区、
+//! 给它送一个中断（L1 的门铃），AP 在自己的 vCPU 上编译、执行，工具调用经自己的邮箱回到 L1。同一个 guest 里的
+//! vCPU 共用一张第二层页表：写时复制改了表项以后，L1 踢一下别的正在 guest 里的 vCPU 并等它退出一次（TLB 击落）。
+use crate::vcpu::{self, MAX_VCPUS, NV};
 use crate::{svm, vmx};
 use ak_agent::Isolator;
 use ak_vm::{Exec, Host, Limits, Tool, Value};
@@ -21,6 +31,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// guest 物理内存的模板放在宿主物理 128 MiB 起的 64 MiB，后面每个槽 32 MiB 是写时复制的私有页池
 /// （一个槽要节点内存 ≥ 224 MiB，每多一个槽多 32 MiB）
@@ -32,9 +43,9 @@ const GUEST_PAGES: usize = (GUEST_SIZE >> 12) as usize;
 const POOL_PAGES: usize = (POOL_SIZE >> 12) as usize;
 const PT_PAGES: usize = GUEST_PAGES / 512;
 const MAX_EXITS: u64 = 50_000_000;
-/// 一个节点最多同时跑几个 L2 guest（槽）：每个槽有自己的第二层页表、私有页池、寄存器和 VMCB，
-/// 模板大家共用（只读）。AMD 上槽数按 CPU 数和内存定，guest 可以在任何 CPU 上跑；Intel 上只有一个槽、
-/// 在启动处理器上（VMCS 换 CPU 要先 VMCLEAR，还没做）
+/// 一个节点最多同时跑几个 L2 guest（槽）：每个槽有自己的第二层页表、私有页池，每个 vCPU 有自己的寄存器和
+/// VMCB / VMCS，模板大家共用（只读）。AMD 上 guest 可以在任何 CPU 上跑；Intel 上每个 CPU 都 VMXON 成功时
+/// 也一样（VMCS 换 CPU 前在原来的 CPU 上 VMCLEAR），否则只有一个槽、在启动处理器上
 pub const MAX_SLOTS: usize = 4;
 
 extern "C" {
@@ -47,6 +58,13 @@ const K_TICK: u64 = 2;
 const K_DONE: u64 = 3;
 const MAIL_BYTES: usize = 256 * 1024;
 const SRC_BYTES: usize = 64 * 1024;
+const STACK_BYTES: usize = 512 * 1024;
+/// guest 里的中断向量：vCPU 之间的 IPI、L1 给 AP 的门铃（有新任务）
+const VEC_IPI: u8 = 0xF0;
+const VEC_JOB: u8 = 0xF1;
+/// SIPI 的向量页（guest 物理 0x9000）：每个 AP 一条启动记录（魔数、入口、栈）
+const BOOT_PAGE: u64 = 0x9000;
+const BOOT_MAGIC: u64 = 0x4b41_5f50_4153_5641; // "AVSAP_AK"
 
 #[repr(C)]
 struct Job {
@@ -61,6 +79,10 @@ struct Job {
     caps_len: u64,
     src: [u8; SRC_BYTES],
     caps: [u8; 256],
+    /// guest 有几个 vCPU（只看 vCPU 0 的任务区）
+    vcpus: u64,
+    /// AP 的任务编号：L1 写好新任务后加一（AP 的空闲循环看它变没变）
+    seq: u64,
 }
 
 #[repr(C)]
@@ -70,28 +92,41 @@ struct Mail {
     buf: [u8; MAIL_BYTES],
 }
 
-// 这三个静态量在 L1 里不用，只是占住地址：guest 看到的是它自己那份副本。
-static mut JOB: Job = Job {
-    intel: 0,
-    fuel: 0,
-    max_stack: 0,
-    max_rstack: 0,
-    max_out: 0,
-    max_str: 0,
-    max_mem: 0,
-    src_len: 0,
-    caps_len: 0,
-    src: [0; SRC_BYTES],
-    caps: [0; 256],
-};
-static mut MAIL: Mail = Mail {
-    kind: 0,
-    len: 0,
-    buf: [0; MAIL_BYTES],
-};
+// 这些静态量在 L1 里不用，只是占住地址：guest 看到的是它自己那份副本。每个 vCPU 一份任务区、邮箱和栈
+static mut JOBS: [Job; MAX_VCPUS] = [const {
+    Job {
+        intel: 0,
+        fuel: 0,
+        max_stack: 0,
+        max_rstack: 0,
+        max_out: 0,
+        max_str: 0,
+        max_mem: 0,
+        src_len: 0,
+        caps_len: 0,
+        src: [0; SRC_BYTES],
+        caps: [0; 256],
+        vcpus: 0,
+        seq: 0,
+    }
+}; MAX_VCPUS];
+static mut MAILS: [Mail; MAX_VCPUS] = [const {
+    Mail {
+        kind: 0,
+        len: 0,
+        buf: [0; MAIL_BYTES],
+    }
+}; MAX_VCPUS];
 #[repr(C, align(16))]
-struct Stack([u8; 512 * 1024]);
-static mut STACK: Stack = Stack([0; 512 * 1024]);
+struct Stack([u8; STACK_BYTES]);
+static mut STACKS: [Stack; MAX_VCPUS] = [const { Stack([0; STACK_BYTES]) }; MAX_VCPUS];
+/// guest 自己的 IDT（开机时从内核的 IDT 复制，再装上 IPI 和门铃的处理函数）
+#[repr(C, align(4096))]
+struct GuestIdt([u64; 512]);
+static mut GUEST_IDT: GuestIdt = GuestIdt([0; 512]);
+/// guest 里：AP 上线了没有、收到过几个中断
+static ONLINE: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
+static GUEST_IRQS: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------------ 编码
 // 值的二进制编码在 ak-vm 里（整数、字符串、浮点、列表、映射），guest 和 L1 共用
@@ -101,7 +136,7 @@ use ak_vm::wire::{put_str, put_u32, put_val, Rd};
 
 fn hypercall() {
     unsafe {
-        if (*core::ptr::addr_of!(JOB)).intel != 0 {
+        if (*core::ptr::addr_of!(JOBS[0])).intel != 0 {
             asm!("vmcall", options(nostack));
         } else {
             asm!("vmmcall", options(nostack));
@@ -109,8 +144,8 @@ fn hypercall() {
     }
 }
 
-unsafe fn mail_send(kind: u64, payload: &[u8]) -> Vec<u8> {
-    let m = &mut *core::ptr::addr_of_mut!(MAIL);
+unsafe fn mail_send(id: usize, kind: u64, payload: &[u8]) -> Vec<u8> {
+    let m = &mut *core::ptr::addr_of_mut!(MAILS[id]);
     let n = payload.len().min(MAIL_BYTES);
     m.buf[..n].copy_from_slice(&payload[..n]);
     m.len = n as u64;
@@ -120,7 +155,8 @@ unsafe fn mail_send(kind: u64, payload: &[u8]) -> Vec<u8> {
     m.buf[..n].to_vec()
 }
 
-struct GuestHost;
+/// guest 里的任务宿主：工具调用和心跳经这个 vCPU 自己的邮箱回到 L1
+struct GuestHost(usize);
 impl Host for GuestHost {
     fn call(&mut self, tool: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         let mut o = Vec::new();
@@ -129,7 +165,7 @@ impl Host for GuestHost {
         for a in &args {
             put_val(&mut o, a);
         }
-        let reply = unsafe { mail_send(K_TOOL, &o) };
+        let reply = unsafe { mail_send(self.0, K_TOOL, &o) };
         let mut r = Rd(&reply);
         match r.u8() {
             Some(0) => Ok(None),
@@ -140,16 +176,14 @@ impl Host for GuestHost {
     }
     fn tick(&mut self) {
         unsafe {
-            mail_send(K_TICK, &[]);
+            mail_send(self.0, K_TICK, &[]);
         }
     }
 }
 
-/// L2 guest 的入口（64 位长模式，栈是 guest 自己那份 `STACK`）。
-extern "C" fn guest_main() -> ! {
-    // guest 只看得到 [0, 64 MiB)：只用内核映像里的静态堆，不碰 L1 扩展出去的页
-    crate::heap::HEAP.arena_only();
-    let job = unsafe { &*core::ptr::addr_of!(JOB) };
+/// 编译并执行 vCPU `id` 的任务区里的程序，结果经 DONE hypercall 交回
+fn guest_run_job(id: usize) {
+    let job = unsafe { &*core::ptr::addr_of!(JOBS[id]) };
     let src = core::str::from_utf8(&job.src[..job.src_len as usize]).unwrap_or("");
     let caps_s = core::str::from_utf8(&job.caps[..job.caps_len as usize]).unwrap_or("");
     let caps: Vec<&str> = caps_s.split(',').filter(|c| !c.is_empty()).collect();
@@ -162,7 +196,7 @@ extern "C" fn guest_main() -> ! {
         max_mem: job.max_mem as usize,
         ..Limits::default()
     };
-    let e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost);
+    let e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost(id));
     let mut o = Vec::new();
     match &e.result {
         Ok(()) => o.push(0),
@@ -178,10 +212,148 @@ extern "C" fn guest_main() -> ! {
         put_val(&mut o, v);
     }
     unsafe {
-        mail_send(K_DONE, &o);
+        mail_send(id, K_DONE, &o);
     }
+}
+
+unsafe fn guest_rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack));
+    (hi as u64) << 32 | lo as u64
+}
+unsafe fn guest_wrmsr(msr: u32, v: u64) {
+    asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack));
+}
+
+// guest 的中断入口：存下会被调用改掉的寄存器，调 Rust 的处理函数，iretq。guest 一直在 ring 0 跑、不换栈
+// （内核按无 red zone 编译），中断进来时 CPU 已经把栈对齐到 16 字节，压了 5 个 + 9 个寄存器后 call 时也是对齐的
+core::arch::global_asm!(
+    ".pushsection .text.ak_guest_irq,\"ax\",@progbits",
+    ".global ak_guest_irq_entry",
+    "ak_guest_irq_entry:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "call {h}",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+    ".popsection",
+    h = sym guest_irq,
+);
+extern "C" {
+    fn ak_guest_irq_entry();
+}
+
+/// guest 里 IPI 和门铃的处理函数：记个数，EOI（写 x2APIC 的 EOI 寄存器，L1 模拟）
+extern "C" fn guest_irq() {
+    GUEST_IRQS.fetch_add(1, Ordering::Relaxed);
+    unsafe { guest_wrmsr(0x80B, 0) };
+}
+
+/// 建 guest 自己的 IDT（vCPU 0 开机时一次）：内核 IDT 的副本，加上 VEC_IPI / VEC_JOB 两个中断门
+unsafe fn guest_build_idt() {
+    let idt = &mut *core::ptr::addr_of_mut!(GUEST_IDT);
+    let (base, limit) = sidt();
+    let n = ((limit as usize + 1) / 8).min(512);
+    core::ptr::copy_nonoverlapping(base as *const u64, idt.0.as_mut_ptr(), n);
+    let h = ak_guest_irq_entry as *const () as u64;
+    for vec in [VEC_IPI, VEC_JOB] {
+        let i = vec as usize * 2;
+        // 64 位中断门：偏移的低 16 位、选择子 0x08、P=1 DPL=0 type=0xE、偏移的中 16 位；高 8 字节是偏移的高 32 位
+        idt.0[i] = (h & 0xFFFF) | (0x08 << 16) | (0x8E << 40) | ((h >> 16) & 0xFFFF) << 48;
+        idt.0[i + 1] = h >> 32;
+    }
+}
+
+/// 装 guest 自己的 IDT（每个 vCPU）
+unsafe fn guest_load_idt() {
+    let idt = &*core::ptr::addr_of!(GUEST_IDT);
+    let desc: [u16; 5] = [
+        (512 * 8 - 1) as u16,
+        idt.0.as_ptr() as u64 as u16,
+        (idt.0.as_ptr() as u64 >> 16) as u16,
+        (idt.0.as_ptr() as u64 >> 32) as u16,
+        (idt.0.as_ptr() as u64 >> 48) as u16,
+    ];
+    asm!("lidt [{}]", in(reg) desc.as_ptr(), options(nostack));
+}
+
+/// 开中断睡到下一个中断（`sti; hlt` 之间不会漏掉中断），醒来再关上
+unsafe fn guest_idle() {
+    asm!("sti", "hlt", "cli", options(nomem, nostack));
+}
+
+/// vCPU `k` 的栈顶
+fn stack_top(k: usize) -> u64 {
+    unsafe { core::ptr::addr_of!(STACKS[k]) as u64 + STACK_BYTES as u64 - 8 }
+}
+
+/// guest 的 SMP 启动：每个 AP 写一条启动记录，经 x2APIC 的 ICR 发 INIT 和 SIPI，再等它上线（它发 IPI 叫醒我们）
+unsafe fn guest_smp_boot(n: usize) {
+    guest_build_idt();
+    guest_load_idt();
+    for k in 1..n {
+        let rec = (BOOT_PAGE + 32 * k as u64) as *mut u64;
+        rec.write_volatile(BOOT_MAGIC);
+        rec.add(1).write_volatile(guest_ap_main as *const () as u64);
+        rec.add(2).write_volatile(stack_top(k));
+        // INIT（assert，物理目标 k），然后 SIPI（向量 = 启动记录所在的页）
+        guest_wrmsr(vcpu::X2_ICR, (k as u64) << 32 | 5 << 8 | 1 << 14);
+        guest_wrmsr(vcpu::X2_ICR, (k as u64) << 32 | 6 << 8 | (BOOT_PAGE >> 12));
+    }
+    for k in 1..n {
+        while ONLINE[k].load(Ordering::SeqCst) == 0 {
+            guest_idle();
+        }
+    }
+}
+
+/// L2 guest 的入口（64 位长模式，栈是 guest 自己那份 `STACKS[0]`）。
+extern "C" fn guest_main() -> ! {
+    // guest 只看得到 [0, 64 MiB)：只用内核映像里的静态堆，不碰 L1 扩展出去的页
+    crate::heap::HEAP.arena_only();
+    let n = unsafe { (*core::ptr::addr_of!(JOBS[0])).vcpus as usize }.clamp(1, MAX_VCPUS);
+    if n > 1 {
+        unsafe { guest_smp_boot(n) };
+    }
+    guest_run_job(0);
     loop {
         unsafe { asm!("hlt") };
+    }
+}
+
+/// AP 的入口（SIPI 的启动记录里的地址）：上线、告诉 vCPU 0，然后等任务
+extern "C" fn guest_ap_main() -> ! {
+    unsafe {
+        let id = (guest_rdmsr(0x802) as usize).min(MAX_VCPUS - 1);
+        guest_load_idt();
+        ONLINE[id].store(1, Ordering::SeqCst);
+        // 固定投递的 IPI 给 vCPU 0
+        guest_wrmsr(vcpu::X2_ICR, VEC_IPI as u64);
+        let mut seen = 0u64;
+        loop {
+            let seq = core::ptr::addr_of!(JOBS[id].seq).read_volatile();
+            if seq != seen {
+                seen = seq;
+                guest_run_job(id);
+                continue;
+            }
+            guest_idle();
+        }
     }
 }
 
@@ -189,20 +361,19 @@ extern "C" fn guest_main() -> ! {
 
 /// guest 往它的串口写的字节，按行转到 L1 控制台
 pub fn guest_console(b: u8) {
-    static mut LINE: [u8; 256] = [0; 256];
-    static mut N: usize = 0;
-    unsafe {
-        let line = &mut *core::ptr::addr_of_mut!(LINE);
-        if b == b'\n' || N == line.len() {
-            crate::println!(
-                "[l2 console] {}",
-                core::str::from_utf8(&line[..N]).unwrap_or("?")
-            );
-            N = 0;
-        } else if b != b'\r' {
-            line[N] = b;
-            N += 1;
-        }
+    static LINE: crate::sync::SpinLock<([u8; 256], usize)> =
+        crate::sync::SpinLock::new(([0; 256], 0));
+    let mut l = LINE.lock();
+    let (line, n) = &mut *l;
+    if b == b'\n' || *n == line.len() {
+        crate::println!(
+            "[l2 console] {}",
+            core::str::from_utf8(&line[..*n]).unwrap_or("?")
+        );
+        *n = 0;
+    } else if b != b'\r' {
+        line[*n] = b;
+        *n += 1;
     }
 }
 
@@ -211,29 +382,32 @@ pub fn guest_console(b: u8) {
 /// 下标：0 rax 1 rbx 2 rcx 3 rdx 4 rsi 5 rdi 6 rbp 7 (内部用) 8..15 r8..r15
 #[repr(C)]
 pub struct Regs(pub [u64; 16]);
-static mut GUEST_REGS: [Regs; MAX_SLOTS] = [const { Regs([0; 16]) }; MAX_SLOTS];
+static mut GUEST_REGS: [Regs; NV] = [const { Regs([0; 16]) }; NV];
 
-/// 槽 `slot` 的 guest 寄存器（svm.rs / vmx.rs 进出 guest 时用）
-pub fn regs_ptr(slot: usize) -> *mut Regs {
-    unsafe { core::ptr::addr_of_mut!(GUEST_REGS[slot]) }
+/// vCPU `v` 的 guest 寄存器（svm.rs / vmx.rs 进出 guest 时用）
+pub fn regs_ptr(v: usize) -> *mut Regs {
+    unsafe { core::ptr::addr_of_mut!(GUEST_REGS[v]) }
 }
 /// L2 guest 跑着时来的 NMI 引起的退出数（VMX 的 NMI exiting、SVM 拦截 NMI）：NMI 由 L1 处理
-pub static L2_NMI_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static L2_NMI_EXITS: AtomicU64 = AtomicU64::new(0);
 /// L2 guest 跑着时来的外部中断（时钟等）引起的退出数：中断由 L1 处理，调度器可以借机抢占这个线程
-pub static L2_INTR_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static L2_INTR_EXITS: AtomicU64 = AtomicU64::new(0);
 /// 同时在跑的 L2 guest 数和见过的最大值
-pub static L2_RUNNING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub static L2_MAX_RUNNING: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+pub static L2_RUNNING: AtomicUsize = AtomicUsize::new(0);
+pub static L2_MAX_RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// 一个 guest 里同时有几个 vCPU 在跑任务（见过的最大值）、加入别的 guest 的任务数
+pub static L2_MAX_TASK_VCPUS: AtomicUsize = AtomicUsize::new(0);
+pub static L2_JOINS: AtomicU64 = AtomicU64::new(0);
 
 /// 第二层页表退出的统一表示
 pub enum Exit {
     Hypercall,
-    /// 外部中断（L1 开中断时处理），接着跑 guest
+    /// 外部中断（L1 开中断时处理）或 VMX 的抢占定时器到期，接着跑 guest
     Interrupt,
     Hlt,
     Io(u64),
-    Msr,
+    /// RDMSR / WRMSR（true 是写）：x2APIC 的寄存器由 vcpu.rs 模拟，别的让任务失败
+    Msr(bool),
     Fault(u64),
     Shutdown,
     Other(u64),
@@ -246,6 +420,7 @@ pub enum Backend {
 }
 
 /// 刚开始进入 guest 时需要的东西：入口、栈、宿主当前的页表和描述符表
+#[derive(Clone, Copy)]
 pub struct Entry {
     pub rip: u64,
     pub rsp: u64,
@@ -256,6 +431,19 @@ pub struct Entry {
     pub gdt: (u64, u16),
     pub idt: (u64, u16),
 }
+
+const NO_ENTRY: Entry = Entry {
+    rip: 0,
+    rsp: 0,
+    cr0: 0,
+    cr3: 0,
+    cr4: 0,
+    efer: 0,
+    gdt: (0, 0),
+    idt: (0, 0),
+};
+/// 每个槽 vCPU 0 的入口（AP 用同样的控制寄存器和描述符表，入口和栈来自启动记录）
+static mut ENTRIES: [Entry; MAX_SLOTS] = [NO_ENTRY; MAX_SLOTS];
 
 pub unsafe fn sgdt() -> (u64, u16) {
     let mut b = [0u8; 10];
@@ -286,9 +474,54 @@ static mut SLPT: [[Page; 3 + PT_PAGES]; MAX_SLOTS] =
 static mut PRIV: [[u16; GUEST_PAGES]; MAX_SLOTS] = [[0; GUEST_PAGES]; MAX_SLOTS];
 /// 每个槽的私有页池已经用了多少页
 static mut USED: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
-/// 槽 1.. 有没有人用（槽 0 归 [`L2Runtime`] 本身，拿走它的人独占）
-static BUSY: [core::sync::atomic::AtomicBool; MAX_SLOTS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_SLOTS];
+/// 槽有没有被占着（从拿到槽、guest 开机，到最后一个任务结束、guest 拆掉）
+static BUSY: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// 一个槽里的 guest
+struct GuestCtl {
+    /// 写时复制（PRIV、USED、第二层页表）和下面这些计数的锁
+    lock: crate::sync::SpinLock<()>,
+    /// 用着这个 guest 的任务数（vCPU 0 的任务和加入的任务）；变成 0 时拆掉
+    active: AtomicUsize,
+    /// guest 开机了（vCPU 0 在跑或者跑过）
+    booted: AtomicBool,
+    /// 在拆：bring-up 线程停下、不再接受加入
+    stopping: AtomicBool,
+    /// 出错了（guest 的状态不可信）：同一个 guest 上的其余任务也失败
+    poisoned: AtomicBool,
+    /// 能加入的任务的组（命名空间的哈希），guest 有几个 vCPU
+    group: AtomicU64,
+    vcpus: AtomicUsize,
+    /// 还在跑的 bring-up 线程数、正在跑任务的 vCPU 数
+    threads: AtomicUsize,
+    tasks_running: AtomicUsize,
+    /// 第二层页表的版本：每次改了表项加一（Intel 上 vCPU 进入前比一比，变了就 INVEPT）
+    gen: AtomicU64,
+}
+
+impl GuestCtl {
+    const fn new() -> GuestCtl {
+        GuestCtl {
+            lock: crate::sync::SpinLock::new(()),
+            active: AtomicUsize::new(0),
+            booted: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            group: AtomicU64::new(0),
+            vcpus: AtomicUsize::new(1),
+            threads: AtomicUsize::new(0),
+            tasks_running: AtomicUsize::new(0),
+            gen: AtomicU64::new(0),
+        }
+    }
+}
+
+static GUESTS: [GuestCtl; MAX_SLOTS] = [const { GuestCtl::new() }; MAX_SLOTS];
+
+/// 槽 `slot` 的第二层页表版本（vmx.rs 用）
+pub fn slpt_gen(slot: usize) -> u64 {
+    GUESTS[slot].gen.load(Ordering::SeqCst)
+}
 
 /// 槽的私有页池的宿主物理地址
 fn pool_base(slot: usize) -> u64 {
@@ -333,7 +566,7 @@ unsafe fn pte(slot: usize, gpage: usize) -> *mut u64 {
         .add(gpage % 512)
 }
 
-/// 每个任务开始时：整个窗口只读地映射到模板，这个槽的私有页全部收回。
+/// 每个 guest 开机时：整个窗口只读地映射到模板，这个槽的私有页全部收回。
 unsafe fn reset_slpt(slot: usize, fmt: Fmt) {
     FMT = fmt;
     let t = &mut (*core::ptr::addr_of_mut!(SLPT))[slot];
@@ -352,6 +585,7 @@ unsafe fn reset_slpt(slot: usize, fmt: Fmt) {
     }
     (*core::ptr::addr_of_mut!(PRIV))[slot].fill(0);
     USED[slot] = 0;
+    GUESTS[slot].gen.fetch_add(1, Ordering::SeqCst);
 }
 
 /// 槽的第二层页表的根（PML4 的物理地址），给 svm / vmx 建 nCR3 / EPTP 用。
@@ -359,7 +593,7 @@ pub fn slpt_root(slot: usize) -> u64 {
     page_pa(slot, 0)
 }
 
-/// 把一页 guest 内存变成私有的可写页（复制模板内容），返回它的宿主物理地址。
+/// 把一页 guest 内存变成私有的可写页（复制模板内容），返回它的宿主物理地址。调用方拿着这个槽的锁。
 unsafe fn make_private(slot: usize, gpage: usize) -> Result<u64, String> {
     let privs = &mut (*core::ptr::addr_of_mut!(PRIV))[slot];
     if privs[gpage] != 0 {
@@ -380,6 +614,7 @@ unsafe fn make_private(slot: usize, gpage: usize) -> Result<u64, String> {
     USED[slot] += 1;
     privs[gpage] = USED[slot] as u16;
     pte(slot, gpage).write(FMT.leaf(hpa, true));
+    GUESTS[slot].gen.fetch_add(1, Ordering::SeqCst);
     Ok(hpa)
 }
 
@@ -395,10 +630,11 @@ fn host_addr(slot: usize, gpa: u64) -> u64 {
     base + (gpa & 0xFFF)
 }
 
-/// L1 要写 guest 里的一个对象：先把它占的页都变成私有页（按顺序分配，所以在宿主内存里是连续的）。
-unsafe fn private_obj<T>(slot: usize, p: *const T) -> Result<*mut T, String> {
-    let start = p as u64;
-    let end = start + core::mem::size_of::<T>() as u64;
+/// L1 要写 guest 里的一段地址（几个 vCPU 的任务区、邮箱是数组）：先把它占的页都变成私有页
+/// （拿着槽的锁按顺序分配，所以在宿主内存里是连续的）。
+unsafe fn private_range(slot: usize, start: u64, len: u64) -> Result<(), String> {
+    let _l = GUESTS[slot].lock.lock();
+    let end = start + len;
     let first = (start >> 12) as usize;
     let last = ((end - 1) >> 12) as usize;
     let mut prev: Option<u64> = None;
@@ -411,28 +647,30 @@ unsafe fn private_obj<T>(slot: usize, p: *const T) -> Result<*mut T, String> {
         }
         prev = Some(h);
     }
-    Ok(host_addr(slot, start) as *mut T)
+    Ok(())
 }
 
-pub struct L2Runtime {
-    backend: Backend,
-    revision: u32,
-    pub tasks: u64,
-    /// 上一个任务写过的私有页数
-    pub last_private_pages: usize,
-    wb: bool,
-    /// 用哪个槽（0 是运行时本身；[`split`](Isolator::split) 出来的是 1..）
-    slot: usize,
-    /// 一共几个槽
-    pub slots: usize,
-}
-
-impl Drop for L2Runtime {
-    fn drop(&mut self) {
-        if self.slot > 0 {
-            BUSY[self.slot].store(false, core::sync::atomic::Ordering::Release);
+/// guest 写了一页只读的模板页：复制成私有页再继续。同一个 guest 的别的 vCPU 可能还缓存着旧的只读映射
+/// （读到的是模板）：踢它们一下、等它们退出一次，下次进入前刷掉 TLB。
+fn cow_fault(slot: usize, k: usize, gpa: u64) -> Result<(), String> {
+    let g = &GUESTS[slot];
+    let n = g.vcpus.load(Ordering::Relaxed);
+    let _l = g.lock.lock();
+    let page = (gpa >> 12) as usize;
+    unsafe {
+        if (*core::ptr::addr_of!(PRIV))[slot][page] != 0 {
+            // 别的 vCPU 已经复制过了，这个 vCPU 的 TLB 里还是旧的只读映射：下次进入前就刷掉了
+            if n > 1 {
+                return Ok(());
+            }
+            return Err(format!("guest faulted on its own page at {gpa:#x}"));
         }
+        make_private(slot, page)?;
     }
+    if n > 1 && !vcpu::shootdown((0..n).filter(|&j| j != k).map(|j| vcpu::idx(slot, j))) {
+        return Err("a vCPU of the L2 guest did not answer the TLB shootdown".into());
+    }
+    Ok(())
 }
 
 fn image() -> (u64, u64) {
@@ -461,14 +699,164 @@ unsafe fn premark(table: u64, level: u32) {
     }
 }
 
+/// 组名（命名空间）的哈希：只有同一组的任务能加入同一个 guest（0 表示不让加入）
+fn group_hash(g: &str) -> u64 {
+    if g.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in g.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h | 1
+}
+
+/// 后端的配置（bring-up 线程也要用）
+#[derive(Clone, Copy)]
+struct Cfg {
+    backend: Backend,
+    revision: u32,
+}
+
+impl Cfg {
+    unsafe fn setup(self, v: usize, slot: usize, e: &Entry) -> Result<(), String> {
+        match self.backend {
+            Backend::Svm => svm::sandbox_setup(v, slot, e),
+            Backend::Vmx => vmx::sandbox_setup(self.revision, v, slot, e),
+        }
+        .map_err(|c| format!("setting up the L2 guest failed ({c})"))
+    }
+    fn run(self, v: usize) -> Exit {
+        match self.backend {
+            Backend::Svm => svm::sandbox_run(v),
+            Backend::Vmx => vmx::sandbox_run(v),
+        }
+    }
+    /// 跳过刚退出的那条指令（`len` 是 CPU 不报长度时的长度）
+    fn skip(self, v: usize, len: u64) {
+        match self.backend {
+            Backend::Svm => svm::sandbox_skip(v, len),
+            Backend::Vmx => vmx::sandbox_skip(v),
+        }
+    }
+    fn rax(self, v: usize) -> u64 {
+        match self.backend {
+            Backend::Svm => svm::sandbox_rax(v),
+            Backend::Vmx => unsafe { (*regs_ptr(v)).0[0] },
+        }
+    }
+    fn set_rax(self, v: usize, x: u64) {
+        match self.backend {
+            Backend::Svm => svm::sandbox_set_rax(v, x),
+            Backend::Vmx => unsafe { (*regs_ptr(v)).0[0] = x },
+        }
+    }
+}
+
+/// 谁在运行这个 vCPU：一个任务（工具调用交给它的宿主），或者 AP 的 bring-up 线程（还没有任务）
+enum Role<'a> {
+    Task(&'a mut dyn Host),
+    Bringup,
+}
+
+/// 运行线程停在哪里
+enum Stop {
+    /// 任务做完了（DONE hypercall）
+    Done(Exec),
+    /// AP 进了空闲循环（bring-up 线程把它停下）
+    Parked,
+}
+
+/// 用了哪个槽
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// 运行时本身：跑任务时拿一个空槽（都占着就等）
+    Root,
+    /// [`split`](Isolator::split) 出来的：这个槽（guest 的 vCPU 0）
+    Slot(usize),
+    /// 加入一个在跑的 guest：槽、vCPU
+    Join(usize, usize),
+}
+
+pub struct L2Runtime {
+    backend: Backend,
+    revision: u32,
+    pub tasks: u64,
+    /// 上一个任务结束时 guest 一共写过的私有页数
+    pub last_private_pages: usize,
+    wb: bool,
+    what: Use,
+    /// 拿着槽（Slot）或者 vCPU（Join）还没还
+    held: bool,
+    /// 一共几个槽、每个 guest 几个 vCPU
+    pub slots: usize,
+    pub vcpus: usize,
+    /// 这个任务的组（[`split_for`](Isolator::split_for) 设的）
+    group: u64,
+}
+
+impl Drop for L2Runtime {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        match self.what {
+            Use::Slot(s) => BUSY[s].store(false, Ordering::Release),
+            Use::Join(s, k) => {
+                vcpu::VCPUS[vcpu::idx(s, k)]
+                    .reserved
+                    .store(false, Ordering::SeqCst);
+                leave_guest(s);
+            }
+            Use::Root => {}
+        }
+    }
+}
+
+/// 一个任务不再用槽 `s` 的 guest：最后一个走的拆掉它（停下 bring-up 线程，槽空出来）
+fn leave_guest(s: usize) {
+    let g = &GUESTS[s];
+    let last = {
+        let _l = g.lock.lock();
+        let n = g.active.load(Ordering::SeqCst).saturating_sub(1);
+        g.active.store(n, Ordering::SeqCst);
+        if n == 0 {
+            g.stopping.store(true, Ordering::SeqCst);
+        }
+        n == 0
+    };
+    if !last {
+        return;
+    }
+    let n = g.vcpus.load(Ordering::Relaxed);
+    let t0 = crate::clock::millis();
+    loop {
+        let busy = g.threads.load(Ordering::SeqCst) > 0
+            || (0..n).any(|k| vcpu::VCPUS[vcpu::idx(s, k)].runner.load(Ordering::SeqCst));
+        if !busy || crate::clock::millis() > t0 + 10_000 {
+            break;
+        }
+        for k in 0..n {
+            let v = vcpu::idx(s, k);
+            vcpu::VCPUS[v].ev.notify();
+            vcpu::kick(v);
+        }
+        crate::sched::sleep_ms(1);
+    }
+    g.booted.store(false, Ordering::SeqCst);
+    g.stopping.store(false, Ordering::SeqCst);
+    BUSY[s].store(false, Ordering::Release);
+}
+
 impl L2Runtime {
     /// 内存够、L2 自检通过才装上。
-    /// `want` 是想要几个槽（AMD 上按 CPU 数；Intel 上是 1），按内存再减。
+    /// `want` 是想要几个槽（按 CPU 数），按内存再减；`vcpus` 是每个 guest 几个 vCPU（`l2vcpus=N`）。
     pub fn new(
         backend: Backend,
         revision: u32,
         ram_bytes: u64,
         want: usize,
+        vcpus: usize,
     ) -> Result<L2Runtime, String> {
         let (start, end) = image();
         if ram_bytes < POOL_BASE + POOL_SIZE {
@@ -518,17 +906,139 @@ impl L2Runtime {
             tasks: 0,
             last_private_pages: 0,
             wb,
-            slot: 0,
+            what: Use::Root,
+            held: false,
             slots,
+            vcpus: vcpus.clamp(1, MAX_VCPUS),
+            group: 0,
         })
     }
 
-    unsafe fn prepare(&mut self, src: &str, caps: &[&str], lim: &Limits) -> Result<Entry, String> {
+    fn cfg(&self) -> Cfg {
+        Cfg {
+            backend: self.backend,
+            revision: self.revision,
+        }
+    }
+
+    /// 能用的槽数（开机信息用）
+    pub fn usable(&self) -> usize {
+        self.usable_slots()
+    }
+
+    /// 能用的槽数：Intel 上不是每个 CPU 都开了 VMX 时只用槽 0（在启动处理器上）
+    fn usable_slots(&self) -> usize {
+        if self.backend == Backend::Vmx && !vmx::multi() {
+            1
+        } else {
+            self.slots
+        }
+    }
+
+    fn handle(&self, what: Use) -> L2Runtime {
+        L2Runtime {
+            backend: self.backend,
+            revision: self.revision,
+            tasks: 0,
+            last_private_pages: 0,
+            wb: self.wb,
+            what,
+            held: true,
+            slots: self.slots,
+            vcpus: self.vcpus,
+            group: self.group,
+        }
+    }
+
+    /// 加入一个同组、在跑、还有空 AP 的 guest（vCPU 1..）：返回那个 vCPU 的句柄
+    pub fn join(&mut self, group: &str) -> Option<L2Runtime> {
+        let h = group_hash(group);
+        if h == 0 || self.vcpus < 2 {
+            return None;
+        }
+        for s in 0..self.usable_slots() {
+            let g = &GUESTS[s];
+            let _l = g.lock.lock();
+            if g.active.load(Ordering::SeqCst) == 0
+                || !g.booted.load(Ordering::SeqCst)
+                || g.stopping.load(Ordering::SeqCst)
+                || g.poisoned.load(Ordering::SeqCst)
+                || g.group.load(Ordering::SeqCst) != h
+            {
+                continue;
+            }
+            let n = g.vcpus.load(Ordering::Relaxed);
+            for k in 1..n {
+                let c = &vcpu::VCPUS[vcpu::idx(s, k)];
+                let st = c.state.load(Ordering::SeqCst);
+                if st == vcpu::ST_DEAD {
+                    continue;
+                }
+                if c.reserved
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    g.active.fetch_add(1, Ordering::SeqCst);
+                    let mut r = self.handle(Use::Join(s, k));
+                    r.group = h;
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
+    /// 这个句柄用的槽（测试用）
+    pub fn slot_of(&self) -> Option<usize> {
+        match self.what {
+            Use::Slot(s) | Use::Join(s, _) => Some(s),
+            Use::Root => None,
+        }
+    }
+
+    /// 槽 `s` 的 guest 里上线了几个 AP
+    pub fn aps_online(s: usize) -> usize {
+        let n = GUESTS[s].vcpus.load(Ordering::Relaxed);
+        (1..n)
+            .filter(|&k| {
+                vcpu::VCPUS[vcpu::idx(s, k)].state.load(Ordering::SeqCst) == vcpu::ST_ONLINE
+            })
+            .count()
+    }
+
+    /// 槽里的 guest 开机：从干净的模板开始，任务区和邮箱先变成私有页，其余页 guest 写到时再复制
+    unsafe fn boot(
+        &mut self,
+        slot: usize,
+        src: &str,
+        caps: &[&str],
+        lim: &Limits,
+    ) -> Result<Entry, String> {
         if src.len() > SRC_BYTES {
             return Err(format!("program larger than {SRC_BYTES} bytes"));
         }
-        // 从干净的模板开始：任务区和邮箱先变成私有页，其余页 guest 写到时再复制
-        let slot = self.slot;
+        let g = &GUESTS[slot];
+        // AP 要自己的调度器线程：调度器还没起来时（启动早期的自检）只有 vCPU 0
+        let n = if crate::sched::started() {
+            self.vcpus
+        } else {
+            1
+        };
+        g.vcpus.store(n, Ordering::SeqCst);
+        g.poisoned.store(false, Ordering::SeqCst);
+        g.stopping.store(false, Ordering::SeqCst);
+        g.group.store(self.group, Ordering::SeqCst);
+        g.tasks_running.store(0, Ordering::SeqCst);
+        for k in 0..MAX_VCPUS {
+            vcpu::reset(
+                vcpu::idx(slot, k),
+                if k == 0 {
+                    vcpu::ST_ONLINE
+                } else {
+                    vcpu::ST_OFF
+                },
+            );
+        }
         reset_slpt(
             slot,
             Fmt {
@@ -536,33 +1046,432 @@ impl L2Runtime {
                 wb: self.wb,
             },
         );
-        let job = &mut *private_obj(slot, core::ptr::addr_of!(JOB))?;
-        job.intel = (self.backend == Backend::Vmx) as u64;
-        job.fuel = lim.fuel;
-        job.max_stack = lim.max_stack as u64;
-        job.max_rstack = lim.max_rstack as u64;
-        job.max_out = lim.max_out as u64;
-        job.max_str = lim.max_str as u64;
-        job.max_mem = lim.max_mem as u64;
-        job.src[..src.len()].copy_from_slice(src.as_bytes());
-        job.src_len = src.len() as u64;
-        let caps = caps.join(",");
-        let n = caps.len().min(256);
-        job.caps[..n].copy_from_slice(&caps.as_bytes()[..n]);
-        job.caps_len = n as u64;
-        (*private_obj(slot, core::ptr::addr_of!(MAIL))?).kind = 0;
-        let stack_top = core::ptr::addr_of!(STACK) as u64 + 512 * 1024 - 8;
-        Ok(Entry {
+        private_range(
+            slot,
+            core::ptr::addr_of!(JOBS) as u64,
+            (n * core::mem::size_of::<Job>()) as u64,
+        )?;
+        private_range(
+            slot,
+            core::ptr::addr_of!(MAILS) as u64,
+            (n * core::mem::size_of::<Mail>()) as u64,
+        )?;
+        for k in 0..n {
+            (*(host_addr(slot, core::ptr::addr_of!(JOBS[k]) as u64) as *mut Job)).seq = 0;
+            (*(host_addr(slot, core::ptr::addr_of!(MAILS[k]) as u64) as *mut Mail)).kind = 0;
+        }
+        let job = &mut *(host_addr(slot, core::ptr::addr_of!(JOBS[0]) as u64) as *mut Job);
+        write_job(job, self.backend, src, caps, lim);
+        job.vcpus = n as u64;
+        let e = Entry {
             rip: guest_main as *const () as u64,
-            rsp: stack_top,
+            rsp: stack_top(0),
             cr0: crate::io::read_cr0(),
             cr3: crate::io::read_cr3(),
             cr4: crate::io::read_cr4(),
             efer: crate::io::rdmsr(0xC000_0080),
             gdt: sgdt(),
             idt: sidt(),
+        };
+        ENTRIES[slot] = e;
+        g.booted.store(true, Ordering::SeqCst);
+        Ok(e)
+    }
+
+    /// 拿一个空槽（Root 用）：都占着就等，被取消就不等了
+    fn acquire_slot(&self, host: &dyn Host) -> Result<usize, String> {
+        loop {
+            for s in 0..self.usable_slots() {
+                if BUSY[s]
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(s);
+                }
+            }
+            if let Some(why) = host.cancelled() {
+                return Err(why);
+            }
+            crate::sched::sleep_ms(5);
+        }
+    }
+
+    /// 在槽 `slot` 上开一个 guest，任务在 vCPU 0 上跑（这个线程运行 vCPU 0）
+    fn run_boot(
+        &mut self,
+        slot: usize,
+        src: &str,
+        caps: &[&str],
+        lim: &Limits,
+        host: &mut dyn Host,
+    ) -> Result<Exec, String> {
+        let g = &GUESTS[slot];
+        g.active.store(1, Ordering::SeqCst);
+        let cfg = self.cfg();
+        let v0 = vcpu::idx(slot, 0);
+        let r = unsafe {
+            match self.boot(slot, src, caps, lim) {
+                Ok(e) => match cfg.setup(v0, slot, &e) {
+                    Ok(()) => {
+                        (*regs_ptr(v0)).0 = [0; 16];
+                        vcpu::VCPUS[v0].runner.store(true, Ordering::SeqCst);
+                        let r = run_vcpu(cfg, slot, 0, Role::Task(host));
+                        vcpu::VCPUS[v0].runner.store(false, Ordering::SeqCst);
+                        r
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+        self.last_private_pages = unsafe { USED[slot] };
+        // vCPU 0 的任务做完了：别的任务还在用这个 guest 时它留着，最后一个走的拆掉
+        vcpu::VCPUS[v0].state.store(vcpu::ST_DEAD, Ordering::SeqCst);
+        leave_guest(slot);
+        r.map(|s| match s {
+            Stop::Done(e) => e,
+            Stop::Parked => unreachable!(),
         })
     }
+
+    /// 加入槽 `slot` 的 guest，任务在 AP `k` 上跑（这个线程运行那个 vCPU）
+    fn run_join(
+        &mut self,
+        slot: usize,
+        k: usize,
+        src: &str,
+        caps: &[&str],
+        lim: &Limits,
+        host: &mut dyn Host,
+    ) -> Result<Exec, String> {
+        let g = &GUESTS[slot];
+        let v = vcpu::idx(slot, k);
+        let c = &vcpu::VCPUS[v];
+        if src.len() > SRC_BYTES {
+            return Err(format!("program larger than {SRC_BYTES} bytes"));
+        }
+        // 等 AP 上线、bring-up 线程把它停下
+        let t0 = crate::clock::millis();
+        loop {
+            if g.poisoned.load(Ordering::SeqCst) || c.state.load(Ordering::SeqCst) == vcpu::ST_DEAD
+            {
+                return Err("the shared L2 guest failed".into());
+            }
+            if c.state.load(Ordering::SeqCst) == vcpu::ST_ONLINE
+                && c.runner
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                break;
+            }
+            if let Some(why) = host.cancelled() {
+                return Err(why);
+            }
+            if crate::clock::millis() > t0 + 10_000 {
+                return Err("the L2 guest's vCPU did not come online".into());
+            }
+            crate::sched::sleep_ms(2);
+        }
+        L2_JOINS.fetch_add(1, Ordering::Relaxed);
+        crate::println!(
+            "[l2] guest slot {slot}: a second task runs on vCPU {k} ({} vCPUs, same namespace)",
+            g.vcpus.load(Ordering::Relaxed)
+        );
+        let r = unsafe {
+            // 任务写进 AP 的任务区（开机时已经是私有页），给它送门铃中断
+            let job = &mut *(host_addr(slot, core::ptr::addr_of!(JOBS[k]) as u64) as *mut Job);
+            let mail = &mut *(host_addr(slot, core::ptr::addr_of!(MAILS[k]) as u64) as *mut Mail);
+            write_job(job, self.backend, src, caps, lim);
+            mail.kind = 0;
+            job.seq = job.seq.wrapping_add(1);
+            vcpu::deliver(v, VEC_JOB);
+            run_vcpu(self.cfg(), slot, k, Role::Task(host))
+        };
+        c.runner.store(false, Ordering::SeqCst);
+        if r.is_err() {
+            // 做了一半的任务留在 AP 里：这个 vCPU 不再用
+            c.state.store(vcpu::ST_DEAD, Ordering::SeqCst);
+        }
+        c.reserved.store(false, Ordering::SeqCst);
+        self.held = false;
+        leave_guest(slot);
+        r.map(|s| match s {
+            Stop::Done(e) => e,
+            Stop::Parked => unreachable!(),
+        })
+    }
+}
+
+unsafe fn write_job(job: &mut Job, backend: Backend, src: &str, caps: &[&str], lim: &Limits) {
+    job.intel = (backend == Backend::Vmx) as u64;
+    job.fuel = lim.fuel;
+    job.max_stack = lim.max_stack as u64;
+    job.max_rstack = lim.max_rstack as u64;
+    job.max_out = lim.max_out as u64;
+    job.max_str = lim.max_str as u64;
+    job.max_mem = lim.max_mem as u64;
+    job.src[..src.len()].copy_from_slice(src.as_bytes());
+    job.src_len = src.len() as u64;
+    let caps = caps.join(",");
+    let n = caps.len().min(256);
+    job.caps[..n].copy_from_slice(&caps.as_bytes()[..n]);
+    job.caps_len = n as u64;
+}
+
+/// SIPI：按启动记录起一个 bring-up 线程运行 AP `v`（直到它进空闲循环）
+fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
+    let g = &GUESTS[slot];
+    let rec = host_addr(slot, ((vec as u64) << 12) + 32 * k as u64) as *const u64;
+    let (magic, rip, rsp) = unsafe { (rec.read(), rec.add(1).read(), rec.add(2).read()) };
+    let (start, end) = image();
+    if magic != BOOT_MAGIC || !(start..end).contains(&rip) || rsp >= GUEST_SIZE {
+        return Err(format!("bad AP boot record for vCPU {k}"));
+    }
+    let mut e = unsafe { ENTRIES[slot] };
+    e.rip = rip;
+    e.rsp = rsp;
+    g.threads.fetch_add(1, Ordering::SeqCst);
+    let pin = if any_cpu_backend(cfg.backend) {
+        None
+    } else {
+        Some(0)
+    };
+    let ok = crate::sched::spawn("l2-vcpu", crate::sched::current_prio(), pin, move || {
+        let v = vcpu::idx(slot, k);
+        let c = &vcpu::VCPUS[v];
+        c.runner.store(true, Ordering::SeqCst);
+        let r = unsafe {
+            (*regs_ptr(v)).0 = [0; 16];
+            cfg.setup(v, slot, &e)
+                .and_then(|()| run_vcpu(cfg, slot, k, Role::Bringup))
+        };
+        match r {
+            Ok(_) => {}
+            Err(m) => {
+                crate::println!("[l2] guest slot {slot}: vCPU {k} failed to start: {m}");
+                c.state.store(vcpu::ST_DEAD, Ordering::SeqCst);
+                GUESTS[slot].poisoned.store(true, Ordering::SeqCst);
+                vcpu::VCPUS[vcpu::idx(slot, 0)].ev.notify();
+            }
+        }
+        c.runner.store(false, Ordering::SeqCst);
+        GUESTS[slot].threads.fetch_sub(1, Ordering::SeqCst);
+    }) != 0;
+    if !ok {
+        g.threads.fetch_sub(1, Ordering::SeqCst);
+        return Err("cannot start a vCPU thread".into());
+    }
+    Ok(())
+}
+
+fn any_cpu_backend(b: Backend) -> bool {
+    match b {
+        Backend::Svm => svm::SVM_APS.load(Ordering::Relaxed) + 1 >= crate::sched::ncpus(),
+        Backend::Vmx => vmx::multi(),
+    }
+}
+
+/// 运行槽 `slot` 的 vCPU `k`，处理它的退出，直到它的任务做完（DONE）或者它停进空闲循环（bring-up）。
+fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, String> {
+    let g = &GUESTS[slot];
+    let v = vcpu::idx(slot, k);
+    let c = &vcpu::VCPUS[v];
+    let n = g.vcpus.load(Ordering::Relaxed);
+    let task = matches!(role, Role::Task(_));
+    if task {
+        let now = g.tasks_running.fetch_add(1, Ordering::SeqCst) + 1;
+        L2_MAX_TASK_VCPUS.fetch_max(now, Ordering::SeqCst);
+    }
+    struct Running<'a>(&'a GuestCtl, bool, Cfg, usize);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.tasks_running.fetch_sub(1, Ordering::SeqCst);
+            }
+            // 没有线程运行这个 vCPU 了：Intel 上在这个 CPU 上 VMCLEAR 它，下一个运行它的线程在哪个 CPU 上都行
+            if self.2.backend == Backend::Vmx {
+                vmx::sandbox_release(self.3);
+            }
+        }
+    }
+    let _running = Running(g, task, cfg, v);
+    let mail =
+        unsafe { &mut *(host_addr(slot, core::ptr::addr_of!(MAILS[k]) as u64) as *mut Mail) };
+    let fail = |m: String| -> Result<Stop, String> {
+        // guest 自己出了问题（不是被取消）：同一个 guest 上的别的任务也不能再信它
+        g.poisoned.store(true, Ordering::SeqCst);
+        for j in 0..n {
+            vcpu::VCPUS[vcpu::idx(slot, j)].ev.notify();
+        }
+        Err(m)
+    };
+    for _ in 0..MAX_EXITS {
+        if g.poisoned.load(Ordering::SeqCst) {
+            return Err("the shared L2 guest failed on another vCPU".into());
+        }
+        if !task && g.stopping.load(Ordering::SeqCst) {
+            return Ok(Stop::Parked);
+        }
+        // VM 退出后 VMX 把 RFLAGS 设成 0x2（关中断）：恢复成进去之前的样子，
+        // 这个线程照样能被时钟中断抢占（guest 自己一直关着中断，外部中断留到退出以后才处理）
+        let irq = crate::sync::irq_enabled();
+        let exit = cfg.run(v);
+        crate::sync::irq_restore(irq);
+        match exit {
+            Exit::Hypercall => {}
+            // 外部中断：上面开中断时已经处理了（可能在这里被抢占、换了 CPU），接着跑
+            Exit::Interrupt => {
+                L2_INTR_EXITS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Exit::Io(port) => {
+                return fail(format!(
+                    "guest did port I/O on {port:#x} (it crashed or misbehaved)"
+                ))
+            }
+            Exit::Msr(write) => {
+                let regs = unsafe { &mut (*regs_ptr(v)).0 };
+                let ecx = regs[2] as u32;
+                let val = (regs[3] << 32) | (cfg.rax(v) & 0xFFFF_FFFF);
+                let mut icr = vcpu::Icr::Done;
+                match vcpu::msr(v, vcpu::idx(slot, 0), n, write, ecx, val, &mut icr) {
+                    Ok(r) => {
+                        if !write {
+                            cfg.set_rax(v, r & 0xFFFF_FFFF);
+                            unsafe { (*regs_ptr(v)).0[3] = r >> 32 };
+                        }
+                        cfg.skip(v, 2);
+                        if let vcpu::Icr::Start(t, vec) = icr {
+                            if let Err(m) = start_ap(cfg, slot, t - vcpu::idx(slot, 0), vec) {
+                                return fail(m);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(()) => return fail(format!("guest accessed MSR {ecx:#x}")),
+                }
+            }
+            // 窗口里的页都映射着：缺页只可能是写只读的模板页，复制一份私有页再继续
+            Exit::Fault(a) if a < GUEST_SIZE => {
+                if let Err(m) = cow_fault(slot, k, a) {
+                    return fail(m);
+                }
+                continue;
+            }
+            Exit::Fault(a) => {
+                return fail(format!(
+                    "guest touched memory outside its sandbox at {a:#x}"
+                ))
+            }
+            Exit::Hlt => {
+                cfg.skip(v, 1);
+                if vcpu::has_irr(v) {
+                    continue;
+                }
+                if !task {
+                    // AP 进了空闲循环：上线了，停下（任务来了由任务线程接着运行它）
+                    c.state.store(vcpu::ST_ONLINE, Ordering::SeqCst);
+                    return Ok(Stop::Parked);
+                }
+                if n == 1 {
+                    return fail("guest halted without a result".into());
+                }
+                // 等中断（别的 vCPU 的 IPI）：睡着，不占 CPU；顺便发心跳、看取消
+                vcpu::HLT_SLEEPS.fetch_add(1, Ordering::Relaxed);
+                let t0 = crate::clock::millis();
+                loop {
+                    let seen = c.ev.seq();
+                    if vcpu::has_irr(v) || g.poisoned.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Role::Task(h) = &mut role {
+                        h.tick();
+                        if let Some(why) = h.cancelled() {
+                            return Err(why);
+                        }
+                    }
+                    if crate::clock::millis() > t0 + 30_000 {
+                        return fail("the L2 guest's vCPU waited 30 s for an interrupt".into());
+                    }
+                    c.ev.wait(seen, 20);
+                }
+                continue;
+            }
+            Exit::Shutdown => return fail("guest triple-faulted".into()),
+            Exit::Other(x) => return fail(format!("unexpected exit {x:#x}")),
+        }
+        // hypercall：看邮箱
+        cfg.skip(v, 3);
+        let Role::Task(host) = &mut role else {
+            return fail("guest made a hypercall from a vCPU without a task".into());
+        };
+        let nb = (mail.len as usize).min(MAIL_BYTES);
+        let req = mail.buf[..nb].to_vec();
+        let mut r = Rd(&req);
+        match mail.kind {
+            K_TICK => {
+                host.tick();
+                mail.len = 0;
+                if let Some(why) = host.cancelled() {
+                    return Err(why);
+                }
+            }
+            K_TOOL => {
+                let (Some(name), Some(argc)) = (r.str(), r.u32()) else {
+                    return fail("bad tool request from guest".into());
+                };
+                let Some(tool) = Tool::from_word(&name) else {
+                    return fail("unknown tool from guest".into());
+                };
+                let mut args = Vec::new();
+                for _ in 0..argc.min(16) {
+                    match r.val() {
+                        Some(a) => args.push(a),
+                        None => return fail("bad tool argument from guest".into()),
+                    }
+                }
+                let mut o = Vec::new();
+                match host.call(tool, args) {
+                    Ok(None) => o.push(0),
+                    Ok(Some(x)) => {
+                        o.push(1);
+                        put_val(&mut o, &x);
+                    }
+                    Err(e) => {
+                        o.push(2);
+                        put_str(&mut o, &e);
+                    }
+                }
+                let nb = o.len().min(MAIL_BYTES);
+                mail.buf[..nb].copy_from_slice(&o[..nb]);
+                mail.len = nb as u64;
+            }
+            K_DONE => {
+                let result = match r.u8() {
+                    Some(0) => Ok(()),
+                    Some(1) => Err(r.str().unwrap_or_default()),
+                    _ => return fail("bad result from guest".into()),
+                };
+                let out = r.str().unwrap_or_default();
+                let fuel_used = r.u64().unwrap_or(0);
+                let mut stack = Vec::new();
+                for _ in 0..r.u32().unwrap_or(0) {
+                    match r.val() {
+                        Some(x) => stack.push(x),
+                        None => break,
+                    }
+                }
+                return Ok(Stop::Done(Exec {
+                    result,
+                    out,
+                    fuel_used,
+                    stack,
+                }));
+            }
+            x => return fail(format!("unknown hypercall {x}")),
+        }
+    }
+    fail("guest exceeded the exit budget".into())
 }
 
 impl Isolator for L2Runtime {
@@ -572,31 +1481,35 @@ impl Isolator for L2Runtime {
 
     /// 还有空槽时给一个只用那个槽的运行时（几个 L2 任务同时跑）；扔掉它时槽空出来
     fn split(&mut self) -> Option<alloc::boxed::Box<dyn Isolator>> {
-        use core::sync::atomic::Ordering;
-        if self.slot != 0 {
+        if self.what != Use::Root {
             return None;
         }
-        let k = (1..self.slots).find(|&k| {
-            BUSY[k]
+        let n = self.usable_slots();
+        let s = (1..n).chain(0..1.min(n)).find(|&s| {
+            BUSY[s]
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         })?;
-        Some(alloc::boxed::Box::new(L2Runtime {
-            backend: self.backend,
-            revision: self.revision,
-            tasks: 0,
-            last_private_pages: 0,
-            wb: self.wb,
-            slot: k,
-            slots: self.slots,
-        }))
+        Some(alloc::boxed::Box::new(self.handle(Use::Slot(s))))
     }
 
-    /// AMD 上 guest 能在任何 CPU 上跑（每个 CPU 都开了 SVM）；Intel 上绑在启动处理器上
+    /// 先要空槽；没有空槽时加入同一组（命名空间）在跑、还有空 vCPU 的 guest
+    fn split_for(&mut self, group: &str) -> Option<alloc::boxed::Box<dyn Isolator>> {
+        if self.what != Use::Root {
+            return None;
+        }
+        self.group = group_hash(group);
+        if let Some(h) = self.split() {
+            return Some(h);
+        }
+        self.join(group)
+            .map(|h| alloc::boxed::Box::new(h) as alloc::boxed::Box<dyn Isolator>)
+    }
+
+    /// AMD 上 guest 能在任何 CPU 上跑（每个 CPU 都开了 SVM）；Intel 上每个 CPU 都 VMXON 成功时也一样，
+    /// 否则绑在启动处理器上
     fn any_cpu(&self) -> bool {
-        self.backend == Backend::Svm
-            && crate::svm::SVM_APS.load(core::sync::atomic::Ordering::Relaxed) + 1
-                >= crate::sched::ncpus()
+        any_cpu_backend(self.backend)
     }
 
     fn run(
@@ -606,10 +1519,8 @@ impl Isolator for L2Runtime {
         lim: &Limits,
         host: &mut dyn Host,
     ) -> Result<Exec, String> {
-        use core::sync::atomic::Ordering;
         self.tasks += 1;
-        let slot = self.slot;
-        // 同时在跑的 guest 数（测试看几个槽是不是真的同时用上了）
+        // 同时在跑的 guest 任务数（测试看几个槽是不是真的同时用上了）
         let now = L2_RUNNING.fetch_add(1, Ordering::AcqRel) + 1;
         L2_MAX_RUNNING.fetch_max(now, Ordering::AcqRel);
         struct Running;
@@ -619,133 +1530,33 @@ impl Isolator for L2Runtime {
             }
         }
         let _running = Running;
-        unsafe {
-            let entry = self.prepare(src, caps, lim)?;
-            match self.backend {
-                Backend::Svm => svm::sandbox_setup(slot, &entry),
-                Backend::Vmx => vmx::sandbox_setup(self.revision, &entry, GUEST_BASE, GUEST_SIZE),
+        match self.what {
+            Use::Root => {
+                let s = self.acquire_slot(host)?;
+                self.run_boot(s, src, caps, lim, host)
             }
-            .map_err(|e| format!("setting up the L2 guest failed ({e})"))?;
-            if self.backend == Backend::Vmx {
-                // 上一个任务的私有页映射可能还缓存着
-                vmx::invept();
-            }
-            (*regs_ptr(slot)).0 = [0; 16];
-            let mail = &mut *(host_addr(slot, core::ptr::addr_of!(MAIL) as u64) as *mut Mail);
-            let mut first = true;
-            for _ in 0..MAX_EXITS {
-                // VM 退出后 VMX 把 RFLAGS 设成 0x2（关中断）：恢复成进去之前的样子，
-                // 这个线程照样能被时钟中断抢占（guest 自己一直关着中断，外部中断留到退出以后才处理）
-                let irq = crate::sync::irq_enabled();
-                let exit = match self.backend {
-                    Backend::Svm => svm::sandbox_run(slot),
-                    Backend::Vmx => vmx::sandbox_run(first),
-                };
-                crate::sync::irq_restore(irq);
-                first = false;
-                match exit {
-                    Exit::Hypercall => {}
-                    // 外部中断：上面开中断时已经处理了（可能在这里被抢占、换了 CPU），接着跑
-                    Exit::Interrupt => {
-                        L2_INTR_EXITS.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    Exit::Io(port) => {
-                        return Err(format!(
-                            "guest did port I/O on {port:#x} (it crashed or misbehaved)"
-                        ))
-                    }
-                    Exit::Msr => return Err("guest accessed an MSR".into()),
-                    // 窗口里的页都映射着：缺页只可能是写只读的模板页，复制一份私有页再继续
-                    Exit::Fault(a) if a < GUEST_SIZE => {
-                        let g = (a >> 12) as usize;
-                        if (*core::ptr::addr_of!(PRIV))[slot][g] != 0 {
-                            return Err(format!("guest faulted on its own page at {a:#x}"));
-                        }
-                        make_private(slot, g)?;
-                        self.last_private_pages = USED[slot];
-                        if self.backend == Backend::Vmx {
-                            vmx::invept();
-                        }
-                        continue;
-                    }
-                    Exit::Fault(a) => {
-                        return Err(format!(
-                            "guest touched memory outside its sandbox at {a:#x}"
-                        ))
-                    }
-                    Exit::Hlt => return Err("guest halted without a result".into()),
-                    Exit::Shutdown => return Err("guest triple-faulted".into()),
-                    Exit::Other(c) => return Err(format!("unexpected exit {c:#x}")),
-                }
-                match self.backend {
-                    Backend::Svm => svm::sandbox_skip_hypercall(slot),
-                    Backend::Vmx => vmx::sandbox_skip_hypercall(),
-                }
-                let n = (mail.len as usize).min(MAIL_BYTES);
-                let req = mail.buf[..n].to_vec();
-                let mut r = Rd(&req);
-                match mail.kind {
-                    K_TICK => {
-                        host.tick();
-                        mail.len = 0;
+            Use::Slot(s) => {
+                if !self.held {
+                    while BUSY[s]
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_err()
+                    {
                         if let Some(why) = host.cancelled() {
-                            self.last_private_pages = USED[slot];
                             return Err(why);
                         }
+                        crate::sched::sleep_ms(5);
                     }
-                    K_TOOL => {
-                        let (Some(name), Some(argc)) = (r.str(), r.u32()) else {
-                            return Err("bad tool request from guest".into());
-                        };
-                        let tool = Tool::from_word(&name).ok_or("unknown tool from guest")?;
-                        let mut args = Vec::new();
-                        for _ in 0..argc.min(16) {
-                            args.push(r.val().ok_or("bad tool argument from guest")?);
-                        }
-                        let mut o = Vec::new();
-                        match host.call(tool, args) {
-                            Ok(None) => o.push(0),
-                            Ok(Some(v)) => {
-                                o.push(1);
-                                put_val(&mut o, &v);
-                            }
-                            Err(e) => {
-                                o.push(2);
-                                put_str(&mut o, &e);
-                            }
-                        }
-                        let n = o.len().min(MAIL_BYTES);
-                        mail.buf[..n].copy_from_slice(&o[..n]);
-                        mail.len = n as u64;
-                    }
-                    K_DONE => {
-                        self.last_private_pages = USED[slot];
-                        let result = match r.u8() {
-                            Some(0) => Ok(()),
-                            Some(1) => Err(r.str().unwrap_or_default()),
-                            _ => return Err("bad result from guest".into()),
-                        };
-                        let out = r.str().unwrap_or_default();
-                        let fuel_used = r.u64().unwrap_or(0);
-                        let mut stack = Vec::new();
-                        for _ in 0..r.u32().unwrap_or(0) {
-                            match r.val() {
-                                Some(v) => stack.push(v),
-                                None => break,
-                            }
-                        }
-                        return Ok(Exec {
-                            result,
-                            out,
-                            fuel_used,
-                            stack,
-                        });
-                    }
-                    k => return Err(format!("unknown hypercall {k}")),
                 }
+                // 槽交给 guest：最后一个用它的任务走的时候放掉
+                self.held = false;
+                self.run_boot(s, src, caps, lim, host)
             }
-            Err("guest exceeded the exit budget".into())
+            Use::Join(s, k) => {
+                if !self.held {
+                    return Err("this vCPU handle was already used".into());
+                }
+                self.run_join(s, k, src, caps, lim, host)
+            }
         }
     }
 }

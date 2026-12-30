@@ -772,6 +772,8 @@ fn schedule_locked() {
     pc.slice = SLICE_TICKS;
     pc.switches.fetch_add(1, Ordering::Relaxed);
     let old: *mut u64 = &mut s.threads.get_mut(&prev).unwrap().rsp;
+    // 当前线程在运行 L2 guest 的 vCPU（Intel）：在这个 CPU 上 VMCLEAR 它的 VMCS，到别的 CPU 上再 VMPTRLD
+    crate::vmx::sched_out();
     unsafe { ak_switch(old, new_rsp) };
     // 又换回到这个线程（可能在别的 CPU 上）
     let c = this_cpu();

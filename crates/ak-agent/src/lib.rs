@@ -202,6 +202,12 @@ pub trait Isolator {
     fn any_cpu(&self) -> bool {
         false
     }
+    /// 同 [`Isolator::split`]，但知道任务属于哪个组（Pod 的命名空间）：运行时没有空的实例时，
+    /// 可以让同一组的任务共用一个实例（内核里是加入一个在跑的多 vCPU 的 L2 guest，在它的另一个 vCPU 上跑）。
+    /// 默认就是 `split`。
+    fn split_for(&mut self, _group: &str) -> Option<alloc::boxed::Box<dyn Isolator>> {
+        self.split()
+    }
 }
 
 /// 并发运行任务的能力：内核里是调度器的内核线程，模拟节点是宿主线程。

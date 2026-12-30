@@ -208,7 +208,13 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
             match (*p).agent.isolator.take() {
                 Some(mut i) if i.kind() == kind => {
                     (*p).agent.iso_any_cpu = i.any_cpu();
-                    if let Some(h) = i.split() {
+                    // 同一个命名空间的任务可以共用一个多 vCPU 的 L2 guest（没有空槽时）
+                    let ns = job
+                        .env
+                        .get("POD_NAMESPACE")
+                        .map(String::as_str)
+                        .unwrap_or("default");
+                    if let Some(h) = i.split_for(ns) {
                         (*p).agent.isolator = Some(i);
                         iso = Some(h);
                         split = true;
