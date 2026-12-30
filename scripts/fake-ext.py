@@ -7,13 +7,14 @@
                   v1 的 spec.cronSpec <-> v2 的 spec.schedule；标签 break 存在时回 Failure
 - 其余路径        聚合的 API 服务器（APIService 的后端），组 wardle.example.com/v1alpha1：
                   发现文档、flunders 的 list / get / create（存在内存里），请求头里的
-                  X-Remote-User / X-Remote-Group 记进日志，/healthz 回 ok
+                  X-Remote-User / X-Remote-Group 记进日志，/healthz 回 ok；名字以 slow 开头的 flunder 睡 3 秒
 每个请求一行 JSON 记在 --log 里。
 """
 import json
 import ssl
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = sys.argv[1:]
@@ -178,6 +179,11 @@ class H(BaseHTTPRequestHandler):
                 items = list(FLUNDERS.values())
             elif len(rest) == 3 and rest[0] == "namespaces" and rest[2] == "flunders":
                 items = [o for (ns, _), o in FLUNDERS.items() if ns == rest[1]]
+            elif len(rest) == 4 and rest[0] == "namespaces" and rest[2] == "flunders" and rest[3].startswith("slow"):
+                # API Priority and Fairness 的测试：慢的请求占着座位
+                time.sleep(3)
+                self.reply(200, {"kind": "Flunder", "apiVersion": GV, "metadata": {"name": rest[3], "namespace": rest[1]}})
+                return
             elif len(rest) == 4 and rest[0] == "namespaces" and rest[2] == "flunders":
                 o = FLUNDERS.get((rest[1], rest[3]))
                 if o:

@@ -199,6 +199,11 @@ pub fn observe(key: &str, views: Vec<View>) -> Vec<View> {
 
 /// dry run 的副本上算出的快照：只读，不分配版本号、不记变更。没变的对象用记下的版本号，
 /// 改了的对象保留现在的版本号（和 Kubernetes 的 dry run 更新一样），新对象的版本号为空。
+/// 变更日志里这类资源现在有几个对象（没看过时 None；API Priority and Fairness 估 list 的座位用）
+pub fn count(key: &str) -> Option<usize> {
+    with(|t| t.kinds.get(key).map(|(_, s)| s.len()))
+}
+
 pub(crate) fn peek(key: &str, views: Vec<View>) -> Vec<View> {
     with(|t| {
         let seen = t.kinds.get(key).map(|(_, s)| s);

@@ -375,9 +375,27 @@ pub fn proxy<S: Read + Write>(
             // watch 可以一直开着：去掉读超时
             tls.sock.set_read_timeout(None).ok();
             let mut buf = [0u8; 16 * 1024];
+            // 回答的头部后面加上 akd 自己的请求头（API Priority and Fairness 的 X-Kubernetes-PF-*）
+            let mut extra_hdrs: String = crate::apf::take_headers()
+                .into_iter()
+                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                .collect();
+            let mut pending: Vec<u8> = Vec::new();
             loop {
                 match tls.read(&mut buf) {
                     Ok(0) => break,
+                    Ok(n) if !extra_hdrs.is_empty() => {
+                        pending.extend_from_slice(&buf[..n]);
+                        if let Some(i) = pending.windows(2).position(|w| w == b"\r\n") {
+                            // 状态行之后插进去
+                            stream.write_all(&pending[..i + 2])?;
+                            stream.write_all(extra_hdrs.as_bytes())?;
+                            stream.write_all(&pending[i + 2..])?;
+                            stream.flush()?;
+                            extra_hdrs.clear();
+                            pending.clear();
+                        }
+                    }
                     Ok(n) => {
                         stream.write_all(&buf[..n])?;
                         stream.flush()?;
@@ -385,6 +403,9 @@ pub fn proxy<S: Read + Write>(
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(e) => return Err(e),
                 }
+            }
+            if !pending.is_empty() {
+                stream.write_all(&pending)?;
             }
             Ok(())
         }

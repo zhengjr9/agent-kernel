@@ -281,6 +281,69 @@ const DEFS: &[Def] = &[
             ),
         ],
     },
+    Def {
+        group: crate::apf::GROUP,
+        version: "v1",
+        plural: "flowschemas",
+        kind: "FlowSchema",
+        namespaced: false,
+        short: &[],
+        categories: &[],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            (
+                "PriorityLevel",
+                "string",
+                ".spec.priorityLevelConfiguration.name",
+            ),
+            ("MatchingPrecedence", "integer", ".spec.matchingPrecedence"),
+            (
+                "DistinguisherMethod",
+                "string",
+                ".spec.distinguisherMethod.type",
+            ),
+            (
+                "MissingPL",
+                "string",
+                ".status.conditions[?(@.type==\"Dangling\")].status",
+            ),
+        ],
+    },
+    Def {
+        group: crate::apf::GROUP,
+        version: "v1",
+        plural: "prioritylevelconfigurations",
+        kind: "PriorityLevelConfiguration",
+        namespaced: false,
+        short: &[],
+        categories: &[],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Type", "string", ".spec.type"),
+            (
+                "NominalConcurrencyShares",
+                "integer",
+                ".spec.limited.nominalConcurrencyShares",
+            ),
+            (
+                "Queues",
+                "integer",
+                ".spec.limited.limitResponse.queuing.queues",
+            ),
+            (
+                "HandSize",
+                "integer",
+                ".spec.limited.limitResponse.queuing.handSize",
+            ),
+            (
+                "QueueLengthLimit",
+                "integer",
+                ".spec.limited.limitResponse.queuing.queueLengthLimit",
+            ),
+        ],
+    },
 ];
 
 fn crd_json(d: &Def) -> String {
@@ -421,6 +484,7 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         crate::vap::POLICY => crate::vap::check_policy(j).map(|_| vec![]),
         crate::vap::BINDING => crate::vap::check_binding(j).map(|_| vec![]),
         crate::aggregator::CRD => crate::aggregator::check(j).map(|_| vec![]),
+        crate::apf::FS | crate::apf::PL => crate::apf::check(crd, j).map(|_| vec![]),
         _ => Ok(vec![]),
     }
 }

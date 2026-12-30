@@ -21,6 +21,7 @@
 pub mod agent_api;
 pub mod agentbus;
 pub mod aggregator;
+pub mod apf;
 pub mod api;
 pub mod approvals;
 pub mod auth;

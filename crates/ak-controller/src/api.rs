@@ -545,6 +545,42 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
         let (code, body) = crate::ha::members_api(&st, &req.method, &req.path, &req.body);
         return write_resp(stream, &Resp::json(code, body));
     }
+    // API Priority and Fairness（apf.rs）：分类、排队；exec / attach / port-forward / logs -f 这样的长连接不受限，
+    // watch 只在开始时排队
+    crate::apf::take_headers();
+    let long_running = crate::exec::parse(&req.path).is_some()
+        || crate::exec::parse_attach(&req.path).is_some()
+        || crate::portforward::parse(&req.path).is_some()
+        || (req
+            .query
+            .get("follow")
+            .is_some_and(|v| v == "true" || v == "1")
+            && log_path(&req.path).is_some());
+    let mut _seat = None;
+    if req.path != "/healthz" && !long_running {
+        if let Some(user) = req.user.clone() {
+            let attr = attr_for(&req);
+            let verb = req.method.to_ascii_lowercase();
+            let w = match &attr {
+                Some(a) => crate::apf::What::Resource(a),
+                None => crate::apf::What::NonResource(&verb, &req.path),
+            };
+            match crate::apf::admit(&req, &user, &w) {
+                Ok(s) => _seat = Some(s),
+                Err(r) => return write_resp(stream, &r),
+            }
+        }
+    }
+    if req.method == "GET" && req.path == "/debug/api_priority_and_fairness/dump_priority_levels" {
+        return write_resp(
+            stream,
+            &Resp {
+                code: 200,
+                ctype: "text/plain",
+                body: crate::apf::dump(),
+            },
+        );
+    }
     let is_k8s = req.path.starts_with("/api/") || req.path.starts_with("/apis/");
     let watch = req
         .query
@@ -603,9 +639,19 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     }
     if is_k8s && watch && req.method == "GET" {
         crate::audit::started(200);
+        if let Some(s) = _seat.as_mut() {
+            s.release();
+        }
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let mut resp = route(&req, &st);
+    // FlowSchema / PriorityLevelConfiguration 改了：马上换配置
+    if req.path.starts_with("/apis/flowcontrol.apiserver.k8s.io/")
+        && resp.code < 300
+        && req.method != "GET"
+    {
+        crate::apf::refresh(&st);
+    }
     // dry run 什么都没改：不用通知 watch，也不用复制
     let dry = crate::dryrun::requested(&req).unwrap_or(false);
     if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") && resp.code < 300 && !dry
@@ -776,11 +822,16 @@ pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         422 => "Unprocessable Entity",
         _ => "Error",
     };
     // 准入 webhook 和校验给客户端的警告（kubectl 打印成 `Warning: …`）
-    let warnings = crate::webhook::warning_headers(&crate::webhook::take_warnings());
+    let mut warnings = crate::webhook::warning_headers(&crate::webhook::take_warnings());
+    // API Priority and Fairness 的请求头（apf.rs）
+    for (k, v) in crate::apf::take_headers() {
+        warnings.push_str(&format!("{k}: {v}\r\n"));
+    }
     write!(
         w,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n{}",

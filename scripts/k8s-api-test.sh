@@ -69,7 +69,8 @@ PIDS+=($!)
 start_akd() {
   ./target/release/akd --api 127.0.0.1:15000 --nodes $GW --token-file $D/tokens.csv \
     --audit-policy-file $D/audit-policy.yaml --audit-log-path $D/audit.log --data-dir $D/data \
-    --https $API --tls-cert $D/tls/server.crt --tls-key $D/tls/server.key "$@" 2>>$D/akd.log &
+    --https $API --tls-cert $D/tls/server.crt --tls-key $D/tls/server.key \
+    --max-requests-inflight 2 --max-mutating-requests-inflight 1 "$@" 2>>$D/akd.log &
   AKD=$!
   PIDS+=($AKD)
 }
@@ -341,5 +342,86 @@ wait_for "a caBundle that does not match is FailedDiscoveryCheck" 15 has "False 
 has "service unavailable|ServiceUnavailable|503" kubectl get --raw /apis/rogue.example.com/v1 \
   && pass "requests to an unavailable APIService get 503" || fail "503: $(kubectl get --raw /apis/rogue.example.com/v1 2>&1)"
 kubectl delete apiservice v1.gone.example.com v1.rogue.example.com >/dev/null
+
+echo "== API Priority and Fairness"
+has "flowschemas +flowcontrol.apiserver.k8s.io/v1 +false +FlowSchema" kubectl api-resources \
+  && has "prioritylevelconfigurations +flowcontrol.apiserver.k8s.io/v1 +false +PriorityLevelConfiguration" kubectl api-resources \
+  && pass "kubectl api-resources lists the flow control kinds" || fail "flowcontrol resources"
+wait_for "the mandatory exempt and catch-all objects exist" 10 has "catch-all +catch-all +10000 +ByUser" kubectl get flowschemas
+has "exempt +exempt +1 " kubectl get flowschemas && has "catch-all +Limited +5" kubectl get prioritylevelconfigurations \
+  && pass "kubectl get shows the flow schema and priority level columns" || fail "columns: $(kubectl get flowschemas,prioritylevelconfigurations 2>&1)"
+kubectl delete flowschema catch-all >/dev/null
+wait_for "a deleted mandatory FlowSchema is recreated" 10 has "catch-all +catch-all" kubectl get flowschemas
+cat <<'Y' | kubectl apply -f - >/dev/null
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata: {name: tight}
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 1
+    limitResponse: {type: Queue, queuing: {queues: 4, handSize: 2, queueLengthLimit: 1}}
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata: {name: dev}
+spec:
+  priorityLevelConfiguration: {name: tight}
+  matchingPrecedence: 500
+  distinguisherMethod: {type: ByUser}
+  rules:
+  - subjects: [{kind: Group, group: {name: dev}}]
+    resourceRules: [{verbs: ["*"], apiGroups: ["*"], resources: ["*"], clusterScope: true, namespaces: ["*"]}]
+    nonResourceRules: [{verbs: ["*"], nonResourceURLs: ["*"]}]
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata: {name: lost}
+spec:
+  priorityLevelConfiguration: {name: nowhere}
+  matchingPrecedence: 600
+  rules: [{subjects: [{kind: User, user: {name: nobody}}], nonResourceRules: [{verbs: ["*"], nonResourceURLs: ["*"]}]}]
+Y
+has "tight +Limited +1 +4 +2 +1" kubectl get prioritylevelconfigurations \
+  && pass "a Queue priority level is created" || fail "pl: $(kubectl get prioritylevelconfigurations 2>&1)"
+wait_for "a FlowSchema whose priority level does not exist is Dangling" 10 has "lost +nowhere +600 .*True" kubectl get flowschemas
+has "handSize: Invalid value: 9" bash -c "kubectl patch prioritylevelconfiguration tight --type=merge -p '{\"spec\":{\"limited\":{\"limitResponse\":{\"queuing\":{\"handSize\":9}}}}}' 2>&1" \
+  && pass "handSize larger than queues is rejected" || fail "handSize validation"
+kubectl create role flunder-reader --verb=get,list --resource=flunders.wardle.example.com >/dev/null
+kubectl create rolebinding bob-flunders --role=flunder-reader --user=bob >/dev/null
+BURL=https://$API/apis/wardle.example.com/v1alpha1/namespaces/default/flunders
+bcurl() { curl -s --cacert $D/tls/ca.crt -H "Authorization: Bearer $BOB" "$@"; }
+FSUID=$(kubectl get flowschema dev -o jsonpath='{.metadata.uid}')
+PLUID=$(kubectl get prioritylevelconfiguration tight -o jsonpath='{.metadata.uid}')
+hdr=$(bcurl -D - -o /dev/null $BURL/my-flunder)
+grep -qi "^X-Kubernetes-PF-FlowSchema-UID: $FSUID" <<<"$hdr" && grep -qi "^X-Kubernetes-PF-PriorityLevel-UID: $PLUID" <<<"$hdr" \
+  && pass "responses carry the X-Kubernetes-PF-* headers of bob's flow schema and priority level" || fail "pf headers: $hdr"
+has "X-Kubernetes-PF-FlowSchema-UID: $(kubectl get flowschema exempt -o jsonpath='{.metadata.uid}')" curl -s -D - -o /dev/null --cacert $D/tls/ca.crt -H "Authorization: Bearer $TOKEN" https://$API/api/v1/namespaces \
+  && pass "system:masters is classified as exempt" || fail "exempt header"
+CP=()
+for i in 1 2 3 4; do
+  ( t0=$(date +%s.%N); c=$(bcurl -o /dev/null -w '%{http_code}' $BURL/slow$i); echo "$i $c $(python3 -c "print(round($(date +%s.%N)-$t0,1))")" >> $D/apf.txt ) &
+  CP+=($!)
+  sleep 0.4
+done
+wait "${CP[@]}"
+sort $D/apf.txt > $D/apf.sorted
+r() { awk -v i=$1 '$1==i {print $2" "$3}' $D/apf.sorted; }
+read c1 t1 <<<"$(r 1)"; read c2 t2 <<<"$(r 2)"; read c3 t3 <<<"$(r 3)"; read c4 t4 <<<"$(r 4)"
+[[ $c1 == 200 && $c2 == 200 && $c3 == 200 ]] && python3 -c "import sys; sys.exit(0 if $t2 > 4.5 and $t3 > 7 else 1)" \
+  && pass "with one seat, the 2nd and 3rd requests wait in two queues of bob's hand and run one after another" || fail "queuing: $(cat $D/apf.sorted)"
+[[ $c4 == 429 ]] && python3 -c "import sys; sys.exit(0 if $t4 < 1.5 else 1)" \
+  && pass "the 4th request finds both queues of its hand full and gets 429 at once" || fail "reject: $(cat $D/apf.sorted)"
+has "^tight +, 0, true, false, 0, 0, [0-9]+, [1-9]" kubectl get --raw /debug/api_priority_and_fairness/dump_priority_levels \
+  && pass "dump_priority_levels counts the rejected request" || fail "dump: $(kubectl get --raw /debug/api_priority_and_fairness/dump_priority_levels 2>&1)"
+kubectl patch prioritylevelconfiguration tight --type=merge -p '{"spec":{"limited":{"limitResponse":{"type":"Reject","queuing":null}}}}' >/dev/null
+bcurl -o /dev/null $BURL/slowy &
+SP=$!
+sleep 0.5
+out=$(bcurl -D - $BURL/my-flunder)
+wait $SP
+grep -q "429" <<<"$out" && grep -qi "^Retry-After: 1" <<<"$out" && grep -q '"reason":"TooManyRequests"' <<<"$out" \
+  && pass "limitResponse Reject answers 429 with Retry-After while the seat is taken" || fail "reject type: $out"
+kubectl delete flowschema dev lost >/dev/null
 
 echo "k8s-api-test: all $N checks passed"
