@@ -35,12 +35,14 @@ wait_for() {
 }
 has() { local pat=$1 out; shift; out=$("$@" 2>/dev/null) || true; grep -qE -- "$pat" <<<"$out"; }
 phase() { $A get pod "$1" 2>/dev/null | grep -oE '"phase":"[A-Za-z]+"' | head -1 | cut -d'"' -f4; }
+phase_ns() { $A -n "$1" get pod "$2" 2>/dev/null | grep -oE '"phase":"[A-Za-z]+"' | head -1 | cut -d'"' -f4; }
 
 cargo build --release -q
 rm -rf "$D" && mkdir -p "$D/data"
 ADMIN=adm-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 BOB=bob-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '%s,alice,system:masters\n%s,bob,system:masters\n' "$ADMIN" "$BOB" > "$D/tokens.csv"
+CAROL=carol-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n%s,bob,system:masters\n%s,carol,system:masters\n' "$ADMIN" "$BOB" "$CAROL" > "$D/tokens.csv"
 export AK_TOKEN=$ADMIN
 SECRET=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
@@ -48,7 +50,7 @@ scripts/gen-cert.sh "$D/tls" 127.0.0.1 >/dev/null
 
 # 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数，
 # GET /slow-started 返回开始过几次 /slow
-python3 - "$WEB" > "$D/web.log" 2>&1 <<'PY' &
+python3 - "$WEB" "$D/hooks.jsonl" > "$D/web.log" 2>&1 <<'PY' &
 import http.server, json, sys, time, threading
 counts = {}
 slow = [0]
@@ -58,7 +60,12 @@ class H(http.server.BaseHTTPRequestHandler):
         b = b.encode()
         self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0); self.rfile.read(n)
+        n = int(self.headers.get("Content-Length") or 0); body = self.rfile.read(n)
+        if self.path == "/approval-hook":
+            # 批准的通知：记下请求体和签名
+            with lock, open(sys.argv[2], "a") as f:
+                f.write(json.dumps({"sig": self.headers.get("X-AK-Signature", ""), "event": self.headers.get("X-AK-Event", ""), "body": body.decode()}) + "\n")
+            return self.reply("ok")
         with lock: counts[self.path] = counts.get(self.path, 0) + 1
         self.reply("posted " + self.path)
     def do_GET(self):
@@ -270,6 +277,97 @@ wait_for "an approval that nobody answers times out" 30 has "timed out" $A logs 
 out=$($A approval ls --all)
 grep -qE "approved +default/needs-ok +notify +policy +bob" <<<"$out" && grep -q expired <<<"$out" \
   && pass "akctl approval ls shows the decisions and who made them" || fail "approval ls: $out"
+
+echo "== multi-level approvals with several approvers, webhook notifications and the Approval resource"
+cat > "$D/ops.yaml" <<EOF
+apiVersion: v1
+kind: Namespace
+metadata: {name: ops}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: approval-hook, namespace: ops}
+stringData: {key: hook-secret-1}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-approval, namespace: ops}
+data:
+  levels: security, owners
+  security.approvers: bob
+  security.required: "1"
+  owners.approvers: alice, carol
+  owners.required: "2"
+  notifyURLs: http://127.0.0.1:$WEB/approval-hook
+  notifySecret: approval-hook/key
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: two-level, namespace: ops}
+spec:
+  caps: [notify]
+  program: |
+    "rotate the prod keys" notify "rotated" emit
+  agent: {approval: [notify]}
+EOF
+$A apply -f "$D/ops.yaml" >/dev/null
+wait_for "the two-level request waits" 20 bash -c "$A approval ls | grep -q ops/two-level"
+ML_ID=$($A approval ls --all | awk '$3=="ops/two-level"{print $1}' | head -1)
+out=$($A approval approve "$ML_ID" 2>&1 || true)
+grep -q "alice may not decide level security" <<<"$out" && pass "an approver of a later level cannot decide the first level" || fail "level check: $out"
+AK_TOKEN=$BOB $A approval approve "$ML_ID" --note "security ok" >/dev/null
+wait_for "the request moves on to the owners level" 10 has "level security approved by bob; now waiting for level owners" $A events
+out=$(AK_TOKEN=$BOB $A approval approve "$ML_ID" 2>&1 || true)
+grep -q "bob may not decide level owners" <<<"$out" && pass "the same person cannot sign two levels" || fail "bob twice: $out"
+if [[ -x /tmp/kbin/kubectl ]] || command -v kubectl >/dev/null; then
+  K=$(command -v kubectl || echo /tmp/kbin/kubectl)
+  KO=("$K" --server "https://$HTTPS" --certificate-authority "$D/tls/ca.crt")
+  has "approval-$ML_ID" "${KO[@]}" --token "$ADMIN" -n ops get approvals && pass "kubectl get approvals lists the request" \
+    || fail "kubectl get approvals: $("${KO[@]}" --token "$ADMIN" -n ops get approvals 2>&1)"
+  "${KO[@]}" --token "$ADMIN" -n ops patch approval "approval-$ML_ID" --type merge -p '{"spec":{"decision":"approve","note":"owner 1"}}' >/dev/null \
+    && pass "kubectl patch records alice's vote" || fail "kubectl patch"
+else
+  $A approval approve "$ML_ID" --note "owner 1" >/dev/null
+fi
+sleep 1
+[[ $(phase_ns ops two-level) == Running ]] && pass "one of two owners is not enough" || fail "two-level: $(phase_ns ops two-level)"
+AK_TOKEN=$CAROL $A approval approve "$ML_ID" --note "owner 2" >/dev/null
+wait_for "with the second owner the call goes ahead" 20 has "^rotated$" $A -n ops logs two-level
+out=$($A approval get "$ML_ID")
+grep -q 'approved' <<<"$out" && grep -q 'bob' <<<"$out" && grep -q 'carol' <<<"$out" \
+  && pass "the approval records every vote" || fail "approval: $out"
+wait_for "the webhook got requested, vote and approved notifications" 15 bash -c "grep -q approval.requested '$D/hooks.jsonl' && grep -q approval.vote '$D/hooks.jsonl' && grep -q approval.approved '$D/hooks.jsonl'"
+python3 -c 'import json,sys,hmac,hashlib
+for l in open(sys.argv[1]):
+    r=json.loads(l)
+    want="sha256="+hmac.new(b"hook-secret-1", r["body"].encode(), hashlib.sha256).hexdigest()
+    assert r["sig"]==want, r
+    assert json.loads(r["body"])["type"]==r["event"], r' "$D/hooks.jsonl" \
+  && pass "every notification is signed with the namespace's secret (X-AK-Signature)" || fail "signatures: $(cat "$D/hooks.jsonl")"
+
+echo "== tool quotas across pods and time windows (ak-tools)"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-tools, namespace: ops}\ndata:\n  budgets: namespace/hourly/notify=3, pod/total/kv!=1\n' | $A apply -f - >/dev/null
+for p in q1 q2; do
+  cat > "$D/$p.yaml" <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $p, namespace: ops}
+spec:
+  caps: [notify, kv]
+  program: |
+    2 0 do try "q" notify "sent" emit cr catch error-msg emit cr end loop
+    try "a" "1" kv! "kv-ok" emit cr catch error-msg emit cr end
+    try "b" "2" kv! "kv-ok" emit cr catch error-msg emit cr end
+EOF
+  $A apply -f "$D/$p.yaml" >/dev/null
+  wait_for "$p finishes" 30 has "Succeeded" phase_ns ops "$p"
+done
+q=$($A -n ops logs q1; $A -n ops logs q2)
+[[ $(grep -c "^sent$" <<<"$q") == 3 && $(grep -c "tool quota exhausted: .*notify" <<<"$q") == 1 ]] \
+  && pass "the namespace's 3 notifies an hour are shared by both pods; the fourth call fails" || fail "quota: $q"
+[[ $(grep -c "^kv-ok$" <<<"$q") == 2 && $(grep -c "tool quota exhausted: .*kv!" <<<"$q") == 2 ]] \
+  && pass "each pod gets one kv! in total" || fail "kv quota: $q"
+has "namespace +rolling-1h +notify +3 +3" $A -n ops toolquotas && pass "akctl toolquotas shows what was used" || fail "toolquotas: $($A -n ops toolquotas)"
 
 echo "== audit"
 out=$($A audit)

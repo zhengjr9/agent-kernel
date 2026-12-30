@@ -4,7 +4,7 @@
 //! `ak-tools` ConfigMap（和 `ak-system/ak-tools`，两边的都要满足）：
 //!
 //! ```yaml
-//! budgets: namespace/hourly/http=100, namespace/daily/*=5000, pod/rolling-10m/ask=20
+//! budgets: namespace/hourly/http=100, namespace/daily/*=5000, pod/rolling-12h/ask=20
 //! ```
 //!
 //! 每条是 `范围/窗口/工具=上限`：范围 `namespace`（命名空间里所有 Pod 加起来）或 `pod`（同一个 Pod，跨运行、
