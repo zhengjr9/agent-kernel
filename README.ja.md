@@ -39,7 +39,7 @@ Kubernetes と同じ形のコントロールプレーン。すべて Rust でゼ
 | 🤖 **モデル側のエージェント・ハーネス** | `akd` が Anthropic Messages API と OpenAI 互換のエンドポイントに自分でつなぎます（ストリーミング、リトライ、レート制限、トークンと費用の記録、予算）。設定は名前空間ごとの ConfigMap と Secret です。`chat` は会話を保ち、`agent` ではモデルが主導します。モデルのツール呼び出し（組み込みツール、Pod が公開するワード、MCP サーバー）は Pod のノードに戻って実行され、Pod の caps、フック、NetworkPolicy がそのまま効きます。セッション、Pod ごとの実行記録、使用量、予算は複製されるコントロールプレーンの状態にあり、再起動やフェイルオーバーの後も残ります。中断されたエージェントループは副作用を繰り返さずに再開します。Prometheus の `/metrics`、評価ツールも付いています。 |
 | 🔐 **必要なときにセキュリティ** | rustls による HTTPS、トークンとクライアント証明書の認証、ServiceAccount の JWT、CSR の署名、ノード用ブートストラップトークン、RBAC。 |
 | 🗄️ **etcd 流のストア** | `akv` は etcd v3 の gRPC（公式の `etcdctl` と Go の clientv3 がそのまま使えます）と JSON ゲートウェイで話し、応答は etcd と同じです。下の Raft は etcd と同じ作り：パイプライン、まとめ書き、PreVote、ReadIndex、メンバー変更。同じマシンで etcd 自身のベンチマークツールで測ると etcd 3.6.4 の 1.3〜2.5 倍です。 |
-| 🧪 **本物で検証** | CI で公式 `kubectl` が 358 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
+| 🧪 **本物で検証** | CI で公式 `kubectl` が 362 項目を検査し、スモークテストは QEMU 上のカーネルノードで 149 項目を検査します。入れ子仮想化は実機 KVM の AMD と Intel の両方で検証済みです。 |
 
 ## アーキテクチャ
 
@@ -576,7 +576,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/netns-test.sh` | 49 項目：2 台の「ホスト」上の 2 つの QEMU カーネルノードで、Pod 自身のネットワーク名前空間（サーバーと NetworkPolicy から見える Pod 自身の送信元アドレス、同じノードでの同じポート、専用のループバック）、オーバーレイ越しの IPv6 での Pod 間 http・TCP・UDP・ping、デュアルスタックと IPv6 だけの Service、AAAA と `ip6.arpa`、IPv6 の EndpointSlice、IPv6 の `ipBlock`、LoadBalancer の割り当て・転送（TCP と UDP）・`Local` と `Cluster`・解放と `<pending>` |
-| `scripts/kubectl-test.sh` | 358 項目：公式 `kubectl` が HTTPS で `akd` を操作します。何も変更しないサーバー側 dry run（`--dry-run=server`、`kubectl diff`）とオブジェクトの uid（ランダムな UUID、作り直すと新しくなり、再起動しても変わらない）を含みます |
+| `scripts/kubectl-test.sh` | 362 項目：公式 `kubectl` が HTTPS で `akd` を操作します。何も変更しないサーバー側 dry run（`--dry-run=server`、`kubectl diff`）とオブジェクトの uid（ランダムな UUID、作り直すと新しくなり、再起動しても変わらない）を含みます |
 | `scripts/webhook-test.sh` | 45 項目：公式 `kubectl` で偽の HTTPS AdmissionReview サーバーを相手に、JSONPatch による変更、拒否のメッセージと警告、サブリソースを含むルール、名前空間とオブジェクトのセレクタ、`matchConditions`、再呼び出し、サーバー停止時の `failurePolicy` Ignore と Fail、タイムアウト、`caBundle`、Service 参照、dry run と `sideEffects`、Pod、`deployments/scale`、カスタムリソースを確かめます |
 | `scripts/k8s-ext-test.sh` | 公式の `kubectl` で 83 項目を確認：HorizontalPodAutoscaler と `kubectl top`、偽の発行者が出す OIDC トークン、監査ログ、Job（Indexed、`backoffLimitPerIndex`、`podFailurePolicy`、`successPolicy`、`suspend`、`activeDeadlineSeconds`、TTL、`kubectl wait`）、readiness・liveness・startup プローブ、`preStop` と猶予付きの終了、ノードポートでの `sessionAffinity: ClientIP` と `externalTrafficPolicy`、`/openapi/v2`、シェルのパラメータ展開・算術展開・`test`・`printf` |
 | `scripts/csi-test.sh` | 57 項目：TCP と unix ソケットで gRPC を話す偽の CSI ドライバを相手に、プロビジョニング、Pod によるボリュームの読み書き、VolumeAttachment による attach と detach、ノードに代わっての NodeStage と NodePublish、オンライン拡張、スナップショット、復元とクローン、回収ポリシー、ドライバのエラーのイベント、`akd` の再起動を確かめます |

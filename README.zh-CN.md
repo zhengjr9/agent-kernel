@@ -39,7 +39,7 @@
 | 🤖 **模型这一侧的 Agent harness** | `akd` 自己连 Anthropic Messages API 和 OpenAI 兼容的接口（流式、重试、限速、token 和费用记账、预算），按命名空间用 ConfigMap 和 Secret 配置。`chat` 记住对话，`agent` 让模型驱动：它的工具调用（内置工具、Pod 导出的词、MCP 服务器）回到 Pod 所在的节点上执行，照样受 Pod 的 caps、Hook 和 NetworkPolicy 约束。会话、每个 Pod 的执行记录、用量和预算放在复制的控制面状态里，重启和主副本切换后都还在，被打断的 Agent 循环接着做、不重复有副作用的调用。还有 Prometheus 的 `/metrics` 和评测工具。 |
 | 🔐 **需要时就有安全** | rustls 的 HTTPS、令牌和客户端证书认证、ServiceAccount JWT、CSR 签发、节点引导令牌、RBAC。 |
 | 🗄️ **etcd 风格的存储** | `akv` 说 etcd v3 的 gRPC（官方的 `etcdctl` 和 Go 的 clientv3 能直接用）和 JSON 网关，回答和 etcd 一样；底下的 Raft 照 etcd 的做法：流水线、攒批、PreVote、ReadIndex、成员变更。同一台机器上用 etcd 自己的压测工具测，是 etcd 3.6.4 的 1.3 到 2.5 倍。 |
-| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 358 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
+| 🧪 **拿真家伙测** | CI 里官方 `kubectl` 跑 362 项检查，冒烟测试在 QEMU 内核节点上跑 149 项，嵌套虚拟化在真实 KVM 的 AMD 和 Intel 上都验证过。 |
 
 ## 架构
 
@@ -576,7 +576,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/netns-test.sh` | 49 项，两台“宿主机”上的两个 QEMU 内核节点：Pod 自己的网络命名空间（服务方和 NetworkPolicy 看到的是 Pod 自己的源地址、同一节点上用同一个端口、自己的回环）、经覆盖网络的 IPv6 Pod 间 http、TCP、UDP 和 ping、双栈和只要 IPv6 的 Service、AAAA 和 `ip6.arpa`、IPv6 的 EndpointSlice、IPv6 的 `ipBlock`，以及 LoadBalancer 的分配、转发（TCP 和 UDP）、`Local` 和 `Cluster`、释放和 `<pending>` |
-| `scripts/kubectl-test.sh` | 358 项：官方 `kubectl` 经 HTTPS 操作 `akd`，包括什么都不改的服务端 dry run（`--dry-run=server`、`kubectl diff`）和对象的 uid（随机 UUID，重建换新的，重启后不变） |
+| `scripts/kubectl-test.sh` | 362 项：官方 `kubectl` 经 HTTPS 操作 `akd`，包括什么都不改的服务端 dry run（`--dry-run=server`、`kubectl diff`）和对象的 uid（随机 UUID，重建换新的，重启后不变） |
 | `scripts/webhook-test.sh` | 45 项：官方 `kubectl` 对着一个假的 HTTPS AdmissionReview 服务器：JSONPatch 修改、拒绝的消息和警告、带子资源的规则、命名空间和对象选择器、`matchConditions`、重新调用、服务器停掉时 `failurePolicy` 的 Ignore 和 Fail、超时、`caBundle`、Service 引用、dry run 和 `sideEffects`、Pod、`deployments/scale` 和自定义资源 |
 | `scripts/k8s-ext-test.sh` | 用官方 `kubectl` 做 83 项检查：HorizontalPodAutoscaler 和 `kubectl top`、假的签发者发的 OIDC 令牌、审计日志、Job（Indexed、`backoffLimitPerIndex`、`podFailurePolicy`、`successPolicy`、`suspend`、`activeDeadlineSeconds`、TTL、`kubectl wait`）、readiness / liveness / startup 探针、`preStop` 和优雅终止、节点端口上的 `sessionAffinity: ClientIP` 和 `externalTrafficPolicy`、`/openapi/v2`，以及 shell 的参数展开、算术展开、`test` 和 `printf` |
 | `scripts/csi-test.sh` | 57 项：对着经 TCP 和 unix 套接字说 gRPC 的假 CSI 驱动：建卷、Pod 读写卷、经 VolumeAttachment 的 attach 和 detach、替节点做 NodeStage 和 NodePublish、在线扩容、快照、恢复和克隆、回收策略、驱动出错时的事件，以及 `akd` 重启 |
