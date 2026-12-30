@@ -599,7 +599,13 @@ pub fn to_json(body: &[u8]) -> Option<Result<String, String>> {
         Ok(e) => e,
         Err(e) => return Some(Err(e)),
     };
-    let s = schema(&kind)?;
+    let Some(s) = schema(&kind) else {
+        // 这里没有手写的解码：按 Kubernetes 的消息表通用地解（pbx.rs），表里也没有时 None
+        if !crate::pbx::known(&api_version, &kind) {
+            return None;
+        }
+        return Some(crate::pbx::decode_envelope(body));
+    };
     Some(decode(raw, s).map(|j| {
         let mut obj = vec![
             ("apiVersion".to_string(), Json::Str(api_version)),
@@ -703,8 +709,13 @@ mod tests {
         let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
         assert_eq!(j.at(&["data", "k"]).and_then(Json::str), Some("aGk="));
 
-        // 不认识的类型
+        // 这里没有手写解码的内置类型按消息表解（pbx.rs）
         let tm = [ld(1, b"apps/v1"), ld(2, b"StatefulSet")].concat();
+        let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, &ld(1, &ld(1, b"db")))].concat();
+        let j = Json::parse(&to_json(&body).unwrap().unwrap()).unwrap();
+        assert_eq!(j.at(&["metadata", "name"]).and_then(Json::str), Some("db"));
+        // 不认识的类型
+        let tm = [ld(1, b"example.com/v1"), ld(2, b"Widget")].concat();
         let body = [b"k8s\0".to_vec(), ld(1, &tm), ld(2, b"")].concat();
         assert!(to_json(&body).is_none());
 

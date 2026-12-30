@@ -658,6 +658,9 @@ pub struct State {
     pub disrupted: std::collections::BTreeSet<u64>,
     /// 探针和钩子正在等的回答（只在本进程里，见 lifecycle.rs）
     pub life_rt: crate::lifecycle::Runtime,
+    /// watch 缓存的持久部分（见 rv.rs）：每个对象的版本号、删掉的对象、计数器。随状态持久化和复制，
+    /// 重启和换主副本以后客户端手里的 resourceVersion 还能接着 watch
+    pub watch_cache: Tracked<String, String>,
 }
 
 impl State {
@@ -753,6 +756,7 @@ impl State {
             model_runs: self.model_runs.clone(),
             disrupted: self.disrupted.clone(),
             life_rt: Default::default(),
+            watch_cache: Default::default(),
         }
     }
 

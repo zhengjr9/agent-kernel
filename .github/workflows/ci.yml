@@ -59,6 +59,8 @@ jobs:
         run: ./scripts/k8s-work-test.sh
       - name: Kubernetes API machinery (ValidatingAdmissionPolicy, CRD conversion webhook, aggregated APIs, API Priority and Fairness, strict nested validation, CBOR)
         run: ./scripts/k8s-api-test.sh
+      - name: Kubernetes API machinery 2 (protobuf, server-side tables, field selectors, watch cache across restart and HA failover)
+        run: ./scripts/k8s-machinery-test.sh
       - name: download etcd 3.6.4 for etcdctl (sha256 checked)
         run: |
           curl -sSL -o /tmp/etcd.tgz https://github.com/etcd-io/etcd/releases/download/v3.6.4/etcd-v3.6.4-linux-amd64.tar.gz
@@ -113,6 +115,7 @@ jobs:
             target/k8s-ext/*.log
             target/k8s-work/*.log
             target/k8s-api-test/*.log
+            target/machinery/*.log
             target/netns-test/
             target/oci-test/*.log
             target/linux-kernel-test/*.log

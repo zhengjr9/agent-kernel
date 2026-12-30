@@ -116,6 +116,196 @@ struct Mirror {
     fields: Vec<String>,
     defs: HashMap<String, Def>,
     elems: HashMap<String, HashMap<String, Json>>,
+    /// 拆开存的对象的各部分（`/ak/m/<字段>/<对象>/<部分>`，见 `split`）：字段 → 对象 → 部分 → 值
+    parts: HashMap<String, HashMap<String, HashMap<String, Json>>>,
+}
+
+// ------------------------------------------------------------------ 拆开存的对象（字段级的复制）
+//
+// 序列化以后不小于 `SPLIT_MIN` 字节的对象拆开存：`/ak/e/<字段>/<对象>` 只放一个标记
+// `{"$members":[成员名…],"$arrays":{"items":[元素身份…]}}`，每个顶层成员一个键
+// `/ak/m/<字段>/<对象>/<成员>`；成员 `items` 是有身份的元素组成的数组时（一个 CRD 的所有自定义对象、
+// 一个对象的模板历史）每个元素再各一个键 `…/items[<身份>]`。对象改了以后主副本只写变了的那几个部分
+// （Pod 的 phase 变了只写 `phase`，一个自定义对象改了只写它那一个元素），成员或元素增删时再写一次标记。
+// 跟随者应用时按已提交的状态拼出整个对象再放进内存状态。对象一旦拆开就一直拆开存，直到被删掉。
+
+/// 对象序列化以后到这么大才拆开存
+const SPLIT_MIN: usize = 512;
+
+/// 拆开以后的样子：标记 + 部分（名字 → 文本）
+struct Split {
+    marker: Json,
+    parts: Vec<(String, String)>,
+}
+
+/// 数组元素的身份：自定义对象按 `obj.metadata` 的命名空间和名字，模板历史按 `num`（`/` 换成 `|`）
+fn item_id(e: &Json) -> Option<String> {
+    if let Some(m) = e.at(&["obj", "metadata"]) {
+        let ns = m.get("namespace").and_then(Json::str).unwrap_or("");
+        let n = m.get("name").and_then(Json::str)?;
+        return Some(format!("{ns}|{n}").replace('/', "|"));
+    }
+    if let Some(n) = e.get("num").and_then(Json::u64) {
+        return Some(format!("#{n}"));
+    }
+    elem_key(e).map(|k| k.replace('/', "|"))
+}
+
+fn split(v: &Json) -> Option<Split> {
+    let o = v.obj()?;
+    let mut members = Vec::new();
+    let mut arrays = Vec::new();
+    let mut parts = Vec::new();
+    for (name, val) in o {
+        if name.contains('/') || name.contains('[') || name.starts_with('$') {
+            return None;
+        }
+        members.push(Json::Str(name.clone()));
+        let ids: Option<Vec<String>> = match val {
+            Json::Arr(a) if name == "items" && !a.is_empty() => a.iter().map(item_id).collect(),
+            _ => None,
+        };
+        match ids.filter(|ids| ids.iter().collect::<BTreeSet<_>>().len() == ids.len()) {
+            Some(ids) => {
+                for (id, e) in ids.iter().zip(val.arr().unwrap_or(&[])) {
+                    parts.push((format!("{name}[{id}]"), e.to_string()));
+                }
+                arrays.push((
+                    name.clone(),
+                    Json::Arr(ids.into_iter().map(Json::Str).collect()),
+                ));
+            }
+            None => parts.push((name.clone(), val.to_string())),
+        }
+    }
+    let mut marker = vec![("$members".to_string(), Json::Arr(members))];
+    if !arrays.is_empty() {
+        marker.push(("$arrays".to_string(), Json::Obj(arrays)));
+    }
+    Some(Split {
+        marker: Json::Obj(marker),
+        parts,
+    })
+}
+
+/// 标记 + 部分 → 整个对象（缺了部分时 None）
+fn assemble(marker: &Json, parts: Option<&HashMap<String, Json>>) -> Option<Json> {
+    let members = marker.get("$members")?.arr()?;
+    let arrays = marker.get("$arrays");
+    let mut out = Vec::with_capacity(members.len());
+    for m in members {
+        let m = m.str()?;
+        let v = match arrays.and_then(|a| a.get(m)).and_then(Json::arr) {
+            Some(ids) => Json::Arr(
+                ids.iter()
+                    .map(|id| parts?.get(&format!("{m}[{}]", id.str()?)).cloned())
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            None => parts?.get(m)?.clone(),
+        };
+        out.push((m.to_string(), v));
+    }
+    Some(Json::Obj(out))
+}
+
+fn is_marker(j: &Json) -> bool {
+    j.get("$members").is_some()
+}
+
+/// `/ak/m/<字段>/<对象>/<部分>` → (字段, 对象, 部分)
+fn part_key(k: &str) -> Option<(&str, &str, &str)> {
+    let (f, rest) = k.strip_prefix("/ak/m/")?.split_once('/')?;
+    let (obj, part) = rest.rsplit_once('/')?;
+    Some((f, obj, part))
+}
+
+/// 删掉一个列表字段所有拆开存的部分（前缀 `/ak/m/<字段>/`）
+fn del_parts(f: &str) -> ReqOp {
+    ReqOp::Delete(DeleteReq {
+        key: format!("/ak/m/{f}/").into_bytes(),
+        range_end: format!("/ak/m/{f}0").into_bytes(),
+        ..Default::default()
+    })
+}
+
+/// 主副本：一个对象从 `prev`（上次提交的文本，没有时是新对象）变成 `text` 要写的操作；返回操作和这个对象
+/// 以后是不是拆开存的。
+fn object_ops(
+    f: &str,
+    k: &str,
+    prev: Option<&str>,
+    was_split: bool,
+    text: &str,
+) -> (Vec<ReqOp>, bool) {
+    let whole = |out: &mut Vec<ReqOp>| out.push(put(format!("/ak/e/{f}/{k}"), text.to_string()));
+    let mut out = Vec::new();
+    if !was_split && text.len() < SPLIT_MIN {
+        whole(&mut out);
+        return (out, false);
+    }
+    let Some(new) = Json::parse(text).ok().as_ref().and_then(split) else {
+        if was_split {
+            // 拆不开了（不是对象）：整个写，删掉原来的部分
+            for p in prev
+                .and_then(|p| Json::parse(p).ok())
+                .as_ref()
+                .and_then(split)
+                .map(|s| s.parts)
+                .unwrap_or_default()
+            {
+                out.push(del(format!("/ak/m/{f}/{k}/{}", p.0)));
+            }
+        }
+        whole(&mut out);
+        return (out, false);
+    };
+    let old = if was_split {
+        prev.and_then(|p| Json::parse(p).ok())
+            .as_ref()
+            .and_then(split)
+    } else {
+        None
+    };
+    let old_parts: HashMap<&str, &str> = old
+        .as_ref()
+        .map(|o| {
+            o.parts
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut now = HashSet::new();
+    for (name, v) in &new.parts {
+        now.insert(name.as_str());
+        if old_parts.get(name.as_str()) != Some(&v.as_str()) {
+            out.push(put(format!("/ak/m/{f}/{k}/{name}"), v.clone()));
+        }
+    }
+    for name in old_parts.keys().filter(|n| !now.contains(*n)) {
+        out.push(del(format!("/ak/m/{f}/{k}/{name}")));
+    }
+    if old.as_ref().map(|o| &o.marker) != Some(&new.marker) {
+        out.push(put(format!("/ak/e/{f}/{k}"), new.marker.to_string()));
+    }
+    (out, true)
+}
+
+/// 主副本：删掉一个对象要写的操作
+fn delete_ops(f: &str, k: &str, prev: Option<&str>, was_split: bool) -> Vec<ReqOp> {
+    let mut out = vec![del(format!("/ak/e/{f}/{k}"))];
+    if was_split {
+        for (name, _) in prev
+            .and_then(|p| Json::parse(p).ok())
+            .as_ref()
+            .and_then(split)
+            .map(|s| s.parts)
+            .unwrap_or_default()
+        {
+            out.push(del(format!("/ak/m/{f}/{k}/{name}")));
+        }
+    }
+    out
 }
 
 impl Mirror {
@@ -140,12 +330,13 @@ impl Mirror {
             match value {
                 Some(v) => {
                     let j = parse(v);
+                    // `{"$keyed":true}`；老的布局在这里记着对象的顺序（`{"$keyed":[…]}`），顺序不用管
                     let order = j
                         .obj()
                         .filter(|o| o.len() == 1)
                         .and_then(|_| j.get("$keyed"))
-                        .and_then(Json::arr)
-                        .map(|a| a.iter().filter_map(|x| x.str().map(String::from)).collect());
+                        .filter(|k| matches!(k, Json::Arr(_) | Json::Bool(true)))
+                        .map(|_| Vec::new());
                     let d = match order {
                         Some(o) => Def::Keyed(o),
                         None => Def::Plain(j),
@@ -170,6 +361,37 @@ impl Mirror {
                     }
                 }
             }
+        } else if let Some((f, obj, part)) = part_key(k) {
+            match value {
+                Some(v) => {
+                    self.parts
+                        .entry(f.to_string())
+                        .or_default()
+                        .entry(obj.to_string())
+                        .or_default()
+                        .insert(part.to_string(), parse(v));
+                }
+                None => {
+                    if let Some(m) = self.parts.get_mut(f) {
+                        if let Some(o) = m.get_mut(obj) {
+                            o.remove(part);
+                            if o.is_empty() {
+                                m.remove(obj);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 一个对象现在的样子（拆开存的拼起来）
+    fn object(&self, f: &str, k: &str) -> Option<Json> {
+        let e = self.elems.get(f)?.get(k)?;
+        if is_marker(e) {
+            assemble(e, self.parts.get(f).and_then(|m| m.get(k)))
+        } else {
+            Some(e.clone())
         }
     }
 
@@ -178,13 +400,19 @@ impl Mirror {
         for f in &self.fields {
             let v = match self.defs.get(f) {
                 Some(Def::Plain(j)) => j.clone(),
-                Some(Def::Keyed(order)) => {
-                    let m = self.elems.get(f);
-                    let mut items = Vec::with_capacity(order.len());
-                    for k in order {
+                Some(Def::Keyed(_)) => {
+                    // 对象按键排好（状态里的表本来就是有序的，恢复时不看顺序）
+                    let mut keys: Vec<&String> = self
+                        .elems
+                        .get(f)
+                        .into_iter()
+                        .flat_map(|m| m.keys())
+                        .collect();
+                    keys.sort();
+                    let mut items = Vec::with_capacity(keys.len());
+                    for k in keys {
                         items.push(
-                            m.and_then(|m| m.get(k))
-                                .cloned()
+                            self.object(f, k)
                                 .ok_or_else(|| format!("object {f}/{k} is missing"))?,
                         );
                     }
@@ -261,6 +489,34 @@ fn del_elems(f: &str) -> ReqOp {
         range_end: format!("/ak/e/{f}0").into_bytes(),
         ..Default::default()
     })
+}
+
+/// 列表字段的标记：对象各自一个键，顺序不记（加删对象时不用重写整个字段的顺序）
+fn keyed_flag() -> String {
+    r#"{"$keyed":true}"#.to_string()
+}
+
+/// 比较用：顶层的数组（列表字段）的元素按内容排好，和顺序无关（列表字段在 akv 里不记顺序）
+fn canonical(j: &Json) -> Json {
+    match j {
+        Json::Obj(o) => Json::Obj(
+            o.iter()
+                .map(|(k, v)| {
+                    let v = match v.arr() {
+                        Some(a) => {
+                            let mut a: Vec<(String, Json)> =
+                                a.iter().map(|e| (e.to_string(), e.clone())).collect();
+                            a.sort_by(|x, y| x.0.cmp(&y.0));
+                            Json::Arr(a.into_iter().map(|x| x.1).collect())
+                        }
+                        _ => v.clone(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        o => o.clone(),
+    }
 }
 
 fn keyed_marker(order: &[String]) -> String {
@@ -356,6 +612,8 @@ enum TDef {
     Keyed {
         order: Vec<String>,
         elems: HashMap<String, String>,
+        /// 拆开存的对象（见 `split`）
+        split: HashSet<String>,
     },
 }
 
@@ -368,14 +626,23 @@ impl Tip {
         for (f, d) in &m.defs {
             let d = match d {
                 Def::Plain(j) => TDef::Plain(j.to_string()),
-                Def::Keyed(order) => TDef::Keyed {
-                    order: order.clone(),
-                    elems: m
-                        .elems
-                        .get(f)
-                        .map(|e| e.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())
-                        .unwrap_or_default(),
-                },
+                Def::Keyed(order) => {
+                    let mut elems = HashMap::new();
+                    let mut split = HashSet::new();
+                    for (k, v) in m.elems.get(f).into_iter().flatten() {
+                        if is_marker(v) {
+                            split.insert(k.clone());
+                        }
+                        if let Some(o) = m.object(f, k) {
+                            elems.insert(k.clone(), o.to_string());
+                        }
+                    }
+                    TDef::Keyed {
+                        order: order.clone(),
+                        elems,
+                        split,
+                    }
+                }
             };
             t.defs.insert(f.clone(), d);
         }
@@ -393,10 +660,10 @@ impl Tip {
         for (f, d) in &self.defs {
             match d {
                 TDef::Plain(v) => m.apply_kv(format!("/ak/f/{f}").as_bytes(), Some(v.as_bytes())),
-                TDef::Keyed { order, elems } => {
+                TDef::Keyed { elems, .. } => {
                     m.apply_kv(
                         format!("/ak/f/{f}").as_bytes(),
-                        Some(keyed_marker(order).as_bytes()),
+                        Some(keyed_flag().as_bytes()),
                     );
                     for (k, v) in elems {
                         m.apply_kv(format!("/ak/e/{f}/{k}").as_bytes(), Some(v.as_bytes()));
@@ -419,6 +686,7 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
         for f in tip.fields.iter().filter(|f| !names.contains(f)) {
             out.push(del(format!("/ak/f/{f}")));
             out.push(del_elems(f));
+            out.push(del_parts(f));
             tip.defs.remove(f);
         }
         tip.fields = names;
@@ -433,6 +701,7 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                     prev => {
                         if matches!(prev, Some(TDef::Keyed { .. })) {
                             out.push(del_elems(name));
+                            out.push(del_parts(name));
                         }
                         out.push(put(format!("/ak/f/{name}"), v.clone()));
                         tip.defs.insert(name.to_string(), TDef::Plain(v));
@@ -448,10 +717,16 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         TDef::Keyed {
                             order: Vec::new(),
                             elems: HashMap::new(),
+                            split: HashSet::new(),
                         },
                     );
                 }
-                let Some(TDef::Keyed { order, elems }) = tip.defs.get_mut(name) else {
+                let Some(TDef::Keyed {
+                    order,
+                    elems,
+                    split,
+                }) = tip.defs.get_mut(name)
+                else {
                     continue;
                 };
                 let mut seen = HashSet::new();
@@ -459,7 +734,19 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                     match v {
                         Some(text) => {
                             if elems.get(&k) != Some(&text) {
-                                out.push(put(format!("/ak/e/{name}/{k}"), text.clone()));
+                                let (ops, is_split) = object_ops(
+                                    name,
+                                    &k,
+                                    elems.get(&k).map(String::as_str),
+                                    split.contains(&k),
+                                    &text,
+                                );
+                                out.extend(ops);
+                                if is_split {
+                                    split.insert(k.clone());
+                                } else {
+                                    split.remove(&k);
+                                }
                                 elems.insert(k.clone(), text);
                             }
                             if e.all {
@@ -467,8 +754,8 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                             }
                         }
                         None => {
-                            if elems.remove(&k).is_some() {
-                                out.push(del(format!("/ak/e/{name}/{k}")));
+                            if let Some(prev) = elems.remove(&k) {
+                                out.extend(delete_ops(name, &k, Some(&prev), split.remove(&k)));
                             }
                         }
                     }
@@ -480,15 +767,16 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         .cloned()
                         .collect();
                     for k in gone {
-                        elems.remove(&k);
-                        out.push(del(format!("/ak/e/{name}/{k}")));
+                        let prev = elems.remove(&k);
+                        out.extend(delete_ops(name, &k, prev.as_deref(), split.remove(&k)));
                     }
                 }
+                // 对象的顺序不写（见 `keyed_flag`）：只在变成列表字段时写一次标记
+                if !was_keyed {
+                    out.push(put(format!("/ak/f/{name}"), keyed_flag()));
+                }
                 if let Some(o) = e.order {
-                    if *order != o || !was_keyed {
-                        out.push(put(format!("/ak/f/{name}"), keyed_marker(&o)));
-                        *order = o;
-                    }
+                    *order = o;
                 }
             }
         }
@@ -497,6 +785,34 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
 }
 
 /// 跟随者：把一个提交的键的改动应用到内存状态上（只动这一个对象）。
+/// 这个键是拆开存的对象的一部分（或者它的标记）时：(字段, 对象)
+fn split_target(key: &[u8], value: Option<&[u8]>) -> Option<(String, String)> {
+    let k = std::str::from_utf8(key).ok()?;
+    if let Some((f, obj, _)) = part_key(k) {
+        return Some((f.to_string(), obj.to_string()));
+    }
+    let (f, obj) = k.strip_prefix("/ak/e/")?.split_once('/')?;
+    let v = Json::parse(&String::from_utf8_lossy(value?)).ok()?;
+    is_marker(&v).then(|| (f.to_string(), obj.to_string()))
+}
+
+/// 跟随者：把拼好的拆开存的对象放进内存状态（拼不出来、已经删掉时删掉）
+fn apply_assembled(s: &mut State, f: &str, obj: &str, j: Option<Json>) -> Result<&'static str, ()> {
+    let fd = crate::persist::field(f).ok_or(())?;
+    let crate::persist::Kind::Keyed { put, del, .. } = &fd.kind else {
+        return Err(());
+    };
+    match j {
+        Some(j) => put(s, &j).map_err(|_| ())?,
+        None => {
+            if !del(s, obj) {
+                return Err(());
+            }
+        }
+    }
+    Ok(fd.name)
+}
+
 /// 返回改了哪个字段；`Err` 表示这个改动没法单独应用（布局不认识），要整个重建。
 fn apply_state_kv(s: &mut State, key: &[u8], value: Option<&[u8]>) -> Result<&'static str, ()> {
     use crate::persist::{field, Kind, FIELDS};
@@ -999,7 +1315,15 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
         'apply: for m in msgs.iter().filter(|m| m.rev > from && m.rev <= rev) {
             for e in &m.events {
                 let v = (e.kind == EventType::Put).then_some(&e.kv.value[..]);
-                match apply_state_kv(&mut s, &e.kv.key, v) {
+                // 拆开存的对象：按已提交的状态拼出整个对象（这一批改动都已经在里面了）
+                let r = match split_target(&e.kv.key, v) {
+                    Some((f, obj)) => {
+                        let j = s.ha.as_ref().and_then(|h| h.applied.object(&f, &obj));
+                        apply_assembled(&mut s, &f, &obj, j)
+                    }
+                    None => apply_state_kv(&mut s, &e.kv.key, v),
+                };
+                match r {
                     Ok(f) => {
                         touched.insert(f);
                     }
@@ -1116,6 +1440,8 @@ fn take_over(st: &Shared, rx: &Receiver<WatchMsg>, term: u64) {
             eprintln!("[ha] could not load the committed state: {e}");
         }
     }
+    // watch 缓存（rv.rs）接着上一个主副本的：客户端手里的 resourceVersion 接着有效
+    crate::rv::restore(&s);
 }
 
 /// 不再是主副本：丢掉没提交的改动，回到已提交的状态。
@@ -1167,10 +1493,13 @@ pub fn replicate(st: &Shared, wait: bool) -> bool {
         let fence = h.fence.clone();
         let kv = h.kv.clone();
         let mut tip = std::mem::take(&mut h.tip);
+        // watch 缓存里新记下的版本号（rv.rs）跟着这次一起提交
+        crate::rv::sync(&mut s);
         let ops = gen_ops(&mut s, &mut tip, full);
         let bad = check && {
             let want = Json::parse(&crate::persist::snapshot(&s)).ok();
-            want.is_none() || want != tip.to_json().ok()
+            want.is_none()
+                || want.map(|w| canonical(&w)) != tip.to_json().ok().map(|t| canonical(&t))
         };
         let Some(h) = s.ha.as_mut() else { return false };
         h.tip = tip;
@@ -1617,12 +1946,12 @@ mod tests {
         assert_eq!(ja.to_string(), a, "snapshots round-trip through Json");
         let mut kv = BTreeMap::new();
         run_ops(&mut kv, &ops(&Json::Null, &ja));
-        assert_eq!(mirror_of(&kv).to_string(), a);
+        assert_eq!(canonical(&mirror_of(&kv)), canonical(&ja));
         run_ops(&mut kv, &ops(&ja, &jb));
-        assert_eq!(mirror_of(&kv).to_string(), b);
+        assert_eq!(canonical(&mirror_of(&kv)), canonical(&jb));
         let o3 = ops(&jb, &jc);
         run_ops(&mut kv, &o3);
-        assert_eq!(mirror_of(&kv).to_string(), c);
+        assert_eq!(canonical(&mirror_of(&kv)), canonical(&jc));
         // 第三步只写了变了的那个 Pod、删了被删的 Pod（加上顺序），不碰其他 Pod
         let puts: Vec<String> = o3
             .iter()
@@ -1647,6 +1976,147 @@ mod tests {
     }
 
     #[test]
+    fn big_objects_replicate_only_their_changed_parts() {
+        let st = crate::new_state();
+        let crd = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+          "metadata":{"name":"widgets.example.com"},
+          "spec":{"group":"example.com","scope":"Namespaced",
+            "names":{"plural":"widgets","singular":"widget","kind":"Widget"},
+            "versions":[{"name":"v1","served":true,"storage":true,
+              "schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}}"#;
+        assert_eq!(
+            call(
+                &st,
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                crd
+            ),
+            201
+        );
+        for i in 0..20 {
+            let body = format!(
+                r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w{i}"}},"spec":{{"size":{i}}}}}"#
+            );
+            assert_eq!(
+                call(
+                    &st,
+                    "POST",
+                    "/apis/example.com/v1/namespaces/default/widgets",
+                    &body
+                ),
+                201
+            );
+        }
+        let id = st.lock().unwrap().submit(crate::state::TaskSpec {
+            src: format!("{} .", "1 ".repeat(2000)),
+            fuel: 1000,
+            ..Default::default()
+        });
+        let mut tip = Tip::default();
+        let mut kv = BTreeMap::new();
+        let first = gen_ops(&mut st.lock().unwrap(), &mut tip, true);
+        run_ops(&mut kv, &first);
+        let follower = crate::new_state();
+        crate::persist::restore(&mut follower.lock().unwrap(), &mirror_of(&kv).to_string())
+            .unwrap();
+        // Pod 的 phase 和一个自定义对象变了
+        {
+            let mut s = st.lock().unwrap();
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.phase = crate::state::Phase::Running;
+            t.node = Some("n1".into());
+        }
+        assert_eq!(
+            call(
+                &st,
+                "PATCH",
+                "/apis/example.com/v1/namespaces/default/widgets/w7",
+                r#"{"spec":{"size":70}}"#
+            ),
+            200
+        );
+        let ops2 = gen_ops(&mut st.lock().unwrap(), &mut tip, false);
+        let keys: Vec<String> = ops2
+            .iter()
+            .filter_map(|o| match o {
+                ReqOp::Put(p) => Some(String::from_utf8_lossy(&p.key).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            keys.contains(&format!("/ak/m/pods/#{id}/phase")),
+            "{keys:?}"
+        );
+        assert!(
+            keys.contains(&"/ak/m/custom/n:widgets.example.com/items[default|w7]".to_string()),
+            "{keys:?}"
+        );
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k.ends_with("/spec") || k.contains("items[default|w8]")),
+            "{keys:?}"
+        );
+        let bytes: u64 = ops2.iter().map(op_bytes).sum();
+        let whole = crate::persist::snapshot(&st.lock().unwrap()).len() as u64;
+        assert!(
+            bytes < 1500,
+            "{bytes} bytes for a phase change and one custom object (state is {whole})"
+        );
+        let events = run_ops_events(&mut kv, &ops2);
+        let snap = crate::persist::snapshot(&st.lock().unwrap());
+        assert_eq!(
+            canonical(&mirror_of(&kv)),
+            canonical(&Json::parse(&snap).unwrap())
+        );
+        // 跟随者按已提交的状态拼出整个对象
+        let mut applied = Mirror::default();
+        for (k, v) in &kv {
+            applied.apply_kv(k, Some(v));
+        }
+        let mut f = follower.lock().unwrap();
+        for (k, v) in &events {
+            match split_target(k, v.as_deref()) {
+                Some((fd, obj)) => {
+                    apply_assembled(&mut f, &fd, &obj, applied.object(&fd, &obj)).unwrap()
+                }
+                None => apply_state_kv(&mut f, k, v.as_deref()).unwrap(),
+            };
+        }
+        assert_eq!(crate::persist::snapshot(&f), snap);
+        // 删掉拆开存的对象：标记和各部分都删掉
+        drop(f);
+        st.lock().unwrap().delete_pod(id);
+        let ops3 = gen_ops(&mut st.lock().unwrap(), &mut tip, false);
+        run_ops(&mut kv, &ops3);
+        assert!(!kv
+            .keys()
+            .any(|k| k.starts_with(format!("/ak/m/pods/#{id}/").as_bytes())));
+    }
+
+    #[test]
+    fn the_leader_check_does_not_depend_on_object_order() {
+        let st = crate::new_state();
+        for kind in ["configmaps", "secrets"] {
+            let body = r#"{"metadata":{"name":"same","annotations":{"a":"1"}}}"#;
+            assert_eq!(
+                call(
+                    &st,
+                    "POST",
+                    &format!("/api/v1/namespaces/default/{kind}"),
+                    body
+                ),
+                201
+            );
+        }
+        let mut tip = Tip::default();
+        let mut s = st.lock().unwrap();
+        gen_ops(&mut s, &mut tip, true);
+        let want = Json::parse(&crate::persist::snapshot(&s)).unwrap();
+        assert_eq!(canonical(&want), canonical(&tip.to_json().unwrap()));
+    }
+
+    #[test]
     fn fields_can_switch_between_lists_and_values() {
         let a = Json::parse(r#"{"x":[{"name":"a"},{"name":"b"}],"y":1}"#).unwrap();
         let b = Json::parse(r#"{"y":2,"x":[{"name":"a"},{"name":"a"}]}"#).unwrap();
@@ -1654,7 +2124,7 @@ mod tests {
         let mut kv = BTreeMap::new();
         for (old, new) in [(&Json::Null, &a), (&a, &b), (&b, &c), (&c, &a)] {
             run_ops(&mut kv, &ops(old, new));
-            assert_eq!(mirror_of(&kv), *new);
+            assert_eq!(canonical(&mirror_of(&kv)), canonical(new));
         }
         // 换成普通值时旧的对象键都删掉了
         run_ops(&mut kv, &ops(&a, &b));
@@ -2160,6 +2630,7 @@ mod tests {
             rng
         };
         let (mut puts_inc, mut puts_full) = (0usize, 0usize);
+        let (mut bytes_inc, mut bytes_full) = (0u64, 0u64);
         for step in 0..600 {
             // 一次提交之间改几处
             for _ in 0..(rand() % 4) {
@@ -2174,17 +2645,37 @@ mod tests {
             let full = ops(&prev, &new);
             puts_inc += inc.len();
             puts_full += full.len();
+            bytes_inc += inc.iter().map(op_bytes).sum::<u64>();
+            bytes_full += full.iter().map(op_bytes).sum::<u64>();
             let events = run_ops_events(&mut kv_inc, &inc);
             run_ops(&mut kv_full, &full);
             prev = new.clone();
-            assert_eq!(mirror_of(&kv_inc), new, "incremental, step {step}");
-            assert_eq!(mirror_of(&kv_full), new, "full diff, step {step}");
-            assert_eq!(tip.to_json().unwrap(), new, "tip, step {step}");
+            let want = canonical(&new);
+            assert_eq!(
+                canonical(&mirror_of(&kv_inc)),
+                want,
+                "incremental, step {step}"
+            );
+            assert_eq!(
+                canonical(&mirror_of(&kv_full)),
+                want,
+                "full diff, step {step}"
+            );
+            assert_eq!(canonical(&tip.to_json().unwrap()), want, "tip, step {step}");
             // 跟随者
             let mut f = follower.lock().unwrap();
             let mut touched = BTreeSet::new();
+            let mut applied = Mirror::default();
+            for (k, v) in &kv_inc {
+                applied.apply_kv(k, Some(v));
+            }
             for (k, v) in &events {
-                let r = apply_state_kv(&mut f, k, v.as_deref());
+                let r = match split_target(k, v.as_deref()) {
+                    Some((fd, obj)) => {
+                        apply_assembled(&mut f, &fd, &obj, applied.object(&fd, &obj))
+                    }
+                    None => apply_state_kv(&mut f, k, v.as_deref()),
+                };
                 assert!(r.is_ok(), "step {step}: {}", String::from_utf8_lossy(k));
                 touched.insert(r.unwrap());
             }
@@ -2199,7 +2690,7 @@ mod tests {
         }
         let s = st.lock().unwrap();
         eprintln!(
-            "incremental: {puts_inc} operations, full diff: {puts_full}; {} pods, {} configmaps, {} deployments, {} custom",
+            "incremental: {puts_inc} operations ({bytes_inc} bytes), full diff: {puts_full} ({bytes_full} bytes); {} pods, {} configmaps, {} deployments, {} custom",
             s.tasks.len(),
             s.configmaps.len(),
             s.deployments.len(),
@@ -2208,6 +2699,11 @@ mod tests {
         assert!(
             puts_inc > 600 && !s.tasks.is_empty(),
             "the run did something"
+        );
+        // 拆开存的对象只写变了的部分：复制的字节数比按整个对象写少
+        assert!(
+            bytes_inc * 10 < bytes_full * 8,
+            "field-level replication writes fewer bytes ({bytes_inc} vs {bytes_full})"
         );
     }
 

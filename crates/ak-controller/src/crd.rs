@@ -47,6 +47,9 @@ pub struct Version {
     pub columns: Vec<Column>,
     /// scale 子资源的 labelSelectorPath（HPA 按它选 Pod）
     pub scale_selector: Option<String>,
+    /// `selectableFields` 的字段（`spec.color` 这样，去掉开头的点）：字段选择器除了 metadata.name /
+    /// metadata.namespace 只认这些
+    pub selectable: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +240,9 @@ impl Crd {
                 .and_then(|s| s.at(&["scale", "labelSelectorPath"]))
                 .and_then(Json::str)
                 .map(String::from);
+            let selectable = selectable_fields(v, schema.as_ref(), i)?;
             versions.push(Version {
+                selectable,
                 scale_selector,
                 name: vname,
                 served: v.get("served").and_then(Json::bool).unwrap_or(false),
@@ -1495,6 +1500,11 @@ fn schema_of<'a>(crd: &'a Crd, version: &str) -> Option<&'a Json> {
     crd.version(version).and_then(|v| v.schema.as_ref())
 }
 
+/// 一个版本的 schema（server-side apply 按它合并列表）
+pub fn schema_for<'a>(crd: &'a Crd, version: &str) -> Option<&'a Json> {
+    schema_of(crd, version)
+}
+
 /// 变更日志里一个 CRD 的一个版本（每个版本单独一份，版本号各自单调）。
 fn cr_key(crd: &str, version: &str) -> String {
     format!("cr:{crd}/{version}")
@@ -1620,6 +1630,48 @@ fn cell(j: &Json, col: &Column) -> Json {
 
 /// meta.k8s.io/v1 Table：NAME，加上 `additionalPrinterColumns`（没写时是 AGE）。
 fn table(crd: Option<&Crd>, version: &str, items: &[View], rv: &str, ns_col: bool) -> String {
+    // 经 CRD 机制提供的内置资源（HPA、webhook 配置、APF……）：列和 kube-apiserver 一样（printers.rs）
+    if let Some(c) = crd {
+        if let Some(cols) = crate::printers::ext_columns(&c.group, &c.kind) {
+            let defs = json::arr(cols.iter().map(|(name, ty, prio)| {
+                Obj::new()
+                    .s("name", name)
+                    .s("type", ty)
+                    .s("format", if *name == "Name" { "name" } else { "" })
+                    .s("description", "")
+                    .n("priority", *prio)
+                    .finish()
+            }));
+            let rows = json::arr(items.iter().map(|v| {
+                let j = Json::parse(&v.json).unwrap_or(Json::Null);
+                let meta = j
+                    .get("metadata")
+                    .map(Json::to_string)
+                    .unwrap_or("{}".into());
+                Obj::new()
+                    .raw(
+                        "cells",
+                        &Json::Arr(crate::printers::ext_cells(&c.kind, &j)).to_string(),
+                    )
+                    .raw(
+                        "object",
+                        &Obj::new()
+                            .s("kind", "PartialObjectMetadata")
+                            .s("apiVersion", "meta.k8s.io/v1")
+                            .raw("metadata", &meta)
+                            .finish(),
+                    )
+                    .finish()
+            }));
+            return Obj::new()
+                .s("kind", "Table")
+                .s("apiVersion", "meta.k8s.io/v1")
+                .raw("metadata", &Obj::new().s("resourceVersion", rv).finish())
+                .raw("columnDefinitions", &defs)
+                .raw("rows", &rows)
+                .finish();
+        }
+    }
     let cols: Vec<Column> = match crd {
         Some(c) => {
             let v = c.version(version);
@@ -1958,6 +2010,85 @@ pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
     Some(handle_custom(req, st, &crd, &t))
 }
 
+/// `spec.versions[i].selectableFields`：最多 8 个，`jsonPath` 是点开头的简单路径，schema 里那个字段是
+/// string、integer 或 boolean（和 kube-apiserver 的校验一样），不能重复
+fn selectable_fields(v: &Json, schema: Option<&Json>, i: usize) -> Result<Vec<String>, String> {
+    let list = v
+        .get("selectableFields")
+        .and_then(Json::arr)
+        .unwrap_or_default();
+    if list.len() > 8 {
+        return Err(format!(
+            "spec.versions[{i}].selectableFields: Too many: {}: must have at most 8 items",
+            list.len()
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (j, f) in list.iter().enumerate() {
+        let at = format!("spec.versions[{i}].selectableFields[{j}].jsonPath");
+        let path = f.get("jsonPath").and_then(Json::str).unwrap_or("");
+        let segs: Vec<&str> = path.strip_prefix('.').unwrap_or("").split('.').collect();
+        if !path.starts_with('.') || segs.iter().any(|s| s.is_empty()) {
+            return Err(format!(
+                "{at}: Invalid value: \"{path}\": must be a simple path like .spec.color"
+            ));
+        }
+        if segs[0] == "metadata" {
+            return Err(format!(
+                "{at}: Invalid value: \"{path}\": metadata fields are always selectable"
+            ));
+        }
+        if let Some(sch) = schema {
+            let mut node = Some(sch);
+            for seg in &segs {
+                node = node.and_then(|n| n.at(&["properties", seg]));
+            }
+            let ty = node.and_then(|n| n.get("type")).and_then(Json::str);
+            if !matches!(ty, Some("string" | "integer" | "boolean")) {
+                return Err(format!(
+                    "{at}: Invalid value: \"{path}\": selectable fields must be of type string, integer or boolean in the schema"
+                ));
+            }
+        }
+        let p = segs.join(".");
+        if out.contains(&p) {
+            return Err(format!("{at}: Duplicate value: \"{path}\""));
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// 自定义资源的字段选择器只认 metadata.name / metadata.namespace 和这个版本的 `selectableFields`
+fn check_fields(req: &Req, vdef: Option<&Version>) -> Result<(), Resp> {
+    let fsel = req
+        .query
+        .get("fieldSelector")
+        .map(String::as_str)
+        .unwrap_or("");
+    for term in fsel.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let k = term
+            .split("!=")
+            .next()
+            .unwrap_or("")
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let ok = k == "metadata.name"
+            || k == "metadata.namespace"
+            || vdef.is_some_and(|v| v.selectable.iter().any(|f| f == k));
+        if !ok {
+            return Err(status_err(
+                400,
+                "BadRequest",
+                &format!("field label not supported: {k}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn selectors(req: &Req) -> Result<(Selector, FieldSel), Resp> {
     let sel = Selector::parse(
         req.query
@@ -1987,6 +2118,8 @@ fn strict(req: &Req) -> bool {
 fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
     let version = t.version.as_str();
     let api = format!("{}/{version}", crd.group);
+    // managedFields 记请求的版本（经 conversion webhook 转到存储版本的写入也记原来的版本）
+    let mf_api = crate::conversion::request_api().unwrap_or_else(|| api.clone());
     let res = format!("{}.{}", crd.plural, crd.group);
     let ns = t.ns.clone().unwrap_or_default();
     let key = (
@@ -2008,6 +2141,9 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
     }
     match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
         ("GET", None, None) => {
+            if let Err(r) = check_fields(req, vdef.as_ref()) {
+                return r;
+            }
             let (sel, fsel) = match selectors(req) {
                 Ok(x) => x,
                 Err(r) => return r,
@@ -2099,7 +2235,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 &segs,
                 &crate::ssa::manager_of(req),
                 "scale",
-                &api,
+                &mf_api,
                 unix_now(),
             );
             let out = scale_json_sel(
@@ -2157,7 +2293,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 &j,
                 &crate::ssa::manager_of(req),
                 crate::ssa::Keys::Schema(schema_of(crd, version)),
-                &api,
+                &mf_api,
                 unix_now(),
             );
             let o = CustomObj {
@@ -2224,7 +2360,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &manager,
                     force,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 )
                 .unwrap_or(body);
@@ -2294,7 +2430,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &manager,
                     force,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 ) {
                     Ok(m) => m,
@@ -2316,7 +2452,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     &new,
                     &manager,
                     crate::ssa::Keys::Schema(schema_of(crd, version)),
-                    &api,
+                    &mf_api,
                     unix_now(),
                 );
             }
@@ -2687,6 +2823,9 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
     };
     if crd.version(&t.version).is_none() {
         return bad(stream);
+    }
+    if let Err(r) = check_fields(req, crd.version(&t.version)) {
+        return crate::api::write_resp(stream, &r);
     }
     let version = t.version.clone();
     let api = format!("{}/{version}", crd.group);

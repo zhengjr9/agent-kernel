@@ -96,14 +96,15 @@ grep -q "pod/kubectl-hello created" <<<"$out" && pass "kubectl apply creates the
 wait_for "pod reaches Succeeded" 20 has "^Succeeded$" kubectl get pod kubectl-hello -o jsonpath='{.status.phase}'
 has "hello from sim-" kubectl logs kubectl-hello && pass "kubectl logs returns the agent output" || fail "logs: $(kubectl logs kubectl-hello 2>&1)"
 has "pod/kubectl-hello unchanged" kubectl apply -f examples/kubectl/pod.yaml && pass "re-apply is unchanged (last-applied annotation kept)" || fail "re-apply: $(kubectl apply -f examples/kubectl/pod.yaml 2>&1)"
-has "kubectl-hello +Succeeded" kubectl get pods && pass "kubectl get pods renders the server-side table" || fail "table: $(kubectl get pods 2>&1)"
+has "kubectl-hello +0/1 +Completed +0 " kubectl get pods && pass "kubectl get pods renders the server-side table (Kubernetes columns)" || fail "table: $(kubectl get pods 2>&1)"
+has "kubectl-hello .* +Succeeded " kubectl get pods -o wide && pass "kubectl get -o wide adds akd's own columns (PHASE)" || fail "wide table: $(kubectl get pods -o wide 2>&1)"
 has "pod/kubectl-hello labeled" kubectl label pod kubectl-hello tier=demo && pass "kubectl label (strategic merge patch)" || fail "label"
 has "kubectl-hello" kubectl get pods -l tier=demo && pass "label selector through kubectl" || fail "label selector"
 has '"name": "kubectl-hello"' kubectl get pod kubectl-hello -o json && pass "kubectl get -o json" || fail "-o json"
 
 echo "== workloads"
 has "deployment.apps/kubectl-loop created" kubectl apply -f examples/kubectl/deployment.yaml && pass "kubectl apply creates a deployment" || fail "deploy apply"
-wait_for "deployment pods run" 20 bash -c "kubectl get pods -l app=kubectl-loop | grep -q Succeeded"
+wait_for "deployment pods run" 20 bash -c "kubectl get pods -l app=kubectl-loop | grep -q ' Completed '"
 has "deployment.apps/kubectl-loop scaled" kubectl scale deployment kubectl-loop --replicas=1 && pass "kubectl scale uses the scale subresource" || fail "scale: $(kubectl scale deployment kubectl-loop --replicas=1 2>&1)"
 has '"replicas": 1' kubectl get deployment kubectl-loop -o json && pass "scaled replicas visible" || fail "replicas"
 has "No resources found|NAME" kubectl get statefulsets && pass "kubectl get statefulsets" || fail "sts"
@@ -113,7 +114,7 @@ has "ReplicaSet" kubectl api-resources && has "kubectl-loop-[0-9a-f]{10} +[0-9]+
 has "NewReplicaSet: +kubectl-loop-[0-9a-f]{10}" kubectl describe deployment kubectl-loop && pass "kubectl describe deployment names its NewReplicaSet" || fail "describe deploy: $(kubectl describe deployment kubectl-loop 2>&1)"
 has "^1 " kubectl rollout history deployment/kubectl-loop && pass "kubectl rollout history reads ReplicaSet revisions" || fail "rollout history: $(kubectl rollout history deployment/kubectl-loop 2>&1)"
 has "replicaset.apps/kubectl-rs created" kubectl apply -f examples/kubectl/replicaset.yaml && pass "kubectl apply creates a standalone ReplicaSet" || fail "rs apply"
-wait_for "standalone ReplicaSet runs its pods" 20 bash -c "kubectl get pods -l app=kubectl-rs | grep -q Succeeded"
+wait_for "standalone ReplicaSet runs its pods" 20 bash -c "kubectl get pods -l app=kubectl-rs | grep -q ' Completed '"
 has "replicaset.apps/kubectl-rs scaled" kubectl scale rs kubectl-rs --replicas=1 && pass "kubectl scale rs" || fail "scale rs: $(kubectl scale rs kubectl-rs --replicas=1 2>&1)"
 has 'replicaset.apps "kubectl-rs" deleted' kubectl delete rs kubectl-rs && pass "kubectl delete rs" || fail "delete rs"
 
@@ -132,7 +133,7 @@ wait_for "memory limit kills the agent (OOMKilled)" 20 has "^OOMKilled$" kubectl
 has "^Guaranteed$" kubectl get pod kubectl-oom -o jsonpath='{.status.qosClass}' && pass "QoS class Guaranteed when requests equal limits" || fail "qos"
 wait_for "an oversized request stays Pending: Insufficient cpu" 10 has "Insufficient cpu" kubectl describe pod kubectl-too-big
 has "service/kubectl-svc created" kubectl create service clusterip kubectl-svc --tcp=80:8080 && pass "kubectl create service clusterip (protobuf body)" || fail "create svc: $(kubectl create service clusterip kubectl-svc --tcp=80:8080 2>&1)"
-has "kubectl-svc +ClusterIP +10\.96\.[0-9]+\.[0-9]+ +80/TCP" kubectl get svc && pass "the Service got a ClusterIP" || fail "svc: $(kubectl get svc 2>&1)"
+has "kubectl-svc +ClusterIP +10\.96\.[0-9]+\.[0-9]+ +<none> +80/TCP" kubectl get svc && pass "the Service got a ClusterIP" || fail "svc: $(kubectl get svc 2>&1)"
 has "Lease:" kubectl describe node sim-a && has "HolderIdentity: +sim-a" kubectl describe node sim-a && pass "kubectl describe node shows the node Lease" || fail "node lease: $(kubectl describe node sim-a 2>&1 | grep -A3 Lease)"
 has "lease.coordination.k8s.io/kubectl-lock created" bash -c "printf 'apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata: {name: kubectl-lock}\nspec: {holderIdentity: me, leaseDurationSeconds: 15}\n' | kubectl apply -f -" \
   && has "kubectl-lock +me" kubectl get leases && pass "user Leases can be created and listed" || fail "lease: $(kubectl get leases -A 2>&1)"
@@ -149,7 +150,7 @@ has "service/greeter created" kubectl apply -f examples/manifests/cluster-net.ya
 wait_for "agent on a sim node reaches the Service by name (DNS over UDP to akd)" 40 has "POST /greet: hi \(from sim-[ab]\)" kubectl logs greet-client
 has "GET /hello: +\(from sim-[ab]\)" kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello \
   && pass "kubectl get --raw .../services/greeter/proxy/hello reaches the backend" || fail "proxy: $(kubectl get --raw /api/v1/namespaces/default/services/greeter/proxy/hello 2>&1)"
-has "greeter +ClusterIP +10\.96\.[0-9.]+ +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
+has "greeter +ClusterIP +10\.96\.[0-9.]+ +<none> +80/TCP" kubectl get svc greeter && pass "kubectl get svc shows the ClusterIP and port" || fail "svc greeter"
 GIP=$(kubectl get svc greeter -o jsonpath='{.spec.clusterIP}')
 has "^A $GIP$" python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local A tcp \
   && pass "cluster DNS answers over TCP on the same port" || fail "dns tcp: $(python3 scripts/dnsq.py 127.0.0.1:38053 greeter.default.svc.cluster.local A tcp 2>&1)"
@@ -171,7 +172,7 @@ kubectl delete svc greeter-alias >/dev/null
 # NodePort：akd --node-ports 127.0.0.1 在宿主机上开节点端口，转给 Service（这里是按请求起 Pod 的 greeter）
 kubectl create service nodeport greeter-np --tcp=80:8080 --node-port=30080 >/dev/null
 kubectl patch svc greeter-np --type=merge -p '{"spec":{"selector":{"app":"greeter"}}}' >/dev/null
-has "greeter-np +NodePort +10\.96\.[0-9.]+ +80:30080/TCP" kubectl get svc greeter-np \
+has "greeter-np +NodePort +10\.96\.[0-9.]+ +<none> +80:30080/TCP" kubectl get svc greeter-np \
   && pass "kubectl create service nodeport; get svc shows PORT(S) 80:30080/TCP" || fail "np get: $(kubectl get svc greeter-np 2>&1)"
 wait_for "curl to 127.0.0.1:30080 reaches the Service's backend agent" 20 has "GET /hi: +\(from sim-[ab]\)" curl -s --noproxy '*' --max-time 10 http://127.0.0.1:30080/hi
 has "provided port is already allocated" bash -c "kubectl create service nodeport np2 --tcp=81 --node-port=30080 2>&1" \
@@ -250,7 +251,7 @@ echo "== Ingress"
 scripts/gen-cert.sh target/kubectl-ing greeter.example.com >/dev/null
 kubectl create secret tls greeter-tls --cert=target/kubectl-ing/server.crt --key=target/kubectl-ing/server.key >/dev/null
 has "ingress.networking.k8s.io/greeter created" kubectl apply -f examples/manifests/ingress.yaml && pass "kubectl apply an Ingress" || fail "ingress apply: $(kubectl apply -f examples/manifests/ingress.yaml 2>&1)"
-has "^greeter +akd +greeter\.example\.com +127\.0\.0\.1 +80,443" kubectl get ingress && has "^akd +ak.agent/akd" kubectl get ingressclass \
+has "^greeter +akd +greeter\.example\.com +127\.0\.0\.1 +80, 443" kubectl get ingress && has "^akd +ak.agent/akd" kubectl get ingressclass \
   && pass "kubectl get ingress / ingressclass show the class, host and address" || fail "get ingress: $(kubectl get ingress 2>&1)"
 ING=(curl -s --noproxy '*' --max-time 60)
 has "^GET /hello: +\(from sim-[ab]\)" "${ING[@]}" -H 'Host: greeter.example.com' http://127.0.0.1:38081/hello \
@@ -576,7 +577,9 @@ kind: Pod
 metadata: {name: kubectl-stuck}
 spec: {program: '1 emit', nodeSelector: {disk: ssd}}
 POD
-wait_for "an unschedulable pod gets a repeated FailedScheduling event" 25 has "x[2-9] over .*FailedScheduling +pod/kubectl-stuck +0/2 nodes are available: 2 node\(s\) didn't match" kubectl get events --field-selector involvedObject.name=kubectl-stuck
+wait_for "an unschedulable pod gets a repeated FailedScheduling event" 25 has "x[2-9] over .*FailedScheduling +Pod/kubectl-stuck +0/2 nodes are available: 2 node\(s\) didn't match" kubectl events --for pod/kubectl-stuck
+has "FailedScheduling +pod/kubectl-stuck .* [2-9] +kubectl-stuck\." kubectl get events --field-selector involvedObject.name=kubectl-stuck -o wide \
+  && pass "kubectl get events -o wide shows the Kubernetes columns (object, count, name)" || fail "events wide: $(kubectl get events --field-selector involvedObject.name=kubectl-stuck -o wide 2>&1)"
 has "FailedScheduling" kubectl describe pod kubectl-stuck && pass "kubectl describe shows the scheduling failure" || fail "describe stuck"
 has "^kubectl-stuck FailedScheduling [2-9]$" kubectl get events.events.k8s.io -o jsonpath='{range .items[?(@.series)]}{.regarding.name} {.reason} {.series.count}{"\n"}{end}' \
   && pass "events.k8s.io/v1 lists the event with its series count" || fail "events v1: $(kubectl get events.events.k8s.io -o json 2>&1 | tail -5)"
@@ -602,9 +605,9 @@ spec:
   caps: [http]
   program: '"GET" "http://127.0.0.1:38097/" "" http emit'
 POD
-wait_for "the slow pod is running on sim-a" 10 has "^sim-a .* kubectl-slow|^sim-a .*[0-9]+ *$" kubectl get nodes
+wait_for "the slow pod is running on sim-a" 10 has "^sim-a .* kubectl-slow|^sim-a .*[0-9]+ *$" kubectl get nodes -o wide
 kubectl delete pod kubectl-slow --wait=false >/dev/null
-wait_for "deleting a running pod cancels it on the node right away" 5 has "^sim-a .* - *$" kubectl get nodes
+wait_for "deleting a running pod cancels it on the node right away" 5 has "^sim-a .* - *$" kubectl get nodes -o wide
 grep -q "cancelled by the control plane\|task [0-9]* on sim-a: err" target/kubectl-akd.log && pass "the node reports the task as cancelled" || fail "cancel log: $(tail -5 target/kubectl-akd.log)"
 echo "== client certificates"
 kubectl config set-credentials jane --client-certificate=$ROOT/$CC/jane.crt --client-key=$ROOT/$CC/jane.key >/dev/null
@@ -624,7 +627,7 @@ csr() { # 名字 subject 用途 [文件]
   printf 'apiVersion: certificates.k8s.io/v1\nkind: CertificateSigningRequest\nmetadata: {name: %s}\nspec:\n  request: %s\n  signerName: kubernetes.io/kube-apiserver-client\n  expirationSeconds: 86400\n  usages: [%s]\n' "$1" "$(base64 -w0 < ${4:-$CC/$1.csr})" "$3" | kubectl apply -f - 2>&1
 }
 csr kim "/O=devs/CN=kim" "client auth" >/dev/null
-has "^kim +[0-9]+s +kubernetes.io/kube-apiserver-client +alice +1d +Pending" kubectl get csr \
+has "^kim +[0-9]+s +kubernetes.io/kube-apiserver-client +alice +24h +Pending" kubectl get csr \
   && pass "kubectl get csr shows the signer, the requestor and Pending" || fail "csr table: $(kubectl get csr 2>&1)"
 has "certificatesigningrequest.certificates.k8s.io/kim approved" kubectl certificate approve kim \
   && has "Approved,Issued" kubectl get csr kim && pass "kubectl certificate approve issues the certificate" || fail "approve: $(kubectl get csr kim -o json 2>&1 | tail -20)"
@@ -1050,7 +1053,7 @@ print(s.recvfrom(2048)[0].decode(), end="")' "$@"; }
 export -f udpq
 [[ $(udpq "$UIP" 5300 ping) == "pong:ping from " ]] && has '"protocol":"UDP"' kubectl get pod udp-echo -o jsonpath='{.spec.containers[0].ports[0]}' \
   && pass "a UDP datagram to the pod IP gets one datagram back" || fail "udp pod: $(udpq "$UIP" 5300 ping 2>&1)"
-has "udp-echo +NodePort +10\.96\.[0-9.]+ +53:30053/UDP" kubectl get svc udp-echo \
+has "udp-echo +NodePort +10\.96\.[0-9.]+ +<none> +53:30053/UDP" kubectl get svc udp-echo \
   && wait_for "a UDP NodePort 127.0.0.1:30053 reaches the pod" 10 bash -c '[[ $(udpq 127.0.0.1 30053 np 2>/dev/null) == "pong:np from " ]]' \
   || fail "udp svc: $(kubectl get svc udp-echo 2>&1)"
 wait_for "an agent's udp tool reaches the UDP pod through its Service (with its identity)" 20 has "^pong:via-svc from default/udp-client$" kubectl logs udp-client
@@ -1095,7 +1098,7 @@ spec:
   containers: [{name: agent, ports: [{containerPort: 8093}], volumeMounts: [{name: hp, mountPath: /hp}]}]
   program: '"up" emit'
 POD
-wait_for "a serving pod with a hostPath volume runs on sim-a" 20 has "kubectl-hp +Running" kubectl get pod kubectl-hp
+wait_for "a serving pod with a hostPath volume runs on sim-a" 20 has "kubectl-hp +[0-9]+/[0-9]+ +Running" kubectl get pod kubectl-hp
 rc=0; out=$(printf 'echo on-disk > /hp/f.txt\ncat /hp/f.txt | grep -c disk\nls /hp\nrm /hp/f.txt; ls /hp | wc -l\n' | kubectl exec -i kubectl-hp -- sh 2>&1) || rc=$?
 [[ $rc == 0 && $out == $'1\nf.txt\n0' ]] \
   && pass "the shell's file commands go to the node for a hostPath volume (> cat ls rm as AgentScript on sim-a)" \
@@ -1185,7 +1188,7 @@ kubectl delete configmap kubectl-rv-a >/dev/null
 echo "== volumes"
 has "persistentvolumeclaim/kubectl-claim created" kubectl apply -f examples/kubectl/pvc.yaml && pass "kubectl apply creates a PVC" || fail "pvc apply"
 wait_for "kubectl get pvc shows it Bound" 10 has "kubectl-claim +Bound +pvc-default-" kubectl get pvc
-has "standard\(default\) +ak.agent/akd" kubectl get storageclass && pass "kubectl get storageclass" || fail "sc: $(kubectl get sc 2>&1)"
+has "standard \(default\) +ak.agent/akd" kubectl get storageclass && pass "kubectl get storageclass" || fail "sc: $(kubectl get sc 2>&1)"
 has "default/kubectl-claim" kubectl get pv && pass "kubectl get pv shows the claim" || fail "pv: $(kubectl get pv 2>&1)"
 has "Status: +Bound" kubectl describe pvc kubectl-claim && pass "kubectl describe pvc" || fail "describe pvc: $(kubectl describe pvc kubectl-claim 2>&1)"
 has 'persistentvolumeclaim "kubectl-claim" deleted' kubectl delete pvc kubectl-claim && pass "kubectl delete pvc" || fail "delete pvc: $(kubectl delete pvc kubectl-claim 2>&1)"
@@ -1224,7 +1227,7 @@ spec:
   env: [{name: GREETING, value: hello}]
   program: '"up" emit'
 POD
-wait_for "the serving pod for exec is Running" 20 has "kubectl-web +Running" kubectl get pod kubectl-web
+wait_for "the serving pod for exec is Running" 20 has "kubectl-web +[0-9]+/[0-9]+ +Running" kubectl get pod kubectl-web
 has "^hello from sim-" kubectl exec kubectl-web -- '"GREETING" env@ emit " from " emit node emit' && pass "kubectl exec runs a command with the pod's env on its node" || fail "exec: $(kubectl exec kubectl-web -- '"GREETING" env@ emit' 2>&1)"
 has "^piped" bash -c "echo piped | kubectl exec -i kubectl-web -- '\"STDIN\" env@ emit'" && pass "kubectl exec -i passes stdin" || fail "exec -i"
 rc=0; kubectl exec kubectl-web -- 'nosuchword' >/dev/null 2>&1 || rc=$?; [[ $rc -eq 1 ]] && pass "a failing exec command exits non-zero" || fail "exec exit code"
@@ -1369,7 +1372,7 @@ spec:
   volumes: [{name: scratch, emptyDir: {}}, {name: cfg, configMap: {name: web-cfg}}]
   program: '"up" emit'
 POD
-wait_for "the pod for kubectl cp is Running" 20 has "kubectl-box +Running" kubectl get pod kubectl-box
+wait_for "the pod for kubectl cp is Running" 20 has "kubectl-box +[0-9]+/[0-9]+ +Running" kubectl get pod kubectl-box
 rm -rf target/kubectl-cp && mkdir -p target/kubectl-cp && echo "from my laptop" > target/kubectl-cp/note.txt
 kubectl cp target/kubectl-cp/note.txt kubectl-box:/data/note.txt && has "^from my laptop" kubectl exec kubectl-box -- '"/data/note.txt" file@ emit' \
   && pass "kubectl cp into a pod's emptyDir, and exec sees the same emptyDir" || fail "cp in: $(kubectl cp target/kubectl-cp/note.txt kubectl-box:/data/note.txt 2>&1)"

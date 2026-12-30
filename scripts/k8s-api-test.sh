@@ -263,6 +263,23 @@ kubectl patch crontabs.v1.conv.example.com nightly --type=merge -p '{"spec":{"cr
 for _ in $(seq 1 25); do grep -q "9 9" $D/watch.txt && break; sleep 0.2; done
 kill $WP 2>/dev/null || true
 grep -q "MODIFIED *nightly *9 9" $D/watch.txt && pass "a watch on v2 sees the v1 write converted" || fail "watch: $(cat $D/watch.txt)"
+# server-side apply in v2：managedFields 记 v2，字段集合是 v2 的样子（webhook 转换的）
+ssa_ct() { # 管理者 版本 字段 值 [kubectl 的其他参数]
+  local m=$1 v=$2 f=$3 val=$4; shift 4
+  printf 'apiVersion: conv.example.com/%s\nkind: CronTab\nmetadata: {name: ssa-ct}\nspec: {%s: "%s"}\n' "$v" "$f" "$val" \
+    | kubectl apply --server-side --field-manager="$m" "$@" -f - 2>&1
+}
+mf() { kubectl get "crontabs.$1.conv.example.com" ssa-ct -o jsonpath='{range .metadata.managedFields[*]}{.manager} {.apiVersion} {.fieldsV1}{"\n"}{end}'; }
+has "serverside-applied" ssa_ct sched-v2 v2 schedule "5 5 * * *" \
+  && has 'sched-v2 conv.example.com/v2 .*"f:schedule"' mf v1 && ! has 'cronSpec' mf v1 && has '"f:schedule"' mf v2 \
+  && pass "server-side apply in v2 records apiVersion v2 and the v2 field names (the same when read as v1)" || fail "ssa v2: $(mf v1 2>&1)"
+has 'conflict with "sched-v2": .spec.cronSpec' ssa_ct sched-v1 v1 cronSpec "6 6 * * *" \
+  && pass "a v1 apply conflicts with the v2 manager's field across versions" || fail "ssa conflict: $(ssa_ct sched-v1 v1 cronSpec '6 6 * * *')"
+has "serverside-applied" ssa_ct sched-v1 v1 cronSpec "6 6 * * *" --force-conflicts \
+  && has 'sched-v1 conv.example.com/v1 .*"f:cronSpec"' mf v2 && ! has 'sched-v2' mf v2 \
+  && has '^6 6 \* \* \*$' kubectl get crontabs.v2.conv.example.com ssa-ct -o jsonpath='{.spec.schedule}' \
+  && pass "--force-conflicts in v1 takes the field from the v2 manager" || fail "ssa force: $(mf v2 2>&1)"
+kubectl delete crontabs.v1.conv.example.com ssa-ct >/dev/null
 out=$(kubectl apply -f - 2>&1 <<'Y' || true
 apiVersion: conv.example.com/v2
 kind: CronTab
@@ -313,7 +330,7 @@ has "apiservices +apiregistration.k8s.io/v1 +false +APIService" kubectl api-reso
 has "metadata.name: Invalid value" bash -c "$(declare -f apisvc); EXT=$EXT apisvc v1.wrong.example.com wardle.example.com v1alpha1 ext '$CA' | kubectl apply -f - 2>&1" \
   && pass "an APIService whose name is not <version>.<group> is rejected" || fail "name check"
 apisvc v1alpha1.wardle.example.com wardle.example.com v1alpha1 ext "$CA" | kubectl apply -f - >/dev/null
-wait_for "the APIService becomes Available" 20 has "v1alpha1.wardle.example.com +ext +True" kubectl get apiservices
+wait_for "the APIService becomes Available" 20 has "v1alpha1.wardle.example.com +k8s-api-test/ext +True" kubectl get apiservices
 has '^Passed all checks passed$' kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status.conditions[0].reason} {.status.conditions[0].message}' \
   && pass "the Available condition says Passed" || fail "condition: $(kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status}')"
 wait_for "kubectl api-resources shows the extension server's flunders (discovery merge)" 15 has "flunders +fl +wardle.example.com/v1alpha1 +true +Flunder" kubectl api-resources

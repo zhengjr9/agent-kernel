@@ -142,7 +142,7 @@ wait_for "the HPA scales the deployment up to maxReplicas" 60 has "^3$" kubectl 
 has "SuccessfulRescale +[Hh]orizontal[Pp]od[Aa]utoscaler/busy +New size: [23]; reason: cpu resource utilization \(percentage of request\) above target" kubectl events --for hpa/busy \
   && pass "SuccessfulRescale events name the reason" || fail "events: $(kubectl get events 2>&1 | grep -i rescale)"
 wait_for "status shows currentReplicas, the cpu metric and ScalingLimited=TooManyReplicas" 30 has "TooManyReplicas" kubectl get hpa busy -o jsonpath='{.status.currentReplicas} {.status.currentMetrics[0].resource.current.averageUtilization} {.status.conditions[?(@.type=="ScalingLimited")].reason}'
-wait_for "kubectl get hpa prints reference, cpu, min, max, replicas" 20 has "busy +busy +[0-9]+ +1 +3 +3 " kubectl get hpa busy
+wait_for "kubectl get hpa prints the Kubernetes columns (reference, targets, min, max, replicas)" 20 has "busy +Deployment/busy +cpu: [0-9]+%/50% +1 +3 +3 " kubectl get hpa busy
 has "Metrics:.*resource cpu on pods" bash -c "kubectl describe hpa busy | tr '\n' ' '" && pass "kubectl describe hpa" || fail "describe hpa: $(kubectl describe hpa busy 2>&1)"
 kill $LOAD; wait $LOAD 2>/dev/null || true
 kubectl patch hpa busy --type=merge -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":0,"policies":[{"type":"Pods","value":1,"periodSeconds":5}]}}}}' >/dev/null
@@ -507,7 +507,7 @@ kubectl apply -f $T/graceful.yaml >/dev/null
 wait_for "graceful, worker and forced pods run" 30 bash -c "[[ \$(kubectl get pods graceful worker forced -o jsonpath='{.items[*].status.phase}') == 'Running Running Running' && -n \$(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]]"
 T0=$(date +%s)
 kubectl delete pod graceful worker --wait=false >/dev/null
-has "graceful +Terminating" kubectl get pod graceful && pass "kubectl get shows Terminating during preStop" || fail "terminating: $(kubectl get pod graceful 2>&1)"
+has "graceful +[0-9]+/[0-9]+ +Terminating" kubectl get pod graceful && pass "kubectl get shows Terminating during preStop" || fail "terminating: $(kubectl get pod graceful 2>&1)"
 has "^20 20[0-9-]+T" jp pod/graceful '{.metadata.deletionGracePeriodSeconds} {.metadata.deletionTimestamp}' \
   && pass "deletionTimestamp and deletionGracePeriodSeconds are set" || fail "deletion fields: $(kubectl get pod graceful -o jsonpath='{.metadata}')"
 [[ -z $(kubectl get endpoints graceful -o jsonpath='{.subsets[*].addresses[*].ip}') ]] && pass "a terminating pod leaves the endpoints at once" || fail "terminating endpoints"

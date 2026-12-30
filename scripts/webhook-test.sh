@@ -138,7 +138,7 @@ hook ValidatingWebhookConfiguration b-require require.fake.example.com /require 
   '[{operations: ["CREATE"], apiGroups: [""], apiVersions: ["v1"], resources: ["configmaps"]}]' \
   "namespaceSelector: {matchLabels: {webhook: \"on\"}}" \
   "objectSelector: {matchExpressions: [{key: skip-webhook, operator: DoesNotExist}]}" >/dev/null || fail "apply require config"
-has "a-mutate +[0-9]+s" kubectl get mutatingwebhookconfigurations && pass "kubectl get mutatingwebhookconfigurations" || fail "get mwc"
+has "a-mutate +[0-9]+ +[0-9]+s" kubectl get mutatingwebhookconfigurations && pass "kubectl get mutatingwebhookconfigurations" || fail "get mwc"
 out=$(kubectl -n hooked create configmap one --from-literal=a=1 2>&1) || fail "create one: $out"
 grep -q "Warning: fake webhook mutated one" <<<"$out" && grep -q "Warning: validated by fake webhook" <<<"$out" \
   && pass "kubectl prints the webhooks' warnings" || fail "warnings: $out"
