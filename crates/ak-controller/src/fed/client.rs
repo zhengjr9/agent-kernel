@@ -23,7 +23,10 @@ impl Member {
         token: Option<String>,
         ca: Option<&str>,
     ) -> Result<Member, String> {
-        let tls = if endpoint.starts_with("https://") {
+        let tls = if endpoint.starts_with("tunnel://") {
+            // 拉模式：请求经成员连上来的隧道发（见 tunnel.rs）
+            None
+        } else if endpoint.starts_with("https://") {
             Some(super::ca::client_config(ca, None)?)
         } else if endpoint.starts_with("http://") {
             None
@@ -41,6 +44,9 @@ impl Member {
     }
 
     pub fn req(&self, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
+        if self.endpoint.starts_with("tunnel://") {
+            return super::tunnel::request(&self.name, method, path, body);
+        }
         let hostport = self
             .endpoint
             .split_once("://")

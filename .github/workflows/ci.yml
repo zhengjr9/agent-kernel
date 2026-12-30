@@ -72,6 +72,8 @@ jobs:
         run: ./scripts/fed-ha-test.sh
       - name: multi-cluster services (endpoint selection, headless imports, SRV, caller egress policy, gateway certificate CSRs, rotation, revocation)
         run: ./scripts/mcs-ext-test.sh
+      - name: pull-mode federation members (tunnel from the member to the federation, no member credentials in the federation)
+        run: ./scripts/fed-pull-test.sh
       - name: upload kernel image
         uses: actions/upload-artifact@v4
         with:
@@ -91,6 +93,7 @@ jobs:
             target/multicluster.*/
             target/fed-ha/
             target/mcs-ext/
+            target/fed-pull/
             target/agent-runtime/*.log
             target/harness-test/
             target/webhook-test/*.log

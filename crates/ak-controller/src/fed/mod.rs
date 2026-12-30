@@ -34,6 +34,7 @@ pub mod client;
 pub mod member;
 pub mod overrides;
 pub mod placement;
+pub mod tunnel;
 
 use crate::json::{self, Json};
 use crate::Shared;
@@ -414,6 +415,28 @@ fn ensure_setup(st: &Shared, name: &str) -> bool {
         eprintln!("[fed] federation CA: {e}");
         ok = false;
     }
+    // 拉模式的隧道地址：akctl fed join --pull 从这里读（主副本的地址）
+    if let Some(addr) = tunnel::ADDR.lock().unwrap().clone() {
+        let body = obj(vec![
+            ("apiVersion", s("v1")),
+            ("kind", s("ConfigMap")),
+            (
+                "metadata",
+                obj(vec![("name", s(tunnel::CONFIGMAP)), ("namespace", s(NS))]),
+            ),
+            ("data", obj(vec![("address", s(&addr))])),
+        ])
+        .to_string();
+        let path = format!("/api/v1/namespaces/{NS}/configmaps/{}", tunnel::CONFIGMAP);
+        if api(st, "PUT", &path, &body).0 == 404 {
+            let _ = api(
+                st,
+                "POST",
+                &format!("/api/v1/namespaces/{NS}/configmaps"),
+                &body,
+            );
+        }
+    }
     ok
 }
 
@@ -491,18 +514,28 @@ fn parse_cluster(j: &Json) -> ClusterObj {
         "" => lab(&["zone", "topology.kubernetes.io/zone"]),
         z => z.to_string(),
     };
+    // 拉模式：成员自己连进来，没有 API 地址和凭据，只有加入令牌（Secret `<集群>-pull`）
+    let pull = str_at(&spec, &["syncMode"]) == "Pull";
     ClusterObj {
-        endpoint: str_at(&spec, &["apiEndpoint"]).to_string(),
-        secret: (
-            match str_at(&spec, &["secretRef", "namespace"]) {
-                "" => NS.to_string(),
-                x => x.to_string(),
-            },
-            match str_at(&spec, &["secretRef", "name"]) {
-                "" => format!("{name}-credentials"),
-                x => x.to_string(),
-            },
-        ),
+        endpoint: if pull {
+            format!("tunnel://{name}")
+        } else {
+            str_at(&spec, &["apiEndpoint"]).to_string()
+        },
+        secret: if pull {
+            (NS.to_string(), format!("{name}-pull"))
+        } else {
+            (
+                match str_at(&spec, &["secretRef", "namespace"]) {
+                    "" => NS.to_string(),
+                    x => x.to_string(),
+                },
+                match str_at(&spec, &["secretRef", "name"]) {
+                    "" => format!("{name}-credentials"),
+                    x => x.to_string(),
+                },
+            )
+        },
         gateway: Some(str_at(&spec, &["gatewayEndpoint"]).to_string()).filter(|g| !g.is_empty()),
         unjoin: labels.iter().any(|(k, v)| k == UNJOIN && v == "true"),
         cert_secs: str_at(j, &["metadata", "annotations", ANN_CERT_SECONDS])
@@ -1413,6 +1446,9 @@ impl Ctl {
     fn member_of(&self, c: &ClusterObj) -> Result<Member, String> {
         if c.endpoint.is_empty() {
             return Err("spec.apiEndpoint is empty".into());
+        }
+        if c.endpoint.starts_with("tunnel://") {
+            return Member::new(&c.name, &c.endpoint, None, None);
         }
         let data = secret_data(&self.st, &c.secret.0, &c.secret.1);
         let token = data.as_ref().and_then(|d| d.get("token").cloned());
