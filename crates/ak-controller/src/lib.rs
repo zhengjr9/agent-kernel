@@ -118,6 +118,8 @@ pub mod openapi2;
 pub mod shexp;
 // kubectl exec / attach / port-forward 的老 SPDY/3.1 升级方式
 pub mod spdy;
+// Gateway API（GatewayClass、Gateway、HTTPRoute）和 akd 自带的网关控制器
+pub mod gatewayapi;
 
 use std::sync::{Arc, Mutex};
 

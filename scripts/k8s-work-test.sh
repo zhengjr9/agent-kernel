@@ -43,7 +43,7 @@ printf '%s,alice,system:masters\n' "$TOKEN" > $T/tokens.csv
 scripts/gen-cert.sh $T/tls 127.0.0.1 >/dev/null
 ./target/release/akd --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
   --https $API --tls-cert $T/tls/server.crt --tls-key $T/tls/server.key \
-  \
+  --gateway-address 127.0.152.1 \
   2>$T/akd.log &
 PIDS+=($!)
 sleep 0.5
@@ -121,5 +121,158 @@ POD
 wait_for "the attach target is Running" 30 has "spdy-repl +Running" kubectl get pod spdy-repl
 out=$(python3 scripts/drive.py "$SPDY kubectl attach -i spdy-repl" '>one' '?got one' '!'); rc=$?
 [[ $rc == 0 ]] && pass "kubectl attach -i over SPDY feeds the pod's stdin and streams its output" || fail "spdy attach: rc=$rc $out"
+
+echo "== Gateway API: GatewayClass, Gateway, HTTPRoute"
+has "gatewayclasses +gc +gateway.networking.k8s.io/v1 +false +GatewayClass" kubectl api-resources \
+  && has "httproutes +gateway.networking.k8s.io/v1 +true +HTTPRoute" kubectl api-resources \
+  && pass "api-resources lists the Gateway API kinds" || fail "gateway discovery: $(kubectl api-resources 2>&1 | grep -i gateway)"
+for app in a b canary; do
+kubectl apply -f - >/dev/null <<Y
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gw-$app}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: gw-$app}}
+  template:
+    metadata: {labels: {app: gw-$app}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: |
+        "$app " "REQUEST_METHOD" env@ cat " " cat "REQUEST_PATH" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gw-$app}
+spec:
+  selector: {app: gw-$app}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+Y
+done
+scripts/gen-cert.sh $T/gwtls gw.example.com >/dev/null
+kubectl create secret tls gw-cert --cert=$T/gwtls/server.crt --key=$T/gwtls/server.key >/dev/null
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: akd}
+spec: {controllerName: ak.agent/gateway-controller}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: someone-else}
+spec: {controllerName: example.com/other}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: web}
+spec:
+  gatewayClassName: akd
+  listeners:
+  - {name: http, port: 15300, protocol: HTTP}
+  - name: https
+    port: 15301
+    protocol: HTTPS
+    hostname: gw.example.com
+    tls: {certificateRefs: [{name: gw-cert}]}
+  - {name: other, port: 15302, protocol: HTTP, hostname: "*.other.test", allowedRoutes: {namespaces: {from: All}}}
+  - {name: tcp, port: 15303, protocol: TCP}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: main}
+spec:
+  parentRefs: [{name: web, sectionName: http}, {name: web, sectionName: https}]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /api}}]
+    backendRefs: [{name: gw-a, port: 80, weight: 3}, {name: gw-b, port: 80, weight: 1}]
+  - matches: [{path: {type: PathPrefix, value: /api}, headers: [{name: X-Canary, value: "yes"}]}]
+    backendRefs: [{name: gw-canary, port: 80}]
+  - matches: [{path: {type: Exact, value: /old}}]
+    filters: [{type: RequestRedirect, requestRedirect: {path: {type: ReplaceFullPath, replaceFullPath: /new}, statusCode: 301}}]
+  - matches: [{path: {type: PathPrefix, value: /v1}}]
+    filters:
+    - {type: URLRewrite, urlRewrite: {path: {type: ReplacePrefixMatch, replacePrefixMatch: /v2}}}
+    - {type: ResponseHeaderModifier, responseHeaderModifier: {set: [{name: X-Served-By, value: akd-gateway}]}}
+    backendRefs: [{name: gw-b, port: 80}]
+  - matches: [{path: {type: RegularExpression, value: "/items/[0-9]+"}, method: DELETE}]
+    backendRefs: [{name: gw-canary, port: 80}]
+  - matches: [{path: {type: PathPrefix, value: /q}, queryParams: [{name: v, value: "2"}]}]
+    backendRefs: [{name: gw-b, port: 80}]
+  - matches: [{path: {type: PathPrefix, value: /missing}}]
+    backendRefs: [{name: nope, port: 80}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: wrong-host, namespace: team}
+spec:
+  parentRefs: [{name: web, namespace: default, sectionName: http}]
+  rules: [{backendRefs: [{name: gw-a, port: 80}]}]
+Y
+wait_for "the gateway backends are Running" 40 bash -c '[[ $(kubectl get pods -l "app in (gw-a,gw-b,gw-canary)" --no-headers | grep -c Running) -eq 3 ]]'
+wait_for "GatewayClass akd is Accepted, the other class is left alone" 10 bash -c \
+  '[[ $(kubectl get gc akd -o jsonpath="{.status.conditions[?(@.type==\"Accepted\")].status}") == True && -z $(kubectl get gc someone-else -o jsonpath="{.status.conditions}") ]]'
+wait_for "the Gateway is Accepted and gets its address" 10 bash -c \
+  '[[ $(kubectl get gtw web -o jsonpath="{.status.addresses[0].value} {.status.conditions[?(@.type==\"Accepted\")].status}") == "127.0.152.1 True" ]]'
+has 'UnsupportedProtocol' kubectl get gtw web -o jsonpath='{.status.listeners[3].conditions[?(@.type=="Accepted")].reason}' \
+  && has '^False$' kubectl get gtw web -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' \
+  && has '^1 1 0$' kubectl get gtw web -o jsonpath='{.status.listeners[0].attachedRoutes} {.status.listeners[1].attachedRoutes} {.status.listeners[2].attachedRoutes}' \
+  && pass "listener status: the TCP listener is UnsupportedProtocol, attachedRoutes per listener" || fail "listener status: $(kubectl get gtw web -o jsonpath='{.status}')"
+has "^Accepted ResolvedRefs$" kubectl get httproute main -o jsonpath='{.status.parents[0].conditions[0].reason} {.status.parents[0].conditions[1].type}' \
+  && has "^BackendNotFound$" kubectl get httproute main -o jsonpath='{.status.parents[0].conditions[?(@.type=="ResolvedRefs")].reason}' \
+  && has "^NotAllowedByListeners$" kubectl -n team get httproute wrong-host -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].reason}' \
+  && pass "HTTPRoute parents: Accepted, BackendNotFound for a missing Service, NotAllowedByListeners across namespaces" \
+  || fail "route status: $(kubectl get httproute main -o jsonpath='{.status}') $(kubectl -n team get httproute wrong-host -o jsonpath='{.status}')"
+has "PathPrefix" kubectl get httproute main -o jsonpath='{.spec.rules[0].matches[0].path.type}' && has '^1$' kubectl get httproute main -o jsonpath='{.spec.rules[1].backendRefs[0].weight}' \
+  && pass "HTTPRoute defaults (weight 1)" || fail "route defaults"
+G=http://127.0.152.1:15300
+out=$(for i in 1 2 3 4 5 6 7 8; do curlq $G/api/x; echo; done)
+[[ $(grep -c '^a GET' <<<"$out") -eq 6 && $(grep -c '^b GET' <<<"$out") -eq 2 ]] \
+  && pass "backendRefs weights 3:1 split eight requests 6/2" || fail "weights: $out"
+has "^canary GET" curlq -H 'X-Canary: yes' $G/api/x && pass "a header match takes precedence over the plain prefix" || fail "canary: $(curlq -H 'X-Canary: yes' $G/api/x)"
+has "^HTTP/1.1 301" curl -s --noproxy '*' -m 10 -i $G/old && has "Location: http://127.0.152.1:15300/new" curl -s --noproxy '*' -m 10 -i $G/old \
+  && pass "RequestRedirect answers 301 with the rewritten Location" || fail "redirect: $(curl -s --noproxy '*' -i $G/old)"
+out=$(curl -s --noproxy '*' -m 10 -i "$G/v1/users?id=7")
+grep -q "X-Served-By: akd-gateway" <<<"$out" && grep -q "^b GET /v2/users?id=7" <<<"$out" \
+  && pass "URLRewrite ReplacePrefixMatch and ResponseHeaderModifier" || fail "rewrite: $out"
+has "^canary DELETE" curlq -X DELETE $G/items/42 && has "no matching HTTPRoute rule" curlq -X DELETE $G/items/x \
+  && has "no matching HTTPRoute rule" curlq $G/items/42 \
+  && pass "RegularExpression path plus method match" || fail "regex: $(curlq -X DELETE $G/items/42)"
+has "^b GET" curlq "$G/q?v=2" && has "no matching" curlq "$G/q?v=3" && pass "queryParams match" || fail "query: $(curlq "$G/q?v=2")"
+has "service default/nope not found" curl -s --noproxy '*' -m 10 -i $G/missing && has "^HTTP/1.1 500" curl -s --noproxy '*' -m 10 -i $G/missing \
+  && pass "a backendRef to a missing Service answers 500" || fail "missing backend: $(curl -s --noproxy '*' -i $G/missing)"
+has "^a GET" curl -s --noproxy '*' -m 10 --resolve gw.example.com:15301:127.0.152.1 --cacert $T/gwtls/ca.crt https://gw.example.com:15301/api/z \
+  && pass "the HTTPS listener terminates TLS with the Secret's certificate (SNI gw.example.com)" \
+  || fail "https listener: $(curl -sv --noproxy '*' -m 10 --resolve gw.example.com:15301:127.0.152.1 --cacert $T/gwtls/ca.crt https://gw.example.com:15301/api/z 2>&1 | tail -5)"
+has "no matching HTTPRoute rule|no listener" curlq -H 'Host: a.other.test' http://127.0.152.1:15302/api/x && pass "a listener without attached routes answers 404" || fail "other listener"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: other, namespace: team}
+spec:
+  parentRefs: [{name: web, namespace: default, sectionName: other}]
+  hostnames: ["x.other.test"]
+  rules: [{backendRefs: [{name: gw-team, port: 80}]}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gw-team, namespace: team}
+spec:
+  selector: {app: gw-team}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: gw-team, namespace: team, labels: {app: gw-team}}
+spec:
+  containers: [{name: agent, ports: [{containerPort: 8080}]}]
+  program: |
+    "team " "REQUEST_METHOD" env@ cat emit
+Y
+wait_for "the team backend is Running" 30 has "gw-team +Running" kubectl -n team get pod gw-team
+wait_for "a route from another namespace attaches to a listener with from: All" 10 bash -c \
+  '[[ $(kubectl get gtw web -o jsonpath="{.status.listeners[2].attachedRoutes}") == 1 ]]'
+has "^team GET" curlq -H 'Host: x.other.test' http://127.0.152.1:15302/ && has "no matching HTTPRoute rule" curlq -H 'Host: y.other.test' http://127.0.152.1:15302/ && pass "the route's hostnames restrict which hosts it serves" || fail "route hostnames"
+kubectl delete gtw web >/dev/null
+wait_for "deleting the Gateway closes its listeners" 10 bash -c '! curl -s --noproxy "*" -m 2 http://127.0.152.1:15300/api/x >/dev/null'
 
 echo "ALL PASS"

@@ -235,6 +235,57 @@ const DEFS: &[Def] = &[
             ("Replicas", "integer", ".status.currentReplicas"),
         ],
     },
+    Def {
+        group: crate::gatewayapi::GROUP,
+        version: "v1",
+        plural: "gatewayclasses",
+        kind: "GatewayClass",
+        namespaced: false,
+        short: &["gc"],
+        categories: &["gateway-api"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Controller", "string", ".spec.controllerName"),
+            (
+                "Accepted",
+                "string",
+                ".status.conditions[?(@.type==\"Accepted\")].status",
+            ),
+        ],
+    },
+    Def {
+        group: crate::gatewayapi::GROUP,
+        version: "v1",
+        plural: "gateways",
+        kind: "Gateway",
+        namespaced: true,
+        short: &["gtw"],
+        categories: &["gateway-api"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Class", "string", ".spec.gatewayClassName"),
+            ("Address", "string", ".status.addresses[0].value"),
+            (
+                "Programmed",
+                "string",
+                ".status.conditions[?(@.type==\"Programmed\")].status",
+            ),
+        ],
+    },
+    Def {
+        group: crate::gatewayapi::GROUP,
+        version: "v1",
+        plural: "httproutes",
+        kind: "HTTPRoute",
+        namespaced: true,
+        short: &[],
+        categories: &["gateway-api"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[("Hostnames", "string", ".spec.hostnames")],
+    },
 ];
 
 fn crd_json(d: &Def) -> String {
@@ -372,6 +423,9 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         SNAPSHOT_RES => snapshot(j, old).map(|_| vec![]),
         SNAP_CONTENT => content(j, old).map(|_| vec![]),
         crate::hpa::CRD => crate::hpa::check(j).map(|_| vec![]),
+        crate::gatewayapi::CLASS_CRD
+        | crate::gatewayapi::GATEWAY_CRD
+        | crate::gatewayapi::ROUTE_CRD => crate::gatewayapi::check(crd, j),
         _ => Ok(vec![]),
     }
 }
