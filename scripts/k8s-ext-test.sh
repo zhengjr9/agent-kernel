@@ -72,7 +72,7 @@ PIDS+=($!)
   --oidc-username-claim email --oidc-groups-claim groups --oidc-groups-prefix oidc: --oidc-required-claim hd=example.com \
   --api $PLAIN --nodes $GW --token-file $T/tokens.csv \
   --https $API --tls-cert $T/tls/server.crt --tls-key $T/tls/server.key \
-  --hpa-sync-period 2 \
+  --hpa-sync-period 2 --node-ports 127.0.144.1 \
   2>$T/akd.log &
 PIDS+=($!)
 sleep 0.5
@@ -523,5 +523,109 @@ kubectl delete pod forced --grace-period=0 --force >/dev/null 2>&1
 (( $(date +%s) - T0 <= 3 )) && ! kubectl get pod forced >/dev/null 2>&1 && pass "--grace-period=0 --force deletes at once" || fail "forced delete"
 kubectl delete pod probed --wait=false >/dev/null
 kubectl delete service probed graceful >/dev/null
+
+echo "== sessionAffinity: ClientIP and NodePort externalTrafficPolicy"
+cat > $T/sticky.yaml <<'Y'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sticky}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: sticky}}
+  template:
+    metadata: {labels: {app: sticky}}
+    spec:
+      containers: [{name: agent, ports: [{containerPort: 8080}]}]
+      program: '"POD_NAME" env@ emit'
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sticky}
+spec:
+  type: NodePort
+  selector: {app: sticky}
+  sessionAffinity: ClientIP
+  sessionAffinityConfig: {clientIP: {timeoutSeconds: 600}}
+  ports: [{port: 80, targetPort: 8080, nodePort: 31455}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rr}
+spec:
+  type: NodePort
+  selector: {app: sticky}
+  externalTrafficPolicy: Local
+  ports: [{port: 80, targetPort: 8080, nodePort: 31456}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: nolocal}
+spec:
+  type: NodePort
+  selector: {app: nothing-here}
+  externalTrafficPolicy: Local
+  ports: [{port: 80, targetPort: 8080, nodePort: 31457}]
+Y
+kubectl apply -f $T/sticky.yaml >/dev/null
+wait_for "three sticky endpoints" 30 bash -c "[[ \$(kubectl get endpoints sticky -o jsonpath='{.subsets[0].addresses[*].ip}' | wc -w) -eq 3 ]]"
+NPC() { curl -s --noproxy '*' --max-time 10 "$@"; }
+distinct() { local src=$1 port=$2; for _ in 1 2 3 4 5 6; do NPC --interface "$src" "http://127.0.144.1:$port/"; echo; done | sort -u | grep -c .; }
+[[ $(distinct 127.0.144.2 31455) == 1 && $(distinct 127.0.144.3 31455) == 1 ]] \
+  && pass "sessionAffinity: ClientIP sends each client address to one pod" || fail "affinity: $(for _ in 1 2 3; do NPC --interface 127.0.144.2 http://127.0.144.1:31455/; echo; done)"
+[[ $(distinct 127.0.144.2 31456) -ge 2 ]] && pass "without affinity the node port spreads requests" || fail "round robin"
+has "^ClientIP 600 Local Cluster$" bash -c "echo \$(kubectl get svc sticky -o jsonpath='{.spec.sessionAffinity} {.spec.sessionAffinityConfig.clientIP.timeoutSeconds}') \$(kubectl get svc rr -o jsonpath='{.spec.externalTrafficPolicy}') \$(kubectl get svc sticky -o jsonpath='{.spec.externalTrafficPolicy}')" \
+  && pass "sessionAffinity, sessionAffinityConfig and externalTrafficPolicy are kept" || fail "svc fields: $(kubectl get svc sticky rr -o yaml | grep -iE 'affinity|traffic|timeout')"
+has "no local endpoints \(externalTrafficPolicy: Local\)" NPC http://127.0.144.1:31457/ \
+  && pass "externalTrafficPolicy: Local without local endpoints rejects the node port connection" || fail "nolocal: $(NPC -i http://127.0.144.1:31457/)"
+has "Unsupported value: \"Sticky\"" bash -c "kubectl patch svc sticky --type=merge -p '{\"spec\":{\"sessionAffinity\":\"Sticky\"}}' 2>&1" \
+  && pass "sessionAffinity is validated" || fail "affinity validation"
+kubectl delete deployment sticky >/dev/null; kubectl delete svc sticky rr nolocal >/dev/null
+
+echo "== OpenAPI v2"
+cat > $T/crd.yaml <<'Y'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.example.com}
+spec:
+  group: example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              size: {type: integer, minimum: 1}
+              port: {x-kubernetes-int-or-string: true, anyOf: [{type: integer}, {type: string}]}
+Y
+kubectl apply -f $T/crd.yaml >/dev/null
+wait_for "the CRD is established" 20 kubectl get --raw /apis/example.com/v1
+kubectl get --raw /openapi/v2 > $T/v2.json
+python3 - $T/v2.json <<'PY' && pass "/openapi/v2: swagger 2.0 with definitions for built-in kinds and CRDs, body parameters, no v3 constructs" || fail "openapi v2: $(head -c 400 $T/v2.json)"
+import json, sys
+d = json.load(open(sys.argv[1]))
+defs = d["definitions"]
+assert d["swagger"] == "2.0"
+assert any(k.endswith(".Deployment") for k in defs), "Deployment"
+w = [k for k in defs if k.endswith(".Widget")]
+assert w, "Widget"
+port = defs[w[0]]["properties"]["spec"]["properties"]["port"]
+assert "anyOf" not in port and port.get("x-kubernetes-int-or-string") is True
+t = json.dumps(d)
+assert "#/components/schemas/" not in t and "requestBody" not in t
+p = d["paths"]["/apis/apps/v1/namespaces/{namespace}/deployments/{name}"]["patch"]
+assert any(x["in"] == "body" for x in p["parameters"])
+assert "application/strategic-merge-patch+json" in p["consumes"]
+assert any("widgets" in k for k in d["paths"])
+PY
+has "^406$" curl -sk --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf' https://$API/openapi/v2 \
+  && pass "a protobuf-only request for /openapi/v2 gets 406" || fail "v2 protobuf"
+kubectl delete crd widgets.example.com >/dev/null
 
 echo "k8s extensions test passed"

@@ -106,6 +106,8 @@ pub mod jobx;
 pub mod lifecycle;
 // Service 的 sessionAffinity: ClientIP、NodePort 的 externalTrafficPolicy
 pub mod svcaff;
+// OpenAPI v2（由 v3 的文档合成）
+pub mod openapi2;
 
 use std::sync::{Arc, Mutex};
 

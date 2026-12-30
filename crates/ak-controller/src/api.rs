@@ -809,6 +809,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+    if req.method == "GET" && req.path.trim_end_matches('/') == "/openapi/v2" {
+        if crate::openapi2::wants_protobuf_only(&req.accept) {
+            return crate::k8s_api::status_err(
+                406,
+                "NotAcceptable",
+                "only application/json is supported for /openapi/v2",
+            );
+        }
+        return Resp::json(200, crate::openapi2::document(&st.lock().unwrap()));
+    }
     if req.method == "GET" && segs.first() == Some(&"openapi") {
         let custom = crate::crd::openapi(&st.lock().unwrap(), &req.path);
         return match custom.or_else(|| crate::openapi::serve(&req.path)) {
@@ -816,7 +826,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => crate::k8s_api::status_err(
                 404,
                 "NotFound",
-                "the server could not find the requested resource (only /openapi/v3 is served)",
+                "the server could not find the requested resource (/openapi/v2 and /openapi/v3 are served)",
             ),
         };
     }

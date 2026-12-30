@@ -800,7 +800,11 @@ impl State {
         // emptyDir 跟着 Pod 走，Pod 自己的记忆、检查点也是
         self.empty_dirs.retain(|(task, _), _| *task != id);
         // 注解和字段管理者（优雅终止的 Pod 到这里才真的删掉）
-        let akey = ("Pod".to_string(), t.meta.namespace.clone(), t.meta.name.clone());
+        let akey = (
+            "Pod".to_string(),
+            t.meta.namespace.clone(),
+            t.meta.name.clone(),
+        );
         self.annotations.remove(&akey);
         self.managed.remove(&akey);
         crate::memory::on_pod_deleted(self, &t.meta);

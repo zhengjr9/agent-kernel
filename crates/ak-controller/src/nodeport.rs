@@ -116,7 +116,9 @@ fn udp_loop(u: std::net::UdpSocket, port: u16, st: Shared, stop: Arc<AtomicBool>
         let Ok(reply) = reply else { continue };
         thread::spawn(move || {
             let who = format!("nodePort {port}/UDP");
-            let out = pick(&st, &ns, &name).and_then(|(pod, node, ep_port, _)| {
+            let picked =
+                crate::svcaff::with_client(Some(from.ip()), true, || pick(&st, &ns, &name));
+            let out = picked.and_then(|(pod, node, ep_port, _)| {
                 invoke_pod(&st, pod, &node, ep_port, "UDP", &data, &who, 0)
             });
             if let Ok(out) = out {
@@ -254,11 +256,29 @@ fn handle(mut c: TcpStream, port: u16, st: &Shared) -> std::io::Result<()> {
         return Ok(());
     };
     let who = format!("nodePort {port}");
+    // sessionAffinity 按连接的对端地址；externalTrafficPolicy: Local 只用本地节点上的端点（svcaff.rs）
+    let peer = c.peer_addr().ok().map(|a| a.ip());
+    if crate::svcaff::local_unavailable(&st.lock().unwrap(), &ns, &name) {
+        let msg =
+            format!("service {ns}/{name} has no local endpoints (externalTrafficPolicy: Local)\n");
+        if raw {
+            return c.write_all(msg.as_bytes());
+        }
+        return write_resp(
+            &mut c,
+            &crate::api::Resp {
+                code: 503,
+                ctype: "text/plain",
+                body: msg,
+            },
+        );
+    }
     if raw {
-        let (pod, node, ep_port, proto) = match pick(st, &ns, &name) {
-            Ok(x) => x,
-            Err(e) => return c.write_all(format!("{e}\n").as_bytes()),
-        };
+        let (pod, node, ep_port, proto) =
+            match crate::svcaff::with_client(peer, true, || pick(st, &ns, &name)) {
+                Ok(x) => x,
+                Err(e) => return c.write_all(format!("{e}\n").as_bytes()),
+            };
         if proto == "line" {
             // 按行：连接一直开着，每收到一行交给同一个 Pod，回答写回去，直到对方关掉
             c.set_read_timeout(Some(Duration::from_secs(300)))?;
@@ -292,15 +312,17 @@ fn handle(mut c: TcpStream, port: u16, st: &Shared) -> std::io::Result<()> {
     let Some(req) = read_req(&mut c)? else {
         return Ok(());
     };
-    let resp = crate::k8s_api::call_service(
-        st,
-        &ns,
-        &name,
-        Some(svc_port),
-        &req.method,
-        &req.target,
-        &req.body,
-        &who,
-    );
+    let resp = crate::svcaff::with_client(peer, true, || {
+        crate::k8s_api::call_service(
+            st,
+            &ns,
+            &name,
+            Some(svc_port),
+            &req.method,
+            &req.target,
+            &req.body,
+            &who,
+        )
+    });
     write_resp(&mut c, &resp)
 }
