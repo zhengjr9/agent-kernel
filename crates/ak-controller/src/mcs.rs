@@ -575,8 +575,8 @@ fn has_backends(s: &State, sv: &crate::k8s::Service) -> bool {
         || !crate::netsvc::endpoints(s, &sv.meta.namespace, sv).is_empty()
 }
 
-/// 本集群里名字是 `host` 的端点 Pod
-fn named_endpoint(s: &State, ns: &str, svc: &str, host: &str) -> Option<(u64, String)> {
+/// 本集群里名字是 `host` 的端点 Pod：(Pod, 节点, 端口)
+fn named_endpoint(s: &State, ns: &str, svc: &str, host: &str) -> Option<(u64, String, u16)> {
     let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
     crate::netsvc::endpoints(s, ns, sv)
         .into_iter()
@@ -585,7 +585,7 @@ fn named_endpoint(s: &State, ns: &str, svc: &str, host: &str) -> Option<(u64, St
                 .get(&e.0)
                 .is_some_and(|t| t.meta.name.eq_ignore_ascii_case(host))
         })
-        .map(|e| (e.0, e.1))
+        .map(|e| (e.0, e.1, e.3))
 }
 
 fn route_target(
@@ -654,9 +654,15 @@ fn route_target(
             Mode::Call(req) => crate::k8s::start_call(s, ns, svc, &req, node, task).map(|_| ()),
             Mode::Http(req) => {
                 let ep = match &t.host {
-                    Some(h) => Some(named_endpoint(s, ns, svc, h).ok_or_else(|| {
-                        format!("no running endpoint pod {h} for {ns}/{svc} in this cluster")
-                    })?),
+                    Some(h) => Some(
+                        named_endpoint(s, ns, svc, h)
+                            .map(|e| (e.0, e.1))
+                            .ok_or_else(|| {
+                                format!(
+                                    "no running endpoint pod {h} for {ns}/{svc} in this cluster"
+                                )
+                            })?,
+                    ),
                     None => crate::netsvc::pick_endpoint(s, ns, svc).map(|e| (e.0, e.1)),
                 };
                 if let Some((pod, ep_node)) = ep {
@@ -725,6 +731,16 @@ fn route_target(
             req,
             false,
         ),
+        // Agent 的 tcp / udp 工具发往 clusterset 地址（一问一答：发完数据、收回答）：经网关的 /v1/tcp、/v1/udp
+        Mode::Http(r) if r.method == "TCP" || r.method == "UDP" => {
+            headers.push(("X-AK-Request-Url".into(), r.url.clone()));
+            (
+                "POST".to_string(),
+                format!("/v1/{}/{ns}/{svc}", r.method.to_ascii_lowercase()),
+                r.body,
+                true,
+            )
+        }
         Mode::Http(r) => {
             let rest = r.url.split_once("://").map(|x| x.1).unwrap_or(&r.url);
             let p = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
@@ -898,10 +914,16 @@ fn handle(st: &Shared, me: &str, peer: &str, req: &crate::api::Req) -> crate::ap
         return text(200, format!("ok: federation gateway of cluster {me}\n"));
     }
     let segs: Vec<&str> = req.path.trim_start_matches('/').splitn(5, '/').collect();
+    // 原始的 TCP / UDP（一问一答）：和 http 一样交给服务型 Pod，方法是 TCP / UDP
+    let mut raw: Option<&str> = None;
     let (http, ns, svc, rest) = match segs.as_slice() {
         ["v1", "call", ns, svc] => (false, *ns, *svc, String::new()),
         ["v1", "http", ns, svc] => (true, *ns, *svc, "/".to_string()),
         ["v1", "http", ns, svc, rest] => (true, *ns, *svc, format!("/{rest}")),
+        ["v1", p @ ("tcp" | "udp"), ns, svc] => {
+            raw = Some(if *p == "tcp" { "TCP" } else { "UDP" });
+            (true, *ns, *svc, String::new())
+        }
         _ => return text(404, "unknown gateway path\n".into()),
     };
     let src_ns = req
@@ -995,10 +1017,20 @@ fn handle(st: &Shared, me: &str, peer: &str, req: &crate::api::Req) -> crate::ap
             } else {
                 format!("{rest}?{}", q.join("&"))
             };
-            let hr = HttpReq {
-                method: req.method.clone(),
-                url: format!("http://{svc}.{ns}.svc.cluster.local{full}"),
-                body: req.body.clone(),
+            let hr = match raw {
+                Some(m) => HttpReq {
+                    method: m.to_string(),
+                    url: format!(
+                        "{}://{svc}.{ns}.svc.cluster.local:80",
+                        m.to_ascii_lowercase()
+                    ),
+                    body: req.body.clone(),
+                },
+                None => HttpReq {
+                    method: req.method.clone(),
+                    url: format!("http://{svc}.{ns}.svc.cluster.local{full}"),
+                    body: req.body.clone(),
+                },
             };
             // 指定了 Pod（`<Pod>.<集群>.<svc>.<ns>.svc.clusterset.local`）：只给那个端点
             let target_host = req.header("x-ak-target-host").map(str::to_string);
@@ -1012,9 +1044,18 @@ fn handle(st: &Shared, me: &str, peer: &str, req: &crate::api::Req) -> crate::ap
                         )
                     }
                 },
-                None => crate::netsvc::pick_endpoint(&mut s, ns, svc).map(|e| (e.0, e.1)),
+                None => crate::netsvc::pick_endpoint(&mut s, ns, svc).map(|e| (e.0, e.1, e.3)),
             };
-            if let Some((pod, ep_node)) = ep {
+            if let Some((pod, ep_node, ep_port)) = ep {
+                // TCP / UDP 发到端点 Pod 自己的端口（targetPort）
+                let hr = if raw.is_some() {
+                    HttpReq {
+                        url: crate::netsvc::with_port(&hr.url, ep_port),
+                        ..hr.clone()
+                    }
+                } else {
+                    hr.clone()
+                };
                 let source = if src_ns.is_empty() {
                     String::new()
                 } else {

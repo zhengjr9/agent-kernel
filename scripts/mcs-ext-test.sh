@@ -4,6 +4,7 @@
 #  - 指定集群的名字 `<集群>.<svc>.<ns>.svc.clusterset.local`，`call` 只去那个集群
 #  - 无头服务：ServiceImport 是 Headless 类型、每个导出集群一个地址，`<Pod>.<集群>.<svc>.<ns>.svc.clusterset.local`
 #    只到那个 Pod，SRV 记录（ClusterSetIP 的和 Headless 的）
+#  - 跨集群的原始 TCP 和 UDP（一问一答）
 #  - 调用方的出站 NetworkPolicy 管跨集群调用（podSelector 按导出的 Service 的选择器，ipBlock 按 clusterset 地址）
 #  - 网关证书：私钥在成员里生成（联邦只签 CSR、不知道私钥），按有效期的 2/3 轮换，akctl fed revoke 和退出时吊销，
 #    别的成员的网关拒绝吊销了的证书
@@ -252,6 +253,53 @@ wait_for "a podSelector on the exported Service's labels allows it (namespace sa
 wait_for "an ipBlock with the clusterset IP allows it" 40 has "served by m[12]" M 3 logs e-by-ip
 wait_for "the port in the egress rule is the backend's port (9999 does not allow 8080)" 30 has "egress to port 8080 denied" M 3 describe pod e-wrong-port
 has "clusterset.deny.*egress to port 8080 denied" M 3 events && pass "the denial is an event in the caller's cluster" || fail "event: $(M 3 events | tail -5)"
+
+echo "== raw TCP and UDP across clusters"
+cat > "$D/raw.yaml" <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: tcp-echo, labels: {app: tcp-echo}}
+spec:
+  containers: [{name: agent, ports: [{name: tcp-echo, containerPort: 7000}]}]
+  program: '"echo:" "REQUEST" env@ cat " on " cat node cat emit'
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tcp-echo}
+spec:
+  selector: {app: tcp-echo}
+  ports: [{name: raw, port: 7, targetPort: 7000}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-echo, labels: {app: udp-echo}}
+spec:
+  containers: [{name: agent, ports: [{containerPort: 5300, protocol: UDP}]}]
+  program: '"pong:" "REQUEST" env@ cat " on " cat node cat emit'
+---
+apiVersion: v1
+kind: Service
+metadata: {name: udp-echo}
+spec:
+  selector: {app: udp-echo}
+  ports: [{name: dns, port: 53, targetPort: 5300, protocol: UDP}]
+EOF
+M 1 apply -f "$D/raw.yaml" >/dev/null
+for x in tcp-echo udp-echo; do
+  printf 'apiVersion: multicluster.x-k8s.io/v1alpha1\nkind: ServiceExport\nmetadata: {name: %s}\n' "$x" | M 1 apply -f - >/dev/null
+  wait_for "m3 imports $x" 30 has '"cluster": "m1"|"cluster":"m1"' M 3 get serviceimport "$x" -o json
+done
+cat > "$D/raw-client.yaml" <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: raw-client}
+spec:
+  caps: [tcp, udp]
+  program: '"tcp-echo.default.svc.clusterset.local:7" "over tcp" tcp emit " | " emit "udp-echo.default.svc.clusterset.local:53" "over udp" udp emit'
+EOF
+M 3 apply -f "$D/raw-client.yaml" >/dev/null
+wait_for "a pod in m3 talks raw TCP and UDP to m1's pods by their clusterset names" 40 has "echo:over tcp on m1-[ab] \| pong:over udp on m1-[ab]" M 3 logs raw-client
+M 3 logs raw-client; echo
 
 echo "== gateway certificates: CSR, rotation, revocation"
 sec() { M "$1" get secret "$2" -n fed-system -o json | json "__import__('base64').b64decode(d['data'].get('$3','')).decode()"; }
