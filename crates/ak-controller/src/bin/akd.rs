@@ -66,6 +66,8 @@ const HELP: &str = "akd [选项]
                       成员集群的拉模式：自己连到联邦的 --fed-tunnel（akctl fed join NAME --pull 给出令牌和 CA），
                       联邦经这条连接访问本集群的 API，按 --fed-pull-as 的身份执行（默认管理员）
   --hpa-sync-period SECS HorizontalPodAutoscaler 控制器一轮的间隔（默认 15）
+  --max-requests-inflight N           API Priority and Fairness 的服务器并发（和下一个相加，默认 400）
+  --max-mutating-requests-inflight N  同上（默认 200）
   --oidc-issuer-url URL  OpenID Connect 认证：签发者（https://，ID 令牌的 iss；公钥从它的发现文档取）
   --oidc-client-id ID   ID 令牌的 aud 要包含它（和 --oidc-issuer-url 一起用）
   --oidc-ca-file FILE   校验签发者 HTTPS 证书的 CA（默认系统根证书和 --egress-ca）
@@ -131,6 +133,7 @@ fn main() {
     let mut audit_log: Option<String> = None;
     let mut audit_max: u64 = 0;
     let mut audit_backup: usize = 0;
+    let mut max_inflight = [400usize, 200];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -300,6 +303,13 @@ fn main() {
                 audit_backup = val("--audit-log-maxbackup")
                     .parse()
                     .unwrap_or_else(|_| die("--audit-log-maxbackup needs a number"))
+            }
+            "--max-requests-inflight" | "--max-mutating-requests-inflight" => {
+                let n: usize = val(&a)
+                    .parse()
+                    .unwrap_or_else(|_| die(&format!("{a} needs a number")));
+                max_inflight[usize::from(a == "--max-mutating-requests-inflight")] = n;
+                ak_controller::apf::set_limits(max_inflight[0], max_inflight[1]);
             }
             "--hpa-sync-period" => {
                 ak_controller::hpa::set_sync_period(std::time::Duration::from_secs(
@@ -613,7 +623,13 @@ fn main() {
         }
         // HorizontalPodAutoscaler 和指标采样（见 hpa.rs、metrics.rs）
         let st = st.clone();
-        thread::spawn(move || ak_controller::hpa::run(st));
+        let st2 = st.clone();
+        thread::spawn(move || ak_controller::hpa::run(st2));
+        // API Priority and Fairness 的配置（apf.rs）
+        let st3 = st.clone();
+        thread::spawn(move || ak_controller::apf::run(st3));
+        // 聚合的 API 服务器的可用性检查（aggregator.rs）
+        thread::spawn(move || ak_controller::aggregator::run(st));
     }
     {
         // Gateway API 的控制器（见 gatewayapi.rs）

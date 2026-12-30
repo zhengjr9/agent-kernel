@@ -302,6 +302,37 @@ impl Regex {
         self.is_match_here(s)
     }
 
+    /// 最左边的匹配（和 Go 的 `FindString` 一样，同一个起点上按回溯的先后取第一个）：
+    /// 返回匹配的字符下标范围 `[开始, 结束)`；步数用完时返回 Err。CEL 的 `find` / `findAll` 用。
+    pub fn find_from(&self, s: &str, from: usize) -> Result<Option<(usize, usize)>, String> {
+        if s.len() > 100_000 {
+            return Err("value is too long to check against the pattern".into());
+        }
+        let text: Vec<char> = if self.icase {
+            s.chars().flat_map(|c| c.to_lowercase()).collect()
+        } else {
+            s.chars().collect()
+        };
+        let m = Matcher {
+            t: &text,
+            steps: std::cell::Cell::new(0),
+            icase: self.icase,
+        };
+        for start in from..=text.len() {
+            let mut end = None;
+            if m.run(&self.node, start, &mut |j| {
+                end = Some(j);
+                true
+            }) {
+                return Ok(end.map(|e| (start, e)));
+            }
+            if m.over() {
+                return Err("pattern is too expensive to evaluate".into());
+            }
+        }
+        Ok(None)
+    }
+
     fn is_match_here(&self, s: &str) -> Result<bool, String> {
         let text: Vec<char> = if self.icase {
             s.chars().flat_map(|c| c.to_lowercase()).collect()

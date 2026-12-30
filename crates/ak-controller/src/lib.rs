@@ -20,12 +20,16 @@
 //! - [`dryrun`]：`dryRun=All`（在状态的副本上处理写请求，什么都不改）
 pub mod agent_api;
 pub mod agentbus;
+pub mod aggregator;
+pub mod apf;
 pub mod api;
 pub mod approvals;
 pub mod auth;
+pub mod cbor;
 pub mod cel;
 pub mod certs;
 pub mod checkpoint;
+pub mod conversion;
 pub mod crd;
 pub mod csi;
 pub mod dryrun;
@@ -93,6 +97,7 @@ pub mod topology;
 pub mod track;
 pub mod tz;
 pub mod uid;
+pub mod vap;
 pub mod webhook;
 pub mod workloads;
 pub mod x509;

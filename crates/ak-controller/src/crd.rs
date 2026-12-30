@@ -67,6 +67,8 @@ pub struct Crd {
     pub versions: Vec<Version>,
     /// 原样保存的 spec（输出和持久化用）
     pub spec: String,
+    /// `spec.conversion` 是 Webhook 时的配置（见 `conversion.rs`）
+    pub conversion: Option<crate::conversion::Webhook>,
 }
 
 /// 一个自定义资源对象：完整的 JSON（`metadata` 里的 resourceVersion 输出时再算）。
@@ -198,7 +200,9 @@ impl Crd {
             }
             let schema = v.at(&["schema", "openAPIV3Schema"]).cloned();
             if let Some(sch) = &schema {
-                check_schema(sch, &format!("spec.versions[{i}].schema.openAPIV3Schema"))?;
+                let p = format!("spec.versions[{i}].schema.openAPIV3Schema");
+                check_schema(sch, &p)?;
+                check_rules(sch, &p)?;
             }
             let sub = v.get("subresources");
             let scale = sub.and_then(|s| s.get("scale")).map(|s| {
@@ -258,7 +262,9 @@ impl Crd {
                 ));
             }
         }
+        let conversion = crate::conversion::parse(spec)?;
         Ok(Crd {
+            conversion,
             name,
             uid,
             created,
@@ -409,34 +415,82 @@ struct Check<'a> {
     strict: bool,
     unknown: &'a mut Vec<String>,
     errs: &'a mut Vec<String>,
-    /// 更新时的旧对象（转换规则的 `oldSelf`）
-    old: Option<&'a Json>,
+    /// 这次写入还剩下的 CEL 实际代价（apiserver 的 RuntimeCELCostBudget，一个对象 10,000,000）
+    budget: u64,
+    /// 代价用完了，后面的规则不再跑
+    out_of_budget: bool,
 }
 
-/// 旧对象里同一位置的值。列表里的元素不对应（转换规则只在对象字段上生效）。
-fn old_at<'a>(old: Option<&'a Json>, path: &str) -> Option<&'a Json> {
-    let o = old?;
-    if path.is_empty() {
-        return Some(o);
+/// 一个对象所有规则的实际代价总和上限（和 Kubernetes 一样）
+const RUNTIME_BUDGET: u64 = 10_000_000;
+
+/// 根上的 `self.metadata` 只有 name 和 generateName（和 Kubernetes 一样）
+fn root_view(v: &Json) -> Json {
+    let mut v = v.clone();
+    if let Some(m) = v.get("metadata").cloned() {
+        let mut keep = Json::Obj(vec![]);
+        for k in ["name", "generateName"] {
+            if let Some(x) = m.get(k) {
+                keep.set(k, x.clone());
+            }
+        }
+        v.set("metadata", keep);
     }
-    if path.contains('[') {
-        return None;
-    }
-    let keys: Vec<&str> = path.split('.').collect();
-    o.at(&keys)
+    v
 }
 
-/// `x-kubernetes-validations`：每条规则在它所在的 schema 位置求值，`self` 是那里的值。
-fn run_rules(v: &Json, sch: &Json, path: &str, c: &mut Check<'_>) {
+/// 根 schema 的形状加上 apiVersion / kind / metadata
+fn root_shape(sch: &Json) -> crate::cel::Shape {
+    use crate::cel::Shape;
+    let mut s = Shape::of(sch);
+    if let Shape::Obj(props, _) = &mut s {
+        for (k, v) in [
+            ("apiVersion", Shape::Str(253)),
+            ("kind", Shape::Str(63)),
+            (
+                "metadata",
+                Shape::Obj(
+                    vec![
+                        ("name".into(), Shape::Str(253)),
+                        ("generateName".into(), Shape::Str(253)),
+                    ],
+                    None,
+                ),
+            ),
+        ] {
+            if !props.iter().any(|(x, _)| x == k) {
+                props.push((k.to_string(), v));
+            }
+        }
+    }
+    s
+}
+
+/// `x-kubernetes-validations`：每条规则在它所在的 schema 位置求值，`self` 是那里的值（按 schema 的类型，
+/// `date-time` 是 timestamp……），`oldSelf` 是旧对象里对应的值（列表只有 `x-kubernetes-list-type: map`
+/// 的元素按键对应）。没有旧值时转换规则不检查，`optionalOldSelf: true` 的照样检查、`oldSelf` 是
+/// `optional.none()`。`messageExpression` 算出消息，`reason` 决定错误的类型，`fieldPath` 是相对的路径。
+fn run_rules(v: &Json, sch: &Json, path: &str, old: Option<&Json>, c: &mut Check<'_>) {
+    use crate::cel::{self, Val};
     let Some(rules) = sch.get("x-kubernetes-validations").and_then(Json::arr) else {
         return;
     };
     let at = if path.is_empty() { "<root>" } else { path };
+    let (this, old) = if path.is_empty() {
+        (root_view(v), old.map(root_view))
+    } else {
+        (v.clone(), old.cloned())
+    };
+    let self_v = Val::from_json_schema(&this, Some(sch));
+    let old_v = old.as_ref().map(|o| Val::from_json_schema(o, Some(sch)));
     for r in rules {
+        if c.out_of_budget {
+            return;
+        }
         let Some(src) = r.get("rule").and_then(Json::str) else {
             continue;
         };
-        let p = match crate::cel::compile(src) {
+        let p = match cel::compile(src) {
             Ok(p) => p,
             Err(e) => {
                 c.errs.push(format!(
@@ -445,35 +499,319 @@ fn run_rules(v: &Json, sch: &Json, path: &str, c: &mut Check<'_>) {
                 continue;
             }
         };
-        let old = old_at(c.old, path);
+        let optional_old = r.get("optionalOldSelf").and_then(Json::bool) == Some(true);
         // 转换规则：没有旧值（新建、或者这个字段是新加的）时不检查
-        if p.uses_old && old.is_none() {
+        if p.uses_old && old_v.is_none() && !optional_old {
             continue;
         }
+        let old_val = if optional_old {
+            Some(Val::Optional(old_v.clone().map(Box::new)))
+        } else {
+            old_v.clone()
+        };
         let field = match r.get("fieldPath").and_then(Json::str) {
             Some(fp) => format!("{}{fp}", if path.is_empty() { "" } else { path }),
             None => at.to_string(),
         };
         let field = field.trim_start_matches('.').to_string();
-        match crate::cel::eval(&p, v, old) {
-            Ok(true) => {}
-            Ok(false) => {
-                let msg = r
+        let mut vars = vec![("self".to_string(), self_v.clone())];
+        if let Some(o) = &old_val {
+            vars.push(("oldSelf".into(), o.clone()));
+        }
+        let opts = cel::Opts {
+            cost_limit: cel::PER_CALL_LIMIT.min(c.budget),
+            authz: None,
+        };
+        let ty = type_name(v);
+        let res = cel::run(&p, vars.clone(), &opts);
+        let res = match res {
+            Ok((val, cost)) => {
+                c.budget = c.budget.saturating_sub(cost);
+                Ok(val)
+            }
+            Err(e) if e == cel::COST_EXCEEDED => {
+                if c.budget < cel::PER_CALL_LIMIT {
+                    c.out_of_budget = true;
+                    c.errs.push(format!(
+                        "{field}: Invalid value: \"{ty}\": validation failed due to running out of cost budget, no further validation rules will be run"
+                    ));
+                } else {
+                    c.errs.push(format!(
+                        "{field}: Invalid value: \"{ty}\": call cost exceeds limit for rule: {src}"
+                    ));
+                }
+                continue;
+            }
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(Val::Bool(true)) => {}
+            Ok(Val::Bool(false)) => {
+                let fallback = r
                     .get("message")
                     .and_then(Json::str)
                     .map(String::from)
                     .unwrap_or(format!("failed rule: {src}"));
-                c.errs.push(format!(
-                    "{field}: Invalid value: \"{}\": {msg}",
-                    type_name(v)
-                ));
+                let mut msg = fallback.clone();
+                if let Some(me) = r.get("messageExpression").and_then(Json::str) {
+                    // messageExpression 出错、不是字符串、为空或者有换行时用 message（和 Kubernetes 一样）
+                    if let Ok(mp) = cel::compile(me) {
+                        let opts = cel::Opts {
+                            cost_limit: cel::PER_CALL_LIMIT.min(c.budget),
+                            authz: None,
+                        };
+                        if let Ok((Val::Str(m), cost)) = cel::run(&mp, vars, &opts) {
+                            c.budget = c.budget.saturating_sub(cost);
+                            if !m.trim().is_empty() && !m.contains(['\n', '\r']) {
+                                msg = m;
+                            }
+                        }
+                    }
+                }
+                let e = match r.get("reason").and_then(Json::str) {
+                    Some("FieldValueForbidden") => format!("{field}: Forbidden: {msg}"),
+                    Some("FieldValueRequired") => format!("{field}: Required value: {msg}"),
+                    Some("FieldValueDuplicate") => format!("{field}: Duplicate value: \"{ty}\""),
+                    _ => format!("{field}: Invalid value: \"{ty}\": {msg}"),
+                };
+                c.errs.push(e);
             }
+            Ok(o) => c.errs.push(format!(
+                "{field}: Invalid value: \"{ty}\": rule evaluation error: {src}: rule did not evaluate to a bool (got {})",
+                o.type_name()
+            )),
             Err(e) => c.errs.push(format!(
-                "{field}: Invalid value: \"{}\": rule evaluation error: {src}: {e}",
-                type_name(v)
+                "{field}: Invalid value: \"{ty}\": rule evaluation error: {src}: {e}"
             )),
         }
     }
+}
+
+/// 列表 `x-kubernetes-list-type: map` 的元素：按键在旧列表里找对应的元素
+fn old_item<'a>(sch: &Json, old: Option<&'a Json>, e: &Json) -> Option<&'a Json> {
+    if sch.get("x-kubernetes-list-type").and_then(Json::str) != Some("map") {
+        return None;
+    }
+    let keys = strs(sch.get("x-kubernetes-list-map-keys"));
+    old?.arr()?
+        .iter()
+        .find(|o| keys.iter().all(|k| o.get(k) == e.get(k)))
+}
+
+/// CRD 的规则本身：能编译，按 schema 静态检查字段和类型，`reason` 合法，转换规则只能在能对应上旧值的
+/// 位置（所有上层的列表都是 `x-kubernetes-list-type: map`），估算的代价不超过每条和整个 CRD 的上限
+/// （和 apiserver 的 StaticEstimatedCostLimit / StaticEstimatedCRDCostLimit 一样）。
+fn check_rules(sch: &Json, path: &str) -> Result<(), String> {
+    let mut total = 0f64;
+    check_rules_at(sch, path, true, true, 1.0, &mut total)?;
+    if total > crate::cel::CRD_COST_LIMIT as f64 {
+        return Err(format!(
+            "{path}: Forbidden: x-kubernetes-validations estimated rule cost total for entire OpenAPIv3 schema exceeds budget by factor of {:.1}x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)",
+            total / crate::cel::CRD_COST_LIMIT as f64
+        ));
+    }
+    Ok(())
+}
+
+fn check_rules_at(
+    sch: &Json,
+    path: &str,
+    root: bool,
+    correlatable: bool,
+    card: f64,
+    total: &mut f64,
+) -> Result<(), String> {
+    use crate::cel::{self, Shape};
+    let rules = sch
+        .get("x-kubernetes-validations")
+        .and_then(Json::arr)
+        .unwrap_or_default();
+    if !rules.is_empty() {
+        let shape = if root {
+            root_shape(sch)
+        } else {
+            Shape::of(sch)
+        };
+        for (i, r) in rules.iter().enumerate() {
+            let rp = format!("{path}.x-kubernetes-validations[{i}]");
+            let src = r
+                .get("rule")
+                .and_then(Json::str)
+                .ok_or(format!("{rp}.rule: Required value"))?;
+            let optional_old = r.get("optionalOldSelf").and_then(Json::bool) == Some(true);
+            let old_shape = if optional_old {
+                Shape::Dyn
+            } else {
+                shape.clone()
+            };
+            let vars = [("self", shape.clone()), ("oldSelf", old_shape)];
+            let p = cel::compile(src).map_err(|e| {
+                format!("{rp}.rule: Invalid value: {src:?}: compilation failed: {e}")
+            })?;
+            let cost = cel::estimate(&p, &vars).map_err(|e| {
+                format!("{rp}.rule: Invalid value: {src:?}: compilation failed: {e}")
+            })?;
+            if cost > cel::RULE_COST_LIMIT {
+                return Err(format!(
+                    "{rp}.rule: Forbidden: {}",
+                    cel::over_budget(cost, cel::RULE_COST_LIMIT)
+                ));
+            }
+            *total += cost as f64 * card;
+            if p.uses_old && !correlatable {
+                return Err(format!(
+                    "{rp}.rule: Forbidden: oldSelf cannot be used on the uncorrelatable portion of the schema within {path}"
+                ));
+            }
+            if optional_old && !p.uses_old {
+                return Err(format!(
+                    "{rp}.optionalOldSelf: Forbidden: may not be set if oldSelf is not referenced in rule"
+                ));
+            }
+            if let Some(me) = r.get("messageExpression").and_then(Json::str) {
+                if r.get("message")
+                    .and_then(Json::str)
+                    .is_some_and(|m| m.contains('\n'))
+                {
+                    return Err(format!(
+                        "{rp}.message: Invalid value: must not contain line breaks"
+                    ));
+                }
+                let mp = cel::compile(me).map_err(|e| {
+                    format!("{rp}.messageExpression: Invalid value: {me:?}: messageExpression compilation failed: {e}")
+                })?;
+                let mc = cel::estimate(&mp, &vars).map_err(|e| {
+                    format!("{rp}.messageExpression: Invalid value: {me:?}: messageExpression compilation failed: {e}")
+                })?;
+                if mc > cel::RULE_COST_LIMIT {
+                    return Err(format!(
+                        "{rp}.messageExpression: Forbidden: estimated messageExpression cost exceeds budget by factor of {:.1}x",
+                        mc as f64 / cel::RULE_COST_LIMIT as f64
+                    ));
+                }
+                *total += mc as f64 * card;
+            }
+            match r.get("reason").and_then(Json::str) {
+                None
+                | Some("FieldValueInvalid" | "FieldValueForbidden" | "FieldValueRequired" | "FieldValueDuplicate") => {}
+                Some(o) => {
+                    return Err(format!(
+                        "{rp}.reason: Unsupported value: {o:?}: supported values: \"FieldValueDuplicate\", \"FieldValueForbidden\", \"FieldValueInvalid\", \"FieldValueRequired\""
+                    ))
+                }
+            }
+            if let Some(fp) = r.get("fieldPath").and_then(Json::str) {
+                if !field_path_ok(sch, fp) {
+                    return Err(format!(
+                        "{rp}.fieldPath: Invalid value: {fp:?}: fieldPath must be a valid path"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(props) = sch.get("properties").and_then(Json::obj) {
+        for (k, v) in props {
+            check_rules_at(
+                v,
+                &format!("{path}.properties[{k}]"),
+                false,
+                correlatable,
+                card,
+                total,
+            )?;
+        }
+    }
+    if let Some(it @ Json::Obj(_)) = sch.get("items") {
+        let n = match Shape::of(sch) {
+            Shape::List(n, _) => n as f64,
+            _ => 1.0,
+        };
+        let map = sch.get("x-kubernetes-list-type").and_then(Json::str) == Some("map");
+        check_rules_at(
+            it,
+            &format!("{path}.items"),
+            false,
+            correlatable && map,
+            card * n,
+            total,
+        )?;
+    }
+    if let Some(a @ Json::Obj(_)) = sch.get("additionalProperties") {
+        let n = match Shape::of(sch) {
+            Shape::Map(n, _) => n as f64,
+            _ => 1.0,
+        };
+        check_rules_at(
+            a,
+            &format!("{path}.additionalProperties"),
+            false,
+            correlatable,
+            card * n,
+            total,
+        )?;
+    }
+    Ok(())
+}
+
+/// `fieldPath`：`.a.b`、`.a['k.x']`、`.list[0]`，每一段都要在 schema 里
+fn field_path_ok(sch: &Json, fp: &str) -> bool {
+    let mut cur = sch;
+    let b: Vec<char> = fp.chars().collect();
+    let mut i = 0;
+    if b.first() != Some(&'.') {
+        return false;
+    }
+    while i < b.len() {
+        let key: String;
+        if b[i] == '.' {
+            i += 1;
+            let st = i;
+            while i < b.len() && b[i] != '.' && b[i] != '[' {
+                i += 1;
+            }
+            key = b[st..i].iter().collect();
+            if key.is_empty() {
+                return false;
+            }
+        } else if b[i] == '[' {
+            let close = match b[i..].iter().position(|c| *c == ']') {
+                Some(p) => i + p,
+                None => return false,
+            };
+            let inner: String = b[i + 1..close].iter().collect();
+            i = close + 1;
+            if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
+                match cur.get("items") {
+                    Some(it) => {
+                        cur = it;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            let t = inner.trim_matches('\'');
+            if t.len() + 2 != inner.len() {
+                return false;
+            }
+            key = t.to_string();
+        } else {
+            return false;
+        }
+        if let Some(p) = cur.get("properties").and_then(|p| p.get(&key)) {
+            cur = p;
+        } else if let Some(a @ Json::Obj(_)) = cur.get("additionalProperties") {
+            cur = a;
+        } else if cur
+            .get("x-kubernetes-preserve-unknown-fields")
+            .and_then(Json::bool)
+            == Some(true)
+        {
+            return true;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn type_name(v: &Json) -> &'static str {
@@ -503,20 +841,6 @@ fn check_schema(sch: &Json, path: &str) -> Result<(), String> {
     if let Some(p) = sch.get("pattern").and_then(Json::str) {
         crate::regex::Regex::new(p)
             .map_err(|e| format!("{path}.pattern: Invalid value: {p:?}: {e}"))?;
-    }
-    for (i, r) in sch
-        .get("x-kubernetes-validations")
-        .and_then(Json::arr)
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        let src = r.get("rule").and_then(Json::str).ok_or(format!(
-            "{path}.x-kubernetes-validations[{i}].rule: Required value"
-        ))?;
-        crate::cel::compile(src).map_err(|e| {
-            format!("{path}.x-kubernetes-validations[{i}].rule: Invalid value: {src:?}: compilation failed: {e}")
-        })?;
     }
     if sch.get("uniqueItems").and_then(Json::bool) == Some(true) {
         return Err(format!(
@@ -687,7 +1011,7 @@ fn format_ok(f: &str, s: &str) -> bool {
 }
 
 /// 按结构化 schema 剪枝、补默认值、校验。`path` 是给报错看的路径（`spec.replicas`）。
-fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
+fn apply_schema(v: &mut Json, sch: &Json, path: &str, old: Option<&Json>, c: &mut Check<'_>) {
     let at = |p: &str| {
         if p.is_empty() {
             "<root>".to_string()
@@ -860,7 +1184,8 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
             }
             if let Some(it) = sch.get("items") {
                 for (i, e) in items.iter_mut().enumerate() {
-                    apply_schema(e, it, &format!("{path}[{i}]"), c);
+                    let o = old_item(sch, old, e);
+                    apply_schema(e, it, &format!("{path}[{i}]"), o, c);
                 }
             }
             // x-kubernetes-list-type：set 的元素、map 的键不能重复
@@ -936,10 +1261,12 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
                     .and_then(|p| p.iter().find(|(x, _)| *x == k))
                     .map(|(_, s)| s)
                 {
-                    apply_schema(&mut val, ps, &sub, c);
+                    let o = old.and_then(|o| o.get(&k));
+                    apply_schema(&mut val, ps, &sub, o, c);
                     keep.push((k, val));
                 } else if let Some(a) = addl.filter(|a| matches!(a, Json::Obj(_))) {
-                    apply_schema(&mut val, a, &sub, c);
+                    let o = old.and_then(|o| o.get(&k));
+                    apply_schema(&mut val, a, &sub, o, c);
                     keep.push((k, val));
                 } else if preserve || addl.and_then(Json::bool) == Some(true) {
                     keep.push((k, val));
@@ -978,7 +1305,7 @@ fn apply_schema(v: &mut Json, sch: &Json, path: &str, c: &mut Check<'_>) {
         }
         _ => {}
     }
-    run_rules(v, sch, path, c);
+    run_rules(v, sch, path, old, c);
 }
 
 /// 简单的 JSONPath（`additionalPrinterColumns` 和 scale 的路径）：`.a.b`、`.a[0]`、`.a[?(@.k=="v")].b`。
@@ -1018,7 +1345,7 @@ pub fn jsonpath<'a>(j: &'a Json, path: &str) -> Option<&'a Json> {
     Some(cur)
 }
 
-fn set_path(j: &mut Json, path: &str, v: Json) -> bool {
+pub(crate) fn set_path(j: &mut Json, path: &str, v: Json) -> bool {
     let keys: Vec<&str> = path.trim_start_matches('.').split('.').collect();
     let Some((last, parents)) = keys.split_last() else {
         return false;
@@ -1065,7 +1392,23 @@ fn parse_time(s: &str) -> Option<u64> {
 // ------------------------------------------------------------------ 输出
 
 fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
-    let mut j = o.obj.clone();
+    // conversion webhook 转好的内容（metadata 照存的，只取它的 labels 和 annotations）
+    let mut j = match crate::conversion::view_obj(crd, o, version) {
+        Some(mut c) => {
+            let mut m = o.obj.get("metadata").cloned().unwrap_or(Json::Obj(vec![]));
+            for k in ["labels", "annotations"] {
+                match c.at(&["metadata", k]) {
+                    Some(v) => m.set(k, v.clone()),
+                    None => {
+                        m.remove(k);
+                    }
+                }
+            }
+            c.set("metadata", m);
+            c
+        }
+        None => o.obj.clone(),
+    };
     j.set("apiVersion", Json::Str(format!("{}/{version}", crd.group)));
     j.set("kind", Json::Str(crd.kind.clone()));
     let name = j
@@ -1101,8 +1444,29 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
     }
     // resourceVersion 是内容的哈希（和内置对象一样）；不同版本的输出内容只差 apiVersion，所以先按
     // 存储的 apiVersion 算，各版本拿到的版本号一样
-    let mut base = j.clone();
+    // 转换过的对象也按存的内容算（各版本的版本号一样）
+    let mut base = if crd.conversion.is_some() {
+        let mut b = o.obj.clone();
+        if let Some(m) = b.get_mut("metadata") {
+            m.set("uid", Json::Str(o.uid.clone()));
+            m.set(
+                "creationTimestamp",
+                Json::Str(crate::k8s::rfc3339(o.created)),
+            );
+            m.set("generation", Json::Num(o.generation as f64));
+            m.set("resourceVersion", Json::Str("0".into()));
+            if o.managed.is_empty() {
+                m.remove("managedFields");
+            } else {
+                m.set("managedFields", crate::ssa::managed_json(&o.managed));
+            }
+        }
+        b
+    } else {
+        j.clone()
+    };
     base.set("apiVersion", Json::Str(crd.group.clone()));
+    base.set("kind", Json::Str(crd.kind.clone()));
     let (_, rv) = crate::k8s::finish_rv(base.to_string());
     if let Some(m) = j.get_mut("metadata") {
         m.set("resourceVersion", Json::Str(rv.clone()));
@@ -1114,6 +1478,16 @@ fn obj_view(crd: &Crd, version: &str, o: &CustomObj) -> View {
         json: j.to_string(),
         rv,
     }
+}
+
+/// 存的对象的 apiVersion 写成存储版本（`conversion: None` 时各版本只差 apiVersion；Webhook 时请求已经
+/// 转成了存储版本，见 `conversion.rs`）
+fn stamp(crd: &Crd, mut j: Json) -> Json {
+    j.set(
+        "apiVersion",
+        Json::Str(format!("{}/{}", crd.group, crate::conversion::storage(crd))),
+    );
+    j
 }
 
 /// 这个版本的 openAPIV3Schema（server-side apply 按它的 x-kubernetes-list-type 合并列表）。
@@ -1129,12 +1503,18 @@ fn cr_key(crd: &str, version: &str) -> String {
 const CRD_KEY: &str = "apiextensions.k8s.io/v1/customresourcedefinitions";
 
 pub fn views(s: &State, crd: &Crd, version: &str, ns: Option<&str>) -> Vec<View> {
-    let all: Vec<View> = s
-        .custom
-        .get(&crd.name)
-        .map(|m| m.values().map(|o| obj_view(crd, version, o)).collect())
-        .unwrap_or_default();
-    let all = crate::rv::observe(&cr_key(&crd.name, version), all);
+    let (all, missed) = crate::conversion::missed_during(|| -> Vec<View> {
+        s.custom
+            .get(&crd.name)
+            .map(|m| m.values().map(|o| obj_view(crd, version, o)).collect())
+            .unwrap_or_default()
+    });
+    // 有对象还没转好（conversion webhook，见 `conversion.rs`）：这次只读不记，免得把没转的内容记进变更日志
+    let all = if missed {
+        crate::rv::peek(&cr_key(&crd.name, version), all)
+    } else {
+        crate::rv::observe(&cr_key(&crd.name, version), all)
+    };
     match ns {
         Some(n) => all.into_iter().filter(|v| v.ns == n).collect(),
         None => all,
@@ -1146,6 +1526,23 @@ fn one(s: &State, crd: &Crd, version: &str, ns: &str, name: &str) -> Option<View
     views(s, crd, version, Some(ns))
         .into_iter()
         .find(|v| v.name == name)
+}
+
+/// 同一把锁下一个对象在两个版本里的 resourceVersion（各版本的变更日志各自编号，`conversion.rs` 换版本写时
+/// 用它把客户端拿到的版本号换成存储版本的）
+pub(crate) fn rv_pair(
+    st: &Shared,
+    crd: &Crd,
+    ns: &str,
+    name: &str,
+    a: &str,
+    b: &str,
+) -> Option<(String, String)> {
+    let s = st.lock().unwrap();
+    let crd = by_name(&s, &crd.name)?.clone();
+    let x = one(&s, &crd, a, ns, name)?.rv;
+    let y = one(&s, &crd, b, ns, name)?.rv;
+    Some((x, y))
 }
 
 /// `observe_watched` 用：按变更日志里的名字取一次快照。
@@ -1167,7 +1564,28 @@ fn crd_views(s: &State) -> Vec<View> {
         .crds
         .values()
         .map(|c| {
-            let (json, rv) = crate::k8s::finish_rv(c.to_json());
+            // status.storedVersions：存储版本加上还有对象存着的版本（见 `conversion.rs`）
+            let mut stored: Vec<String> = s
+                .custom
+                .get(&c.name)
+                .map(|m| {
+                    m.values()
+                        .map(|o| crate::conversion::stored_version(&o.obj).to_string())
+                        .filter(|v| c.versions.iter().any(|x| &x.name == v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            stored.push(crate::conversion::storage(c).to_string());
+            stored.sort();
+            stored.dedup();
+            let mut cj = Json::parse(&c.to_json()).unwrap_or(Json::Null);
+            if let Some(stt) = cj.get_mut("status") {
+                stt.set(
+                    "storedVersions",
+                    Json::Arr(stored.into_iter().map(Json::Str).collect()),
+                );
+            }
+            let (json, rv) = crate::k8s::finish_rv(cj.to_string());
             View {
                 ns: String::new(),
                 name: c.name.clone(),
@@ -1389,9 +1807,10 @@ fn admit(
             strict,
             unknown: &mut unknown,
             errs: &mut errs,
-            old,
+            budget: RUNTIME_BUDGET,
+            out_of_budget: false,
         };
-        apply_schema(&mut j, sch, "", &mut c);
+        apply_schema(&mut j, sch, "", old, &mut c);
         if !unknown.is_empty() {
             let list: Vec<String> = unknown
                 .iter()
@@ -1462,7 +1881,7 @@ fn spec_part(j: &Json) -> Json {
     }
 }
 
-fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
+pub(crate) fn patch(base: &mut Json, req: &Req, body: &Json, crd: &Crd) -> Result<(), Resp> {
     if req.ctype.contains("json-patch") {
         crate::k8s_api::json_patch(base, body).map_err(|e| status_err(422, "Invalid", &e))
     } else if req.ctype.contains("strategic-merge-patch") && crate::extres::is_builtin(&crd.name) {
@@ -1503,6 +1922,37 @@ pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
             404,
             "NotFound",
             "the server could not find the requested resource",
+        ));
+    }
+    if crd.conversion.is_some() {
+        let route = |r: &Req| match parse_path(&r.path) {
+            Some(t2) => {
+                // 用现在的 CRD（中间可能改了）
+                let c = by_name(&st.lock().unwrap(), &crd.name).cloned();
+                match c {
+                    Some(c) if c.version(&t2.version).is_some() => handle_custom(r, st, &c, &t2),
+                    _ => status_err(
+                        404,
+                        "NotFound",
+                        "the server could not find the requested resource",
+                    ),
+                }
+            }
+            None => status_err(
+                404,
+                "NotFound",
+                "the server could not find the requested resource",
+            ),
+        };
+        return Some(crate::conversion::serve(
+            req,
+            st,
+            &crd,
+            &t.version,
+            t.ns.as_deref().filter(|_| crd.namespaced),
+            t.name.as_deref(),
+            t.sub.as_deref(),
+            &route,
         ));
     }
     Some(handle_custom(req, st, &crd, &t))
@@ -1597,7 +2047,8 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 Some(o) => Resp::json(
                     200,
                     scale_json_sel(
-                        &o.obj,
+                        &crate::conversion::view_obj(crd, o, version)
+                            .unwrap_or_else(|| o.obj.clone()),
                         &ns,
                         name,
                         &spec_p,
@@ -1710,7 +2161,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 unix_now(),
             );
             let o = CustomObj {
-                obj: j,
+                obj: stamp(crd, j),
                 created: unix_now(),
                 uid: crate::uid::new(),
                 generation: 1,
@@ -1799,7 +2250,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                     j.remove("status");
                 }
                 let o = CustomObj {
-                    obj: j,
+                    obj: stamp(crd, j),
                     created: unix_now(),
                     uid: crate::uid::new(),
                     generation: 1,
@@ -1933,7 +2384,7 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
                 cur.generation
             };
             let o = CustomObj {
-                obj: j,
+                obj: stamp(crd, j),
                 created: cur.created,
                 uid: cur.uid.clone(),
                 generation,
@@ -2249,6 +2700,8 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
         &key,
         ns.clone(),
         || {
+            // conversion webhook：先不拿锁把要转的对象转好（失败时这一轮显示存的内容，下一轮再试）
+            let _ = crate::conversion::prefill(st, &crd, &version, ns.as_deref(), None);
             let s = st.lock().unwrap();
             // CRD 被删掉了：对象都没了（watch 看到 DELETED）
             match by_name(&s, &crd.name) {
@@ -2292,6 +2745,10 @@ fn resource_entry(
 pub fn resource_list(s: &State, gv: &str) -> Option<String> {
     // 指标 API（metrics.rs）：只读、不存储
     if let Some(l) = crate::metrics::resource_list(gv) {
+        return Some(l);
+    }
+    // 聚合的 API 服务器（aggregator.rs）回的 APIResourceList
+    if let Some(l) = crate::aggregator::resource_list(gv) {
         return Some(l);
     }
     let all = r#"["create","delete","get","list","patch","update","watch"]"#;
@@ -2396,6 +2853,13 @@ pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
     for (g, vs) in crate::metrics::groups() {
         out.insert(g, vs);
     }
+    // 聚合的 API 服务器（aggregator.rs）：可用的 APIService 的组版本
+    for (g, v) in crate::aggregator::groups() {
+        let e = out.entry(g).or_default();
+        if !e.contains(&v) {
+            e.push(v);
+        }
+    }
     out.into_iter().filter(|(_, v)| !v.is_empty()).collect()
 }
 
@@ -2408,8 +2872,11 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         for (g, vs) in groups(s) {
             for v in vs {
                 let gv = format!("{g}/{v}");
-                // 没有文档的组版本（指标 API）不列
-                let Some(hash) = doc(s, &gv).map(|d| json::fnv(&d)) else {
+                // 没有文档的组版本（指标 API）不列；聚合的 API 服务器用它自己的文档（aggregator.rs）
+                let Some(hash) = doc(s, &gv)
+                    .or_else(|| crate::aggregator::openapi(&gv))
+                    .map(|d| json::fnv(&d))
+                else {
                     continue;
                 };
                 extra.push((
@@ -2427,7 +2894,9 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         return Some(idx.to_string());
     }
     let gv = p.strip_prefix("/openapi/v3/apis/")?;
-    let custom = doc(s, gv)?;
+    let Some(custom) = doc(s, gv) else {
+        return crate::aggregator::openapi(gv);
+    };
     // 内置组版本：合上内置资源的文档
     if crate::extres::builtin_gv(gv) {
         if let (Ok(mut a), Some(Ok(b))) = (
@@ -2841,5 +3310,112 @@ mod tests {
         );
         assert_eq!(jsonpath(&j, ".spec.items[1]").and_then(Json::u64), Some(6));
         assert_eq!(parse_time("2026-12-25T00:00:00Z"), Some(1798156800));
+    }
+
+    fn rules_crd(spec_schema: &str) -> Result<Crd, String> {
+        let j = CRD.replace(
+            r#""spec":{"type":"object","required":["size"],"properties":{
+              "size":{"type":"integer","minimum":1,"maximum":10},
+              "color":{"type":"string","enum":["red","blue"],"default":"red"},
+              "replicas":{"type":"integer"},
+              "extra":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}"#,
+            &format!(r#""spec":{spec_schema}"#),
+        );
+        Crd::parse(&Json::parse(&j).unwrap(), String::new(), 0)
+    }
+
+    fn obj(spec: &str) -> Json {
+        Json::parse(&format!(
+            r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w"}},"spec":{spec}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cel_rules_full() {
+        // messageExpression、reason、按 schema 类型的值（date-time 是 timestamp）
+        let c = rules_crd(
+            r#"{"type":"object","properties":{
+                "start":{"type":"string","format":"date-time"},
+                "end":{"type":"string","format":"date-time"},
+                "mem":{"type":"string"},
+                "items":{"type":"array","maxItems":10,"x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["name"],
+                  "items":{"type":"object","properties":{"name":{"type":"string","maxLength":10},"v":{"type":"integer",
+                    "x-kubernetes-validations":[{"rule":"self >= oldSelf","message":"v may not decrease"}]}}}}},
+              "x-kubernetes-validations":[
+                {"rule":"!has(self.start) || !has(self.end) || self.end - self.start <= duration('1h')",
+                 "messageExpression":"'window is ' + string(self.end - self.start)","reason":"FieldValueForbidden"},
+                {"rule":"!has(self.mem) || quantity(self.mem).compareTo(quantity('1Gi')) <= 0","message":"too much","fieldPath":".mem"},
+                {"rule":"!oldSelf.hasValue() || !has(oldSelf.value().mem) || self.mem == oldSelf.value().mem","optionalOldSelf":true,"message":"mem is immutable"}]}"#,
+        )
+        .unwrap();
+        let e = admit(
+            &c,
+            "v1",
+            Some("d"),
+            obj(r#"{"start":"2024-01-01T00:00:00Z","end":"2024-01-01T03:00:00Z"}"#),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            e.body.contains("spec: Forbidden: window is 10800s"),
+            "{}",
+            e.body
+        );
+        // optionalOldSelf：新建时也检查
+        let e = admit(&c, "v1", Some("d"), obj(r#"{"mem":"2Gi"}"#), false, None).unwrap_err();
+        assert!(
+            e.body
+                .contains("spec.mem: Invalid value: \\\"object\\\": too much"),
+            "{}",
+            e.body
+        );
+        let old = obj(r#"{"mem":"1Gi","items":[{"name":"a","v":3},{"name":"b","v":1}]}"#);
+        assert!(admit(&c, "v1", Some("d"), old.clone(), false, None).is_ok());
+        let e = admit(
+            &c,
+            "v1",
+            Some("d"),
+            obj(r#"{"mem":"512Mi"}"#),
+            false,
+            Some(&old),
+        )
+        .unwrap_err();
+        assert!(e.body.contains("mem is immutable"), "{}", e.body);
+        // 列表 map 的元素按键对应旧值：b 换到前面不算减少，a 减少了
+        let ok = obj(
+            r#"{"mem":"1Gi","items":[{"name":"b","v":1},{"name":"a","v":3},{"name":"c","v":0}]}"#,
+        );
+        assert!(admit(&c, "v1", Some("d"), ok, false, Some(&old)).is_ok());
+        let bad = obj(r#"{"mem":"1Gi","items":[{"name":"a","v":2}]}"#);
+        let e = admit(&c, "v1", Some("d"), bad, false, Some(&old)).unwrap_err();
+        assert!(
+            e.body
+                .contains("spec.items[0].v: Invalid value: \\\"integer\\\": v may not decrease"),
+            "{}",
+            e.body
+        );
+        // 编译时的静态检查：没有的字段、代价超限、不能对应旧值的位置、reason
+        let e = rules_crd(r#"{"type":"object","properties":{"a":{"type":"string"}},"x-kubernetes-validations":[{"rule":"self.b == 'x'"}]}"#).unwrap_err();
+        assert!(e.contains("undefined field 'b'"), "{e}");
+        let e = rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","items":{"type":"string"}}},"x-kubernetes-validations":[{"rule":"self.l.all(x, self.l.all(y, x == y))"}]}"#).unwrap_err();
+        assert!(
+            e.contains("estimated rule cost exceeds budget by factor of"),
+            "{e}"
+        );
+        assert!(rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","maxItems":5,"items":{"type":"string","maxLength":8}}},"x-kubernetes-validations":[{"rule":"self.l.all(x, self.l.all(y, x == y))"}]}"#).is_ok());
+        let e = rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","items":{"type":"integer","x-kubernetes-validations":[{"rule":"self >= oldSelf"}]}}}}"#).unwrap_err();
+        assert!(e.contains("uncorrelatable"), "{e}");
+        let e = rules_crd(
+            r#"{"type":"object","x-kubernetes-validations":[{"rule":"true","reason":"Nope"}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("reason: Unsupported value"), "{e}");
+        let e = rules_crd(r#"{"type":"object","properties":{"a":{"type":"string"}},"x-kubernetes-validations":[{"rule":"true","fieldPath":".b"}]}"#).unwrap_err();
+        assert!(e.contains("fieldPath must be a valid path"), "{e}");
+        // 根上的 self 有 metadata.name
+        let c = rules_crd(r#"{"type":"object","properties":{"a":{"type":"string"}}}"#).unwrap();
+        let _ = c;
     }
 }

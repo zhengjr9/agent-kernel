@@ -469,6 +469,7 @@ fn any_configured(s: &State) -> bool {
     [crate::extres::MUTATING, crate::extres::VALIDATING]
         .iter()
         .any(|c| s.custom.get(*c).is_some_and(|m| !m.is_empty()))
+        || crate::vap::any(s)
 }
 
 // ------------------------------------------------------------------ 匹配
@@ -905,17 +906,17 @@ pub fn intercept(req: &Req, st: &Shared) -> Option<Resp> {
                 })
             }
         };
-        let hooks = {
+        let (hooks, vap_on) = {
             let s = st.lock().unwrap();
             cap.ns_labels = crate::k8s_api::ns_labels(&s, &cap.attrs.ns);
-            hooks(&s)
+            (hooks(&s), crate::vap::any(&s))
         };
         // 先只按规则挑；选择器在调的时候按当时的对象看（前面的 webhook 可能改了标签）
         let selected: Vec<Hook> = hooks
             .into_iter()
             .filter(|h| h.rules.iter().any(|r| r.matches(&cap.attrs, h.exact)))
             .collect();
-        if selected.is_empty() {
+        if selected.is_empty() && !vap_on {
             return Some(with_pass(Pass::Bypass, || route(req, st)).0);
         }
         let mut obj = cap.obj.clone();
@@ -932,8 +933,8 @@ pub fn intercept(req: &Req, st: &Shared) -> Option<Resp> {
             with: obj.clone(),
             mismatch: false,
         };
-        if !validating.is_empty() {
-            // 第 2 遍：改过的对象先过内置的校验，再给校验型的 webhook 看
+        if !validating.is_empty() || vap_on {
+            // 第 2 遍：改过的对象先过内置的校验，再给校验型的 webhook 和 ValidatingAdmissionPolicy 看
             let (rb, end) = with_pass(replace(), || crate::dryrun::run(req, st, route));
             if matches!(end, Pass::Replace { mismatch: true, .. }) {
                 continue;
@@ -941,8 +942,17 @@ pub fn intercept(req: &Req, st: &Shared) -> Option<Resp> {
             if rb.code >= 300 {
                 return Some(rb);
             }
-            if let Err(r) = validate(req, st, &cap, &validating, obj.as_ref(), dry) {
-                return Some(r);
+            if !validating.is_empty() {
+                if let Err(r) = validate(req, st, &cap, &validating, obj.as_ref(), dry) {
+                    return Some(r);
+                }
+            }
+            if vap_on {
+                let rj = request_json(req, &cap, obj.as_ref(), dry, &crate::uid::new());
+                let s = st.lock().unwrap();
+                if let Err(r) = crate::vap::admit(req, &s, &cap.attrs, &rj) {
+                    return Some(r);
+                }
             }
         }
         // 第 3 遍：真正处理（dryRun 的请求在 route 里照样走副本）
@@ -1445,7 +1455,36 @@ fn transport(st: &Shared, h: &Hook, review: &str) -> Result<String, String> {
     }
 }
 
-fn tls_config(ca: Option<&[u8]>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+/// 别的模块（CRD 的 conversion webhook，见 `conversion.rs`）按同样的传输 POST 一个 review
+pub(crate) fn post_review(
+    st: &Shared,
+    client: &Client,
+    ca: Option<&[u8]>,
+    timeout: u64,
+    review: &str,
+) -> Result<String, String> {
+    let h = Hook {
+        config: String::new(),
+        name: "conversion".into(),
+        mutating: false,
+        client: client.clone(),
+        ca: ca.map(<[u8]>::to_vec),
+        rules: vec![],
+        ignore: false,
+        exact: false,
+        ns_sel: Selector::default(),
+        obj_sel: Selector::default(),
+        side_effects: "None".into(),
+        timeout,
+        reinvoke: false,
+        conditions: vec![],
+    };
+    transport(st, &h, review)
+}
+
+pub(crate) fn tls_config(
+    ca: Option<&[u8]>,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     let Some(pem) = ca else {
         return Ok(crate::netsvc::tls_config());
     };
@@ -1590,7 +1629,7 @@ fn complete(resp: &[u8]) -> bool {
         .is_some_and(|n| resp.len() >= split + 4 + n)
 }
 
-fn dechunk(mut s: &[u8]) -> Vec<u8> {
+pub(crate) fn dechunk(mut s: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(i) = s.windows(2).position(|w| w == b"\r\n") {
         let size = std::str::from_utf8(&s[..i]).unwrap_or("").trim();
