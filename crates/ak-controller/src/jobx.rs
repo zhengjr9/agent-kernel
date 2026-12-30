@@ -709,7 +709,11 @@ fn spawn(s: &mut State, job: &Job, ns: &str, seq: u64, index: Option<u64>) -> Op
         owner: Some(("Job".into(), job.meta.name.clone())),
         ..Default::default()
     };
-    s.create_pod(meta, spec).ok()
+    let pod = meta.name.clone();
+    let id = s.create_pod(meta, spec).ok()?;
+    // 模板的注解（比如 Agent 的 `model.ak.dev/*` 配置）跟着 Pod 走
+    crate::k8s::set_template_annotations(s, ns, &pod, &job.template);
+    Some(id)
 }
 
 fn event(s: &mut State, ns: &str, name: &str, point: &str, msg: &str) {
