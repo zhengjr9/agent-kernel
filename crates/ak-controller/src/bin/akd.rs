@@ -608,7 +608,10 @@ fn main() {
         }
         // HorizontalPodAutoscaler 和指标采样（见 hpa.rs、metrics.rs）
         let st = st.clone();
-        thread::spawn(move || ak_controller::hpa::run(st));
+        let st2 = st.clone();
+        thread::spawn(move || ak_controller::hpa::run(st2));
+        // 聚合的 API 服务器的可用性检查（aggregator.rs）
+        thread::spawn(move || ak_controller::aggregator::run(st));
     }
     if let Some(dir) = data_dir {
         let st = st.clone();

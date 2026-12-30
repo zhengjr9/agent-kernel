@@ -20,6 +20,7 @@
 //! - [`dryrun`]：`dryRun=All`（在状态的副本上处理写请求，什么都不改）
 pub mod agent_api;
 pub mod agentbus;
+pub mod aggregator;
 pub mod api;
 pub mod approvals;
 pub mod auth;

@@ -2747,6 +2747,10 @@ pub fn resource_list(s: &State, gv: &str) -> Option<String> {
     if let Some(l) = crate::metrics::resource_list(gv) {
         return Some(l);
     }
+    // 聚合的 API 服务器（aggregator.rs）回的 APIResourceList
+    if let Some(l) = crate::aggregator::resource_list(gv) {
+        return Some(l);
+    }
     let all = r#"["create","delete","get","list","patch","update","watch"]"#;
     let mut items = Vec::new();
     if gv == "apiextensions.k8s.io/v1" {
@@ -2849,6 +2853,13 @@ pub fn groups(s: &State) -> Vec<(String, Vec<String>)> {
     for (g, vs) in crate::metrics::groups() {
         out.insert(g, vs);
     }
+    // 聚合的 API 服务器（aggregator.rs）：可用的 APIService 的组版本
+    for (g, v) in crate::aggregator::groups() {
+        let e = out.entry(g).or_default();
+        if !e.contains(&v) {
+            e.push(v);
+        }
+    }
     out.into_iter().filter(|(_, v)| !v.is_empty()).collect()
 }
 
@@ -2861,8 +2872,11 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         for (g, vs) in groups(s) {
             for v in vs {
                 let gv = format!("{g}/{v}");
-                // 没有文档的组版本（指标 API）不列
-                let Some(hash) = doc(s, &gv).map(|d| json::fnv(&d)) else {
+                // 没有文档的组版本（指标 API）不列；聚合的 API 服务器用它自己的文档（aggregator.rs）
+                let Some(hash) = doc(s, &gv)
+                    .or_else(|| crate::aggregator::openapi(&gv))
+                    .map(|d| json::fnv(&d))
+                else {
                     continue;
                 };
                 extra.push((
@@ -2880,7 +2894,9 @@ pub fn openapi(s: &State, path: &str) -> Option<String> {
         return Some(idx.to_string());
     }
     let gv = p.strip_prefix("/openapi/v3/apis/")?;
-    let custom = doc(s, gv)?;
+    let Some(custom) = doc(s, gv) else {
+        return crate::aggregator::openapi(gv);
+    };
     // 内置组版本：合上内置资源的文档
     if crate::extres::builtin_gv(gv) {
         if let (Ok(mut a), Some(Ok(b))) = (

@@ -289,4 +289,57 @@ has "conversion webhook for conv.example.com/v1, Kind=CronTab failed" kubectl ge
   && pass "a caBundle that does not match the server certificate fails the conversion" || fail "rogue CA: $(kubectl get crontabs.v1.conv.example.com hourly 2>&1)"
 crd false true | kubectl apply -f - >/dev/null
 
+echo "== aggregated API servers (APIService)"
+kubectl create namespace k8s-api-test >/dev/null
+kubectl -n k8s-api-test create service externalname ext --external-name 127.0.0.1 >/dev/null
+apisvc() {
+  local name=$1 group=$2 version=$3 svc=$4 bundle=$5
+  cat <<Y
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata: {name: $name}
+spec:
+  group: $group
+  version: $version
+  groupPriorityMinimum: 1000
+  versionPriority: 15
+  service: {namespace: k8s-api-test, name: $svc, port: $EXT}
+  caBundle: "$bundle"
+Y
+}
+has "apiservices +apiregistration.k8s.io/v1 +false +APIService" kubectl api-resources \
+  && pass "kubectl api-resources lists apiservices" || fail "apiservices resource"
+has "metadata.name: Invalid value" bash -c "$(declare -f apisvc); EXT=$EXT apisvc v1.wrong.example.com wardle.example.com v1alpha1 ext '$CA' | kubectl apply -f - 2>&1" \
+  && pass "an APIService whose name is not <version>.<group> is rejected" || fail "name check"
+apisvc v1alpha1.wardle.example.com wardle.example.com v1alpha1 ext "$CA" | kubectl apply -f - >/dev/null
+wait_for "the APIService becomes Available" 20 has "v1alpha1.wardle.example.com +ext +True" kubectl get apiservices
+has '^Passed all checks passed$' kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status.conditions[0].reason} {.status.conditions[0].message}' \
+  && pass "the Available condition says Passed" || fail "condition: $(kubectl get apiservice v1alpha1.wardle.example.com -o jsonpath='{.status}')"
+wait_for "kubectl api-resources shows the extension server's flunders (discovery merge)" 15 has "flunders +fl +wardle.example.com/v1alpha1 +true +Flunder" kubectl api-resources
+has '"groupVersion": ?"wardle.example.com/v1alpha1"' kubectl get --raw /apis/wardle.example.com/v1alpha1 \
+  && has '"name":"wardle.example.com"' kubectl get --raw /apis \
+  && pass "/apis lists the group and /apis/<group>/<version> comes from the extension server" || fail "raw discovery"
+cat <<'Y' | kubectl apply -f - >/dev/null 2>$D/flunder.err || true
+apiVersion: wardle.example.com/v1alpha1
+kind: Flunder
+metadata: {name: my-flunder}
+spec: {reference: other-flunder}
+Y
+has '^alice$' kubectl get flunders my-flunder -o jsonpath='{.metadata.annotations.wardle\.example\.com/created-by}' \
+  && pass "kubectl apply creates a flunder on the extension server with X-Remote-User" || fail "create flunder: $(cat $D/flunder.err) $(kubectl get flunders my-flunder -o json 2>&1)"
+has "my-flunder +other-flunder" kubectl get fl \
+  && pass "kubectl get uses the extension server's table" || fail "table: $(kubectl get fl 2>&1)"
+[[ $(calls 'r["path"].startswith("/apis/wardle.example.com/v1alpha1/namespaces/default/flunders") and r["user"] == "alice" and "system:masters" in r["groups"]') -ge 1 ]] \
+  && pass "requests carry X-Remote-User and X-Remote-Group" || fail "front proxy headers: $(tail -3 $D/ext.log)"
+has "Forbidden" kubectl --context bob get flunders \
+  && [[ $(calls 'r["user"] == "bob"') == 0 ]] \
+  && pass "RBAC is checked by akd before proxying" || fail "rbac: $(kubectl --context bob get flunders 2>&1)"
+apisvc v1.gone.example.com gone.example.com v1 missing "$CA" | kubectl apply -f - >/dev/null
+apisvc v1.rogue.example.com rogue.example.com v1 ext "$ROGUE" | kubectl apply -f - >/dev/null
+wait_for "an APIService for a missing Service is ServiceNotFound" 15 has "False ServiceNotFound" kubectl get apiservice v1.gone.example.com -o jsonpath='{.status.conditions[0].status} {.status.conditions[0].reason}'
+wait_for "a caBundle that does not match is FailedDiscoveryCheck" 15 has "False FailedDiscoveryCheck .*failing or missing response from https://ext.k8s-api-test.svc:$EXT/apis/rogue.example.com/v1" kubectl get apiservice v1.rogue.example.com -o jsonpath='{.status.conditions[0].status} {.status.conditions[0].reason} {.status.conditions[0].message}'
+has "service unavailable|ServiceUnavailable|503" kubectl get --raw /apis/rogue.example.com/v1 \
+  && pass "requests to an unavailable APIService get 503" || fail "503: $(kubectl get --raw /apis/rogue.example.com/v1 2>&1)"
+kubectl delete apiservice v1.gone.example.com v1.rogue.example.com >/dev/null
+
 echo "k8s-api-test: all $N checks passed"

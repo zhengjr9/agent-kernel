@@ -1482,7 +1482,9 @@ pub(crate) fn post_review(
     transport(st, &h, review)
 }
 
-fn tls_config(ca: Option<&[u8]>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config(
+    ca: Option<&[u8]>,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     let Some(pem) = ca else {
         return Ok(crate::netsvc::tls_config());
     };
@@ -1627,7 +1629,7 @@ fn complete(resp: &[u8]) -> bool {
         .is_some_and(|n| resp.len() >= split + 4 + n)
 }
 
-fn dechunk(mut s: &[u8]) -> Vec<u8> {
+pub(crate) fn dechunk(mut s: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(i) = s.windows(2).position(|w| w == b"\r\n") {
         let size = std::str::from_utf8(&s[..i]).unwrap_or("").trim();

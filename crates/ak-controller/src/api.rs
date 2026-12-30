@@ -593,6 +593,14 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
             ),
         );
     }
+    // 聚合的 API 服务器（APIService，aggregator.rs）：认证和 RBAC 之后原样转过去
+    if is_k8s {
+        let b = crate::aggregator::target(&st.lock().unwrap(), &req.path);
+        if let Some(b) = b {
+            crate::audit::started(200);
+            return crate::aggregator::proxy(stream, &req, &st, &b);
+        }
+    }
     if is_k8s && watch && req.method == "GET" {
         crate::audit::started(200);
         return crate::k8s_api::watch(stream, &req, &st);

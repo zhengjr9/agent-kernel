@@ -153,6 +153,23 @@ class H(BaseHTTPRequestHandler):
         if path == "/apis/" + GV:
             self.reply(200, resource_list())
             return
+        if path == "/openapi/v3/apis/" + GV:
+            gvk = {"group": "wardle.example.com", "version": "v1alpha1", "kind": "Flunder"}
+            params = [{"name": "fieldValidation", "in": "query", "schema": {"type": "string", "uniqueItems": True}}]
+            ref = {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/com.example.wardle.v1alpha1.Flunder"}}}}}
+            op = lambda a: {"operationId": a + "Flunder", "x-kubernetes-action": a, "x-kubernetes-group-version-kind": gvk,
+                            "parameters": params, "responses": ref}
+            paths = {"/apis/wardle.example.com/v1alpha1/namespaces/{namespace}/flunders": {"get": op("list"), "post": op("post")},
+                     "/apis/wardle.example.com/v1alpha1/namespaces/{namespace}/flunders/{name}": {"get": op("get"), "patch": op("patch")}}
+            self.reply(200, {"openapi": "3.0.0", "info": {"title": "wardle", "version": "v1alpha1"}, "paths": paths,
+                             "components": {"schemas": {"com.example.wardle.v1alpha1.Flunder": {
+                                 "type": "object",
+                                 "x-kubernetes-group-version-kind": [{"group": "wardle.example.com", "version": "v1alpha1", "kind": "Flunder"}],
+                                 "properties": {"apiVersion": {"type": "string"}, "kind": {"type": "string"},
+                                                "metadata": {"type": "object"},
+                                                "spec": {"type": "object", "properties": {"reference": {"type": "string",
+                                                         "description": "the name of another flunder"}}}}}}}})
+            return
         parts = path.strip("/").split("/")
         if parts[:3] == ["apis", "wardle.example.com", "v1alpha1"]:
             rest = parts[3:]

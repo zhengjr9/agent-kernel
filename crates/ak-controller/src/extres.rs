@@ -262,6 +262,25 @@ const DEFS: &[Def] = &[
             ("ParamRef", "string", ".spec.paramRef.name"),
         ],
     },
+    Def {
+        group: crate::aggregator::GROUP,
+        version: "v1",
+        plural: "apiservices",
+        kind: "APIService",
+        namespaced: false,
+        short: &[],
+        categories: &["api-extensions"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[
+            ("Service", "string", ".spec.service.name"),
+            (
+                "Available",
+                "string",
+                ".status.conditions[?(@.type==\"Available\")].status",
+            ),
+        ],
+    },
 ];
 
 fn crd_json(d: &Def) -> String {
@@ -401,6 +420,7 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         crate::hpa::CRD => crate::hpa::check(j).map(|_| vec![]),
         crate::vap::POLICY => crate::vap::check_policy(j).map(|_| vec![]),
         crate::vap::BINDING => crate::vap::check_binding(j).map(|_| vec![]),
+        crate::aggregator::CRD => crate::aggregator::check(j).map(|_| vec![]),
         _ => Ok(vec![]),
     }
 }
