@@ -3504,6 +3504,11 @@ impl Checker {
                             cost += (x + y) as f64 * 0.1;
                             Shape::List(x + y, e.clone())
                         }
+                        (Shape::Dur, Shape::Ts) => Shape::Ts,
+                        (s, _) => s.clone(),
+                    },
+                    "-" => match (&a.shape, &b.shape) {
+                        (Shape::Ts, Shape::Ts) => Shape::Dur,
                         (s, _) => s.clone(),
                     },
                     _ => a.shape,
