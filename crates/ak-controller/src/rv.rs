@@ -199,7 +199,7 @@ pub fn observe(key: &str, views: Vec<View>) -> Vec<View> {
 
 /// dry run 的副本上算出的快照：只读，不分配版本号、不记变更。没变的对象用记下的版本号，
 /// 改了的对象保留现在的版本号（和 Kubernetes 的 dry run 更新一样），新对象的版本号为空。
-fn peek(key: &str, views: Vec<View>) -> Vec<View> {
+pub(crate) fn peek(key: &str, views: Vec<View>) -> Vec<View> {
     with(|t| {
         let seen = t.kinds.get(key).map(|(_, s)| s);
         views

@@ -1503,12 +1503,18 @@ fn cr_key(crd: &str, version: &str) -> String {
 const CRD_KEY: &str = "apiextensions.k8s.io/v1/customresourcedefinitions";
 
 pub fn views(s: &State, crd: &Crd, version: &str, ns: Option<&str>) -> Vec<View> {
-    let all: Vec<View> = s
-        .custom
-        .get(&crd.name)
-        .map(|m| m.values().map(|o| obj_view(crd, version, o)).collect())
-        .unwrap_or_default();
-    let all = crate::rv::observe(&cr_key(&crd.name, version), all);
+    let (all, missed) = crate::conversion::missed_during(|| -> Vec<View> {
+        s.custom
+            .get(&crd.name)
+            .map(|m| m.values().map(|o| obj_view(crd, version, o)).collect())
+            .unwrap_or_default()
+    });
+    // 有对象还没转好（conversion webhook，见 `conversion.rs`）：这次只读不记，免得把没转的内容记进变更日志
+    let all = if missed {
+        crate::rv::peek(&cr_key(&crd.name, version), all)
+    } else {
+        crate::rv::observe(&cr_key(&crd.name, version), all)
+    };
     match ns {
         Some(n) => all.into_iter().filter(|v| v.ns == n).collect(),
         None => all,

@@ -461,8 +461,20 @@ pub fn admit(req: &Req, s: &State, a: &Attrs, req_json: &str) -> Result<(), Resp
         let ignore = pspec.get("failurePolicy").and_then(Json::str) == Some("Ignore");
         let actions = strs(bspec.get("validationActions"));
         let prefix = format!("ValidatingAdmissionPolicy '{pname}' with binding '{bname}'");
+        // 和 kube-apiserver 一样：Forbidden 的消息前面是 `<资源> "<名字>" is forbidden: `
         let deny = |code: u16, reason: &str, msg: &str| {
-            crate::k8s_api::status_err(code, reason, &format!("{prefix} denied request: {msg}"))
+            let m = format!("{prefix} denied request: {msg}");
+            let m = if reason == "Forbidden" {
+                let res = if a.group.is_empty() {
+                    a.resource.clone()
+                } else {
+                    format!("{}.{}", a.resource, a.group)
+                };
+                format!("{res} \"{}\" is forbidden: {m}", a.name)
+            } else {
+                m
+            };
+            crate::k8s_api::status_err(code, reason, &m)
         };
         // 参数
         let params: Vec<Option<Json>> = match pspec.get("paramKind").filter(|x| **x != Json::Null) {

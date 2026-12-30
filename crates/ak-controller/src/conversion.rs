@@ -147,7 +147,8 @@ static TEST: Mutex<Option<TestConv>> = Mutex::new(None);
 
 // ------------------------------------------------------------------ 缓存
 
-type Key = (String, String, u64, String);
+/// (CRD 名, 对象 uid, 存的内容的哈希, 目标版本, CRD spec 的哈希：webhook 配置改了就重新转)
+type Key = (String, String, u64, String, u64);
 
 static CACHE: Mutex<Option<HashMap<Key, Json>>> = Mutex::new(None);
 
@@ -161,6 +162,7 @@ fn key(crd: &Crd, o: &CustomObj, version: &str) -> Key {
         o.uid.clone(),
         crate::json::fnv(&o.obj.to_string()),
         version.to_string(),
+        crate::json::fnv(&crd.spec),
     )
 }
 
@@ -184,6 +186,15 @@ pub fn view_obj(crd: &Crd, o: &CustomObj, version: &str) -> Option<Json> {
         MISSED.with(|m| m.set(true));
     }
     hit
+}
+
+/// 算 `f` 的时候有没有缓存没有的对象（之前的记号留着）
+pub fn missed_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = MISSED.with(|m| m.replace(false));
+    let out = f();
+    let now = MISSED.with(|m| m.get());
+    MISSED.with(|m| m.set(before || now));
+    (out, now)
 }
 
 fn take_missed() -> bool {

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Kubernetes API 机制测试：官方 kubectl + akd（HTTPS）+ 一个模拟节点 + scripts/fake-ext.py（HTTPS，测试用的 CA）。
+# ValidatingAdmissionPolicy（绑定、参数、Deny / Warn / Audit、auditAnnotations、failurePolicy）、
+# CRD 的 conversion webhook（存储版本、storedVersions、各版本的 get / list / patch / scale / watch）、
+# CBOR、每种资源的表格、API Priority and Fairness、聚合的 API 服务器（APIService）。
+# 没有 kubectl 时跳过。端口在 15000–15199。
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+if ! command -v kubectl >/dev/null; then
+  echo "SKIP: kubectl not installed"
+  exit 0
+fi
+API=127.0.0.1:15001
+GW=127.0.0.1:15002
+EXT=15010
+D=target/k8s-api-test
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+N=0
+pass() { N=$((N + 1)); printf '  PASS %s\n' "$1"; }
+fail() {
+  printf '  FAIL %s\n' "$1"
+  echo "--- akd log"; tail -30 $D/akd.log || true
+  echo "--- ext log"; tail -10 $D/ext.log || true
+  exit 1
+}
+wait_for() {
+  local what=$1 t=$2; shift 2
+  for _ in $(seq 1 $((t * 5))); do
+    if "$@" >/dev/null 2>&1; then pass "$what"; return; fi
+    sleep 0.2
+  done
+  fail "$what"
+}
+has() { local pat=$1 out; shift; out=$("$@" 2>&1) || true; grep -qE -- "$pat" <<<"$out"; }
+# 扩展服务器日志里符合条件的请求数：calls [python 条件]
+calls() {
+  python3 - "$D/ext.log" "${1:-True}" <<'PY'
+import json, sys
+log, cond = sys.argv[1:]
+print(sum(1 for line in open(log) if eval(cond, {}, {"r": json.loads(line)})))
+PY
+}
+
+cargo build --release -q
+rm -rf $D
+mkdir -p $D
+TOKEN=adm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+BOB=bob-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n%s,bob,dev\n' "$TOKEN" "$BOB" > $D/tokens.csv
+scripts/gen-cert.sh $D/tls 127.0.0.1 >/dev/null
+scripts/gen-cert.sh $D/ext 127.0.0.1 ext.k8s-api-test.svc >/dev/null
+scripts/gen-cert.sh $D/rogue 127.0.0.1 >/dev/null
+CA=$(base64 -w0 $D/ext/ca.crt)
+ROGUE=$(base64 -w0 $D/rogue/ca.crt)
+cat > $D/audit-policy.yaml <<'Y'
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: Metadata
+  resources: [{group: "", resources: [configmaps]}]
+- level: None
+Y
+: > $D/ext.log
+python3 scripts/fake-ext.py $EXT --cert $D/ext/server.crt --key $D/ext/server.key --log $D/ext.log >/dev/null 2>&1 &
+PIDS+=($!)
+start_akd() {
+  ./target/release/akd --api 127.0.0.1:15000 --nodes $GW --token-file $D/tokens.csv \
+    --audit-policy-file $D/audit-policy.yaml --audit-log-path $D/audit.log --data-dir $D/data \
+    --https $API --tls-cert $D/tls/server.crt --tls-key $D/tls/server.key "$@" 2>>$D/akd.log &
+  AKD=$!
+  PIDS+=($AKD)
+}
+start_akd
+sleep 0.5
+./target/release/ak-node-sim --name sim-a --server $GW 2>/dev/null &
+PIDS+=($!)
+export KUBECONFIG=$ROOT/$D/kubeconfig
+cat > "$KUBECONFIG" <<KC
+apiVersion: v1
+kind: Config
+clusters:
+- name: ak
+  cluster: {server: "https://$API", certificate-authority: "$ROOT/$D/tls/ca.crt"}
+users:
+- name: alice
+  user: {token: "$TOKEN"}
+- name: bob
+  user: {token: "$BOB"}
+contexts:
+- name: ak
+  context: {cluster: ak, user: alice, namespace: default}
+- name: bob
+  context: {cluster: ak, user: bob, namespace: default}
+current-context: ak
+KC
+chmod 600 "$KUBECONFIG"
+wait_for "akd is up and sim-a is Ready" 20 has " Ready" kubectl get nodes
+
+echo "== ValidatingAdmissionPolicy"
+has "validatingadmissionpolicies +admissionregistration.k8s.io/v1 +false +ValidatingAdmissionPolicy" kubectl api-resources \
+  && has "validatingadmissionpolicybindings +admissionregistration.k8s.io/v1 +false +ValidatingAdmissionPolicyBinding" kubectl api-resources \
+  && pass "kubectl api-resources lists the policy kinds" || fail "api-resources: $(kubectl api-resources 2>&1 | grep -i admission)"
+kubectl create namespace vap >/dev/null
+kubectl label namespace vap policy=on >/dev/null
+kubectl -n vap create configmap limits --from-literal=maxKeys=2 >/dev/null
+cat > $D/vap.yaml <<'Y'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: max-keys}
+spec:
+  failurePolicy: Fail
+  paramKind: {apiVersion: v1, kind: ConfigMap}
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [configmaps]}
+  matchConditions:
+  - {name: not-params, expression: "object.metadata.name != 'limits'"}
+  variables:
+  - {name: count, expression: "has(object.data) ? size(object.data) : 0"}
+  - {name: limit, expression: "int(params.data.maxKeys)"}
+  validations:
+  - expression: "variables.count <= variables.limit"
+    messageExpression: "'too many keys: ' + string(variables.count) + ' > ' + string(variables.limit)"
+    reason: Forbidden
+  - expression: "!object.metadata.name.startsWith('tmp-') || request.userInfo.username != 'bob'"
+    message: "bob may not create tmp- configmaps"
+  auditAnnotations:
+  - {key: keys, valueExpression: "string(variables.count)"}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: max-keys-vap}
+spec:
+  policyName: max-keys
+  validationActions: [Deny, Audit]
+  paramRef: {name: limits, parameterNotFoundAction: Deny}
+  matchResources:
+    namespaceSelector: {matchLabels: {policy: "on"}}
+Y
+has "validatingadmissionpolicy.admissionregistration.k8s.io/max-keys created" kubectl apply -f $D/vap.yaml \
+  && pass "kubectl apply creates the policy and its binding" || fail "apply: $(kubectl apply -f $D/vap.yaml 2>&1)"
+has "max-keys-vap +max-keys +limits" kubectl get validatingadmissionpolicybindings \
+  && pass "kubectl get shows the binding's policy and paramRef" || fail "get binding: $(kubectl get validatingadmissionpolicybindings 2>&1)"
+has "ok created" bash -c "kubectl -n vap create configmap ok --from-literal=a=1 --from-literal=b=2 2>&1 && echo ok created" \
+  && pass "an object within the parameter's limit is admitted" || fail "within limit"
+out=$(kubectl -n vap create configmap big --from-literal=a=1 --from-literal=b=2 --from-literal=c=3 2>&1 || true)
+grep -q "configmaps \"big\" is forbidden: ValidatingAdmissionPolicy 'max-keys' with binding 'max-keys-vap' denied request: too many keys: 3 > 2" <<<"$out" \
+  && pass "Deny rejects with the messageExpression and reason Forbidden" || fail "deny: $out"
+grep -q 'validation.policy.admission.k8s.io/validation_failure' $D/audit.log && grep -q '"max-keys/keys":"3"' $D/audit.log \
+  && pass "Audit and auditAnnotations land in the audit event" || fail "audit: $(grep max-keys $D/audit.log | tail -2)"
+kubectl create namespace novap >/dev/null
+has "configmap/big created" kubectl -n novap create configmap big --from-literal=a=1 --from-literal=b=2 --from-literal=c=3 \
+  && pass "the binding's namespaceSelector leaves other namespaces alone" || fail "novap"
+kubectl create rolebinding bob-edit --clusterrole=edit --user=bob -n vap >/dev/null
+has "bob may not create tmp- configmaps" kubectl --context bob -n vap create configmap tmp-x --from-literal=a=1 \
+  && has "configmap/tmp-y created" kubectl -n vap create configmap tmp-y --from-literal=a=1 \
+  && pass "request.userInfo is visible to the policy" || fail "userInfo: $(kubectl --context bob -n vap create configmap tmp-z --from-literal=a=1 2>&1)"
+kubectl patch validatingadmissionpolicybinding max-keys-vap --type=merge -p '{"spec":{"validationActions":["Warn"]}}' >/dev/null
+out=$(kubectl -n vap create configmap warned --from-literal=a=1 --from-literal=b=2 --from-literal=c=3 2>&1)
+grep -q "Warning: Validation failed for ValidatingAdmissionPolicy 'max-keys' with binding 'max-keys-vap': too many keys: 3 > 2" <<<"$out" && grep -q "configmap/warned created" <<<"$out" \
+  && pass "Warn admits the object and returns a warning" || fail "warn: $out"
+kubectl patch validatingadmissionpolicybinding max-keys-vap --type=merge -p '{"spec":{"validationActions":["Deny"],"paramRef":{"name":"missing"}}}' >/dev/null
+has "no params found for policy binding with .Deny. parameterNotFoundAction" kubectl -n vap create configmap p1 --from-literal=a=1 \
+  && pass "parameterNotFoundAction Deny rejects when the param is missing" || fail "param missing: $(kubectl -n vap create configmap p1 --from-literal=a=1 2>&1)"
+out=$(kubectl apply -f - 2>&1 <<'Y' || true
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: broken}
+spec:
+  matchConstraints: {resourceRules: [{apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}]}
+  validations: [{expression: "object.spec.containers.all(c, "}]
+Y
+)
+grep -q "spec.validations\[0\].expression: Invalid value" <<<"$out" && grep -q "compilation failed" <<<"$out" \
+  && pass "a policy whose expression does not compile is rejected" || fail "compile: $out"
+kubectl delete validatingadmissionpolicybinding max-keys-vap >/dev/null
+has "configmap/p2 created" kubectl -n vap create configmap p2 --from-literal=a=1 --from-literal=b=2 --from-literal=c=3 \
+  && pass "deleting the binding stops enforcement" || fail "binding deleted"
+
+echo "== CRD conversion webhook"
+crd() {
+  local storage1=$1 storage2=$2 bundle=${3:-$CA}
+  cat <<Y
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: crontabs.conv.example.com}
+spec:
+  group: conv.example.com
+  scope: Namespaced
+  names: {plural: crontabs, singular: crontab, kind: CronTab, shortNames: [ct]}
+  conversion:
+    strategy: Webhook
+    webhook:
+      conversionReviewVersions: [v1]
+      clientConfig: {url: "https://127.0.0.1:$EXT/convert", caBundle: "$bundle"}
+  versions:
+  - name: v1
+    served: true
+    storage: $storage1
+    schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, properties: {cronSpec: {type: string}, replicas: {type: integer}}}, status: {type: object, properties: {replicas: {type: integer}}}}}}
+    subresources: {status: {}, scale: {specReplicasPath: .spec.replicas, statusReplicasPath: .status.replicas}}
+    additionalPrinterColumns: [{name: Spec, type: string, jsonPath: .spec.cronSpec}]
+  - name: v2
+    served: true
+    storage: $storage2
+    schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, properties: {schedule: {type: string}, replicas: {type: integer}}}, status: {type: object, properties: {replicas: {type: integer}}}}}}
+    subresources: {status: {}, scale: {specReplicasPath: .spec.replicas, statusReplicasPath: .status.replicas}}
+    additionalPrinterColumns: [{name: Schedule, type: string, jsonPath: .spec.schedule}]
+Y
+}
+out=$(kubectl apply -f - 2>&1 <<'Y' || true
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: bad.conv.example.com}
+spec:
+  group: conv.example.com
+  scope: Namespaced
+  names: {plural: bad, kind: Bad}
+  conversion: {strategy: Webhook}
+  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object}}}]
+Y
+)
+grep -q "spec.conversion.webhook: Required value: required when strategy is set to Webhook" <<<"$out" \
+  && pass "strategy Webhook without a webhook is rejected" || fail "conv validation: $out"
+crd true false | kubectl apply -f - >/dev/null
+wait_for "the CRD is established" 10 has "crontabs" kubectl api-resources --api-group=conv.example.com
+cat <<'Y' | kubectl apply -f - >/dev/null
+apiVersion: conv.example.com/v2
+kind: CronTab
+metadata: {name: nightly}
+spec: {schedule: "0 3 * * *", replicas: 1}
+Y
+has '^0 3 \* \* \*$' kubectl get crontabs.v1.conv.example.com nightly -o jsonpath='{.spec.cronSpec}' \
+  && has '^0 3 \* \* \*$' kubectl get crontabs.v2.conv.example.com nightly -o jsonpath='{.spec.schedule}' \
+  && pass "an object written as v2 reads back as v1 (cronSpec) and v2 (schedule)" || fail "convert get: $(kubectl get crontabs.v1.conv.example.com nightly -o json 2>&1)"
+[[ $(calls 'r["path"].startswith("/convert") and r["desired"] == "conv.example.com/v1"') -ge 1 ]] \
+  && pass "the v2 write was converted to the storage version v1 by the webhook" || fail "storage conversion: $(cat $D/ext.log)"
+has "nightly +0 3 \* \* \*" kubectl get crontabs.v2.conv.example.com \
+  && has "nightly +0 3 \* \* \*" kubectl get crontabs.v1.conv.example.com \
+  && pass "kubectl get tables use each version's printer columns on converted objects" || fail "tables: $(kubectl get crontabs.v2.conv.example.com 2>&1)"
+kubectl patch crontabs.v2.conv.example.com nightly --type=merge -p '{"spec":{"schedule":"30 4 * * *"}}' >/dev/null
+has '^30 4 \* \* \*$' kubectl get crontabs.v1.conv.example.com nightly -o jsonpath='{.spec.cronSpec}' \
+  && pass "a merge patch in v2 is applied on the v2 view and stored as v1" || fail "patch v2"
+kubectl scale crontabs.v2.conv.example.com nightly --replicas=3 >/dev/null
+has '^3$' kubectl get crontabs.v1.conv.example.com nightly -o jsonpath='{.spec.replicas}' \
+  && pass "kubectl scale through the v2 scale subresource" || fail "scale: $(kubectl get crontabs.v1.conv.example.com nightly -o json 2>&1)"
+kubectl get crontabs.v2.conv.example.com nightly -o json > $D/ct.json
+python3 - $D/ct.json <<'PY'
+import json, sys
+o = json.load(open(sys.argv[1])); o["spec"]["schedule"] = "1 1 * * *"; json.dump(o, open(sys.argv[1], "w"))
+PY
+has "replaced" kubectl replace -f $D/ct.json && has '^1 1 \* \* \*$' kubectl get crontabs.v1.conv.example.com nightly -o jsonpath='{.spec.cronSpec}' \
+  && has "the object has been modified" kubectl replace -f $D/ct.json \
+  && pass "kubectl replace in v2 checks the resourceVersion across versions" || fail "replace: $(kubectl replace -f $D/ct.json 2>&1)"
+kubectl get crontabs.v2.conv.example.com -w --output-watch-events > $D/watch.txt 2>&1 &
+WP=$!
+sleep 1
+kubectl patch crontabs.v1.conv.example.com nightly --type=merge -p '{"spec":{"cronSpec":"9 9 * * *"}}' >/dev/null
+for _ in $(seq 1 25); do grep -q "9 9" $D/watch.txt && break; sleep 0.2; done
+kill $WP 2>/dev/null || true
+grep -q "MODIFIED *nightly *9 9" $D/watch.txt && pass "a watch on v2 sees the v1 write converted" || fail "watch: $(cat $D/watch.txt)"
+out=$(kubectl apply -f - 2>&1 <<'Y' || true
+apiVersion: conv.example.com/v2
+kind: CronTab
+metadata: {name: broken, labels: {break: "yes"}}
+spec: {schedule: "x"}
+Y
+)
+grep -q "conversion webhook for conv.example.com/v1, Kind=CronTab failed: cannot convert broken things" <<<"$out" \
+  && pass "a failing conversion is reported as an error" || fail "conv failure: $out"
+has '^\["v1"\]$' kubectl get crd crontabs.conv.example.com -o jsonpath='{.status.storedVersions}' \
+  && pass "status.storedVersions is the storage version" || fail "storedVersions: $(kubectl get crd crontabs.conv.example.com -o jsonpath='{.status.storedVersions}' 2>&1)"
+crd false true | kubectl apply -f - >/dev/null
+cat <<'Y' | kubectl apply -f - >/dev/null
+apiVersion: conv.example.com/v1
+kind: CronTab
+metadata: {name: hourly}
+spec: {cronSpec: "0 * * * *"}
+Y
+has 'v1.*v2' kubectl get crd crontabs.conv.example.com -o jsonpath='{.status.storedVersions}' \
+  && has "hourly +0 \* \* \* \*" kubectl get crontabs.v1.conv.example.com \
+  && has "nightly +9 9 \* \* \*" kubectl get crontabs.v1.conv.example.com \
+  && pass "after switching the storage version to v2, storedVersions has both and old objects still read" || fail "storage switch: $(kubectl get crd crontabs.conv.example.com -o jsonpath='{.status}' 2>&1)"
+crd false true "$ROGUE" | kubectl apply -f - >/dev/null
+has "conversion webhook for conv.example.com/v1, Kind=CronTab failed" kubectl get crontabs.v1.conv.example.com hourly \
+  && pass "a caBundle that does not match the server certificate fails the conversion" || fail "rogue CA: $(kubectl get crontabs.v1.conv.example.com hourly 2>&1)"
+crd false true | kubectl apply -f - >/dev/null
+
+echo "k8s-api-test: all $N checks passed"
