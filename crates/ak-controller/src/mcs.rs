@@ -879,6 +879,9 @@ pub fn serve(l: TcpListener, st: Shared) {
                 eprintln!(
                     "[mcs] gateway refused a connection from {peer_addr}: certificate {serial} of cluster {peer:?} is revoked"
                 );
+                // 先把请求读完再回 403：不读就关连接，接收缓冲里没读的请求会让内核回 RST，
+                // 对方可能连这个 403 都收不到，只看到连接被重置
+                let _ = crate::api::read_req(&mut tls);
                 let _ = crate::api::write_resp(
                     &mut tls,
                     &text(

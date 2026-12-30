@@ -219,7 +219,7 @@ echo "    heavy (750m) $H ms, light (250m) $L ms of CPU in the same 8 s"
 [[ -n $H && -n $L && $L -gt 0 ]] && python3 -c "import sys; r=$H/$L; sys.exit(0 if 2.0 <= r <= 5.0 else 1)" \
   && pass "CPU time is shared by requests.cpu weight at the same priority: $H ms vs $L ms (ratio $(python3 -c "print(round($H/$L, 2))"), weights 768:256)" \
   || fail "CPU shares: heavy $H ms, light $L ms"
-grep -qE "exited with code 0 .*cpu weight 768\)" "$OUT/lk-node.log" && grep -qE "exited with code 0 .*cpu weight 256\)" "$OUT/lk-node.log" \
+grep -qE "exited with code 0 .*cpu weight 768[,)]" "$OUT/lk-node.log" && grep -qE "exited with code 0 .*cpu weight 256[,)]" "$OUT/lk-node.log" \
   && pass "the node log shows each Pod's CPU weight" || fail "weights in the node log"
 # limits.cpu 300m：两个线程空转 5 秒，只能拿到大约 300m × 5 s = 1500 ms
 ok_run cpu-limit '[ktest, spin, "0", "5", "2"]' "^spin: " "a Pod with limits.cpu 300m runs" "    resources: {requests: {cpu: 300m}, limits: {cpu: 300m}}"
