@@ -4,6 +4,7 @@
 # 环境变量：AK_KERNEL 内核路径，AK_LOGDIR 日志目录，AK_CONSOLE=stdio 控制台输出到 stdout，
 #           AK_NODE_TOKEN 加入集群的引导令牌（控制面开了 --node-token 时需要），
 #           AK_NET=1 用 virtio-net 网卡 + TCP/IP 连控制面（节点有 IP，Agent 能用 http 工具），
+#           AK_HOSTFWD="tcp:127.0.0.1:P-:NODEPORT …" 再把宿主机的端口转到节点的上联地址（QEMU user 网络的 hostfwd），
 #           AK_PODNET=127.0.0.1:47100 再加一块网卡接到这台宿主机的 Pod 网络交换机（akd --pod-net 或 ak-podnet），
 #           交换机之间经覆盖网络互联时，不同宿主机上的节点也直连；交换机在别的机器上时用 AK_PODNET_LOCAL=本机地址，
 #           AK_PODNET_NAME=名字 给 Pod 网络起名字（默认 l2；名字不同的节点不直连，经控制面转发），
@@ -55,7 +56,11 @@ elif [[ "${AK_NET:-0}" == 1 ]]; then
     [[ "$ip" == 127.* ]] && ip=10.0.2.2
     CPS+=("$ip:$p")
   done
-  LINK=(-serial null -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=)
+  # AK_HOSTFWD="tcp:127.0.0.1:16230-:30180 udp:127.0.0.1:16231-:30181"：宿主机的端口转到节点的上联地址
+  # （测节点自己的地址上的 NodePort 用）
+  FWD=""
+  for f in ${AK_HOSTFWD:-}; do FWD="$FWD,hostfwd=$f"; done
+  LINK=(-serial null -netdev "user,id=n0$FWD" -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=)
   CMDLINE="node=$NAME cp=$(IFS=,; echo "${CPS[*]}")"
 else
   # 串口链路只能接一个控制面地址（取第一个）

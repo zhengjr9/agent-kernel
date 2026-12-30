@@ -353,6 +353,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         image: job.img.is_some(),
         invokes: alloc::collections::VecDeque::new(),
         ctr_kills: alloc::collections::VecDeque::new(),
+        lanes: Default::default(),
     };
     // 节点磁盘上的卷的根目录：hostPath（DirectoryOrCreate）0755，local-path 卷 0777，都属于 root
     host.plat.fs_cred(0, 0);
@@ -400,6 +401,20 @@ pub(crate) fn run_unlocked(
     let e = ak_vm::run(prog, Vec::new(), lim, &mut Released::new(host, rt));
     rt.lock();
     e
+}
+
+/// 拿着锁调用：放开锁跑 `par` 的一条线，返回时又拿着锁（见 lanes.rs）。
+pub(crate) fn run_lane_unlocked(
+    p: &Program,
+    lane: &ak_vm::Lane,
+    lim: &Limits,
+    host: &mut TaskHost<'_>,
+    rt: &'static dyn Runtime,
+) -> ak_vm::LaneOut {
+    rt.unlock();
+    let o = ak_vm::run_lane(p, lane, lim, &mut Released::new(host, rt));
+    rt.lock();
+    o
 }
 
 /// 在大锁外执行程序时给虚拟机的宿主：每个回调拿锁再交给真正的 `TaskHost`。
@@ -493,5 +508,16 @@ impl Host for Released<'_, '_> {
         self.rt.lock();
         self.host.flush(out);
         self.rt.unlock();
+    }
+    fn par(
+        &mut self,
+        p: &Program,
+        lanes: &[ak_vm::Lane],
+        lim: &Limits,
+    ) -> Option<Vec<ak_vm::LaneOut>> {
+        self.rt.lock();
+        let r = self.host.par(p, lanes, lim);
+        self.rt.unlock();
+        r
     }
 }

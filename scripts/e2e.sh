@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 端到端演示 + 测试：控制面 + 2 个 QEMU 内核节点 + 1 个模拟 VMX 节点。
-# 覆盖：注册、调度、Agent 记忆（按 Pod 隔离、共享作用域）、ask、模型驱动的 Agent 循环、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
+# 覆盖：注册、调度、Agent 记忆（按 Pod 隔离、共享作用域）、ask、内核节点上的 par、模型驱动的 Agent 循环、能力拒绝、燃料耗尽、AI Agent Hook 拦截与审计、
 #       require=vmx 放置、节点掉线后任务重排。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -55,6 +55,9 @@ expect "agent memory is private to each pod" "been run 1 time" "$($A run example
 $A run examples/memory.ak --caps kv --kv-scope runs --node kernel-2 --wait >/dev/null
 expect "a shared memory scope is kept by the control plane across pods and nodes" "been run 2 time" "$($A run examples/memory.ak --caps kv --kv-scope runs --node kernel-1 --wait)"
 expect "ask goes through control plane" "answer for kernel-1" "$($A run examples/ask.ak --caps ask --node kernel-1 --wait)"
+# par：两条线同时问模型（每次 4 秒），在内核节点上一起等，一共 4 秒多而不是 8 秒
+out=$(echo 'ms -> t0 [ [: "a" ask ;] [: "b" ask ;] ] par >json emit ms t0 - 7000 < if " concurrent" else " sequential" then emit' | $A run - --caps ask --node kernel-1 --wait)
+expect "par runs two asks at once on a kernel node" '["answer for kernel-1","answer for kernel-1"] concurrent' "$out"
 expect "capability denied" "capability denied" "$(echo '"q" ask .' | $A run - --node kernel-1 --wait)"
 expect "fuel limit" "out of fuel" "$(echo 'begin 0 until' | $A run - --fuel 5000 --node kernel-1 --wait)"
 long=$(printf 'x%.0s' $(seq 1 250))

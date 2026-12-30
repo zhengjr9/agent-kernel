@@ -198,6 +198,8 @@ struct Waiter {
     /// 请求 / 回答：收到以后把回信的主题清掉，回答里只要正文
     inbox: bool,
     ms: u64,
+    /// 等的是任务里的一条线（`par`、并行的工具调用）：回答带上它的 `lane=`（lanes.rs）
+    lane: Option<(u64, u64)>,
 }
 
 fn waiters() -> std::sync::MutexGuard<'static, Vec<Waiter>> {
@@ -271,7 +273,12 @@ fn wake(s: &mut State, ns: &str, topic: &str) {
                 } else {
                     m.json(topic)
                 };
-                s.send_after_commit(&w.node, answer_text(w.task, &text));
+                let line = answer_text(w.task, &text);
+                let line = match w.lane {
+                    Some((t, k)) => crate::lanes::tag(line, t, k),
+                    None => line,
+                };
+                s.send_after_commit(&w.node, line);
                 if is_queue(topic) {
                     break;
                 }
@@ -395,6 +402,7 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
                             deadline: Instant::now() + Duration::from_millis(ms),
                             inbox: false,
                             ms,
+                            lane: crate::lanes::current(),
                         });
                         Ok(None)
                     }
@@ -442,6 +450,7 @@ pub fn on_request(s: &mut State, st: &Shared, node: &str, m: &Msg, tx: &mpsc::Se
                         deadline: Instant::now() + Duration::from_millis(ms),
                         inbox: true,
                         ms,
+                        lane: crate::lanes::current(),
                     });
                     Ok(None)
                 }
@@ -666,6 +675,8 @@ fn delegate(s: &mut State, st: &Shared, node: &str, task: u64, m: &Msg, tx: &mps
     }
     let (st, ns, pname, name) = (st.clone(), ns, pname, name);
     let _ = tx;
+    // 委派的是任务里的一条线（并行的工具调用）：回答和 KEEPALIVE 带上它的 `lane=`（lanes.rs）
+    let lane = crate::lanes::current();
     std::thread::spawn(move || {
         let mut last = Instant::now();
         let answer = |s: &mut State, line: String| {
@@ -674,6 +685,10 @@ fn delegate(s: &mut State, st: &Shared, node: &str, task: u64, m: &Msg, tx: &mps
                 .get(&task)
                 .and_then(|t| t.node.clone())
                 .unwrap_or_default();
+            let line = match lane {
+                Some((t, k)) => crate::lanes::tag(line, t, k),
+                None => line,
+            };
             s.send_after_commit(&node, line);
         };
         loop {
@@ -738,7 +753,11 @@ fn delegate(s: &mut State, st: &Shared, node: &str, task: u64, m: &Msg, tx: &mps
                     .and_then(|t| t.node.clone())
                     .unwrap_or_default();
                 if let Some(n) = s.nodes.get(&node) {
-                    n.send(Line::new("KEEPALIVE").num("task", task).finish());
+                    let l = Line::new("KEEPALIVE").num("task", task).finish();
+                    n.send(match lane {
+                        Some((t, k)) => crate::lanes::tag(l, t, k),
+                        None => l,
+                    });
                 }
             }
         }

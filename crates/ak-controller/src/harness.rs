@@ -2104,8 +2104,72 @@ fn model_tool(
     }
 }
 
-/// 执行模型这一轮要的工具调用（恢复时跳过已经有结果的）。节点上的工具按顺序一个个执行（节点 agent
-/// 是单线程的），MCP 工具在节点授权以后各开一个线程并行执行。每个结果一有就记进持久状态。
+/// 发给节点的一个调用：(第几个, TOOLCALL 编号, 工具词, 参数, 开始时间, 碰的资源)
+type NodeCall = (
+    usize,
+    u64,
+    String,
+    Vec<String>,
+    Instant,
+    crate::toolwaves::Res,
+);
+
+/// 一批彼此独立的节点调用：一起发出去、一起等（每个调用一个等待的线程），结果按模型给的顺序记。
+/// 做完清空 `wave`
+fn run_wave(
+    st: &Shared,
+    pod: &Pod,
+    trace: &str,
+    slot: &Arc<Mutex<mpsc::Sender<String>>>,
+    lp: &mut Loop,
+    wave: &mut Vec<NodeCall>,
+) -> Result<(), String> {
+    if wave.is_empty() {
+        return Ok(());
+    }
+    let calls = std::mem::take(wave);
+    let results: Vec<(bool, String, u64)> = thread::scope(|sc| {
+        let hs: Vec<_> = calls
+            .iter()
+            .map(|(_, call, word, a, start, _)| {
+                sc.spawn(move || {
+                    let r = node_tool(st, pod, slot, *call, word, a);
+                    (r.0, r.1, start.elapsed().as_millis() as u64)
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or((false, "tool call panicked".into(), 0)))
+            .collect()
+    });
+    let mut lost: Option<String> = None;
+    for ((i, ..), (ok, out, ms)) in calls.iter().zip(results) {
+        match settled((ok, out)) {
+            Ok((ok, out)) => finish_call(st, pod, trace, lp, *i, ok, out, ms),
+            // Pod 重新调度了 / 不再是主副本：不记这一次（恢复时按“发出去了没有结果”处理）
+            Err(e) => {
+                lost.get_or_insert(e);
+            }
+        }
+    }
+    save_loop(st, pod, lp)?;
+    // 有副作用的调用一有结果就落下来：这之后 akd 重启，它不会被当成“结果未知”
+    let effect = calls.iter().any(|(i, ..)| lp.calls[*i].effect);
+    if effect && !hstore::durable(st) && !hstore::writable(&st.lock().unwrap(), pod.epoch) {
+        return Err(LOST.into());
+    }
+    match lost {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// 执行模型这一轮要的工具调用（恢复时跳过已经有结果的）。节点上的工具（不是 `model:` 的）按模型给的
+/// 顺序分批（toolwaves.rs：互相影响的调用——同一个键、同一个 URL 的写——不在同一批），每个分好编号、
+/// 记下“已经发出”（有副作用的先落盘），一批一起发给节点，节点并发执行（并发模式的节点每个调用一条线，
+/// 见 ak-agent 的 lanes.rs；老的节点照旧按顺序做）；
+/// MCP 工具在节点授权以后各开一个线程并行执行；`model:` 的（ask_model / chat_send / sub_agent）
+/// 按顺序当场做。结果按模型给的顺序记进执行记录和下一次的模型请求。副作用之间没有先后。
 #[allow(clippy::too_many_arguments)]
 fn exec_calls(
     st: &Shared,
@@ -2152,6 +2216,8 @@ fn exec_calls(
         lp.calls[i].call = 0;
     }
     let mut threads: Vec<(usize, thread::JoinHandle<(bool, String)>, Instant)> = Vec::new();
+    // 这一批发给节点的调用（见 run_wave）
+    let mut node_calls: Vec<NodeCall> = Vec::new();
     for i in 0..lp.calls.len() {
         if lp.calls[i].result.is_some() {
             continue;
@@ -2172,12 +2238,23 @@ fn exec_calls(
             Some(Route::Node { word, params }) => match positional(params, &args) {
                 Err(e) => finish_call(st, pod, trace, lp, i, false, e, 0),
                 Ok(a) => {
+                    if !word.starts_with("model:") {
+                        // 节点上的工具：和这一批里的调用互相影响（同一个键、同一个 URL……）时先做完这一批
+                        let res = crate::toolwaves::resource(word, &a);
+                        if node_calls
+                            .iter()
+                            .any(|(.., r)| crate::toolwaves::conflict(r, &res))
+                        {
+                            run_wave(st, pod, trace, slot, lp, &mut node_calls)?;
+                        }
+                        let call = begin_call(st, pod, lp, i)?;
+                        node_calls.push((i, call, word.clone(), a, start, res));
+                        continue;
+                    }
+                    // 模型的工具（ask_model、sub_agent……）当场按顺序做：前面的那一批先做完
+                    run_wave(st, pod, trace, slot, lp, &mut node_calls)?;
                     let call = begin_call(st, pod, lp, i)?;
-                    let (ok, out) = if word.starts_with("model:") {
-                        model_tool(st, pod, cfg, trace, slot, routes, call, word, &a)?
-                    } else {
-                        settled(node_tool(st, pod, slot, call, word, &a))?
-                    };
+                    let (ok, out) = model_tool(st, pod, cfg, trace, slot, routes, call, word, &a)?;
                     let ms = start.elapsed().as_millis() as u64;
                     finish_call(st, pod, trace, lp, i, ok, out, ms);
                     save_loop(st, pod, lp)?;
@@ -2227,6 +2304,12 @@ fn exec_calls(
                 }
             }
         }
+    }
+    if let Err(e) = run_wave(st, pod, trace, slot, lp, &mut node_calls) {
+        for (_, j, _) in threads {
+            let _ = j.join();
+        }
+        return Err(e);
     }
     for (i, j, start) in threads {
         let (ok, t) = j.join().unwrap_or((false, "MCP call panicked".into()));

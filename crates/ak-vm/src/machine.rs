@@ -276,10 +276,15 @@ impl<'a> M<'a> {
     // ------------------------------------------------------------ 主循环
 
     pub fn exec(&mut self, p: &Program, host: &mut dyn Host) -> Result<(), String> {
+        self.exec_fault(p, host).map_err(fault_message)
+    }
+
+    /// 同上，没接住的错误原样返回（`par` 的线要把可接的错误带回去）
+    pub fn exec_fault(&mut self, p: &Program, host: &mut dyn Host) -> R<()> {
         loop {
             match self.steps(p, host) {
                 Ok(()) => return Ok(()),
-                Err(Fault::Fatal(e)) => return Err(e),
+                Err(Fault::Fatal(e)) => return Err(Fault::Fatal(e)),
                 Err(Fault::Catch(v)) => match self.tries.pop() {
                     Some(t) => {
                         // 回到 try 时的样子，错误值放在栈顶，跳到 catch
@@ -290,10 +295,10 @@ impl<'a> M<'a> {
                         self.marks.truncate(t.marks);
                         self.pc = t.handler;
                         if let Err(f) = self.push(v) {
-                            return Err(fault_message(f));
+                            return Err(f);
                         }
                     }
-                    None => return Err(fault_message(Fault::Catch(v))),
+                    None => return Err(Fault::Catch(v)),
                 },
             }
         }
@@ -536,6 +541,7 @@ impl<'a> M<'a> {
                     };
                     self.call_xt(p, &xt)?
                 }
+                Op::Par => self.par(p, host)?,
                 Op::Recurse(start) => {
                     // 匿名词调自己：把这一层捕获的值（现在的值）再传进去
                     let Some(Op::EnterQ(_, caps)) = p.code.get(*start) else {
@@ -577,6 +583,104 @@ impl<'a> M<'a> {
             self.push(v.clone())?;
         }
         self.enter_frame(xt.addr)
+    }
+
+    /// `par` ( [xt …] -- [结果 …] )：每个执行令牌是一条线，宿主并发跑（见 [`Host::par`]），
+    /// 不并发的宿主上按顺序跑。结果按线的顺序；有线没接住错误时 `par` 抛出第一条（按顺序）线的错误，
+    /// 接不住的错误（燃料、内存、取消）直接结束程序。线的输出按顺序接到后面。
+    /// 燃料：每条线最多用 `par` 开始时剩下的燃料，结束后加起来扣，超了是 out of fuel。
+    fn par(&mut self, p: &Program, host: &mut dyn Host) -> R<()> {
+        let items = match self.pop()? {
+            Value::List(l) => l.items().to_vec(),
+            v => {
+                return Err(format!(
+                    "'par' needs a list of execution tokens, got {}",
+                    v.type_name()
+                )
+                .into())
+            }
+        };
+        if items.len() > crate::MAX_LANES {
+            return Err(format!("'par' runs at most {} lanes", crate::MAX_LANES).into());
+        }
+        let mut lanes = Vec::new();
+        for (index, v) in items.into_iter().enumerate() {
+            let xt = match v {
+                Value::Xt(x) => x,
+                v => {
+                    return Err(format!(
+                        "'par' needs execution tokens ([: … ;] or ' word), got {}",
+                        v.type_name()
+                    )
+                    .into())
+                }
+            };
+            match p.code.get(xt.addr) {
+                Some(Op::EnterQ(_, caps)) if caps.len() == xt.caps.len() => {}
+                Some(Op::Enter(_)) if xt.caps.is_empty() => {}
+                _ => return Err("bad execution token".into()),
+            }
+            lanes.push(crate::Lane {
+                index,
+                xt,
+                globals: self.globals.clone(),
+            });
+        }
+        let left = self.lim.fuel.saturating_sub(self.fuel_used);
+        let lim = Limits {
+            fuel: left,
+            max_out: self.lim.max_out.saturating_sub(self.out.len()),
+            max_mem: if self.lim.max_mem > 0 {
+                self.lim
+                    .max_mem
+                    .saturating_sub(self.mem + self.out.len())
+                    .max(1)
+            } else {
+                0
+            },
+            ..*self.lim
+        };
+        host.flush(&self.out);
+        let outs = match host.par(p, &lanes, &lim) {
+            Some(o) if o.len() == lanes.len() => o,
+            Some(_) => {
+                return Err(Fault::Fatal(
+                    "par: host returned the wrong number of lanes".into(),
+                ))
+            }
+            None => lanes.iter().map(|l| run_lane(p, l, &lim, host)).collect(),
+        };
+        let mut results = Vec::new();
+        let mut first: Option<Fault> = None;
+        let mut fuel = 0u64;
+        for o in outs {
+            fuel = fuel.saturating_add(o.fuel_used);
+            self.write(&o.out)?;
+            match o.result {
+                Ok(v) => results.push(v),
+                Err(crate::LaneError::Fatal(e)) => return Err(Fault::Fatal(e)),
+                Err(crate::LaneError::Catch(v)) => {
+                    if first.is_none() {
+                        first = Some(Fault::Catch(v));
+                    }
+                    results.push(Value::Null);
+                }
+            }
+        }
+        self.fuel_used = self.fuel_used.saturating_add(fuel);
+        if self.fuel_used > self.lim.fuel {
+            return Err(Fault::Fatal("out of fuel".into()));
+        }
+        if let Some(f) = first {
+            return Err(f);
+        }
+        self.push(Value::list(results))?;
+        // 像工具调用一样：par 做完是一个检查点（线里不做检查点，恢复时整个 par 重跑，
+        // 线里有副作用的调用按各自的幂等键去重）
+        if host.wants_checkpoint() {
+            host.checkpoint(crate::snapshot::save(p, self));
+        }
+        Ok(())
     }
 
     /// `for` 当前这一项压栈：列表是元素，映射是键和值
@@ -632,6 +736,31 @@ impl<'a> M<'a> {
 }
 
 const TOOL_FUEL: u64 = 10;
+
+/// 跑一条 `par` 的线：新的虚拟机，命名值是拷贝，执行令牌返回到程序末尾的 Halt。
+pub(crate) fn run_lane(
+    p: &Program,
+    lane: &crate::Lane,
+    lim: &Limits,
+    host: &mut dyn Host,
+) -> crate::LaneOut {
+    let mut m = M::new(p, lim);
+    m.globals = lane.globals.clone();
+    m.mem = m.exact_mem();
+    // 程序最后一条是 Halt（compile 加的）：执行令牌返回到那里就停
+    m.pc = p.code.len().saturating_sub(1);
+    let r = match m.call_xt(p, &lane.xt).and_then(|()| m.exec_fault(p, host)) {
+        Ok(()) => Ok(()),
+        Err(Fault::Catch(v)) => Err(crate::LaneError::Catch(v)),
+        Err(Fault::Fatal(e)) => Err(crate::LaneError::Fatal(e)),
+    };
+    let result = r.map(|()| m.stack.last().cloned().unwrap_or(Value::Null));
+    crate::LaneOut {
+        result,
+        out: core::mem::take(&mut m.out),
+        fuel_used: m.fuel_used,
+    }
+}
 
 /// 没接住的错误变成任务的错误信息（和以前的格式一样：工具错误是 `工具: 原因`）。
 pub(crate) fn fault_message(f: Fault) -> String {

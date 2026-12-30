@@ -623,6 +623,33 @@ impl PodNet {
         Ok(())
     }
 
+    /// Pod 网络上节点自己的地址（节点端口开在这里，见 main.rs 的 node_port_open）
+    pub fn node_ip(&self) -> Option<String> {
+        self.ip.map(|a| text(&a.into()))
+    }
+
+    /// 只关掉一种协议（同一个节点端口 TCP 和 UDP 可以各开一个）
+    pub fn unlisten_proto(&mut self, ip: &str, port: u16, udp: bool) {
+        let Some(key) = (if ip.is_empty() { self.ip } else { parse_ip(ip) }) else {
+            return;
+        };
+        let Some(i) = self.find(key) else { return };
+        let mut k = 0;
+        while k < self.listeners.len() {
+            let l = &self.listeners[k];
+            if l.ns == key && l.port == port && (l.kind == Kind::Udp) == udp {
+                let l = self.listeners.remove(k);
+                match l.kind {
+                    Kind::Tcp(_) => self.ns[i].sockets.get_mut::<tcp::Socket>(l.h).abort(),
+                    Kind::Udp => self.udp_peers.retain(|p| p.2 != l.h || p.1 != key),
+                }
+                self.ns[i].sockets.remove(l.h);
+                continue;
+            }
+            k += 1;
+        }
+    }
+
     pub fn unlisten(&mut self, ip: &str, port: u16) {
         let Some(key) = (if ip.is_empty() { self.ip } else { parse_ip(ip) }) else {
             return;
@@ -1130,7 +1157,7 @@ impl TcpStack for PodNet {
 
 /// 收完整的 HTTP/1.1 请求（头 + Content-Length 那么长的体）才返回。
 /// 返回 (方法, 路径, X-AK-Source, 请求体)。
-fn parse_request(buf: &[u8]) -> Option<(String, String, String, String)> {
+pub(crate) fn parse_request(buf: &[u8]) -> Option<(String, String, String, String)> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = core::str::from_utf8(&buf[..end]).ok()?;
     let mut lines = head.split("\r\n");

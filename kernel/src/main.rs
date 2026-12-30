@@ -35,6 +35,7 @@ mod pci;
 mod podnet;
 mod process;
 mod pvh;
+// 上联网卡上的节点端口（NodePort）
 mod rng;
 mod rt;
 mod rtc;
@@ -42,6 +43,7 @@ mod sandbox;
 mod sched;
 mod schedtest;
 mod selftest;
+mod uplinkport;
 #[macro_use]
 mod serial;
 mod smp;
@@ -256,12 +258,53 @@ impl Platform for KernelPlatform {
         }
     }
     fn accept(&mut self) -> Option<ak_agent::Incoming> {
-        podnet::get()?.accept()
+        podnet::get()
+            .and_then(|p| p.accept())
+            .or_else(uplinkport::accept)
     }
     fn respond(&mut self, conn: u32, code: u16, body: &str) {
+        if conn & uplinkport::CONN_BIT != 0 {
+            uplinkport::respond(conn, code, body);
+            return;
+        }
         if let Some(p) = podnet::get() {
             p.respond(conn, code, body);
         }
+    }
+    // 节点端口（NodePort）开在上联网卡的地址和 Pod 网络上节点的地址上
+    fn node_port_open(
+        &mut self,
+        port: u16,
+        proto: ak_agent::Proto,
+    ) -> Result<alloc::vec::Vec<String>, String> {
+        let mut addrs = alloc::vec::Vec::new();
+        let mut errs = alloc::vec::Vec::new();
+        if let Some(p) = podnet::get() {
+            match p.listen("", port, proto) {
+                Ok(()) => addrs.extend(p.node_ip()),
+                Err(e) => errs.push(e),
+            }
+        }
+        if net::get().is_some_and(|n| n.ip.is_some()) {
+            match uplinkport::listen(port, proto) {
+                Ok(a) => addrs.push(a),
+                Err(e) => errs.push(e),
+            }
+        }
+        if addrs.is_empty() {
+            return Err(if errs.is_empty() {
+                String::from("this node has no network address")
+            } else {
+                errs.join("; ")
+            });
+        }
+        Ok(addrs)
+    }
+    fn node_port_close(&mut self, port: u16, udp: bool) {
+        if let Some(p) = podnet::get() {
+            p.unlisten_proto("", port, udp);
+        }
+        uplinkport::unlisten(port, udp);
     }
     // 每个 Pod 一个网络命名空间（podnet.rs）
     fn netns_up(&mut self, ip4: &str, ip6: &str) {

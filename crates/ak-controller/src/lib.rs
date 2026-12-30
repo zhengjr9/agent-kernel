@@ -40,6 +40,7 @@ pub mod eval;
 pub mod exec;
 pub mod extres;
 pub mod fed;
+pub mod fieldsel;
 pub mod gateway;
 pub mod governance;
 pub mod ha;
@@ -51,9 +52,9 @@ pub mod ingress;
 pub mod json;
 pub mod k8s;
 pub mod k8s_api;
+pub mod lanes;
 pub mod lease;
 // type: LoadBalancer 的地址分配和转发（相当于 MetalLB）
-pub mod fieldsel;
 pub mod lb;
 pub mod llm;
 pub mod mcp;
@@ -64,6 +65,8 @@ pub mod modelcfg;
 pub mod netpol;
 pub mod netsvc;
 pub mod nodeport;
+// 每个节点自己的地址上的 NodePort（节点转来的请求在这里选端点）
+pub mod nodeports;
 pub mod oci;
 pub mod openapi;
 pub mod overlay;
@@ -96,6 +99,8 @@ pub mod storage;
 pub mod strict;
 pub mod tokens;
 pub mod toolquota;
+// 模型一轮里的工具调用分批并发（harness.rs）
+pub mod toolwaves;
 pub mod topology;
 pub mod track;
 pub mod tz;

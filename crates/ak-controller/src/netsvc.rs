@@ -1021,6 +1021,7 @@ pub fn invoke_conn(
     if !n.send(line) {
         return Err("endpoint node is not connected".into());
     }
+    crate::lanes::remember(format!("invoke:{call}"));
     s.invokes.insert(call, to);
     Ok(())
 }
@@ -1029,15 +1030,17 @@ pub fn finish_invoke(s: &mut State, call: u64, code: u16, body: &str) {
     match s.invokes.remove(&call) {
         Some(crate::state::Invoke::Task { node, task }) => {
             if let Some(n) = s.nodes.get(&node) {
-                n.send(
+                n.send(crate::lanes::recall(
+                    &format!("invoke:{call}"),
                     ak_proto::Line::new("ANSWER")
                         .num("task", task)
                         .text("text", &format!("{code}\n{body}"))
                         .finish(),
-                );
+                ));
             }
         }
         Some(crate::state::Invoke::Waiter(w)) => {
+            crate::lanes::forget(&format!("invoke:{call}"));
             let _ = w.send((code, body.to_string()));
         }
         None => {}
