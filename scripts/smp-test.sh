@@ -21,6 +21,7 @@ cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 N=0
 pass() { N=$((N + 1)); printf '  PASS %s\n' "$1"; }
+skip() { printf '  SKIP %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; echo "--- akd log"; tail -20 target/smp-akd.log || true; for f in "$LOGS"/*.log; do echo "--- $f"; tail -25 "$f"; done; exit 1; }
 wait_for() {
   local what=$1 t=$2; shift 2
@@ -71,7 +72,7 @@ echo "== cluster: akd + smp-a (2 cpus, 2 slots) + smp-b (1 cpu, 2 slots)"
 ./target/release/akd --api $API --nodes $GW --pod-net $POD 2>>target/smp-akd.log &
 PIDS+=($!)
 sleep 0.5
-AK_NET=1 AK_CPUS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
+AK_NET=1 AK_CPUS=2 AK_MEM=512M AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
 PIDS+=($!)
 AK_NET=1 AK_CPUS=1 AK_SLOTS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-b $GW >/dev/null 2>&1 &
 PIDS+=($!)
@@ -121,16 +122,25 @@ if [[ "${AK_SMP_STRICT:-0}" == 1 ]]; then
   [[ $SPEED_VS1 -ge 150 ]] && pass "2 cpus: at least 1.5x the throughput of one pod" || fail "speedup only ${SPEED_VS1}%"
 fi
 
-echo "== L2 sandbox pods on a 2-cpu node (pinned to the boot cpu, one at a time) next to a busy pod"
+echo "== L2 sandbox pods on a 2-cpu node next to a busy pod (AMD: two guest slots, any cpu; Intel: the boot cpu, one at a time)"
+L2P='"\"l2:\" emit node emit \" \" emit ms . 0 1000000 0 do 1 + loop drop ms ."'
+{ printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-a}\nspec:\n  nodeName: smp-a\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n---\n' "$L2P"
+  printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-b}\nspec:\n  nodeName: smp-a\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n' "$L2P"
+} | $A apply -f - >/dev/null
 pod l2-busy smp-a "$W"
-pod l2-a smp-a '"\"l2:\" emit node emit 0 300000 0 do 1 + loop drop"' '  runtimeClassName: l2
-'
-pod l2-b smp-a '"\"l2:\" emit node emit 0 300000 0 do 1 + loop drop"' '  runtimeClassName: l2
-'
 waitp 120 l2-busy l2-a l2-b || fail "L2 pods: $($A get pods)"
 has '^l2:smp-a' $A logs l2-a && has '^l2:smp-a' $A logs l2-b && pass "two runtimeClassName: l2 pods ran in the L2 sandbox next to a CPU-bound pod" \
   || fail "l2 logs: $($A logs l2-a) / $($A logs l2-b)"
 [[ $(grep -cE "task [0-9]+: start \(.*runtime=l2" $LOGS/smp-a.log) -ge 2 ]] && pass "L2 tasks started with runtime=l2" || fail "no runtime=l2 in the log"
+if grep -qE "\[l2\] +sandbox runtime ready \(runtimeClassName: l2, [2-9] guest slot\(s\), any cpu\)" $LOGS/smp-a.log; then
+  read -r _ a0 a1 <<<"$(span l2-a)"
+  read -r _ b0 b1 <<<"$(span l2-b)"
+  echo "    l2-a $a0..$a1, l2-b $b0..$b1 (node ms clock)"
+  [[ $a0 -lt $b1 && $b0 -lt $a1 ]] && pass "AMD: the two L2 guests ran at the same time (two slots, own second-level page tables)" \
+    || fail "L2 pods did not overlap: $a0..$a1 / $b0..$b1"
+else
+  skip "two L2 guests at once: $(grep -oE '\[l2\] +sandbox runtime[^$]*' $LOGS/smp-a.log | head -1)"
+fi
 
 echo "== preemption on a 1-cpu node: a busy loop does not starve a second pod or a serving pod"
 # 服务 Pod 的回答带上节点的毫秒时钟，忙循环 Pod 打印开始和结束的节点时钟：

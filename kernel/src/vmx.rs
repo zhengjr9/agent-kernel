@@ -311,9 +311,15 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
     let mut ok = true;
     let mut w = |f: u64, v: u64| ok &= vmwrite(f, v);
 
-    // 控制域：沙箱 guest 开 NMI 退出（bit 3）：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）
+    // 控制域：沙箱 guest 开 NMI 退出（bit 3）：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）；
+    // 外部中断退出（bit 0，不在退出时应答）：时钟中断让 guest 退出，中断留在本地 APIC 里，L1 开中断时处理，
+    // 调度器可以在这时抢占这个线程
     let nmi_exit = if sandbox && allowed1(pin_msr, 3) {
         1 << 3
+    } else {
+        0
+    } | if sandbox && allowed1(pin_msr, 0) {
+        1
     } else {
         0
     };
@@ -561,6 +567,7 @@ pub fn run_selftest(st: &VmxStatus) -> l2::Report {
 // ------------------------------------------------------------------ L2 沙箱（sandbox.rs 的 Intel 后端）
 
 const REASON_IO: u64 = 30;
+const REASON_EXTERNAL_INTERRUPT: u64 = 1;
 const REASON_RDMSR: u64 = 31;
 const REASON_WRMSR: u64 = 32;
 const EXIT_QUALIFICATION: u64 = 0x6400;
@@ -568,7 +575,7 @@ const EXIT_QUALIFICATION: u64 = 0x6400;
 /// EPT：第二层页表由 sandbox 维护（写时复制，4 KiB 粒度），这里只拼 EPTP。
 unsafe fn build_sandbox_ept(_base: u64, _size: u64, wb: bool) -> u64 {
     let memtype = if wb { 6u64 } else { 0 };
-    crate::sandbox::slpt_root() | (3 << 3) | memtype
+    crate::sandbox::slpt_root(0) | (3 << 3) | memtype
 }
 
 /// EPT 支持回写内存类型吗
@@ -585,7 +592,7 @@ pub fn invept() {
         }
         let all = cap & (1 << 26) != 0;
         let desc: [u64; 2] = [
-            crate::sandbox::slpt_root() | (3 << 3) | if ept_wb() { 6 } else { 0 },
+            crate::sandbox::slpt_root(0) | (3 << 3) | if ept_wb() { 6 } else { 0 },
             0,
         ];
         let kind: u64 = if all { 2 } else { 1 };
@@ -605,7 +612,7 @@ pub unsafe fn sandbox_setup(
 /// VMLAUNCH / VMRESUME，进入前放回 guest 的全部通用寄存器（含 RAX），退出后存下来。
 /// 返回 false 表示进入失败（没进 guest）。
 unsafe fn enter_regs(launched: bool) -> bool {
-    let regs = core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS) as u64;
+    let regs = crate::sandbox::regs_ptr(0) as u64;
     asm!(
         "push rbp",
         "push rbx",
@@ -671,7 +678,7 @@ unsafe fn enter_regs(launched: bool) -> bool {
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         out("r12") _, out("r13") _, out("r14") _, out("r15") _,
     );
-    (*core::ptr::addr_of!(crate::sandbox::GUEST_REGS)).0[7] == 0
+    (*crate::sandbox::regs_ptr(0)).0[7] == 0
 }
 
 pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
@@ -701,7 +708,7 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
                 let port = q >> 16 & 0xFFFF;
                 let input = q & 8 != 0;
                 if (0x3F8..0x400).contains(&port) && q & 0x30 == 0 {
-                    let regs = &mut (*core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS)).0;
+                    let regs = &mut (*crate::sandbox::regs_ptr(0)).0;
                     if input {
                         let v = if port == 0x3FD { 0x60 } else { 0 };
                         regs[0] = (regs[0] & !0xFF) | v;
@@ -715,6 +722,7 @@ pub fn sandbox_run(first: bool) -> crate::sandbox::Exit {
                 return Exit::Io(port);
             }
             return match reason {
+                REASON_EXTERNAL_INTERRUPT => Exit::Interrupt,
                 REASON_VMCALL => Exit::Hypercall,
                 REASON_HLT => Exit::Hlt,
                 REASON_RDMSR | REASON_WRMSR => Exit::Msr,

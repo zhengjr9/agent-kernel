@@ -22,8 +22,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
 
-/// guest 物理内存的模板放在宿主物理 128 MiB 起的 64 MiB，后面 32 MiB 是写时复制的私有页池
-/// （需要节点内存 ≥ 224 MiB）
+/// guest 物理内存的模板放在宿主物理 128 MiB 起的 64 MiB，后面每个槽 32 MiB 是写时复制的私有页池
+/// （一个槽要节点内存 ≥ 224 MiB，每多一个槽多 32 MiB）
 pub const GUEST_BASE: u64 = 0x0800_0000;
 pub const GUEST_SIZE: u64 = 64 << 20;
 pub const POOL_BASE: u64 = GUEST_BASE + GUEST_SIZE;
@@ -32,6 +32,10 @@ const GUEST_PAGES: usize = (GUEST_SIZE >> 12) as usize;
 const POOL_PAGES: usize = (POOL_SIZE >> 12) as usize;
 const PT_PAGES: usize = GUEST_PAGES / 512;
 const MAX_EXITS: u64 = 50_000_000;
+/// 一个节点最多同时跑几个 L2 guest（槽）：每个槽有自己的第二层页表、私有页池、寄存器和 VMCB，
+/// 模板大家共用（只读）。AMD 上槽数按 CPU 数和内存定，guest 可以在任何 CPU 上跑；Intel 上只有一个槽、
+/// 在启动处理器上（VMCS 换 CPU 要先 VMCLEAR，还没做）
+pub const MAX_SLOTS: usize = 4;
 
 extern "C" {
     static __kernel_start: u8;
@@ -207,13 +211,26 @@ pub fn guest_console(b: u8) {
 /// 下标：0 rax 1 rbx 2 rcx 3 rdx 4 rsi 5 rdi 6 rbp 7 (内部用) 8..15 r8..r15
 #[repr(C)]
 pub struct Regs(pub [u64; 16]);
-pub static mut GUEST_REGS: Regs = Regs([0; 16]);
+static mut GUEST_REGS: [Regs; MAX_SLOTS] = [const { Regs([0; 16]) }; MAX_SLOTS];
+
+/// 槽 `slot` 的 guest 寄存器（svm.rs / vmx.rs 进出 guest 时用）
+pub fn regs_ptr(slot: usize) -> *mut Regs {
+    unsafe { core::ptr::addr_of_mut!(GUEST_REGS[slot]) }
+}
 /// L2 guest 跑着时来的 NMI 引起的退出数（VMX 的 NMI exiting、SVM 拦截 NMI）：NMI 由 L1 处理
 pub static L2_NMI_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// L2 guest 跑着时来的外部中断（时钟等）引起的退出数：中断由 L1 处理，调度器可以借机抢占这个线程
+pub static L2_INTR_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 同时在跑的 L2 guest 数和见过的最大值
+pub static L2_RUNNING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static L2_MAX_RUNNING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// 第二层页表退出的统一表示
 pub enum Exit {
     Hypercall,
+    /// 外部中断（L1 开中断时处理），接着跑 guest
+    Interrupt,
     Hlt,
     Io(u64),
     Msr,
@@ -262,12 +279,21 @@ pub unsafe fn sidt() -> (u64, u16) {
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
 
-/// PML4、PDPT、PD 各一页，加上 32 页 PT（64 MiB / 4 KiB）
-static mut SLPT: [Page; 3 + PT_PAGES] = [const { Page([0; 4096]) }; 3 + PT_PAGES];
-/// 每个 guest 页的私有页下标 + 1（0 表示还映射在模板上）
-static mut PRIV: [u16; GUEST_PAGES] = [0; GUEST_PAGES];
-/// 私有页池已经用了多少页
-static mut USED: usize = 0;
+/// 每个槽：PML4、PDPT、PD 各一页，加上 32 页 PT（64 MiB / 4 KiB）
+static mut SLPT: [[Page; 3 + PT_PAGES]; MAX_SLOTS] =
+    [const { [const { Page([0; 4096]) }; 3 + PT_PAGES] }; MAX_SLOTS];
+/// 每个槽每个 guest 页的私有页下标 + 1（0 表示还映射在模板上）
+static mut PRIV: [[u16; GUEST_PAGES]; MAX_SLOTS] = [[0; GUEST_PAGES]; MAX_SLOTS];
+/// 每个槽的私有页池已经用了多少页
+static mut USED: [usize; MAX_SLOTS] = [0; MAX_SLOTS];
+/// 槽 1.. 有没有人用（槽 0 归 [`L2Runtime`] 本身，拿走它的人独占）
+static BUSY: [core::sync::atomic::AtomicBool; MAX_SLOTS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_SLOTS];
+
+/// 槽的私有页池的宿主物理地址
+fn pool_base(slot: usize) -> u64 {
+    POOL_BASE + slot as u64 * POOL_SIZE
+}
 
 /// 表项格式：AMD 的 NPT 是普通页表项（P/RW/US），Intel 的 EPT 是 R/W/X 加内存类型。
 #[derive(Clone, Copy)]
@@ -296,88 +322,88 @@ static mut FMT: Fmt = Fmt {
     wb: false,
 };
 
-fn page_pa(i: usize) -> u64 {
-    unsafe { (*core::ptr::addr_of!(SLPT))[i].0.as_ptr() as u64 }
+fn page_pa(slot: usize, i: usize) -> u64 {
+    unsafe { (*core::ptr::addr_of!(SLPT))[slot][i].0.as_ptr() as u64 }
 }
 
-unsafe fn pte(gpage: usize) -> *mut u64 {
-    ((*core::ptr::addr_of_mut!(SLPT))[3 + gpage / 512]
+unsafe fn pte(slot: usize, gpage: usize) -> *mut u64 {
+    ((*core::ptr::addr_of_mut!(SLPT))[slot][3 + gpage / 512]
         .0
         .as_mut_ptr() as *mut u64)
         .add(gpage % 512)
 }
 
-/// 每个任务开始时：整个窗口只读地映射到模板，私有页全部收回。
-unsafe fn reset_slpt(fmt: Fmt) {
+/// 每个任务开始时：整个窗口只读地映射到模板，这个槽的私有页全部收回。
+unsafe fn reset_slpt(slot: usize, fmt: Fmt) {
     FMT = fmt;
-    let t = &mut *core::ptr::addr_of_mut!(SLPT);
+    let t = &mut (*core::ptr::addr_of_mut!(SLPT))[slot];
     for p in t.iter_mut().take(3) {
         p.0.fill(0);
     }
-    (t[0].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(1)));
-    (t[1].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(2)));
+    (t[0].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(slot, 1)));
+    (t[1].0.as_mut_ptr() as *mut u64).write(fmt.table(page_pa(slot, 2)));
     for i in 0..PT_PAGES {
         (t[2].0.as_mut_ptr() as *mut u64)
             .add(i)
-            .write(fmt.table(page_pa(3 + i)));
+            .write(fmt.table(page_pa(slot, 3 + i)));
     }
     for g in 0..GUEST_PAGES {
-        pte(g).write(fmt.leaf(GUEST_BASE + ((g as u64) << 12), false));
+        pte(slot, g).write(fmt.leaf(GUEST_BASE + ((g as u64) << 12), false));
     }
-    (*core::ptr::addr_of_mut!(PRIV)).fill(0);
-    USED = 0;
+    (*core::ptr::addr_of_mut!(PRIV))[slot].fill(0);
+    USED[slot] = 0;
 }
 
-/// 第二层页表的根（PML4 的物理地址），给 svm / vmx 建 nCR3 / EPTP 用。
-pub fn slpt_root() -> u64 {
-    page_pa(0)
+/// 槽的第二层页表的根（PML4 的物理地址），给 svm / vmx 建 nCR3 / EPTP 用。
+pub fn slpt_root(slot: usize) -> u64 {
+    page_pa(slot, 0)
 }
 
 /// 把一页 guest 内存变成私有的可写页（复制模板内容），返回它的宿主物理地址。
-unsafe fn make_private(gpage: usize) -> Result<u64, String> {
-    let privs = &mut *core::ptr::addr_of_mut!(PRIV);
+unsafe fn make_private(slot: usize, gpage: usize) -> Result<u64, String> {
+    let privs = &mut (*core::ptr::addr_of_mut!(PRIV))[slot];
     if privs[gpage] != 0 {
-        return Ok(POOL_BASE + ((privs[gpage] as u64 - 1) << 12));
+        return Ok(pool_base(slot) + ((privs[gpage] as u64 - 1) << 12));
     }
-    if USED >= POOL_PAGES {
+    if USED[slot] >= POOL_PAGES {
         return Err(format!(
             "the L2 guest wrote more than {} MiB of memory",
             POOL_SIZE >> 20
         ));
     }
-    let hpa = POOL_BASE + ((USED as u64) << 12);
+    let hpa = pool_base(slot) + ((USED[slot] as u64) << 12);
     core::ptr::copy_nonoverlapping(
         (GUEST_BASE + ((gpage as u64) << 12)) as *const u8,
         hpa as *mut u8,
         4096,
     );
-    USED += 1;
-    privs[gpage] = USED as u16;
-    pte(gpage).write(FMT.leaf(hpa, true));
+    USED[slot] += 1;
+    privs[gpage] = USED[slot] as u16;
+    pte(slot, gpage).write(FMT.leaf(hpa, true));
     Ok(hpa)
 }
 
 /// guest 物理地址 → L1 里能访问的地址（私有页或模板）
-fn host_addr(gpa: u64) -> u64 {
+fn host_addr(slot: usize, gpa: u64) -> u64 {
     let g = (gpa >> 12) as usize;
-    let p = unsafe { (*core::ptr::addr_of!(PRIV))[g] };
+    let p = unsafe { (*core::ptr::addr_of!(PRIV))[slot][g] };
     let base = if p == 0 {
         GUEST_BASE + ((g as u64) << 12)
     } else {
-        POOL_BASE + ((p as u64 - 1) << 12)
+        pool_base(slot) + ((p as u64 - 1) << 12)
     };
     base + (gpa & 0xFFF)
 }
 
 /// L1 要写 guest 里的一个对象：先把它占的页都变成私有页（按顺序分配，所以在宿主内存里是连续的）。
-unsafe fn private_obj<T>(p: *const T) -> Result<*mut T, String> {
+unsafe fn private_obj<T>(slot: usize, p: *const T) -> Result<*mut T, String> {
     let start = p as u64;
     let end = start + core::mem::size_of::<T>() as u64;
     let first = (start >> 12) as usize;
     let last = ((end - 1) >> 12) as usize;
     let mut prev: Option<u64> = None;
     for g in first..=last {
-        let h = make_private(g)?;
+        let h = make_private(slot, g)?;
         if let Some(ph) = prev {
             if h != ph + 4096 {
                 return Err("guest mailbox pages are not contiguous".into());
@@ -385,7 +411,7 @@ unsafe fn private_obj<T>(p: *const T) -> Result<*mut T, String> {
         }
         prev = Some(h);
     }
-    Ok(host_addr(start) as *mut T)
+    Ok(host_addr(slot, start) as *mut T)
 }
 
 pub struct L2Runtime {
@@ -395,6 +421,18 @@ pub struct L2Runtime {
     /// 上一个任务写过的私有页数
     pub last_private_pages: usize,
     wb: bool,
+    /// 用哪个槽（0 是运行时本身；[`split`](Isolator::split) 出来的是 1..）
+    slot: usize,
+    /// 一共几个槽
+    pub slots: usize,
+}
+
+impl Drop for L2Runtime {
+    fn drop(&mut self) {
+        if self.slot > 0 {
+            BUSY[self.slot].store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 fn image() -> (u64, u64) {
@@ -425,7 +463,13 @@ unsafe fn premark(table: u64, level: u32) {
 
 impl L2Runtime {
     /// 内存够、L2 自检通过才装上。
-    pub fn new(backend: Backend, revision: u32, ram_bytes: u64) -> Result<L2Runtime, String> {
+    /// `want` 是想要几个槽（AMD 上按 CPU 数；Intel 上是 1），按内存再减。
+    pub fn new(
+        backend: Backend,
+        revision: u32,
+        ram_bytes: u64,
+        want: usize,
+    ) -> Result<L2Runtime, String> {
         let (start, end) = image();
         if ram_bytes < POOL_BASE + POOL_SIZE {
             return Err(format!(
@@ -437,12 +481,15 @@ impl L2Runtime {
         if end > GUEST_SIZE || end > GUEST_BASE {
             return Err("kernel image too large for the L2 window".into());
         }
+        // 槽数：每个槽 32 MiB 的私有页池，内存放得下几个就几个（至少一个）
+        let fit = ((ram_bytes - POOL_BASE) / POOL_SIZE) as usize;
+        let slots = want.clamp(1, MAX_SLOTS).min(fit.max(1));
         // 模板和私有页池是固定的物理区间：从帧分配器整段拿走（开机早期分配都从高地址来，这里一定空着）
-        if !crate::mm::reserve(GUEST_BASE, GUEST_SIZE + POOL_SIZE) {
+        if !crate::mm::reserve(GUEST_BASE, GUEST_SIZE + slots as u64 * POOL_SIZE) {
             return Err(format!(
                 "physical memory {}..{} MiB is already in use",
                 GUEST_BASE >> 20,
-                (POOL_BASE + POOL_SIZE) >> 20
+                (POOL_BASE + slots as u64 * POOL_SIZE) >> 20
             ));
         }
         unsafe {
@@ -471,6 +518,8 @@ impl L2Runtime {
             tasks: 0,
             last_private_pages: 0,
             wb,
+            slot: 0,
+            slots,
         })
     }
 
@@ -479,11 +528,15 @@ impl L2Runtime {
             return Err(format!("program larger than {SRC_BYTES} bytes"));
         }
         // 从干净的模板开始：任务区和邮箱先变成私有页，其余页 guest 写到时再复制
-        reset_slpt(Fmt {
-            ept: self.backend == Backend::Vmx,
-            wb: self.wb,
-        });
-        let job = &mut *private_obj(core::ptr::addr_of!(JOB))?;
+        let slot = self.slot;
+        reset_slpt(
+            slot,
+            Fmt {
+                ept: self.backend == Backend::Vmx,
+                wb: self.wb,
+            },
+        );
+        let job = &mut *private_obj(slot, core::ptr::addr_of!(JOB))?;
         job.intel = (self.backend == Backend::Vmx) as u64;
         job.fuel = lim.fuel;
         job.max_stack = lim.max_stack as u64;
@@ -497,7 +550,7 @@ impl L2Runtime {
         let n = caps.len().min(256);
         job.caps[..n].copy_from_slice(&caps.as_bytes()[..n]);
         job.caps_len = n as u64;
-        (*private_obj(core::ptr::addr_of!(MAIL))?).kind = 0;
+        (*private_obj(slot, core::ptr::addr_of!(MAIL))?).kind = 0;
         let stack_top = core::ptr::addr_of!(STACK) as u64 + 512 * 1024 - 8;
         Ok(Entry {
             rip: guest_main as *const () as u64,
@@ -517,6 +570,35 @@ impl Isolator for L2Runtime {
         "l2"
     }
 
+    /// 还有空槽时给一个只用那个槽的运行时（几个 L2 任务同时跑）；扔掉它时槽空出来
+    fn split(&mut self) -> Option<alloc::boxed::Box<dyn Isolator>> {
+        use core::sync::atomic::Ordering;
+        if self.slot != 0 {
+            return None;
+        }
+        let k = (1..self.slots).find(|&k| {
+            BUSY[k]
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })?;
+        Some(alloc::boxed::Box::new(L2Runtime {
+            backend: self.backend,
+            revision: self.revision,
+            tasks: 0,
+            last_private_pages: 0,
+            wb: self.wb,
+            slot: k,
+            slots: self.slots,
+        }))
+    }
+
+    /// AMD 上 guest 能在任何 CPU 上跑（每个 CPU 都开了 SVM）；Intel 上绑在启动处理器上
+    fn any_cpu(&self) -> bool {
+        self.backend == Backend::Svm
+            && crate::svm::SVM_APS.load(core::sync::atomic::Ordering::Relaxed) + 1
+                >= crate::sched::ncpus()
+    }
+
     fn run(
         &mut self,
         src: &str,
@@ -524,11 +606,23 @@ impl Isolator for L2Runtime {
         lim: &Limits,
         host: &mut dyn Host,
     ) -> Result<Exec, String> {
+        use core::sync::atomic::Ordering;
         self.tasks += 1;
+        let slot = self.slot;
+        // 同时在跑的 guest 数（测试看几个槽是不是真的同时用上了）
+        let now = L2_RUNNING.fetch_add(1, Ordering::AcqRel) + 1;
+        L2_MAX_RUNNING.fetch_max(now, Ordering::AcqRel);
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                L2_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _running = Running;
         unsafe {
             let entry = self.prepare(src, caps, lim)?;
             match self.backend {
-                Backend::Svm => svm::sandbox_setup(&entry, GUEST_BASE, GUEST_SIZE),
+                Backend::Svm => svm::sandbox_setup(slot, &entry),
                 Backend::Vmx => vmx::sandbox_setup(self.revision, &entry, GUEST_BASE, GUEST_SIZE),
             }
             .map_err(|e| format!("setting up the L2 guest failed ({e})"))?;
@@ -536,21 +630,26 @@ impl Isolator for L2Runtime {
                 // 上一个任务的私有页映射可能还缓存着
                 vmx::invept();
             }
-            (*core::ptr::addr_of_mut!(GUEST_REGS)).0 = [0; 16];
-            let mail = &mut *(host_addr(core::ptr::addr_of!(MAIL) as u64) as *mut Mail);
+            (*regs_ptr(slot)).0 = [0; 16];
+            let mail = &mut *(host_addr(slot, core::ptr::addr_of!(MAIL) as u64) as *mut Mail);
             let mut first = true;
             for _ in 0..MAX_EXITS {
                 // VM 退出后 VMX 把 RFLAGS 设成 0x2（关中断）：恢复成进去之前的样子，
                 // 这个线程照样能被时钟中断抢占（guest 自己一直关着中断，外部中断留到退出以后才处理）
                 let irq = crate::sync::irq_enabled();
                 let exit = match self.backend {
-                    Backend::Svm => svm::sandbox_run(),
+                    Backend::Svm => svm::sandbox_run(slot),
                     Backend::Vmx => vmx::sandbox_run(first),
                 };
                 crate::sync::irq_restore(irq);
                 first = false;
                 match exit {
                     Exit::Hypercall => {}
+                    // 外部中断：上面开中断时已经处理了（可能在这里被抢占、换了 CPU），接着跑
+                    Exit::Interrupt => {
+                        L2_INTR_EXITS.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     Exit::Io(port) => {
                         return Err(format!(
                             "guest did port I/O on {port:#x} (it crashed or misbehaved)"
@@ -560,11 +659,11 @@ impl Isolator for L2Runtime {
                     // 窗口里的页都映射着：缺页只可能是写只读的模板页，复制一份私有页再继续
                     Exit::Fault(a) if a < GUEST_SIZE => {
                         let g = (a >> 12) as usize;
-                        if (*core::ptr::addr_of!(PRIV))[g] != 0 {
+                        if (*core::ptr::addr_of!(PRIV))[slot][g] != 0 {
                             return Err(format!("guest faulted on its own page at {a:#x}"));
                         }
-                        make_private(g)?;
-                        self.last_private_pages = USED;
+                        make_private(slot, g)?;
+                        self.last_private_pages = USED[slot];
                         if self.backend == Backend::Vmx {
                             vmx::invept();
                         }
@@ -580,7 +679,7 @@ impl Isolator for L2Runtime {
                     Exit::Other(c) => return Err(format!("unexpected exit {c:#x}")),
                 }
                 match self.backend {
-                    Backend::Svm => svm::sandbox_skip_hypercall(),
+                    Backend::Svm => svm::sandbox_skip_hypercall(slot),
                     Backend::Vmx => vmx::sandbox_skip_hypercall(),
                 }
                 let n = (mail.len as usize).min(MAIL_BYTES);
@@ -591,7 +690,7 @@ impl Isolator for L2Runtime {
                         host.tick();
                         mail.len = 0;
                         if let Some(why) = host.cancelled() {
-                            self.last_private_pages = USED;
+                            self.last_private_pages = USED[slot];
                             return Err(why);
                         }
                     }
@@ -621,7 +720,7 @@ impl Isolator for L2Runtime {
                         mail.len = n as u64;
                     }
                     K_DONE => {
-                        self.last_private_pages = USED;
+                        self.last_private_pages = USED[slot];
                         let result = match r.u8() {
                             Some(0) => Ok(()),
                             Some(1) => Err(r.str().unwrap_or_default()),

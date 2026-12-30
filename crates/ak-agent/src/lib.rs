@@ -193,6 +193,15 @@ pub trait Isolator {
         lim: &Limits,
         host: &mut dyn ak_vm::Host,
     ) -> Result<ak_vm::Exec, String>;
+    /// 同一个运行时还能再同时跑一个任务时，给一个独立的句柄（内核里是另一个 L2 槽；扔掉句柄时还回去）。
+    /// 默认没有：任务要等这个运行时空出来。
+    fn split(&mut self) -> Option<alloc::boxed::Box<dyn Isolator>> {
+        None
+    }
+    /// 任务线程能在任何 CPU 上跑（默认不能：绑在启动处理器上）
+    fn any_cpu(&self) -> bool {
+        false
+    }
 }
 
 /// 并发运行任务的能力：内核里是调度器的内核线程，模拟节点是宿主线程。
@@ -770,6 +779,8 @@ pub struct Agent {
     task_ip6: Option<String>,
     /// 下一个任务是 OCI 镜像的容器（RUN 的 `img=`）
     task_img: Option<ImageRun>,
+    /// 隔离运行时能在任何 CPU 上跑（[`Isolator::any_cpu`]；运行时被任务拿走时也记得）
+    iso_any_cpu: bool,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -903,6 +914,7 @@ impl Agent {
             task_ip4: None,
             task_ip6: None,
             task_img: None,
+            iso_any_cpu: false,
         }
     }
 

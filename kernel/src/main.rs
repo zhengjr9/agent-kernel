@@ -508,9 +508,32 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         } else {
             sandbox::Backend::Svm
         };
-        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes) {
+        // 槽数（同时跑几个 L2 guest）：AMD 上按 CPU 数（guest 在任何 CPU 上跑），模板和私有页池加起来
+        // 最多占一半内存，命令行 `l2slots=N` 可以改；Intel 上一个（只在启动处理器上）
+        let want = match boot.arg("l2slots").and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) => n,
+            None if backend == sandbox::Backend::Svm => {
+                let room = (boot.ram_bytes / 2).saturating_sub(sandbox::GUEST_SIZE);
+                ncpu_madt.min((room / sandbox::POOL_SIZE) as usize).max(1)
+            }
+            None => 1,
+        };
+        let want = if backend == sandbox::Backend::Vmx {
+            1
+        } else {
+            want
+        };
+        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes, want) {
             Ok(r) => {
-                println!("[l2]   sandbox runtime ready (runtimeClassName: l2)");
+                println!(
+                    "[l2]   sandbox runtime ready (runtimeClassName: l2, {} guest slot(s){})",
+                    r.slots,
+                    if backend == sandbox::Backend::Svm {
+                        ", any cpu"
+                    } else {
+                        ", boot cpu"
+                    }
+                );
                 runtime = Some(r);
             }
             Err(e) => {
@@ -560,6 +583,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             l2 = l2_nmi_selftest(rt);
             println!(
                 "[vmtest] {} (NMIs while in L2)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    // 几个 L2 guest 同时跑（AMD：每个槽自己的第二层页表、私有页池和 VMCB，在别的 CPU 上），
+    // guest 里的长计算被时钟中断打断退出到 L1（调度器能抢占它）
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_multi_selftest(rt);
+            println!(
+                "[vmtest] {} (several L2 guests at once)",
                 if l2 == "pass" { "PASS" } else { "FAIL" }
             );
         }
@@ -959,6 +993,96 @@ fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
         "[l2nmi] {:?}: {} NMIs sent to the L2 cpu, {exits} NMI exits handled in L1 -> {}",
         r.as_ref().map(|e| (e.out.clone(), e.result.clone())),
         SENT.load(Ordering::Relaxed),
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    struct NoHost;
+    impl ak_vm::Host for NoHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            Err(alloc::format!("{} not available", tool.name()))
+        }
+    }
+    if rt.slots < 2 || sched::ncpus() < 2 || !rt.any_cpu() {
+        println!(
+            "[l2multi] skipped ({} slot(s), {} cpu(s), any cpu: {})",
+            rt.slots,
+            sched::ncpus(),
+            rt.any_cpu()
+        );
+        return "pass";
+    }
+    let Some(other) = rt.split() else {
+        println!("[l2multi] no free slot -> fail");
+        return "fail";
+    };
+    // 运行时句柄只在这个线程里用（Box<dyn Isolator> 不是 Send）
+    struct SendIso(alloc::boxed::Box<dyn Isolator>);
+    unsafe impl Send for SendIso {}
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    static OK: AtomicUsize = AtomicUsize::new(0);
+    static CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static INTR0: AtomicU64 = AtomicU64::new(0);
+    let lim = ak_vm::Limits {
+        fuel: 50_000_000,
+        ..ak_vm::Limits::default()
+    };
+    let intr0 = sandbox::L2_INTR_EXITS.load(Ordering::Relaxed);
+    INTR0.store(intr0, Ordering::Relaxed);
+    let boxed = SendIso(other);
+    let lim2 = lim.clone();
+    sched::spawn("l2-slot1", 1, Some(1), move || {
+        let mut b = boxed;
+        CPU.store(sched::this_cpu(), Ordering::Relaxed);
+        let r = b.0.run(
+            "0 300000 0 do i 2 * + loop \"slot1: \" emit .",
+            &[],
+            &lim2,
+            &mut NoHost,
+        );
+        if matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot1: 89999700000 ") {
+            OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            println!("[l2multi] slot 1: {:?}", r.map(|e| (e.out, e.result)));
+        }
+        drop(b);
+        DONE.fetch_add(1, Ordering::Release);
+    });
+    let r = rt.run(
+        "0 300000 0 do i + loop \"slot0: \" emit .",
+        &[],
+        &lim,
+        &mut NoHost,
+    );
+    let main_ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot0: 44999850000 ");
+    if !main_ok {
+        println!("[l2multi] slot 0: {:?}", r.map(|e| (e.out, e.result)));
+    }
+    while DONE.load(Ordering::Acquire) == 0 {
+        sched::sleep_ms(5);
+    }
+    let both = sandbox::L2_MAX_RUNNING.load(Ordering::Relaxed);
+    let intr = sandbox::L2_INTR_EXITS.load(Ordering::Relaxed) - intr0;
+    let cpu = CPU.load(Ordering::Relaxed);
+    // 句柄扔掉以后槽空出来，可以再分
+    let again = rt.split().is_some();
+    let ok =
+        main_ok && OK.load(Ordering::Relaxed) == 1 && both >= 2 && cpu == 1 && intr > 0 && again;
+    println!(
+        "[l2multi] {} slot(s): two guests at once (max running {both}), the second on cpu {cpu}, {intr} timer-interrupt exits to L1, slot reusable: {again} -> {}",
+        rt.slots,
         if ok { "pass" } else { "fail" }
     );
     if ok {

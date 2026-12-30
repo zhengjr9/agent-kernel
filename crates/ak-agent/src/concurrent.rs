@@ -78,6 +78,7 @@ pub fn serve<L: Link + 'static, P: Platform + 'static>(
     agent.io.routed = true;
     agent.io.rt = Some(rt);
     let iso = agent.isolator.as_ref().map(|i| i.kind());
+    agent.iso_any_cpu = agent.isolator.as_ref().is_some_and(|i| i.any_cpu());
     let p: *mut Node<L, P> = Box::leak(Box::new(Node { agent, link, plat }));
     unsafe {
         (*p).agent.spawner = Some(Spawner {
@@ -131,7 +132,13 @@ fn spawn_worker<L: Link + 'static, P: Platform + 'static>(
     job: Job,
 ) -> bool {
     let name = format!("task-{}", job.id);
-    let (prio, boot) = (job.prio, job.iso.is_some());
+    // 隔离运行时的任务绑在启动处理器上，除非运行时能在任何 CPU 上跑（AMD 的 L2）
+    // SAFETY: 分发线程拿着大锁调这里（见 start_job）
+    let any = unsafe {
+        let p = addr as *const Node<L, P>;
+        (*p).agent.isolator.as_ref().is_some_and(|i| i.any_cpu()) || (*p).agent.iso_any_cpu
+    };
+    let (prio, boot) = (job.prio, job.iso.is_some() && !any);
     rt.spawn(
         &name,
         prio,
@@ -194,11 +201,20 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
     ));
     // 隔离运行时：节点上有但正被别的任务用着时等它（被取消就不等了）
     let mut iso: Option<Box<dyn Isolator>> = None;
+    // 用的是运行时分出来的句柄（另一个槽）：用完扔掉，不还回去
+    let mut split = false;
     if let Some(kind) = job.iso.as_deref() {
         loop {
             match (*p).agent.isolator.take() {
-                Some(i) if i.kind() == kind => {
-                    iso = Some(i);
+                Some(mut i) if i.kind() == kind => {
+                    (*p).agent.iso_any_cpu = i.any_cpu();
+                    if let Some(h) = i.split() {
+                        (*p).agent.isolator = Some(i);
+                        iso = Some(h);
+                        split = true;
+                    } else {
+                        iso = Some(i);
+                    }
                     break;
                 }
                 Some(other) => {
@@ -229,7 +245,7 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         }
     }
     let give_back = move |iso: Option<Box<dyn Isolator>>| {
-        if iso.is_some() {
+        if iso.is_some() && !split {
             (*p).agent.isolator = iso;
         }
     };
