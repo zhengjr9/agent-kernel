@@ -116,6 +116,10 @@ pub mod svcaff;
 pub mod openapi2;
 // 内置 shell 的参数展开、算术展开、test、printf
 pub mod shexp;
+// 内置 shell 的执行、内置命令、管道和文件描述符
+pub mod shell_builtin;
+pub mod shell_exec;
+pub mod shell_io;
 
 use std::sync::{Arc, Mutex};
 
