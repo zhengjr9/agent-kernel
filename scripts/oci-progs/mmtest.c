@@ -8,10 +8,14 @@
  *   mmtest forkloop N  连着 fork N 次（每次子进程改一页就退出），看 fork 快不快
  *   mmtest pshared PATH  进程之间共享的 futex：MAP_SHARED|MAP_ANONYMOUS 和 PATH 的 MAP_SHARED 文件映射上各放一个
  *                      PTHREAD_PROCESS_SHARED 的互斥锁和条件变量，父子进程轮流加锁计数、在条件变量上互相等，
- *                      还有一个进程间的 sem_t */
+ *                      还有一个进程间的 sem_t
+ *   mmtest sigbus PATH 文件映射里整页都在文件末尾以后的地方：读写是 SIGBUS（si_code BUS_ADRERR、si_addr 对），
+ *                      最后一页里文件末尾以后的部分读到零；read() 读进那里是 EFAULT；ftruncate 变长以后能访问 */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -239,6 +243,45 @@ static int pshared(const char *path) {
   return 0;
 }
 
+static sigjmp_buf bus_jb;
+static volatile void *bus_addr;
+static volatile int bus_code;
+static void on_bus(int s, siginfo_t *si, void *u) {
+  (void)s, (void)u;
+  bus_addr = si->si_addr;
+  bus_code = si->si_code;
+  siglongjmp(bus_jb, 1);
+}
+
+static int sigbus(const char *path) {
+  struct sigaction sa = {.sa_sigaction = on_bus, .sa_flags = SA_SIGINFO};
+  sigaction(SIGBUS, &sa, 0);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0 && write(fd, "abc", 3) == 3, "create %s", path);
+  char *m = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(m != MAP_FAILED, "mmap");
+  CHECK(m[0] == 'a' && m[3] == 0 && m[4095] == 0, "the last page past the end of the file reads zero");
+  if (sigsetjmp(bus_jb, 1) == 0) {
+    volatile char c = m[4096];
+    (void)c;
+    CHECK(0, "reading a page past the end of the file did not raise SIGBUS");
+  }
+  CHECK(bus_addr == m + 4096 && bus_code == 2, "SIGBUS at %p code %d (want %p, BUS_ADRERR)", bus_addr, bus_code, m + 4096);
+  if (sigsetjmp(bus_jb, 1) == 0) {
+    m[2 * 4096 + 5] = 1;
+    CHECK(0, "writing a page past the end of the file did not raise SIGBUS");
+  }
+  CHECK(bus_addr == m + 2 * 4096 + 5, "SIGBUS on write at %p", bus_addr);
+  int pfd[2];
+  CHECK(pipe(pfd) == 0 && write(pfd[1], "xy", 2) == 2, "pipe");
+  CHECK(read(pfd[0], m + 4096, 2) < 0 && errno == EFAULT, "read() into the page past the end is EFAULT");
+  CHECK(ftruncate(fd, 2 * 4096) == 0, "ftruncate");
+  m[4096] = 'z';
+  CHECK(m[4096] == 'z', "after ftruncate the second page is accessible");
+  printf("sigbus: ok\n");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
@@ -247,6 +290,7 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "file")) return file(argc > 2 ? argv[2] : "/tmp/mapped");
   if (!strcmp(argv[1], "thrfork")) return thrfork();
   if (!strcmp(argv[1], "pshared")) return pshared(argc > 2 ? argv[2] : "/tmp/pshared");
+  if (!strcmp(argv[1], "sigbus")) return sigbus(argc > 2 ? argv[2] : "/tmp/sigbus");
   if (!strcmp(argv[1], "forkloop")) return forkloop(argc > 2 ? atoi(argv[2]) : 20);
   return 2;
 }

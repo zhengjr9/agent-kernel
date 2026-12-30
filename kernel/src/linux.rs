@@ -215,6 +215,8 @@ struct Task {
     code: i32,
     /// 系统调用被信号打断：调用号（处理函数带 SA_RESTART、或者信号被忽略时重新执行）
     restart: Option<u64>,
+    /// 刚才的缺页落在共享文件映射里文件末尾以后（报 SIGBUS 而不是 SIGSEGV）
+    bus: bool,
 }
 
 /// 一个线程组（Linux 的进程）
@@ -437,6 +439,7 @@ fn new_task(tid: u32, pid: u32, th: UThread, mm: *mut Mm, sigmask: u64) -> Box<T
         kill: false,
         code: 0,
         restart: None,
+        bus: false,
     })
 }
 
@@ -817,7 +820,11 @@ impl LProc {
         while a < end {
             match self.fault_in(a, write, false) {
                 Ok(true) => {}
-                Ok(false) => return Err(EFAULT),
+                Ok(false) => {
+                    // 系统调用里碰到文件末尾以后的页是 EFAULT，不发 SIGBUS
+                    self.t().bus = false;
+                    return Err(EFAULT);
+                }
                 Err(()) => return Err(ENOMEM),
             }
             a += 4096;
@@ -1816,25 +1823,37 @@ fn task_main(sh: Sh, tid: u32) {
                 error,
                 cr2,
                 rip,
-            } => match lp.fault_in(cr2, error & 2 != 0, error & 16 != 0) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let (what, s) = crate::syscall::describe_fault(14, error, cr2);
-                    let code = if error & 1 != 0 {
-                        sig::SEGV_ACCERR
-                    } else {
-                        sig::SEGV_MAPERR
-                    };
-                    force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
-                }
-                Err(()) => {
-                    let why = format!(
-                        "memory limit exceeded (OOMKilled): limit {} KiB",
-                        p.limit >> 10
+            } => {
+                match lp.fault_in(cr2, error & 2 != 0, error & 16 != 0) {
+                    Ok(true) => {}
+                    Ok(false) if core::mem::take(&mut lp.t().bus) => {
+                        // 共享文件映射里文件末尾以后的页
+                        force_signal(
+                        lp,
+                        sig::SIGBUS,
+                        sig::BUS_ADRERR,
+                        cr2,
+                        format!("bus error (beyond the end of a mapped file) at {cr2:#x} rip={rip:#x}"),
                     );
-                    fatal(sh, why, 137);
+                    }
+                    Ok(false) => {
+                        let (what, s) = crate::syscall::describe_fault(14, error, cr2);
+                        let code = if error & 1 != 0 {
+                            sig::SEGV_ACCERR
+                        } else {
+                            sig::SEGV_MAPERR
+                        };
+                        force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
+                    }
+                    Err(()) => {
+                        let why = format!(
+                            "memory limit exceeded (OOMKilled): limit {} KiB",
+                            p.limit >> 10
+                        );
+                        fatal(sh, why, 137);
+                    }
                 }
-            },
+            }
             Trap::Fault {
                 vector,
                 error,

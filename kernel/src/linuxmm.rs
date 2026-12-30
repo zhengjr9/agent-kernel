@@ -109,6 +109,22 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64) -> Result<bool, ()> {
     let pa = match p.pcache.pages.get(&(key.clone(), idx)) {
         Some(pa) => *pa,
         None => {
+            // 整页都在文件末尾以后：SIGBUS（和 Linux 一样；系统调用里碰到是 EFAULT）
+            if !matches!(key, FileKey::Anon(_)) {
+                let size =
+                    p.fs.key_size(
+                        &mut Br {
+                            host: host(sh),
+                            io: &mut p.io,
+                        },
+                        &key,
+                    )
+                    .unwrap_or(0);
+                if idx * 4096 >= size {
+                    lp.t().bus = true;
+                    return Ok(false);
+                }
+            }
             if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
                 return Err(());
             }

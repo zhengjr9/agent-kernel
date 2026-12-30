@@ -160,6 +160,8 @@ ok_run fmap '[mmtest, file, /tmp/mapped]' "^file: " "MAP_SHARED file mappings in
 ok_run pshared '[mmtest, pshared, /tmp/pshared]' "^pshared: ok" \
   "process-shared mutex, condition variable and semaphore (futex keyed by the shared page) in MAP_SHARED anonymous and file mappings"
 echo "    $(kubectl logs pshared | head -2 | tr '\n' ' ')"
+ok_run sigbus '[mmtest, sigbus, /tmp/sigbus]' "^sigbus: ok" \
+  "a shared file mapping past the end of the file: SIGBUS (BUS_ADRERR, si_addr) on access, EFAULT in read(), accessible after ftruncate"
 ok_run fmapvol '[mmtest, file, /data/mapped]' "^file: " "MAP_SHARED file mappings on a hostPath volume on the node's disk" \
   "    volumeMounts: [{name: d, mountPath: /data}]" "  volumes: [{name: d, hostPath: {path: /lk-test, type: DirectoryOrCreate}}]"
 
