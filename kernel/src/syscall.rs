@@ -206,6 +206,13 @@ impl ProcessRuntime for KernelProcs {
                         break (Err("output limit exceeded (process killed)".into()), 153);
                     }
                 }
+                // 按需分页：堆和栈里第一次碰到的页（没映射的缺页）补上再接着跑
+                Trap::Fault {
+                    vector: 14,
+                    error,
+                    cr2,
+                    ..
+                } if error & 1 == 0 && error & 16 == 0 && p.fault_in(cr2) => {}
                 Trap::Fault {
                     vector,
                     error,
@@ -298,7 +305,7 @@ pub fn describe_fault(vector: u64, error: u64, cr2: u64) -> (String, i32) {
 }
 
 /// 用户内存里的字符串（最长 4 KiB）
-fn user_str(p: &Process, ptr: u64, len: u64) -> Result<String, i64> {
+fn user_str(p: &mut Process, ptr: u64, len: u64) -> Result<String, i64> {
     if len > 4096 {
         return Err(EINVAL);
     }
