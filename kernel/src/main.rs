@@ -52,6 +52,7 @@ mod swap;
 mod sync;
 mod syscall;
 mod utimer;
+mod vcpu;
 mod vdso;
 mod vfs;
 mod virtio_blk;
@@ -524,6 +525,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // Intel 用 VMCS + EPT、AMD 用 VMCB + NPT，各跑一个被第二层页表隔离的 L2 guest 自检（见 l2.rs）
     let (virt, l2, hw) = if v.state == "on" {
+        vmx::note_on(&v);
         let r = vmx::run_selftest(&v);
         report_l2("vmx", &r);
         ("vmx", if r.ok { "pass" } else { "fail" }, "on")
@@ -553,32 +555,24 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         } else {
             sandbox::Backend::Svm
         };
-        // 槽数（同时跑几个 L2 guest）：AMD 上按 CPU 数（guest 在任何 CPU 上跑），模板和私有页池加起来
-        // 最多占一半内存，命令行 `l2slots=N` 可以改；Intel 上一个（只在启动处理器上）
+        // 槽数（同时跑几个 L2 guest）：按 CPU 数（guest 在任何 CPU 上跑），模板和私有页池加起来
+        // 最多占一半内存，命令行 `l2slots=N` 可以改；Intel 上不是每个 CPU 都开了 VMX 时只用一个
+        // （在启动处理器上，其余 CPU 起来以后才知道，见下面的 vmx::smp_ready）
         let want = match boot.arg("l2slots").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => n,
-            None if backend == sandbox::Backend::Svm => {
+            None => {
                 let room = (boot.ram_bytes / 2).saturating_sub(sandbox::GUEST_SIZE);
                 ncpu_madt.min((room / sandbox::POOL_SIZE) as usize).max(1)
             }
-            None => 1,
         };
-        let want = if backend == sandbox::Backend::Vmx {
-            1
-        } else {
-            want
-        };
-        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes, want) {
+        // 每个 guest 几个 vCPU（`l2vcpus=N`，默认 1）：多于 1 个时 guest 开机时启动 AP，同一个命名空间的
+        // 另一个 L2 任务可以加入在跑的 guest、在它的另一个 vCPU 上跑
+        let vcpus = boot
+            .arg("l2vcpus")
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(1);
+        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes, want, vcpus) {
             Ok(r) => {
-                println!(
-                    "[l2]   sandbox runtime ready (runtimeClassName: l2, {} guest slot(s){})",
-                    r.slots,
-                    if backend == sandbox::Backend::Svm {
-                        ", any cpu"
-                    } else {
-                        ", boot cpu"
-                    }
-                );
                 runtime = Some(r);
             }
             Err(e) => {
@@ -606,6 +600,37 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         .max(1);
     let ncpus = smp::start_aps(want);
     sched::start();
+    // Intel：每个 CPU 都 VMXON 成功了没有（决定 L2 guest 能不能在任何 CPU 上跑、几个槽能不能用）
+    if virt == "vmx" && v.state == "on" {
+        println!(
+            "[vmx]  {}",
+            vmx::smp_ready(
+                boot.arg("l2vmx") == Some("single"),
+                boot.arg("l2ptimer") != Some("0")
+            )
+        );
+    }
+    if let Some(r) = runtime.as_ref() {
+        use ak_agent::Isolator;
+        println!(
+            "[l2]   sandbox runtime ready (runtimeClassName: l2, {} guest slot(s){})",
+            r.usable(),
+            if r.any_cpu() {
+                ", any cpu"
+            } else {
+                ", boot cpu"
+            }
+        );
+        println!(
+            "[l2]   {} vCPU(s) per guest{}",
+            r.vcpus,
+            if r.vcpus > 1 {
+                " (guest SMP: INIT/SIPI and IPIs through an emulated x2APIC; tasks of one namespace share a guest)"
+            } else {
+                ""
+            }
+        );
+    }
     // 可纠正的机器检查错误：每个 CPU 定时轮询 MCA 银行（`mcepoll=毫秒`，默认 10 秒，0 关掉）
     entry::start_mce_poll(
         boot.arg("mcepoll")
@@ -639,6 +664,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             l2 = l2_multi_selftest(rt);
             println!(
                 "[vmtest] {} (several L2 guests at once)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    // 多 vCPU 的 L2 guest（`l2vcpus=N`）：guest 自己启动 AP（INIT/SIPI 经模拟的 x2APIC），
+    // 同一组的第二个任务加入在跑的 guest、在 AP 上和 vCPU 0 的任务同时跑
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_smp_selftest(rt);
+            println!(
+                "[vmtest] {} (a multi-vCPU L2 guest)",
                 if l2 == "pass" { "PASS" } else { "FAIL" }
             );
         }
@@ -1130,6 +1166,132 @@ fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     println!(
         "[l2multi] {} slot(s): two guests at once (max running {both}), the second on cpu {cpu}, {intr} timer-interrupt exits to L1, slot reusable: {again} -> {}",
         rt.slots,
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn l2_smp_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    if rt.vcpus < 2 {
+        println!("[l2smp] skipped (1 vCPU per guest; l2vcpus=N gives more)");
+        return "pass";
+    }
+    // 工具调用回到 L1：两个任务各调一次 node
+    struct NodeHost(u32, &'static str);
+    impl ak_vm::Host for NodeHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            self.0 += 1;
+            match tool {
+                ak_vm::Tool::Node => Ok(Some(ak_vm::Value::Str(self.1.into()))),
+                _ => Err(alloc::format!("{} not available", tool.name())),
+            }
+        }
+    }
+    struct SendIso(alloc::boxed::Box<dyn Isolator>);
+    unsafe impl Send for SendIso {}
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    static OK: AtomicUsize = AtomicUsize::new(0);
+    let (sipi0, ipi0, inj0) = (
+        vcpu::SIPIS.load(Ordering::Relaxed),
+        vcpu::IPIS.load(Ordering::Relaxed),
+        vcpu::INJECTED.load(Ordering::Relaxed),
+    );
+    let Some(a) = rt.split_for("smp-test") else {
+        println!("[l2smp] no free slot -> fail");
+        return "fail";
+    };
+    let lim = ak_vm::Limits {
+        fuel: 80_000_000,
+        ..ak_vm::Limits::default()
+    };
+    let lim2 = lim.clone();
+    let boxed = SendIso(a);
+    // 任务 A：开一个 2 vCPU 的 guest，在 vCPU 0 上跑一段长计算（guest 不能在任何 CPU 上跑时绑在启动处理器上）
+    let pin = if rt.any_cpu() { None } else { Some(0) };
+    sched::spawn("l2-smp-a", 1, pin, move || {
+        let mut b = boxed;
+        let mut h = NodeHost(0, "from-vcpu0");
+        let r = b.0.run(
+            "0 1500000 0 do i + loop \"A: \" emit . node emit",
+            &[],
+            &lim2,
+            &mut h,
+        );
+        if matches!(&r, Ok(e) if e.result.is_ok() && e.out == "A: 1124999250000 from-vcpu0")
+            && h.0 == 1
+        {
+            OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            println!("[l2smp] task A: {:?}", r.map(|e| (e.out, e.result)));
+        }
+        drop(b);
+        DONE.fetch_add(1, Ordering::Release);
+    });
+    // 任务 B：等 A 的 guest 开机，加入它（别的组加入不了），在 AP 上跑
+    let t0 = clock::millis();
+    let joined = loop {
+        if let Some(j) = rt.join("smp-test") {
+            break Some(j);
+        }
+        if DONE.load(Ordering::Acquire) > 0 || clock::millis() > t0 + 20_000 {
+            break None;
+        }
+        sched::sleep_ms(1);
+    };
+    let Some(mut j) = joined else {
+        println!("[l2smp] could not join the running guest -> fail");
+        return "fail";
+    };
+    let other_group = rt.join("someone-else").is_none();
+    let slot = j.slot_of().unwrap_or(0);
+    let mut h = NodeHost(0, "from-vcpu1");
+    let r = j.run(
+        "0 1500000 0 do i 2 * + loop \"B: \" emit . node emit",
+        &[],
+        &lim,
+        &mut h,
+    );
+    let b_ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "B: 2249998500000 from-vcpu1")
+        && h.0 == 1;
+    if !b_ok {
+        println!("[l2smp] task B: {:?}", r.map(|e| (e.out, e.result)));
+    }
+    drop(j);
+    while DONE.load(Ordering::Acquire) == 0 {
+        sched::sleep_ms(5);
+    }
+    let aps = sandbox::L2Runtime::aps_online(slot);
+    let both = sandbox::L2_MAX_TASK_VCPUS.load(Ordering::Relaxed);
+    let sipis = vcpu::SIPIS.load(Ordering::Relaxed) - sipi0;
+    let ipis = vcpu::IPIS.load(Ordering::Relaxed) - ipi0;
+    let inj = vcpu::INJECTED.load(Ordering::Relaxed) - inj0;
+    // guest 拆掉以后槽空出来
+    let again = rt.split().is_some();
+    let ok = b_ok
+        && OK.load(Ordering::Relaxed) == 1
+        && other_group
+        && both >= 2
+        && sipis >= 1
+        && ipis >= 1
+        && inj >= 2
+        && again;
+    println!(
+        "[l2smp] {} vCPUs per guest: AP online via INIT/SIPI ({sipis} SIPI, {aps} AP(s) online), {ipis} IPI(s) between vCPUs, {inj} interrupt(s) injected, two tasks on two vCPUs of one guest at once (max {both}), other namespace kept out: {other_group}, {} TLB shootdown(s), {} vCPU migration(s), slot reusable: {again} -> {}",
+        rt.vcpus,
+        vcpu::SHOOTDOWNS.load(Ordering::Relaxed),
+        (0..vcpu::NV)
+            .map(|v| vcpu::VCPUS[v].migrations.load(Ordering::Relaxed))
+            .sum::<u64>(),
         if ok { "pass" } else { "fail" }
     );
     if ok {

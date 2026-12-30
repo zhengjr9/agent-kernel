@@ -214,6 +214,17 @@ pub trait Isolator {
     fn any_cpu(&self) -> bool {
         false
     }
+    /// 同 [`Isolator::split`]，但知道任务属于哪个组（Pod 的命名空间）：运行时没有空的实例时，
+    /// 可以让同一组的任务共用一个实例（内核里是加入一个在跑的多 vCPU 的 L2 guest，在它的另一个 vCPU 上跑）。
+    /// 默认就是 `split`。
+    fn split_for(&mut self, _group: &str) -> Option<alloc::boxed::Box<dyn Isolator>> {
+        self.split()
+    }
+    /// 运行时的全部容量都经 `split_for` 的句柄发出去（内核的 L2 运行时：每个槽、每个 vCPU 都是句柄）：
+    /// `split_for` 给不出句柄时任务等着再要，而不是把运行时本身拿走独占。默认不是。
+    fn shared(&self) -> bool {
+        false
+    }
 }
 
 /// 并发运行任务的能力：内核里是调度器的内核线程，模拟节点是宿主线程。
@@ -5216,6 +5227,47 @@ mod tests {
             e.out = format!("[l2] {}", e.out);
             Ok(e)
         }
+    }
+
+    /// 默认的 split_for 就是 split，默认不是“全部容量都经句柄发出去”的运行时（任务拿走运行时本身）
+    #[test]
+    fn isolator_split_for_defaults_to_split() {
+        let mut f = FakeL2(0);
+        assert!(f.split_for("default").is_none());
+        assert!(!f.shared());
+        // 能分句柄的运行时：split_for 按组给句柄（同组的才共用一个实例）
+        struct Grouped(Option<String>);
+        impl Isolator for Grouped {
+            fn kind(&self) -> &'static str {
+                "l2"
+            }
+            fn run(
+                &mut self,
+                _src: &str,
+                _caps: &[&str],
+                _lim: &Limits,
+                _host: &mut dyn ak_vm::Host,
+            ) -> Result<ak_vm::Exec, String> {
+                Err("not here".into())
+            }
+            fn split_for(&mut self, group: &str) -> Option<alloc::boxed::Box<dyn Isolator>> {
+                match &self.0 {
+                    Some(g) if g != group => None,
+                    _ => {
+                        self.0 = Some(group.into());
+                        Some(alloc::boxed::Box::new(Grouped(Some(group.into()))))
+                    }
+                }
+            }
+            fn shared(&self) -> bool {
+                true
+            }
+        }
+        let mut g = Grouped(None);
+        assert!(g.split_for("a").is_some());
+        assert!(g.split_for("a").is_some());
+        assert!(g.split_for("b").is_none());
+        assert!(g.shared());
     }
 
     #[test]

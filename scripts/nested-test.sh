@@ -6,7 +6,9 @@
 # AK_NESTED_REQUIRE_KVM=1 时没有 KVM 直接失败（CI 的 nested-virt job 用它）。
 # AK_CPUS=N 给虚拟机 N 个 CPU（默认 2：AMD 上两个 L2 guest 同时跑在两个 CPU 上；Intel 上 L2 沙箱只在
 # 启动处理器上跑，其余 CPU 同时在跑调度器自检），内存 512 MiB（AMD 上够两个槽：模板加私有页池最多占一半），
-# AK_KARGS="…" 追加内核命令行参数（比如 apic=xapic 不用 x2APIC）。
+# AK_KARGS="…" 追加内核命令行参数（比如 apic=xapic 不用 x2APIC，l2vmx=single 让 Intel 用只在启动处理器上的老做法）；
+# AK_L2VCPUS=N 是每个 L2 guest 的 vCPU 数（默认 2：guest 自己经模拟的 x2APIC 启动 AP，第二个任务加入在跑的 guest）。
+# Intel 上每个 CPU 都 VMXON 成功时，几个 guest 也在不同的 CPU 上同时跑（VMCS 换 CPU 前 VMCLEAR）。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 KERNEL=${AK_KERNEL:-$ROOT/kernel/target/x86_64-unknown-none/release/ak-kernel}
@@ -20,11 +22,12 @@ else
   ACCEL=(-accel tcg -cpu max); MODE=tcg
 fi
 CPUS=${AK_CPUS:-2}
+L2VCPUS=${AK_L2VCPUS:-2}
 echo "== nested virtualization test ($MODE, $CPUS cpus)"
 set +e
 timeout 180 qemu-system-x86_64 -machine q35 "${ACCEL[@]}" -smp "$CPUS" -m 512M -display none -no-reboot \
   -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-  -kernel "$KERNEL" -append "node=nested-test selftest=1 vmtest=1 ${AK_KARGS:-}" > "$LOG" 2>&1
+  -kernel "$KERNEL" -append "node=nested-test selftest=1 vmtest=1 l2vcpus=$L2VCPUS ${AK_KARGS:-}" > "$LOG" 2>&1
 rc=$?
 set -e
 cat "$LOG"
@@ -36,13 +39,32 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
     && echo "PASS: an AgentScript task ran inside the L2 sandbox, tool calls went back to L1"
   grep -qE "\[l2nmi\].* [1-9][0-9]* NMI exits handled in L1 -> pass" "$LOG" \
     && echo "PASS: NMIs that hit the L2 guest exit to L1 and are handled there ($(grep -oE '[0-9]+ NMI exits' "$LOG"))"
-  if grep -q "virt=svm" "$LOG"; then
-    # AMD：两个槽、第二个 guest 在 cpu 1 上，和第一个同时跑；guest 的长计算被时钟中断打断退出到 L1
-    grep -qE "\[l2multi\] [2-9] slot\(s\): two guests at once \(max running [2-9]\), the second on cpu 1, [1-9][0-9]* timer-interrupt exits to L1, slot reusable: true -> pass" "$LOG" \
-      && echo "PASS: two L2 guests at once on two cpus (own second-level page tables, pools and VMCBs), timer interrupts exit L2 to L1 ($(grep -oE '[0-9]+ timer-interrupt exits' "$LOG"))" \
-      || { echo "FAIL: several L2 guests: $(grep '\[l2multi\]' "$LOG")"; exit 1; }
+  # Intel：每个 CPU 都 VMXON 了没有（KVM 的嵌套 VMX 上应该都行；l2vmx=single 强制老做法）
+  if grep -q "virt=vmx" "$LOG"; then
+    echo "    $(grep -m1 '^\[vmx\]  L2 guests' "$LOG")"
+    if [[ " ${AK_KARGS:-} " != *" l2vmx=single "* && $CPUS -gt 1 ]]; then
+      grep -q "^\[vmx\]  L2 guests on any cpu" "$LOG" \
+        && echo "PASS: VMX on every cpu: L2 guests are not pinned, VMCS migrates with VMCLEAR/VMPTRLD" \
+        || { echo "FAIL: VMX is not on every cpu: $(grep '^\[vmx\]' "$LOG")"; exit 1; }
+    fi
+  fi
+  if grep -q "\[l2multi\] skipped" "$LOG"; then
+    if [[ $CPUS -lt 2 ]] || grep -q "^\[vmx\]  L2 guests on the boot cpu only" "$LOG"; then
+      echo "SKIP: several L2 guests at once ($(grep -o '\[l2multi\] skipped.*' "$LOG"))"
+    else
+      echo "FAIL: several L2 guests were skipped: $(grep '\[l2multi\]' "$LOG")"; exit 1
+    fi
   else
-    grep -q "\[l2multi\] skipped" "$LOG" && echo "SKIP: several L2 guests (Intel: one slot on the boot cpu)"
+    # 两个槽、第二个 guest 在 cpu 1 上，和第一个同时跑；guest 的长计算被时钟中断（Intel 上还有抢占定时器）打断退出到 L1
+    grep -qE "\[l2multi\] [2-9] slot\(s\): two guests at once \(max running [2-9]\), the second on cpu 1, [1-9][0-9]* timer-interrupt exits to L1, slot reusable: true -> pass" "$LOG" \
+      && echo "PASS: two L2 guests at once on two cpus (own second-level page tables, pools and VMCBs / VMCSs), timer interrupts exit L2 to L1 ($(grep -oE '[0-9]+ timer-interrupt exits' "$LOG"))" \
+      || { echo "FAIL: several L2 guests: $(grep '\[l2multi\]' "$LOG")"; exit 1; }
+  fi
+  # 多 vCPU 的 guest：AP 经 INIT/SIPI 上线、vCPU 之间的 IPI、注入的中断、两个任务在同一个 guest 的两个 vCPU 上同时跑
+  if [[ $L2VCPUS -ge 2 ]]; then
+    grep -qE "\[l2smp\] [2-9] vCPUs per guest: AP online via INIT/SIPI \([1-9][0-9]* SIPI, [1-9] AP\(s\) online\), [1-9][0-9]* IPI\(s\) between vCPUs, [1-9][0-9]* interrupt\(s\) injected, two tasks on two vCPUs of one guest at once \(max [2-9]\), other namespace kept out: true, .* slot reusable: true -> pass" "$LOG" \
+      && echo "PASS: a $L2VCPUS-vCPU L2 guest: the guest started its AP (INIT/SIPI through the emulated x2APIC), IPIs were injected, a second task ran on the AP next to the first ($(grep -oE '[0-9]+ TLB shootdown\(s\), [0-9]+ vCPU migration\(s\)' "$LOG"))" \
+      || { echo "FAIL: multi-vCPU L2 guest: $(grep '\[l2smp\]' "$LOG")"; exit 1; }
   fi
   grep -q "\[sched-test\] PASS" "$LOG" \
     && echo "PASS: scheduler self-test on $(grep -oE '[0-9]+ cpu\(s\) online' "$LOG") ($(grep -oE 'apic=[a-z0-9]+' "$LOG" | head -1)) next to the L2 sandbox"
