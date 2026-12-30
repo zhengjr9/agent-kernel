@@ -409,4 +409,70 @@ wait_for "moving ordinals.start to 6 replaces ord-5 with ord-7" 30 bash -c '[[ $
 out=$(kubectl patch sts ord --type=merge -p '{"spec":{"ordinals":{"start":-1}}}' 2>&1) && fail "negative start accepted" \
   || { grep -q "greater than or equal to 0" <<<"$out" && pass "a negative ordinals.start is refused" || fail "negative: $out"; }
 
+echo "== NetworkPolicy protocols (TCP / UDP / SCTP) and endPort"
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Pod
+metadata: {name: proto-srv, labels: {app: proto-srv}}
+spec:
+  containers: [{name: agent, ports: [{containerPort: 8080}, {containerPort: 5300, protocol: UDP}]}]
+  program: |
+    "srv:" "REQUEST_METHOD" env@ cat emit
+---
+apiVersion: v1
+kind: Service
+metadata: {name: proto-srv}
+spec:
+  selector: {app: proto-srv}
+  ports: [{name: http, port: 80, targetPort: 8080}, {name: dns, port: 53, targetPort: 5300, protocol: UDP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: udp-only}
+spec:
+  podSelector: {matchLabels: {app: proto-srv}}
+  ingress: [{ports: [{protocol: UDP, port: 5000, endPort: 5400}]}]
+Y
+wait_for "the TCP+UDP serving pod runs" 20 has "^Running$" kubectl get pod proto-srv -o jsonpath='{.status.phase}'
+client() { # client <名字> <程序>
+  kubectl delete pod "$1" --ignore-not-found >/dev/null
+  printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  caps: [http, udp]\n  program: %s\n' "$1" "'$2'" | kubectl apply -f - >/dev/null
+}
+client pc-udp '"proto-srv:53" "q" udp emit'
+client pc-tcp '"GET" "http://proto-srv/" "" http emit'
+wait_for "a UDP rule with endPort lets UDP datagrams through" 20 has "srv:" kubectl logs pc-udp
+wait_for "the same UDP rule does not let TCP (HTTP) through" 20 has "denied by NetworkPolicy" kubectl logs pc-tcp
+kubectl replace -f - >/dev/null <<'Y'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: udp-only}
+spec:
+  podSelector: {matchLabels: {app: proto-srv}}
+  ingress: [{ports: [{port: 8080}, {protocol: SCTP, port: 5300}]}]
+Y
+client pc-udp2 '"proto-srv:53" "q" udp emit'
+client pc-tcp2 '"GET" "http://proto-srv/" "" http emit'
+wait_for "TCP 8080 (protocol left out) lets HTTP through" 20 has "srv:GET" kubectl logs pc-tcp2
+wait_for "SCTP 5300 does not let UDP 5300 through" 20 has "5300/UDP denied by NetworkPolicy|denied by NetworkPolicy" kubectl logs pc-udp2
+has '"protocol":"SCTP"' kubectl get netpol udp-only -o jsonpath='{.spec.ingress[0].ports[1]}' && pass "the policy keeps the SCTP port as written" || fail "sctp kept"
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: bad-end}
+spec:
+  podSelector: {}
+  ingress: [{ports: [{port: 9000, endPort: 8000}]}]
+Y
+) && fail "endPort < port accepted" || { grep -q "must be greater than or equal to" <<<"$out" && pass "endPort below port is refused" || fail "bad endPort: $out"; }
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: bad-proto}
+spec:
+  podSelector: {}
+  ingress: [{ports: [{protocol: ICMP}]}]
+Y
+) && fail "ICMP accepted" || { grep -q 'supported values: "SCTP", "TCP", "UDP"' <<<"$out" && pass "an unknown protocol is refused" || fail "bad proto: $out"; }
+kubectl delete netpol udp-only >/dev/null
+
 echo "ALL PASS"

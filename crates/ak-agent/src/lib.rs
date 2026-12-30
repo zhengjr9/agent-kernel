@@ -3550,14 +3550,23 @@ impl TaskHost<'_> {
             .is_some_and(|o| o[0] == 10 && o[1] == 244)
     }
 
-    /// 出站白名单（IPv4 和 IPv6）。
+    /// 出站白名单（IPv4 和 IPv6，TCP）。
     fn check_egress_addr(&self, ip: &ak_proto::ipv6::IpAddr, port: u16) -> Result<(), String> {
+        self.check_egress_addr_p(ip, port, "TCP")
+    }
+
+    /// 同上，协议是 `proto`（`TCP` / `UDP`）。
+    fn check_egress_addr_p(
+        &self,
+        ip: &ak_proto::ipv6::IpAddr,
+        port: u16,
+        proto: &str,
+    ) -> Result<(), String> {
         match (self.egress, ip) {
-            (_, ak_proto::ipv6::IpAddr::V4(a)) => self.check_egress(*a, port),
-            (Some(list), a) if !ak_proto::policy::allows_addr(list, a, port) => Err(format!(
-                "connection to {}:{port} denied by NetworkPolicy",
-                a.host()
-            )),
+            (_, ak_proto::ipv6::IpAddr::V4(a)) => self.check_egress_p(*a, port, proto),
+            (Some(list), a) if !ak_proto::policy::allows_addr_p(list, a, port, proto) => Err(
+                format!("connection to {}:{port} denied by NetworkPolicy", a.host()),
+            ),
             _ => Ok(()),
         }
     }
@@ -3668,7 +3677,7 @@ impl TaskHost<'_> {
             target = IpAddr::parse(h).ok_or("malformed endpoint")?;
             port = p.and_then(|p| p.parse().ok()).ok_or("malformed endpoint")?;
         }
-        self.check_egress_addr(&target, port)?;
+        self.check_egress_addr_p(&target, port, method)?;
         if let Some(r) = self.local_call_addr(&target, port, method, "", data, &source) {
             let (code, body) = r?;
             return via_cp(code, body);
@@ -3811,7 +3820,7 @@ impl TaskHost<'_> {
         } else {
             (ip, port)
         };
-        self.check_egress(ip, port)?;
+        self.check_egress_p(ip, port, method)?;
         if let Some(r) = self.local_call(ip, port, method, "", data, &source) {
             let (code, body) = r?;
             return via_cp(code, body);
@@ -4326,8 +4335,12 @@ impl TaskHost<'_> {
     }
 
     fn check_egress(&self, ip: [u8; 4], port: u16) -> Result<(), String> {
+        self.check_egress_p(ip, port, "TCP")
+    }
+
+    fn check_egress_p(&self, ip: [u8; 4], port: u16, proto: &str) -> Result<(), String> {
         match self.egress {
-            Some(list) if !ak_proto::policy::allows(list, ip, port) => Err(format!(
+            Some(list) if !ak_proto::policy::allows_p(list, ip, port, proto) => Err(format!(
                 "connection to {}.{}.{}.{}:{port} denied by NetworkPolicy",
                 ip[0], ip[1], ip[2], ip[3]
             )),

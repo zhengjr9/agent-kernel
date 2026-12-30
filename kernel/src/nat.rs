@@ -287,7 +287,12 @@ pub fn outbound(frame: &[u8]) -> bool {
             // 新的流：先看 NetworkPolicy 的出站规则
             if let Some(list) = n.policies.get(&src) {
                 let port = if proto == ICMP { 0 } else { dport };
-                if !ak_proto::policy::allows(list, dst, port) {
+                let pname = match proto {
+                    TCP => "tcp",
+                    UDP => "udp",
+                    _ => "icmp",
+                };
+                if !ak_proto::policy::allows_p(list, dst, port, pname) {
                     n.denied += 1;
                     if n.logged < LOG_MAX {
                         n.logged += 1;
@@ -400,7 +405,7 @@ pub fn allowed(pod: [u8; 4], dst: [u8; 4], port: u16, tcp: bool) -> bool {
     let Some(list) = n.policies.get(&pod) else {
         return true;
     };
-    if ak_proto::policy::allows(list, dst, port) {
+    if ak_proto::policy::allows_p(list, dst, port, if tcp { "tcp" } else { "udp" }) {
         return true;
     }
     n.denied += 1;

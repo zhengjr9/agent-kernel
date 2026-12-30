@@ -116,8 +116,9 @@ fn udp_loop(u: std::net::UdpSocket, port: u16, st: Shared, stop: Arc<AtomicBool>
         let Ok(reply) = reply else { continue };
         thread::spawn(move || {
             let who = format!("nodePort {port}/UDP");
-            let picked =
-                crate::svcaff::with_client(Some(from.ip()), true, || pick(&st, &ns, &name));
+            let picked = crate::svcaff::with_client(Some(from.ip()), true, || {
+                pick_p(&st, &ns, &name, "UDP")
+            });
             let out = picked.and_then(|(pod, node, ep_port, _)| {
                 invoke_pod(&st, pod, &node, ep_port, "UDP", &data, &who, 0)
             });
@@ -172,8 +173,18 @@ pub fn read_raw(c: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 /// 给这条连接选一个端点：(Pod, 节点, 端口, 协议 `http` / `tcp` / `line`)。按行的连接整条用同一个端点。
 pub fn pick(st: &Shared, ns: &str, name: &str) -> Result<(u64, String, u16, &'static str), String> {
+    pick_p(st, ns, name, "TCP")
+}
+
+/// 同上，NetworkPolicy 按 `proto`（UDP 的节点端口是 UDP）检查。
+fn pick_p(
+    st: &Shared,
+    ns: &str,
+    name: &str,
+    proto: &str,
+) -> Result<(u64, String, u16, &'static str), String> {
     let mut s = st.lock().unwrap();
-    crate::netpol::check_proxy(&s, ns, name)?;
+    crate::netpol::check_proxy_p(&s, ns, name, proto)?;
     let (pod, node, _, port) = crate::netsvc::pick_endpoint(&mut s, ns, name)
         .ok_or_else(|| format!("service {ns}/{name} has no endpoints"))?;
     let proto = s
