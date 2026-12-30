@@ -952,7 +952,10 @@ impl L2Runtime {
 
     /// 加入一个同组、在跑、还有空 AP 的 guest（vCPU 1..）：返回那个 vCPU 的句柄
     pub fn join(&mut self, group: &str) -> Option<L2Runtime> {
-        let h = group_hash(group);
+        self.join_hash(group_hash(group))
+    }
+
+    fn join_hash(&mut self, h: u64) -> Option<L2Runtime> {
         if h == 0 || self.vcpus < 2 {
             return None;
         }
@@ -1078,15 +1081,24 @@ impl L2Runtime {
         Ok(e)
     }
 
-    /// 拿一个空槽（Root 用）：都占着就等，被取消就不等了
-    fn acquire_slot(&self, host: &dyn Host) -> Result<usize, String> {
+    /// 拿一个空槽（Root 用），或者加入同组的一个在跑的 guest：都没有就等，被取消就不等了
+    fn acquire_slot(&mut self, host: &dyn Host) -> Result<Use, String> {
         loop {
             for s in 0..self.usable_slots() {
                 if BUSY[s]
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return Ok(s);
+                    return Ok(Use::Slot(s));
+                }
+            }
+            if self.group != 0 && self.vcpus > 1 {
+                if let Some(mut j) = self.join_hash(self.group) {
+                    // 交给这里：句柄扔掉时不再还
+                    j.held = false;
+                    if let Use::Join(s, k) = j.what {
+                        return Ok(Use::Join(s, k));
+                    }
                 }
             }
             if let Some(why) = host.cancelled() {
@@ -1531,10 +1543,16 @@ impl Isolator for L2Runtime {
         }
         let _running = Running;
         match self.what {
-            Use::Root => {
-                let s = self.acquire_slot(host)?;
-                self.run_boot(s, src, caps, lim, host)
-            }
+            Use::Root => match self.acquire_slot(host)? {
+                Use::Slot(s) => self.run_boot(s, src, caps, lim, host),
+                Use::Join(s, k) => {
+                    let mut j = self.handle(Use::Join(s, k));
+                    let r = j.run_join(s, k, src, caps, lim, host);
+                    self.last_private_pages = j.last_private_pages;
+                    r
+                }
+                Use::Root => unreachable!(),
+            },
             Use::Slot(s) => {
                 if !self.held {
                     while BUSY[s]

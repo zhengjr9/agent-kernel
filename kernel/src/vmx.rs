@@ -772,8 +772,7 @@ pub fn sched_out() {
         return;
     }
     unsafe { vmclear(pa) };
-    let base = vmcs_pa(0);
-    let v = ((pa - base) / 4096) as usize;
+    let v = (pa.wrapping_sub(vmcs_pa(0)) / 4096) as usize;
     if v < NV {
         LOADED[v].store(NONE, Ordering::SeqCst);
         LAUNCHED[v].store(false, Ordering::SeqCst);

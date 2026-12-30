@@ -74,7 +74,7 @@ PIDS+=($!)
 sleep 0.5
 AK_NET=1 AK_CPUS=2 AK_MEM=512M AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
 PIDS+=($!)
-AK_NET=1 AK_CPUS=1 AK_SLOTS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-b $GW >/dev/null 2>&1 &
+AK_NET=1 AK_CPUS=1 AK_SLOTS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2 l2vcpus=2" scripts/run-node.sh smp-b $GW >/dev/null 2>&1 &
 PIDS+=($!)
 wait_for "2 kernel nodes Ready" 90 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 2 ]]"
 has '"cpu":"2".*"pods":"2"' $A get node smp-a && has '"taskSlots":2' $A get node smp-a \
@@ -140,6 +140,28 @@ if grep -qE "\[l2\] +sandbox runtime ready \(runtimeClassName: l2, [2-9] guest s
     || fail "L2 pods did not overlap: $a0..$a1 / $b0..$b1"
 else
   skip "two L2 guests at once: $(grep -oE '\[l2\] +sandbox runtime[^$]*' $LOGS/smp-a.log | head -1)"
+fi
+
+echo "== two L2 pods of one namespace share a 2-vCPU guest on smp-b (one guest slot, l2vcpus=2)"
+if grep -qE "\[l2\] +2 vCPU\(s\) per guest" $LOGS/smp-b.log; then
+  # 第一个 Pod 的任务在 vCPU 0 上（中间 sleep 经 hypercall 回到 L1，guest 一直在），第二个加入这个 guest、在 AP 上跑
+  L2S='"l2s:" emit node emit " " emit ms . 1500 sleep 0 200000 0 do 1 + loop drop ms ."'
+  { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-c}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n---\n' "$L2S"
+    printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: l2-d}\nspec:\n  nodeName: smp-b\n  fuel: 9900000\n  runtimeClassName: l2\n  program: %s\n' "$L2S"
+  } | $A apply -f - >/dev/null
+  waitp 120 l2-c l2-d || fail "L2 pods on smp-b: $($A get pods)"
+  has '^l2s:smp-b' $A logs l2-c && has '^l2s:smp-b' $A logs l2-d && pass "two runtimeClassName: l2 pods ran on a node with one 2-vCPU guest slot" \
+    || fail "l2 logs: $($A logs l2-c) / $($A logs l2-d)"
+  grep -qE "\[l2\] guest slot 0: a second task runs on vCPU 1 \(2 vCPUs, same namespace\)" $LOGS/smp-b.log \
+    && pass "the second pod's task joined the running guest and ran on its AP (vCPU 1)" \
+    || fail "no join in the smp-b log: $(grep '\[l2\]' $LOGS/smp-b.log | tail -3)"
+  read -r _ c0 c1 <<<"$(span l2-c)"
+  read -r _ d0 d1 <<<"$(span l2-d)"
+  echo "    l2-c $c0..$c1, l2-d $d0..$d1 (node ms clock)"
+  [[ $c0 -lt $d1 && $d0 -lt $c1 ]] && pass "both tasks ran in the same guest at the same time (two vCPU threads on one cpu)" \
+    || fail "L2 pods on smp-b did not overlap: $c0..$c1 / $d0..$d1"
+else
+  skip "2-vCPU L2 guest on smp-b: $(grep -oE '\[l2\] +(sandbox|[0-9]+ vCPU)[^$]*' $LOGS/smp-b.log | head -2 | tr '\n' ' ')"
 fi
 
 echo "== preemption on a 1-cpu node: a busy loop does not starve a second pod or a serving pod"

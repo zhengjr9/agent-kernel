@@ -1173,8 +1173,9 @@ fn l2_smp_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     };
     let lim2 = lim.clone();
     let boxed = SendIso(a);
-    // 任务 A：开一个 2 vCPU 的 guest，在 vCPU 0 上跑一段长计算
-    sched::spawn("l2-smp-a", 1, None, move || {
+    // 任务 A：开一个 2 vCPU 的 guest，在 vCPU 0 上跑一段长计算（guest 不能在任何 CPU 上跑时绑在启动处理器上）
+    let pin = if rt.any_cpu() { None } else { Some(0) };
+    sched::spawn("l2-smp-a", 1, pin, move || {
         let mut b = boxed;
         let mut h = NodeHost(0, "from-vcpu0");
         let r = b.0.run(
