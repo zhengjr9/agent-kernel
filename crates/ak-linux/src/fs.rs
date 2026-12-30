@@ -52,6 +52,12 @@ pub struct VStat {
     pub gid: u32,
     pub mtime: u64,
     pub ino: u64,
+    /// 符号链接（不跟随的 stat）
+    pub link: bool,
+    /// 链接数（0 时按 1 算）
+    pub nlink: u32,
+    /// socket 文件（AF_UNIX 绑定的路径）
+    pub sock: bool,
 }
 
 /// 卷的写入方式（`vwrite` 的 flags）
@@ -85,7 +91,30 @@ pub trait Host {
     fn random(&mut self, buf: &mut [u8]);
     /// Unix 秒
     fn now(&self) -> u64;
+    /// 卷里改名（同一个卷）；不支持的卷 EXDEV
+    fn vrename(&mut self, _m: usize, _from: &str, _to: &str) -> Result<(), i32> {
+        Err(EXDEV)
+    }
+    /// 卷里的硬链接；不支持的卷 EPERM
+    fn vlink(&mut self, _m: usize, _from: &str, _to: &str) -> Result<(), i32> {
+        Err(EPERM)
+    }
+    /// 卷里建符号链接；不支持的卷 EPERM
+    fn vsymlink(&mut self, _m: usize, _target: &str, _rel: &str) -> Result<(), i32> {
+        Err(EPERM)
+    }
+    /// 卷里建 socket 文件（AF_UNIX 的 bind），返回它的 inode 号；不支持的卷 EOPNOTSUPP
+    fn vmksock(&mut self, _m: usize, _rel: &str, _mode: u32) -> Result<u64, i32> {
+        Err(EOPNOTSUPP)
+    }
+    /// 读卷里的符号链接；不是符号链接 EINVAL
+    fn vreadlink(&mut self, _m: usize, _rel: &str) -> Result<String, i32> {
+        Err(EINVAL)
+    }
 }
+
+/// 解析路径时查卷里的符号链接：(卷编号, 卷里的相对路径) → 目标。没有符号链接的卷不设
+pub type VolLinks = alloc::boxed::Box<dyn Fn(usize, &str) -> Option<String>>;
 
 /// 一个卷挂在哪里
 #[derive(Debug, Clone)]
@@ -95,6 +124,15 @@ pub struct Mount {
     /// 交给 [`Host`] 的卷编号
     pub id: usize,
     pub ro: bool,
+}
+
+/// 一个普通文件是哪一个（内存文件系统的 inode，或者卷上的相对路径）：共享映射的页缓存的键
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKey {
+    Mem(u32),
+    Vol(usize, String),
+    /// MAP_SHARED 的匿名映射（没有文件：页一开始是零，不写回）
+    Anon(u64),
 }
 
 /// 路径解析到的位置
@@ -336,6 +374,10 @@ pub struct Fs {
     pub mounts: Vec<Mount>,
     pub uid: u32,
     pub gid: u32,
+    /// 卷里的符号链接（节点磁盘上的卷有；内核设）：路径解析时跟随
+    pub vol_links: Option<VolLinks>,
+    /// 卷上的 socket 文件：(卷编号, inode 号) → 绑在上面的 socket（这个 Pod 的名字表里的编号）
+    pub vol_socks: alloc::collections::BTreeMap<(usize, u64), u32>,
 }
 
 fn norm(path: &str) -> String {
@@ -408,6 +450,8 @@ impl Fs {
             mounts,
             uid,
             gid,
+            vol_links: None,
+            vol_socks: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -467,7 +511,29 @@ impl Fs {
             abs.push('/');
             abs.push_str(&c);
             let next = match cur {
-                Loc::Vol(m, rel) => Some(Loc::Vol(m, join(&rel, &c))),
+                Loc::Vol(m, rel) => {
+                    let r = join(&rel, &c);
+                    // 卷里的符号链接（节点磁盘上的卷）：和内存文件系统里的一样跟随
+                    let target = match &self.vol_links {
+                        Some(f) if !last || follow => f(self.mounts[m].id, &r),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        links += 1;
+                        if links > 40 {
+                            return Err(ELOOP);
+                        }
+                        if t.starts_with('/') {
+                            names.clear();
+                            locs.truncate(1);
+                        }
+                        for x in t.split('/').filter(|x| !x.is_empty()).rev() {
+                            todo.push_front(x.to_string());
+                        }
+                        continue;
+                    }
+                    Some(Loc::Vol(m, r))
+                }
                 Loc::Mem(dir) => {
                     if let Some(m) = self.mount_at(&abs) {
                         Some(Loc::Vol(m, String::new()))
@@ -578,15 +644,22 @@ impl Fs {
                             (a ^ b as u64).wrapping_mul(0x100000001b3)
                         }) | 1
                     },
-                    mode: if s.dir { S_IFDIR } else { S_IFREG }
-                        | if s.mode & 0o7777 != 0 {
-                            s.mode & 0o7777
-                        } else if s.dir {
-                            0o755
-                        } else {
-                            0o644
-                        },
-                    nlink: if s.dir { 2 } else { 1 },
+                    mode: if s.dir {
+                        S_IFDIR
+                    } else if s.sock {
+                        S_IFSOCK
+                    } else if s.link {
+                        S_IFLNK
+                    } else {
+                        S_IFREG
+                    } | if s.mode & 0o7777 != 0 {
+                        s.mode & 0o7777
+                    } else if s.dir {
+                        0o755
+                    } else {
+                        0o644
+                    },
+                    nlink: if s.dir { 2 } else { s.nlink.max(1) },
                     uid: s.uid,
                     gid: s.gid,
                     rdev: (0, 0),
@@ -1175,9 +1248,10 @@ impl Fs {
     }
 
     /// AF_UNIX 的 bind 到路径：在内存文件系统里建一个 socket 文件，记着名字表的编号 `id`。
-    /// 已经有这个名字 EADDRINUSE；落在卷上 EOPNOTSUPP（卷的文件在节点磁盘或者控制面上，放不了 socket）。
+    /// 已经有这个名字 EADDRINUSE；落在控制面的卷上 EOPNOTSUPP（节点磁盘上的卷建 socket 文件）。
     pub fn mksock(
         &mut self,
+        h: &mut dyn Host,
         files: &Files,
         path: &str,
         id: u32,
@@ -1188,22 +1262,35 @@ impl Fs {
             return Err(ENOENT);
         }
         let r = self.locate(files, AT_FDCWD, path, false)?;
-        if r.loc.is_some() {
+        if matches!(r.loc, Some(Loc::Mem(_))) {
             return Err(EADDRINUSE);
         }
+        let mode = mode & !files.umask & 0o7777;
         match &r.parent {
             Loc::Mem(d) => {
-                let mode = mode & !files.umask & 0o7777;
                 self.mem
                     .create(*d, &r.name, Node::Sock(id), mode, self.uid, self.gid, now)?;
                 Ok(())
             }
-            Loc::Vol(..) => Err(EOPNOTSUPP),
+            // 卷上（节点磁盘的 akfs v2）：卷里建一个 socket 文件，按它的 inode 号记住绑在上面的 socket
+            Loc::Vol(m, pr) => {
+                let m = *m;
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+                let rel = join(pr, &r.name);
+                if self.vexists(h, m, &rel)?.is_some() {
+                    return Err(EADDRINUSE);
+                }
+                let ino = h.vmksock(self.mounts[m].id, &rel, mode)?;
+                self.vol_socks.insert((m, ino), id);
+                Ok(())
+            }
         }
     }
 
     /// AF_UNIX 的 connect / sendto 到路径：socket 文件记着的编号。不存在 ENOENT，不是 socket ECONNREFUSED。
-    pub fn sock_at(&self, files: &Files, path: &str) -> Result<u32, i32> {
+    pub fn sock_at(&self, h: &mut dyn Host, files: &Files, path: &str) -> Result<u32, i32> {
         let r = self.locate(files, AT_FDCWD, path, true)?;
         match r.loc.ok_or(ENOENT)? {
             Loc::Mem(ino) => match self.mem.get(ino).map(|i| &i.node) {
@@ -1211,7 +1298,14 @@ impl Fs {
                 Some(_) => Err(ECONNREFUSED),
                 None => Err(ENOENT),
             },
-            Loc::Vol(..) => Err(ECONNREFUSED),
+            Loc::Vol(m, rel) => {
+                let s = self.vexists(h, m, &rel)?.ok_or(ENOENT)?;
+                // 不是 socket 文件，或者是别的 Pod / 以前留下的（没人绑着）
+                if !s.sock {
+                    return Err(ECONNREFUSED);
+                }
+                self.vol_socks.get(&(m, s.ino)).copied().ok_or(ECONNREFUSED)
+            }
         }
     }
 
@@ -1305,6 +1399,7 @@ impl Fs {
 
     pub fn renameat(
         &mut self,
+        h: &mut dyn Host,
         files: &Files,
         od: i32,
         op: &str,
@@ -1321,19 +1416,39 @@ impl Fs {
                 }
                 self.mem.rename(*sd, &a.name, *dd, &b.name)
             }
-            // 卷上没有 rename（akfs 没有），跨卷也不行
+            // 同一个卷里：交给卷（节点磁盘上的 akfs v2 有原子的改名）；跨卷、卷和容器文件系统之间是 EXDEV
+            (_, _, Some(Loc::Vol(m, from)), to) => {
+                let to = match (to, &b.parent) {
+                    (Some(Loc::Vol(m2, t)), _) if m2 == m => t.clone(),
+                    (None, Loc::Vol(m2, pr)) if m2 == m => join(pr, &b.name),
+                    _ => return Err(EXDEV),
+                };
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                if from.is_empty() || to.is_empty() {
+                    return Err(EBUSY);
+                }
+                h.vrename(self.mounts[*m].id, from, &to)
+            }
             _ => Err(EXDEV),
         }
     }
 
-    pub fn readlinkat(&self, files: &Files, dirfd: i32, path: &str) -> Result<String, i32> {
+    pub fn readlinkat(
+        &self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: &str,
+    ) -> Result<String, i32> {
         let r = self.locate(files, dirfd, path, false)?;
         match r.loc.ok_or(ENOENT)? {
             Loc::Mem(ino) => match &self.mem.get(ino).ok_or(ENOENT)?.node {
                 Node::Link(t) => Ok(t.clone()),
                 _ => Err(EINVAL),
             },
-            _ => Err(EINVAL),
+            Loc::Vol(m, rel) => h.vreadlink(self.mounts[m].id, &rel),
         }
     }
 
@@ -1346,7 +1461,8 @@ impl Fs {
         path: &str,
     ) -> Result<(), i32> {
         let r = self.locate(files, dirfd, path, false)?;
-        if r.loc.is_some() {
+        // 卷上的位置解析时不查在不在（下面问卷）
+        if matches!(r.loc, Some(Loc::Mem(_))) {
             return Err(EEXIST);
         }
         match r.parent {
@@ -1362,12 +1478,22 @@ impl Fs {
                 )?;
                 Ok(())
             }
-            Loc::Vol(..) => Err(EPERM),
+            Loc::Vol(m, pr) => {
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+                let rel = join(&pr, &r.name);
+                if self.vexists(h, m, &rel)?.is_some() {
+                    return Err(EEXIST);
+                }
+                h.vsymlink(self.mounts[m].id, target, &rel)
+            }
         }
     }
 
     pub fn linkat(
         &mut self,
+        h: &mut dyn Host,
         files: &Files,
         od: i32,
         op: &str,
@@ -1376,7 +1502,7 @@ impl Fs {
     ) -> Result<(), i32> {
         let a = self.locate(files, od, op, false)?;
         let b = self.locate(files, nd, np, false)?;
-        if b.loc.is_some() {
+        if matches!(b.loc, Some(Loc::Mem(_))) {
             return Err(EEXIST);
         }
         match (a.loc.ok_or(ENOENT)?, b.parent) {
@@ -1392,6 +1518,16 @@ impl Fs {
                 }
                 // 硬链接是同一个 inode：直接往目录里加一项
                 self.link(d, &b.name, ino)
+            }
+            (Loc::Vol(m, from), Loc::Vol(m2, pr)) if m == m2 => {
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+                let to = join(&pr, &b.name);
+                if self.vexists(h, m, &to)?.is_some() {
+                    return Err(EEXIST);
+                }
+                h.vlink(self.mounts[m].id, &from, &to)
             }
             _ => Err(EXDEV),
         }
@@ -1585,6 +1721,79 @@ impl Fs {
     }
 
     /// 文件描述符的文件内容（mmap 一个文件时用）
+    /// 描述符背后的普通文件（MAP_SHARED 的页缓存按它找页）；不是普通文件时 None
+    pub fn file_key(&self, files: &Files, fd: i32) -> Option<FileKey> {
+        let f = files.get(fd).ok()?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Mem(ino) => match &self.mem.get(*ino)?.node {
+                Node::File(_) => Some(FileKey::Mem(*ino)),
+                _ => None,
+            },
+            Obj::Vol(m, rel) => Some(FileKey::Vol(*m, rel.clone())),
+            _ => None,
+        }
+    }
+
+    /// 按 [`FileKey`] 读：`[off, off + len)` 里文件有的部分（文件末尾以后没有）
+    pub fn key_read(
+        &self,
+        h: &mut dyn Host,
+        k: &FileKey,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, i32> {
+        match k {
+            FileKey::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
+                Node::File(d) => {
+                    let s = (off as usize).min(d.len());
+                    Ok(d[s..(s + len).min(d.len())].to_vec())
+                }
+                _ => Err(EACCES),
+            },
+            FileKey::Vol(m, rel) => h.vread(self.mounts[*m].id, rel, off, len),
+            FileKey::Anon(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// 按 [`FileKey`] 写回（不改文件长度：写到文件末尾为止）
+    pub fn key_write(
+        &mut self,
+        h: &mut dyn Host,
+        k: &FileKey,
+        off: u64,
+        data: &[u8],
+    ) -> Result<(), i32> {
+        let size = self.key_size(h, k)?;
+        if off >= size {
+            return Ok(());
+        }
+        let data = &data[..data.len().min((size - off) as usize)];
+        match k {
+            FileKey::Mem(ino) => {
+                let now = h.now();
+                self.mem.write_at(*ino, off, data, now)?;
+            }
+            FileKey::Vol(m, rel) => {
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vwrite(self.mounts[*m].id, rel, off, data, 0, 0o644)?;
+            }
+            FileKey::Anon(_) => {}
+        }
+        Ok(())
+    }
+
+    /// 文件现在的长度
+    pub fn key_size(&self, h: &mut dyn Host, k: &FileKey) -> Result<u64, i32> {
+        match k {
+            FileKey::Mem(ino) => Ok(self.mem.get(*ino).ok_or(EBADF)?.size()),
+            FileKey::Vol(m, rel) => Ok(h.vstat(self.mounts[*m].id, rel)?.size),
+            FileKey::Anon(_) => Ok(0),
+        }
+    }
+
     pub fn file_bytes(
         &self,
         h: &mut dyn Host,
@@ -1620,6 +1829,8 @@ mod tests {
     #[derive(Default)]
     struct H {
         vol: BTreeMap<String, Option<Vec<u8>>>,
+        /// 卷里的符号链接（和 Fs::vol_links 共用）
+        links: alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, String>>>,
         out: Vec<u8>,
         input: Vec<u8>,
     }
@@ -1713,6 +1924,63 @@ mod tests {
         fn now(&self) -> u64 {
             1000
         }
+        fn vrename(&mut self, _m: usize, from: &str, to: &str) -> Result<(), i32> {
+            let v = self.vol.remove(from).ok_or(ENOENT)?;
+            self.vol.insert(to.into(), v);
+            Ok(())
+        }
+        fn vsymlink(&mut self, _m: usize, target: &str, rel: &str) -> Result<(), i32> {
+            self.links.borrow_mut().insert(rel.into(), target.into());
+            self.vol.insert(rel.into(), Some(Vec::new()));
+            Ok(())
+        }
+        fn vreadlink(&mut self, _m: usize, rel: &str) -> Result<String, i32> {
+            self.links.borrow().get(rel).cloned().ok_or(EINVAL)
+        }
+        fn vlink(&mut self, _m: usize, from: &str, to: &str) -> Result<(), i32> {
+            let v = self.vol.get(from).cloned().ok_or(ENOENT)?;
+            self.vol.insert(to.into(), v);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn volume_rename_links_and_symlinks() {
+        let mut fs = image();
+        let mut h = H::default();
+        let links = h.links.clone();
+        fs.vol_links = Some(alloc::boxed::Box::new(move |m, rel| {
+            assert_eq!(m, 7);
+            links.borrow().get(rel).cloned()
+        }));
+        let f = Files::stdio();
+        h.vol.insert("a".into(), Some(b"vol data".to_vec()));
+        fs.renameat(&mut h, &f, AT_FDCWD, "/data/a", AT_FDCWD, "/data/b")
+            .unwrap();
+        assert!(h.vol.contains_key("b") && !h.vol.contains_key("a"));
+        // 跨卷、卷和容器文件系统之间不行
+        assert_eq!(
+            fs.renameat(&mut h, &f, AT_FDCWD, "/data/b", AT_FDCWD, "/tmp/b"),
+            Err(EXDEV)
+        );
+        assert_eq!(
+            fs.renameat(&mut h, &f, AT_FDCWD, "/data/b", AT_FDCWD, "/cfg/b"),
+            Err(EXDEV)
+        );
+        fs.symlinkat(&mut h, &f, "b", AT_FDCWD, "/data/l").unwrap();
+        fs.symlinkat(&mut h, &f, "/etc/motd", AT_FDCWD, "/data/abs")
+            .unwrap();
+        assert_eq!(fs.readlinkat(&mut h, &f, AT_FDCWD, "/data/l").unwrap(), "b");
+        // 路径解析跟随卷里的符号链接：相对的在卷里，绝对的回到容器的根
+        let r = fs.locate(&f, AT_FDCWD, "/data/l", true).unwrap();
+        assert_eq!(r.loc, Some(Loc::Vol(0, "b".into())));
+        let r = fs.locate(&f, AT_FDCWD, "/data/abs", true).unwrap();
+        assert_eq!(r.abs, "/etc/motd");
+        let r = fs.locate(&f, AT_FDCWD, "/data/l", false).unwrap();
+        assert_eq!(r.loc, Some(Loc::Vol(0, "l".into())));
+        fs.linkat(&mut h, &f, AT_FDCWD, "/data/b", AT_FDCWD, "/data/hard")
+            .unwrap();
+        assert_eq!(h.vol.get("hard"), Some(&Some(b"vol data".to_vec())));
     }
 
     fn image() -> Fs {
@@ -1862,13 +2130,16 @@ mod tests {
         let mut fs = image();
         let mut h = H::default();
         let mut f = Files::stdio();
-        fs.mksock(&f, "/tmp/s.sock", 42, 0o777, 1).unwrap();
-        assert_eq!(fs.mksock(&f, "/tmp/s.sock", 43, 0o777, 1), Err(EADDRINUSE));
-        assert_eq!(fs.sock_at(&f, "/tmp/s.sock"), Ok(42));
+        fs.mksock(&mut h, &f, "/tmp/s.sock", 42, 0o777, 1).unwrap();
+        assert_eq!(
+            fs.mksock(&mut h, &f, "/tmp/s.sock", 43, 0o777, 1),
+            Err(EADDRINUSE)
+        );
+        assert_eq!(fs.sock_at(&mut h, &f, "/tmp/s.sock"), Ok(42));
         f.cwd = "/tmp".into();
-        assert_eq!(fs.sock_at(&f, "s.sock"), Ok(42));
-        assert_eq!(fs.sock_at(&f, "/etc/motd"), Err(ECONNREFUSED));
-        assert_eq!(fs.sock_at(&f, "/tmp/none"), Err(ENOENT));
+        assert_eq!(fs.sock_at(&mut h, &f, "s.sock"), Ok(42));
+        assert_eq!(fs.sock_at(&mut h, &f, "/etc/motd"), Err(ECONNREFUSED));
+        assert_eq!(fs.sock_at(&mut h, &f, "/tmp/none"), Err(ENOENT));
         let st = fs.statat(&mut h, &f, AT_FDCWD, "/tmp/s.sock", 0).unwrap();
         assert_eq!(st.mode & S_IFMT, S_IFSOCK);
         assert_eq!(
@@ -1877,7 +2148,12 @@ mod tests {
         );
         // 删掉文件以后名字没了
         fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/s.sock", 0).unwrap();
-        assert_eq!(fs.sock_at(&f, "/tmp/s.sock"), Err(ENOENT));
+        assert_eq!(fs.sock_at(&mut h, &f, "/tmp/s.sock"), Err(ENOENT));
+        // 控制面那一侧的卷（测试的 Host 没有 vmksock）：EOPNOTSUPP
+        assert_eq!(
+            fs.mksock(&mut h, &f, "/data/s.sock", 44, 0o777, 1),
+            Err(EOPNOTSUPP)
+        );
     }
 
     #[test]
@@ -1921,10 +2197,14 @@ mod tests {
             fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/d", AT_REMOVEDIR),
             Err(ENOTEMPTY)
         );
-        fs.renameat(&f, AT_FDCWD, "x", AT_FDCWD, "/tmp/y").unwrap();
+        fs.renameat(&mut h, &f, AT_FDCWD, "x", AT_FDCWD, "/tmp/y")
+            .unwrap();
         fs.unlinkat(&mut h, &f, AT_FDCWD, "/tmp/d", AT_REMOVEDIR)
             .unwrap();
-        assert_eq!(fs.readlinkat(&f, AT_FDCWD, "/bin/sh").unwrap(), "box");
+        assert_eq!(
+            fs.readlinkat(&mut h, &f, AT_FDCWD, "/bin/sh").unwrap(),
+            "box"
+        );
         fs.symlinkat(&mut h, &f, "/etc/motd", AT_FDCWD, "/tmp/l")
             .unwrap();
         let (abs, _) = fs.read_exec(&mut h, &f, "/usr/bin/sh").unwrap();
@@ -1936,7 +2216,7 @@ mod tests {
             fs.read_exec(&mut h, &f, "/etc/motd").map(|_| ()),
             Err(EACCES)
         );
-        fs.linkat(&f, AT_FDCWD, "/etc/motd", AT_FDCWD, "/tmp/hard")
+        fs.linkat(&mut h, &f, AT_FDCWD, "/etc/motd", AT_FDCWD, "/tmp/hard")
             .unwrap();
         assert_eq!(
             fs.statat(&mut h, &f, AT_FDCWD, "/etc/motd", 0)

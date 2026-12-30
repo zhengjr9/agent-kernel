@@ -451,6 +451,13 @@ pub fn tick(s: &mut State) -> usize {
         if t.spec.resources.mem_lim > 0 {
             line = line.num("mem", t.spec.resources.mem_lim);
         }
+        // 节点上按时间分 CPU：requests.cpu 是权重，limits.cpu 是带宽上限（毫核）
+        if t.spec.resources.cpu_req > 0 {
+            line = line.num("cpu", t.spec.resources.cpu_req);
+        }
+        if t.spec.resources.cpu_lim > 0 {
+            line = line.num("cpulim", t.spec.resources.cpu_lim);
+        }
         if let Some(r) = &t.spec.runtime {
             line = line.kv("iso", r);
         }
@@ -468,6 +475,10 @@ pub fn tick(s: &mut State) -> usize {
                 line = line.text("args", &r.argv[1..].join("\n"));
             }
             line = line.text("img", &r.wire);
+            // 多容器 Pod 的其余容器
+            if let Some(c) = &r.ctrs {
+                line = line.text("ctrs", c);
+            }
         }
         if let Some((uid, gid)) = t
             .spec
@@ -753,6 +764,7 @@ pub fn run(st: Shared) {
                 crate::k8s_api::observe_watched(&s);
                 tick(&mut s);
                 crate::oci::forget_gone(&s);
+                crate::egress::reap(&s);
                 crate::uid::ensure(&mut s);
                 crate::k8s_api::observe_watched(&s);
             }

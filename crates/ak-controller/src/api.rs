@@ -572,7 +572,8 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     {
         if let Some((ns, name)) = log_path(&req.path) {
             crate::audit::started(200);
-            return crate::exec::serve_logs_follow(stream, &st, &ns, &name);
+            let ctr = req.query.get("container").cloned();
+            return crate::exec::serve_logs_follow(stream, &st, &ns, &name, ctr.as_deref());
         }
     }
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {

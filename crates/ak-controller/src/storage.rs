@@ -869,8 +869,13 @@ pub const LOCAL_PROVISIONER: &str = "ak.agent/local-path";
 
 /// Pod 落在节点磁盘上的挂载（RUN 的 `local=`，一行 `挂载路径\t磁盘前缀\tro|rw\t容量`）。
 pub fn local_mounts(s: &State, t: &Task) -> Vec<String> {
+    local_mounts_for(s, t, &t.spec.mounts)
+}
+
+/// 同 [`local_mounts`]，挂载点是给定的（多容器 Pod 里别的容器的 volumeMounts）
+pub fn local_mounts_for(s: &State, t: &Task, mounts: &[Mount]) -> Vec<String> {
     let mut out = Vec::new();
-    for m in &t.spec.mounts {
+    for m in mounts {
         let Some(v) = t.spec.volumes.iter().find(|v| v.name == m.volume) else {
             continue;
         };
@@ -1253,8 +1258,14 @@ pub fn file_op(
 ) -> Result<String, String> {
     let t = s.tasks.get(&task).ok_or("task not found")?;
     let path = clean_path(path)?;
+    // 多容器 Pod 里别的容器（节点写成 `/.ak-ctr/<容器名>/路径`）：按那个容器的挂载点找卷
+    let (ctr_mounts, path) = match crate::oci::multi::ctr_mounts(t, &path) {
+        Some((m, p)) => (Some(m), p),
+        None => (None, path),
+    };
+    let mounts: &[Mount] = ctr_mounts.as_deref().unwrap_or(&t.spec.mounts);
     // 自动挂载的 ServiceAccount 令牌（显式挂载到同一路径时以显式的为准）
-    let shadowed = t.spec.mounts.iter().any(|m| {
+    let shadowed = mounts.iter().any(|m| {
         path == m.path
             || path.starts_with(&format!("{}/", m.path))
             || m.path.starts_with(&format!("{SA_DIR}/"))
@@ -1275,9 +1286,7 @@ pub fn file_op(
         return sa_file(s, task, op, &path);
     }
     // 最长前缀匹配的挂载点
-    let m = t
-        .spec
-        .mounts
+    let m = mounts
         .iter()
         .filter(|m| path == m.path || path.starts_with(&format!("{}/", m.path)))
         .max_by_key(|m| m.path.len())

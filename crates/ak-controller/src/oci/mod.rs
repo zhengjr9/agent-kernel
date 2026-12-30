@@ -17,6 +17,7 @@
 //! `imagePullPolicy`：`Always`（tag 是 latest 或者没写 tag 时的默认）每次启动 Pod 都重新解析清单（blob 有缓存，
 //! 不会重新下载），`IfNotPresent`（其余的默认）拉过一次就用，`Never` 只用已经拉过的。
 pub mod layer;
+pub mod multi;
 pub mod registry;
 
 use crate::json::{self, Json, Obj};
@@ -206,6 +207,8 @@ pub struct PodImage {
     pub dns_config: Option<DnsConfig>,
     /// `spec.hostAliases`：(IP, 主机名)，写进容器的 `/etc/hosts`
     pub host_aliases: Vec<(String, Vec<String>)>,
+    /// 多容器 Pod 的其余容器（`initContainers`、`containers[1..]`，见 `multi.rs`）
+    pub more: Vec<multi::Ctr>,
 }
 
 /// `spec.dnsConfig`：和 Kubernetes 一样合进生成的 `/etc/resolv.conf`
@@ -421,6 +424,10 @@ impl PodImage {
     /// 镜像容器自己监听的 TCP / UDP 端口里有没有 `port`
     pub fn serves(&self, port: u16) -> bool {
         self.ports.iter().any(|p| p.0 == port)
+            || self
+                .more
+                .iter()
+                .any(|c| c.kind != "init" && c.ports.iter().any(|p| p.0 == port))
     }
     pub fn grace(&self) -> u64 {
         self.grace_secs.unwrap_or(DEFAULT_GRACE_SECS)
@@ -519,13 +526,16 @@ pub fn parse_pod(spec: &Json) -> Result<Option<PodImage>, String> {
         .filter_map(|s| s.get("name").and_then(Json::str).map(String::from))
         .collect();
     let (dns_policy, dns_config, host_aliases) = parse_dns(spec)?;
+    let name = c
+        .get("name")
+        .and_then(Json::str)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("app")
+        .to_string();
+    let more = multi::parse(spec, &name)?;
     Ok(Some(PodImage {
-        name: c
-            .get("name")
-            .and_then(Json::str)
-            .filter(|n| !n.is_empty())
-            .unwrap_or("app")
-            .to_string(),
+        name,
+        more,
         image: image.to_string(),
         command,
         args,
@@ -977,7 +987,7 @@ static PULLS: Mutex<BTreeMap<String, PullState>> = Mutex::new(BTreeMap::new());
 /// 正在跑的镜像 Pod：任务号 → (镜像名, imageID, 归档摘要)
 static RUNNING: Mutex<BTreeMap<u64, (String, String, String)>> = Mutex::new(BTreeMap::new());
 /// 每个任务已经报过的拉取事件（避免每轮调度都记一条）：任务号 → (状态, 第几次)
-static REPORTED: Mutex<BTreeMap<u64, (u8, u32)>> = Mutex::new(BTreeMap::new());
+static REPORTED: Mutex<BTreeMap<(u64, u32), (u8, u32)>> = Mutex::new(BTreeMap::new());
 
 const BACKOFF_START: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(120);
@@ -1086,22 +1096,223 @@ pub struct RunImage {
     pub wire: String,
     pub image_id: String,
     pub run_as: Option<(u32, u32)>,
+    /// 多容器 Pod：RUN 的 `ctrs=`（其余容器，一行一个）
+    pub ctrs: Option<String>,
 }
 
-fn report(s: &mut State, id: u64, state: u8, attempt: u32, point: &str, msg: &str) {
+#[allow(clippy::too_many_arguments)]
+fn report(s: &mut State, id: u64, ctr: u32, state: u8, attempt: u32, point: &str, msg: &str) {
     {
         let mut r = REPORTED.lock().unwrap();
-        if r.get(&id) == Some(&(state, attempt)) {
+        if r.get(&(id, ctr)) == Some(&(state, attempt)) {
             return;
         }
-        r.insert(id, (state, attempt));
+        r.insert((id, ctr), (state, attempt));
     }
     let obj = s.tasks.get(&id).map(crate::state::ObjRef::pod);
     s.event_for(obj, "control-plane", "kubelet", point, msg);
 }
 
+/// 一个镜像拉好了没有（拉取的状态机）：拉好了 Ok，还没好时 Err(Pod 的等待原因)。
+/// `ctr` 是容器的序号（0 是 `containers[0]`，事件按它去重）
+#[allow(clippy::too_many_arguments)]
+fn pulled(
+    s: &mut State,
+    id: u64,
+    ctr: u32,
+    attempt: u32,
+    ns: &str,
+    image: &str,
+    policy: &str,
+    secrets: &[String],
+) -> Result<Arc<Pulled>, String> {
+    let r = ImageRef::parse(image).map_err(|e| format!("InvalidImageName: {e}"))?;
+    let creds = creds_for(s, ns, secrets, &r.registry);
+    let who = creds
+        .as_ref()
+        .map(|c| sha256_hex(format!("{}:{}", c.user, c.pass).as_bytes())[..12].to_string())
+        .unwrap_or_else(|| "anonymous".into());
+    let base = format!("{}@{}|{who}", r.name(), r.reference());
+    let key = if policy == "Always" {
+        // 每次启动都重新解析清单
+        format!("{base}|{id}.{attempt}")
+    } else {
+        base.clone()
+    };
+    let state = {
+        let g = PULLS.lock().unwrap();
+        if policy == "Never" {
+            let hit = g
+                .iter()
+                .find(|(k, v)| {
+                    k.starts_with(&format!("{}@{}|", r.name(), r.reference()))
+                        && matches!(v, PullState::Ready(_))
+                })
+                .map(|(_, v)| v.clone());
+            match hit {
+                Some(h) => Some(h),
+                None => {
+                    drop(g);
+                    let msg = format!(
+                        "Container image \"{image}\" is not present with pull policy of Never"
+                    );
+                    report(s, id, ctr, 9, attempt, "image.failed", &msg);
+                    return Err(format!("ErrImageNeverPull: {msg}"));
+                }
+            }
+        } else {
+            g.get(&key).cloned()
+        }
+    };
+    match state {
+        None => {
+            report(
+                s,
+                id,
+                ctr,
+                1,
+                attempt,
+                "Pulling",
+                &format!("Pulling image \"{image}\""),
+            );
+            start_pull(key, r, creds, None, 0);
+            Err(format!("ContainerCreating: pulling image \"{image}\""))
+        }
+        Some(PullState::Pulling { last_err: None }) => {
+            Err(format!("ContainerCreating: pulling image \"{image}\""))
+        }
+        Some(PullState::Pulling { last_err: Some(e) }) => Err(format!(
+            "ImagePullBackOff: Back-off pulling image \"{image}\": {e}"
+        )),
+        Some(PullState::Failed { err, at, attempts }) => {
+            report(
+                s,
+                id,
+                ctr,
+                2,
+                attempts,
+                "image.failed",
+                &format!("Failed to pull image \"{image}\": {err}"),
+            );
+            if at.elapsed() >= backoff(attempts) {
+                report(
+                    s,
+                    id,
+                    ctr,
+                    1,
+                    attempts + 1000,
+                    "Pulling",
+                    &format!("Pulling image \"{image}\""),
+                );
+                start_pull(key, r, creds, Some(err.clone()), attempts);
+                return Err(format!(
+                    "ImagePullBackOff: Back-off pulling image \"{image}\": {err}"
+                ));
+            }
+            if at.elapsed() < Duration::from_secs(3) {
+                Err(format!("ErrImagePull: {err}"))
+            } else {
+                report(
+                    s,
+                    id,
+                    ctr,
+                    3,
+                    attempts,
+                    "image.backoff",
+                    &format!("Back-off pulling image \"{image}\""),
+                );
+                Err(format!(
+                    "ImagePullBackOff: Back-off pulling image \"{image}\": {err}"
+                ))
+            }
+        }
+        Some(PullState::Ready(p)) => {
+            report(
+                s,
+                id,
+                ctr,
+                4,
+                attempt,
+                "Pulled",
+                &format!(
+                    "Successfully pulled image \"{image}\" ({}) in {:.2}s, root filesystem {} KiB",
+                    p.image_id(),
+                    p.secs,
+                    p.size >> 10
+                ),
+            );
+            Ok(p)
+        }
+    }
+}
+
+/// Kubernetes 的规则：写了 command 时只用 Pod 的 command + args；只写 args 时用镜像的 Entrypoint + args；
+/// 都没写时 Entrypoint + Cmd
+fn argv_of(command: &Option<Vec<String>>, args: &Option<Vec<String>>, p: &Pulled) -> Vec<String> {
+    match (command, args) {
+        (Some(c), a) => c.iter().chain(a.iter().flatten()).cloned().collect(),
+        (None, Some(a)) => p.entrypoint.iter().chain(a.iter()).cloned().collect(),
+        (None, None) => p.entrypoint.iter().chain(p.cmd.iter()).cloned().collect(),
+    }
+}
+
+/// RUN 的 `img=`（或者 `ctrs=` 里一个容器的 `img=`）：归档、工作目录、控制面的卷的挂载点、resolv.conf、hostAliases
+fn image_wire(
+    s: &State,
+    t: &crate::state::Task,
+    pi: &PodImage,
+    p: &Pulled,
+    cwd: &str,
+    mounts: &[crate::storage::Mount],
+) -> String {
+    let local: Vec<String> = crate::storage::local_mounts_for(s, t, mounts)
+        .into_iter()
+        .filter_map(|l| l.split('\t').next().map(String::from))
+        .collect();
+    let mut wire = format!(
+        "rootfs {}\nsize {}\nimage {}\ncwd {cwd}\n",
+        p.rootfs,
+        p.size,
+        p.image_id()
+    );
+    for m in mounts {
+        if local.contains(&m.path) {
+            continue;
+        }
+        let ro = m.read_only
+            || t.spec.volumes.iter().any(|v| {
+                v.name == m.volume
+                    && matches!(
+                        v.source,
+                        crate::storage::VolSource::ConfigMap { .. }
+                            | crate::storage::VolSource::Secret { .. }
+                    )
+            });
+        wire.push_str(&format!(
+            "remote {} {}\n",
+            m.path,
+            if ro { "ro" } else { "rw" }
+        ));
+    }
+    if !mounts.iter().any(|m| m.path == crate::storage::SA_DIR) {
+        // 自动挂载的 ServiceAccount 令牌（控制面按 Pod 的设置决定有没有）
+        wire.push_str(&format!("remote {} ro\n", crate::storage::SA_DIR));
+    }
+    // /etc/resolv.conf 和 hostAliases（节点的运行时写进容器的 /etc，和 kubelet 一样）
+    for l in resolv_conf(pi, &t.meta.namespace).lines() {
+        wire.push_str(&format!("resolv {l}\n"));
+    }
+    for (ip, names) in &pi.host_aliases {
+        if !names.is_empty() {
+            wire.push_str(&format!("hosts {ip} {}\n", names.join(" ")));
+        }
+    }
+    wire
+}
+
 /// 调度器在选好节点、绑定之前调：不是镜像 Pod 时 Ok(None)；镜像拉好了 Ok(Some(..))；
 /// 还没好时 Err(Pod 的等待原因，`原因: 说明` 的写法，比如 `ErrImagePull: …`)。
+/// 多容器的 Pod 每个容器的镜像都要拉好。
 pub fn prepare(s: &mut State, id: u64) -> Result<Option<RunImage>, String> {
     let Some(t) = s.tasks.get(&id) else {
         return Ok(None);
@@ -1119,196 +1330,128 @@ pub fn prepare(s: &mut State, id: u64) -> Result<Option<RunImage>, String> {
     }
     let attempt = t.attempts;
     let ns = t.meta.namespace.clone();
-    let r = ImageRef::parse(&pi.image).map_err(|e| format!("InvalidImageName: {e}"))?;
-    let creds = creds_for(s, &ns, &pi.pull_secrets, &r.registry);
-    let who = creds
-        .as_ref()
-        .map(|c| sha256_hex(format!("{}:{}", c.user, c.pass).as_bytes())[..12].to_string())
-        .unwrap_or_else(|| "anonymous".into());
-    let base = format!("{}@{}|{who}", r.name(), r.reference());
-    let key = if pi.pull_policy == "Always" {
-        // 每次启动都重新解析清单
-        format!("{base}|{id}.{attempt}")
-    } else {
-        base.clone()
-    };
-    let state = {
-        let g = PULLS.lock().unwrap();
-        if pi.pull_policy == "Never" {
-            let hit = g
-                .iter()
-                .find(|(k, v)| {
-                    k.starts_with(&format!("{}@{}|", r.name(), r.reference()))
-                        && matches!(v, PullState::Ready(_))
-                })
-                .map(|(_, v)| v.clone());
-            match hit {
-                Some(h) => Some(h),
-                None => {
-                    drop(g);
-                    let msg = format!(
-                        "Container image \"{}\" is not present with pull policy of Never",
-                        pi.image
-                    );
-                    report(s, id, 9, attempt, "image.failed", &msg);
-                    return Err(format!("ErrImageNeverPull: {msg}"));
-                }
-            }
-        } else {
-            g.get(&key).cloned()
-        }
-    };
-    match state {
-        None => {
-            report(
-                s,
-                id,
-                1,
-                attempt,
-                "Pulling",
-                &format!("Pulling image \"{}\"", pi.image),
-            );
-            start_pull(key, r, creds, None, 0);
-            Err(format!("ContainerCreating: pulling image \"{}\"", pi.image))
-        }
-        Some(PullState::Pulling { last_err: None }) => {
-            Err(format!("ContainerCreating: pulling image \"{}\"", pi.image))
-        }
-        Some(PullState::Pulling { last_err: Some(e) }) => Err(format!(
-            "ImagePullBackOff: Back-off pulling image \"{}\": {e}",
+    let p = pulled(
+        s,
+        id,
+        0,
+        attempt,
+        &ns,
+        &pi.image,
+        &pi.pull_policy,
+        &pi.pull_secrets,
+    )?;
+    let mut more_p = Vec::new();
+    for (k, c) in pi.more.iter().enumerate() {
+        more_p.push(pulled(
+            s,
+            id,
+            k as u32 + 1,
+            attempt,
+            &ns,
+            &c.image,
+            &c.pull_policy,
+            &pi.pull_secrets,
+        )?);
+    }
+    let t = &s.tasks[&id];
+    let argv = argv_of(&pi.command, &pi.args, &p);
+    if argv.is_empty() {
+        return Err(format!(
+            "CreateContainerError: no command specified (image \"{}\" has no Entrypoint or Cmd)",
             pi.image
-        )),
-        Some(PullState::Failed { err, at, attempts }) => {
-            report(
-                s,
-                id,
-                2,
-                attempts,
-                "image.failed",
-                &format!("Failed to pull image \"{}\": {err}", pi.image),
-            );
-            if at.elapsed() >= backoff(attempts) {
-                report(
-                    s,
-                    id,
-                    1,
-                    attempts + 1000,
-                    "Pulling",
-                    &format!("Pulling image \"{}\"", pi.image),
-                );
-                start_pull(key, r, creds, Some(err.clone()), attempts);
-                return Err(format!(
-                    "ImagePullBackOff: Back-off pulling image \"{}\": {err}",
-                    pi.image
-                ));
-            }
-            if at.elapsed() < Duration::from_secs(3) {
-                Err(format!("ErrImagePull: {err}"))
-            } else {
-                report(
-                    s,
-                    id,
-                    3,
-                    attempts,
-                    "image.backoff",
-                    &format!("Back-off pulling image \"{}\"", pi.image),
-                );
-                Err(format!(
-                    "ImagePullBackOff: Back-off pulling image \"{}\": {err}",
-                    pi.image
-                ))
-            }
-        }
-        Some(PullState::Ready(p)) => {
-            report(
-                s,
-                id,
-                4,
-                attempt,
-                "Pulled",
-                &format!(
-                    "Successfully pulled image \"{}\" ({}) in {:.2}s, root filesystem {} KiB",
-                    pi.image,
-                    p.image_id(),
-                    p.secs,
-                    p.size >> 10
-                ),
-            );
-            let t = &s.tasks[&id];
-            // Kubernetes 的规则：写了 command 时只用 Pod 的 command + args；只写 args 时用镜像的 Entrypoint + args；
-            // 都没写时 Entrypoint + Cmd
-            let argv: Vec<String> = match (&pi.command, &pi.args) {
-                (Some(c), a) => c.iter().chain(a.iter().flatten()).cloned().collect(),
-                (None, Some(a)) => p.entrypoint.iter().chain(a.iter()).cloned().collect(),
-                (None, None) => p.entrypoint.iter().chain(p.cmd.iter()).cloned().collect(),
-            };
+        ));
+    }
+    let cwd = pi.working_dir.clone().unwrap_or_else(|| p.workdir.clone());
+    let mut wire = image_wire(s, t, &pi, &p, &cwd, &t.spec.mounts);
+    let mut ctrs = None;
+    if !pi.more.is_empty() {
+        // 多容器：容器名、Pod 的 restartPolicy 和宽限期（节点按它们重启、停 sidecar）
+        wire.push_str(&format!(
+            "name {}\nrestart {}\ngrace {}\n",
+            pi.name,
+            pi.restart_policy,
+            pi.grace()
+        ));
+        let mut lines = String::new();
+        let mut states = Vec::new();
+        let mut digests = vec![p.rootfs.clone()];
+        for (c, cp) in pi.more.iter().zip(&more_p) {
+            let argv = argv_of(&c.command, &c.args, cp);
             if argv.is_empty() {
                 return Err(format!(
-                    "CreateContainerError: no command specified (image \"{}\" has no Entrypoint or Cmd)",
-                    pi.image
+                    "CreateContainerError: container {}: no command specified (image \"{}\" has no Entrypoint or Cmd)",
+                    c.name, c.image
                 ));
             }
-            let cwd = pi.working_dir.clone().unwrap_or_else(|| p.workdir.clone());
-            let local: Vec<String> = crate::storage::local_mounts(s, t)
-                .into_iter()
-                .filter_map(|l| l.split('\t').next().map(String::from))
-                .collect();
-            let mut wire = format!(
-                "rootfs {}\nsize {}\nimage {}\ncwd {cwd}\n",
-                p.rootfs,
-                p.size,
-                p.image_id()
-            );
-            for m in &t.spec.mounts {
-                if local.contains(&m.path) {
-                    continue;
-                }
-                let ro = m.read_only
-                    || t.spec.volumes.iter().any(|v| {
-                        v.name == m.volume
-                            && matches!(
-                                v.source,
-                                crate::storage::VolSource::ConfigMap { .. }
-                                    | crate::storage::VolSource::Secret { .. }
-                            )
-                    });
-                wire.push_str(&format!(
-                    "remote {} {}\n",
-                    m.path,
-                    if ro { "ro" } else { "rw" }
-                ));
-            }
-            if !t
-                .spec
-                .mounts
-                .iter()
-                .any(|m| m.path == crate::storage::SA_DIR)
-            {
-                // 自动挂载的 ServiceAccount 令牌（控制面按 Pod 的设置决定有没有）
-                wire.push_str(&format!("remote {} ro\n", crate::storage::SA_DIR));
-            }
-            // /etc/resolv.conf 和 hostAliases（节点的运行时写进容器的 /etc，和 kubelet 一样）
-            for l in resolv_conf(&pi, &ns).lines() {
-                wire.push_str(&format!("resolv {l}\n"));
-            }
-            for (ip, names) in &pi.host_aliases {
-                if !names.is_empty() {
-                    wire.push_str(&format!("hosts {ip} {}\n", names.join(" ")));
+            let cwd = c.working_dir.clone().unwrap_or_else(|| cp.workdir.clone());
+            let mut w = image_wire(s, t, &pi, cp, &cwd, &c.mounts);
+            w.push_str(&format!("name {}\n", c.name));
+            let mut env = crate::k8s::resolve_env(s, &ns, &c.env)
+                .map_err(|e| format!("CreateContainerConfigError: container {}: {e}", c.name))?;
+            for (k, v) in [
+                ("POD_NAMESPACE", &t.meta.namespace),
+                ("POD_NAME", &t.meta.name),
+            ] {
+                if !env.iter().any(|(x, _)| x == k) {
+                    env.insert(0, (k.to_string(), v.clone()));
                 }
             }
-            RUNNING
-                .lock()
-                .unwrap()
-                .insert(id, (pi.image.clone(), p.image_id(), p.rootfs.clone()));
-            Ok(Some(RunImage {
-                argv,
-                env: p.env.clone(),
-                wire,
-                image_id: p.image_id(),
-                run_as: p.user,
-            }))
+            let mut pre: Vec<(String, String)> = Vec::new();
+            for (k, v) in cp.env.iter().chain(std::iter::once(&(
+                "HOSTNAME".to_string(),
+                t.meta.name.clone(),
+            ))) {
+                if !env.iter().any(|(x, _)| x == k) && !pre.iter().any(|(x, _)| x == k) {
+                    pre.push((k.clone(), v.clone()));
+                }
+            }
+            pre.append(&mut env);
+            let local = crate::storage::local_mounts_for(s, t, &c.mounts);
+            lines.push_str(&multi::wire_line(
+                c,
+                &argv,
+                &pre,
+                &local,
+                c.run_as.or(cp.user),
+                &w,
+            ));
+            digests.push(cp.rootfs.clone());
         }
+        // 状态表：init 容器（含 sidecar）、第一个容器、其余的主容器
+        let st = |kind: &str, name: &str, image: &str, q: &Pulled| multi::CState {
+            kind: kind.into(),
+            name: name.into(),
+            image: image.into(),
+            image_id: q.image_id(),
+            state: "waiting".into(),
+            ..multi::CState::default()
+        };
+        for (c, cp) in pi.more.iter().zip(&more_p) {
+            if c.kind != "main" {
+                states.push(st(&c.kind, &c.name, &c.image, cp));
+            }
+        }
+        states.push(st("main", &pi.name, &pi.image, &p));
+        for (c, cp) in pi.more.iter().zip(&more_p) {
+            if c.kind == "main" {
+                states.push(st(&c.kind, &c.name, &c.image, cp));
+            }
+        }
+        multi::begin(id, attempt + 1, states, digests);
+        ctrs = Some(lines);
     }
+    RUNNING
+        .lock()
+        .unwrap()
+        .insert(id, (pi.image.clone(), p.image_id(), p.rootfs.clone()));
+    Ok(Some(RunImage {
+        argv,
+        env: p.env.clone(),
+        wire,
+        image_id: p.image_id(),
+        run_as: p.user,
+        ctrs,
+    }))
 }
 
 /// 容器状态里的 (image, imageID)：镜像 Pod 绑定以后才有 imageID
@@ -1329,7 +1472,12 @@ pub fn forget_gone(s: &State) {
     REPORTED
         .lock()
         .unwrap()
+        .retain(|(id, _), _| s.tasks.contains_key(id));
+    PREVIOUS
+        .lock()
+        .unwrap()
         .retain(|id, _| s.tasks.contains_key(id));
+    multi::forget_gone(s);
     RESTARTS
         .lock()
         .unwrap()
@@ -1361,7 +1509,8 @@ pub fn chunk(s: &State, node: &str, id: u64, digest: &str, off: u64) -> Result<S
         .lock()
         .unwrap()
         .get(&id)
-        .is_some_and(|(_, _, d)| d == digest);
+        .is_some_and(|(_, _, d)| d == digest)
+        || multi::uses_digest(id, digest);
     if !mine {
         return Err("this task does not use that image".into());
     }
@@ -1386,6 +1535,13 @@ struct Restart {
 }
 
 static RESTARTS: Mutex<BTreeMap<u64, Restart>> = Mutex::new(BTreeMap::new());
+/// 重启前那一次运行的输出（`kubectl logs --previous`）
+static PREVIOUS: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+
+/// `kubectl logs --previous`：上一次运行（重启以前）的输出
+pub fn previous_log(id: u64) -> Option<String> {
+    PREVIOUS.lock().unwrap().get(&id).cloned()
+}
 
 /// CrashLoopBackOff 的等待：10 秒起、翻倍、最多 5 分钟（和 kubelet 一样）；跑满 10 分钟才退出的从头算
 const RESTART_START: Duration = Duration::from_secs(10);
@@ -1418,8 +1574,9 @@ pub fn after_exit(s: &mut State, id: u64) -> bool {
     let Some(pi) = &t.spec.image else {
         return false;
     };
-    // 正在优雅终止的 Pod 退出了就是结束了，不重启（见 lifecycle.rs）
-    if t.life.deleting.is_some() {
+    // 正在优雅终止的 Pod 退出了就是结束了，不重启（见 lifecycle.rs）；
+    // 多容器的 Pod 由节点按容器重启（linuxpod.rs），到这里时已经不再重启了
+    if t.life.deleting.is_some() || !pi.more.is_empty() {
         return false;
     }
     let restart = match pi.restart_policy.as_str() {
@@ -1462,6 +1619,8 @@ pub fn after_exit(s: &mut State, id: u64) -> bool {
         r.last = (code, reason.to_string(), t.started, t.finished);
         (r.count, wait)
     };
+    // 这一次的输出留给 `kubectl logs --previous`
+    PREVIOUS.lock().unwrap().insert(id, t.output.clone());
     t.phase = Phase::Pending;
     t.node = None;
     t.finished = None;

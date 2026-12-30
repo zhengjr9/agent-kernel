@@ -350,6 +350,26 @@ pub trait Host {
     fn image(&mut self, _digest: &str, _off: u64) -> Result<(u64, Vec<u8>), String> {
         Err("this host cannot fetch container images".into())
     }
+    /// 这个 Pod 的出站白名单（NetworkPolicy 的 egress，`ak_proto::policy` 的格式）；None 是不受出站策略约束。
+    /// Linux 镜像容器连集群外的地址时，节点的地址转换按它放行
+    fn egress_policy(&self) -> Option<String> {
+        None
+    }
+    /// 多容器 Pod 里一个容器的报告（节点的运行时发给控制面）：`what` 是 `state`（状态一行）或
+    /// `log`（新的一段输出），`ctr` 是容器名。只有节点 agent 的任务宿主实现
+    fn ctr_report(&mut self, _ctr: &str, _what: &str, _text: &str) {}
+    /// 集群外的 TCP 连接经控制面转出去（节点没有上联网卡时，Linux 镜像容器的 `connect`）：`op` 是
+    /// `open`（`data` 是 `地址:端口`，回连接号）、`send`、`recv`（最多等 `wait_ms` 毫秒，回收到的字节，
+    /// 对方关了时回 Err("eof")）、`shut`（关写方向）、`close`。只有节点 agent 的任务宿主实现
+    fn egress(
+        &mut self,
+        _op: &str,
+        _conn: u64,
+        _data: &[u8],
+        _wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        Err("no egress relay here".into())
+    }
 }
 
 /// 控制面转来的一个请求（见 [`Host::take_invoke`]）

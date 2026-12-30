@@ -225,6 +225,9 @@ pub trait Runtime: Sync {
     fn poll_ms(&self) -> u64 {
         5
     }
+    /// 当前线程（任务线程）和它以后起的线程按 `requests.cpu` / `limits.cpu`（毫核，0 是没写）分 CPU 时间；
+    /// 不支持的平台什么也不做
+    fn cpu_share(&self, _task: u64, _req_milli: u64, _lim_milli: u64) {}
 }
 
 /// 用户态程序（ring 3 进程）的运行时：内核里是 ELF 装载器 + 系统调用（kernel/src/syscall.rs）。
@@ -280,6 +283,63 @@ pub struct ImageRun {
     pub resolv: Vec<String>,
     /// `spec.hostAliases`（`hosts IP 名字…`），接在 `/etc/hosts` 后面
     pub hosts: Vec<String>,
+    /// 容器名（`name 名字`；老的控制面不发，是空的）
+    pub name: String,
+    /// Pod 的 restartPolicy（`restart Always|OnFailure|Never`）：多容器 Pod 由节点按它重启容器
+    pub restart: String,
+    /// 多容器 Pod 的其余容器（RUN 的 `ctrs=`）：initContainers、sidecar（`restartPolicy: Always` 的
+    /// init 容器）和 `containers[1..]`。空的时候是只有一个容器的 Pod（照旧由控制面重启）
+    pub more: Vec<CtrRun>,
+    /// `terminationGracePeriodSeconds`（`grace 秒`）：多容器 Pod 的主容器都结束以后，sidecar 收到 SIGTERM
+    /// 后最多再等多久
+    pub grace: Option<u64>,
+}
+
+/// 多容器 Pod 里的一个容器（RUN 的 `ctrs=` 一行一个，每行是一条 `CTR kind= name= …` 消息的格式）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CtrRun {
+    /// `init`（按顺序跑完一个再下一个）、`sidecar`（init 容器里 `restartPolicy: Always` 的，一直跑）、
+    /// `main`（`containers[]`，一起跑）
+    pub kind: String,
+    pub name: String,
+    /// argv（argv[0] 是命令，在这个容器的镜像里按 PATH 找）
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// 这个容器落在节点磁盘上的挂载
+    pub local: Vec<LocalMount>,
+    pub uid: u32,
+    pub gid: u32,
+    /// `resources.limits.memory`（字节，0 是跟 Pod 的一样）
+    pub mem: usize,
+    /// 镜像的参数（和 `img=` 一样的写法）
+    pub img: ImageRun,
+}
+
+impl CtrRun {
+    /// `ctrs=` 的内容：一行一个容器
+    pub fn parse_all(s: &str) -> Vec<CtrRun> {
+        s.lines()
+            .filter_map(Msg::parse)
+            .filter(|m| m.verb == "CTR")
+            .map(|m| CtrRun {
+                kind: m.get("kind").unwrap_or("main").into(),
+                name: m.get("name").unwrap_or("").into(),
+                argv: m
+                    .get_text("argv")
+                    .map(|a| a.lines().map(String::from).collect())
+                    .unwrap_or_default(),
+                env: parse_env(&m.get_text("env").unwrap_or_default()),
+                local: m
+                    .get_text("local")
+                    .map(|l| parse_local_mounts(&l))
+                    .unwrap_or_default(),
+                uid: m.get_u64("uid").unwrap_or(0) as u32,
+                gid: m.get_u64("gid").unwrap_or(0) as u32,
+                mem: m.get_u64("mem").unwrap_or(0) as usize,
+                img: ImageRun::parse(&m.get_text("img").unwrap_or_default()),
+            })
+            .collect()
+    }
 }
 
 impl ImageRun {
@@ -301,6 +361,9 @@ impl ImageRun {
                 }
                 "resolv" => r.resolv.push(v.into()),
                 "hosts" => r.hosts.push(v.into()),
+                "name" => r.name = v.into(),
+                "restart" => r.restart = v.into(),
+                "grace" => r.grace = v.parse().ok(),
                 _ => {}
             }
         }
@@ -1331,6 +1394,10 @@ impl Agent {
                     .get_text("img")
                     .filter(|_| self.task_bin.is_some())
                     .map(|t| ImageRun::parse(&t));
+                // 多容器 Pod 的其余容器
+                if let (Some(i), Some(c)) = (self.task_img.as_mut(), m.get_text("ctrs")) {
+                    i.more = CtrRun::parse_all(&c);
+                }
                 if let Some(port) = m.get_u64("serve") {
                     // 服务型 Pod：不马上跑，在 Pod 网络上监听端口，每来一个请求跑一次
                     let port = port as u16;
@@ -1439,6 +1506,8 @@ impl Agent {
                         ip4: self.task_ip4.take(),
                         ip6: self.task_ip6.take(),
                         img: self.task_img.take(),
+                        cpu_req: m.get_u64("cpu").unwrap_or(0),
+                        cpu_lim: m.get_u64("cpulim").unwrap_or(0),
                     };
                     self.start_job(job, plat);
                     return;
@@ -3121,6 +3190,10 @@ impl Host for TaskHost<'_> {
         self.own4.map(String::from)
     }
 
+    fn egress_policy(&self) -> Option<String> {
+        self.egress.map(String::from)
+    }
+
     fn take_invoke(&mut self) -> Option<ak_vm::Invoke> {
         self.invokes.pop_front()
     }
@@ -3186,6 +3259,38 @@ impl Host for TaskHost<'_> {
                 .finish(),
         );
         self.sent = out.len();
+    }
+
+    fn ctr_report(&mut self, ctr: &str, what: &str, text: &str) {
+        // 多容器 Pod：容器的状态和输出（`CTR task= run= name= what= text=`，见 3 节“OCI 容器镜像”）
+        self.link.write_str(
+            &Line::new("CTR")
+                .num("task", self.task)
+                .num("run", self.opts.run)
+                .kv("name", ctr)
+                .kv("what", what)
+                .text("text", text)
+                .finish(),
+        );
+    }
+
+    fn egress(
+        &mut self,
+        op: &str,
+        conn: u64,
+        data: &[u8],
+        wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        // 经控制面转出去的集群外 TCP 连接（`EGRESS task= op= conn= data=十六进制 wait=`，见 3 节“OCI 容器镜像”）
+        let line = Line::new("EGRESS")
+            .num("task", self.task)
+            .kv("op", op)
+            .num("conn", conn)
+            .kv("data", &ak_proto::hex_encode(data))
+            .num("wait", wait_ms)
+            .finish();
+        let a = self.wait_answer(line)?;
+        ak_proto::hex_decode(&a).ok_or_else(|| "malformed egress answer".into())
     }
 
     fn image(&mut self, digest: &str, off: u64) -> Result<(u64, Vec<u8>), String> {

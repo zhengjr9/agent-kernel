@@ -44,9 +44,50 @@ pub trait FileSystem {
         None
     }
     fn crash_reported(&mut self) {}
+    /// 硬链接、符号链接、读符号链接、改名（同一个文件系统里）
+    fn link(&mut self, _old: &str, _new: &str, _c: Cred) -> R<()> {
+        Err(FsError::Perm)
+    }
+    fn symlink(&mut self, _target: &str, _path: &str, _c: Cred) -> R<()> {
+        Err(FsError::Perm)
+    }
+    fn readlink(&mut self, path: &str, _c: Cred) -> R<String> {
+        Err(FsError::Inval(alloc::format!(
+            "{path}: not a symbolic link"
+        )))
+    }
+    fn rename(&mut self, _old: &str, _new: &str, _c: Cred) -> R<()> {
+        Err(FsError::Perm)
+    }
+    /// 特殊文件（socket 文件）
+    fn mknod(&mut self, _path: &str, _mode: u32, _c: Cred) -> R<()> {
+        Err(FsError::Perm)
+    }
+    /// 页缓存：(命中, 没命中, 缓存的块数)
+    fn page_cache(&self) -> (u64, u64, usize) {
+        (0, 0, 0)
+    }
 }
 
 impl<D: BlockDev> FileSystem for akfs2::Fs<D> {
+    fn link(&mut self, o: &str, n: &str, c: Cred) -> R<()> {
+        akfs2::Fs::link(self, o, n, c)
+    }
+    fn symlink(&mut self, t: &str, p: &str, c: Cred) -> R<()> {
+        akfs2::Fs::symlink(self, t, p, c)
+    }
+    fn readlink(&mut self, p: &str, c: Cred) -> R<String> {
+        akfs2::Fs::readlink(self, p, c)
+    }
+    fn rename(&mut self, o: &str, n: &str, c: Cred) -> R<()> {
+        akfs2::Fs::rename(self, o, n, c)
+    }
+    fn mknod(&mut self, p: &str, mode: u32, c: Cred) -> R<()> {
+        akfs2::Fs::mknod(self, p, mode, c)
+    }
+    fn page_cache(&self) -> (u64, u64, usize) {
+        (self.pc_hits, self.pc_misses, self.page_cache_len())
+    }
     fn stat(&mut self, p: &str, c: Cred) -> R<Stat> {
         akfs2::Fs::stat(self, p, c)
     }
@@ -235,6 +276,45 @@ pub fn chmod(p: &str, mode: u32, c: Cred) -> R<()> {
 pub fn chown(p: &str, uid: u32, gid: u32, c: Cred) -> R<()> {
     let (fs, i) = resolve(p)?;
     fs.chown(&i, uid, gid, c)
+}
+
+/// 两个路径要在同一个文件系统里（硬链接、改名），否则 EXDEV
+fn same_fs(a: &str, b: &str) -> R<(&'static mut dyn FileSystem, String, String)> {
+    let (fa, ia) = resolve(a)?;
+    let pa = fa as *const dyn FileSystem as *const u8;
+    let (fb, ib) = resolve(b)?;
+    if pa != fb as *const dyn FileSystem as *const u8 {
+        return Err(FsError::CrossDevice);
+    }
+    Ok((fb, ia, ib))
+}
+pub fn link(old: &str, new: &str, c: Cred) -> R<()> {
+    let (fs, a, b) = same_fs(old, new)?;
+    fs.link(&a, &b, c)
+}
+pub fn symlink(target: &str, p: &str, c: Cred) -> R<()> {
+    let (fs, i) = resolve(p)?;
+    fs.symlink(target, &i, c)
+}
+pub fn readlink(p: &str, c: Cred) -> R<String> {
+    let (fs, i) = resolve(p)?;
+    fs.readlink(&i, c)
+}
+pub fn mknod(p: &str, mode: u32, c: Cred) -> R<()> {
+    let (fs, i) = resolve(p)?;
+    fs.mknod(&i, mode, c)
+}
+pub fn rename(old: &str, new: &str, c: Cred) -> R<()> {
+    let (fs, a, b) = same_fs(old, new)?;
+    fs.rename(&a, &b, c)
+}
+
+/// 所有文件系统的页缓存加起来：(命中, 没命中, 缓存的块数)
+pub fn page_cache() -> (u64, u64, usize) {
+    mounts().iter().fold((0, 0, 0), |a, m| {
+        let (h, mi, n) = m.fs.page_cache();
+        (a.0 + h, a.1 + mi, a.2 + n)
+    })
 }
 
 /// 递归列出目录下的文件（返回完整路径）。

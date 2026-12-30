@@ -39,6 +39,8 @@ jobs:
         run: ./scripts/kubectl-test.sh
       - name: OCI container images (test registry, static PIE programs, Linux syscall ABI on a QEMU kernel node)
         run: ./scripts/oci-test.sh
+      - name: kernel features for Linux programs (copy-on-write fork, shared mappings, vDSO, job control, inotify, akfs links, CPU shares, egress NAT)
+        run: ./scripts/linux-kernel-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
         run: ./scripts/agent-harness-test.sh
       - name: model harness state survives akd restarts and HA failover (fake model and tool servers)
@@ -105,6 +107,7 @@ jobs:
             target/k8s-ext/*.log
             target/netns-test/
             target/oci-test/*.log
+            target/linux-kernel-test/*.log
 
   kernel:
     # 内核本身：内存管理、ring 3 进程和系统调用、设备（virtio-rng / ACPI / vsock）、akfs v2 断电测试、崩溃记录
@@ -251,6 +254,10 @@ jobs:
         env:
           AK_SMP_STRICT: "1"
         run: ./scripts/smp-test.sh
+      - name: Linux programs under KVM (PCID keeps user TLB entries; TCG has no PCID)
+        run: |
+          ./scripts/linux-kernel-test.sh
+          grep -q "PCID (user TLB entries kept" target/linux-kernel-test/lk-node.log
       - name: upload logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -260,6 +267,7 @@ jobs:
             target/*.log
             target/smp-nodes/
             target/kernel-edge-test/
+            target/linux-kernel-test/*.log
 
   images:
     name: image (${{ matrix.target }})

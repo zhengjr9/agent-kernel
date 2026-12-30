@@ -285,6 +285,9 @@ const I_IOIO: u32 = 1 << 27;
 const I_MSR: u32 = 1 << 28;
 const EXIT_IOIO: u64 = 0x7B;
 const EXIT_MSR: u64 = 0x7C;
+/// 拦截 NMI（第 3 个拦截字的 bit 1）和它的退出码
+const I_NMI: u32 = 1 << 1;
+const EXIT_NMI: u64 = 0x61;
 
 // PML4 + PDPT + PD + 32 个 PT（4 KiB 页，64 MiB）
 static mut SB_IOPM: [Page; 3] = [Page([0xFF; 4096]), Page([0xFF; 4096]), Page([0xFF; 4096])];
@@ -300,7 +303,11 @@ unsafe fn build_sandbox_npt(_base: u64, _size: u64) -> u64 {
 pub unsafe fn sandbox_setup(e: &crate::sandbox::Entry, base: u64, size: u64) -> Result<(), u64> {
     let v = vmcb();
     core::ptr::write_bytes(v, 0, 4096);
-    w32(C_INTERCEPT_MISC1, I_HLT | I_SHUTDOWN | I_IOIO | I_MSR);
+    // NMI 退出：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）
+    w32(
+        C_INTERCEPT_MISC1,
+        I_HLT | I_SHUTDOWN | I_IOIO | I_MSR | I_NMI,
+    );
     w32(C_INTERCEPT_MISC2, I_VMRUN | I_VMMCALL);
     w64(C_IOPM_PA, core::ptr::addr_of!(SB_IOPM) as u64);
     w64(C_MSRPM_PA, core::ptr::addr_of!(SB_MSRPM) as u64);
@@ -394,6 +401,12 @@ pub fn sandbox_run() -> crate::sandbox::Exit {
     unsafe {
         loop {
             let code = vmrun_regs();
+            // NMI 退出：#VMEXIT 以后 GIF 是 0，NMI 挂着；vmrun_regs 里的 STGI 一打开，它就进 L1 的 NMI 处理函数。
+            // 处理完接着跑 guest
+            if code == EXIT_NMI {
+                crate::sandbox::L2_NMI_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             // guest 的串口（COM1）由这里模拟：输出转到 L1 控制台，guest 崩溃时能看到它的 panic 信息
             if code == EXIT_IOIO {
                 let info = r64(C_EXITINFO1);

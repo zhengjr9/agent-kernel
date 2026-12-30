@@ -579,6 +579,26 @@ fn mce_test() -> ! {
         "[edgetest] mce: all cpus still answer NMIs: {}",
         alive.iter().all(|x| *x)
     );
+    // 坏页隔离：银行里的地址那一页不再分配出去（空着的马上拿走，用着的放掉时不放回去）
+    let bad = crate::entry::last_mce().addr & !0xfff;
+    crate::println!(
+        "[edgetest] mce: page {bad:#x} poisoned: {}, free: {}, poisoned pages: {}",
+        crate::mm::poisoned(bad),
+        crate::mm::is_free(bad),
+        crate::mm::poisoned_pages()
+    );
+    // 可纠正的错误（没有 UC，不触发 #MC）：轮询读到
+    let before = crate::entry::MCE_CORRECTED.load(Ordering::Relaxed);
+    crate::println!("[edgetest] mce: inject a corrected error now");
+    wait(
+        || crate::entry::MCE_CORRECTED.load(Ordering::Relaxed) > before,
+        60_000,
+    );
+    let (c, b, st, a) = crate::entry::last_corrected();
+    crate::println!(
+        "[edgetest] mce: corrected errors seen by polling: {} (cpu {c} bank {b} status {st:#x} addr {a:#x})",
+        crate::entry::MCE_CORRECTED.load(Ordering::Relaxed) - before
+    );
     // 注入时带了 -b（广播）的话，别的 CPU 上的那份没有打开报告的银行，忽略掉、接着跑
     crate::println!(
         "[edgetest] mce: machine checks on other cpus without an enabled bank, ignored: {}",

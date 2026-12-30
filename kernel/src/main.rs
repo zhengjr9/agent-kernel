@@ -28,6 +28,7 @@ mod kstack;
 mod l2;
 mod linux;
 mod mm;
+mod nat;
 mod net;
 mod paging;
 mod pci;
@@ -48,6 +49,7 @@ mod svm;
 mod sync;
 mod syscall;
 mod utimer;
+mod vdso;
 mod vfs;
 mod virtio_blk;
 mod virtio_net;
@@ -306,13 +308,27 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let boot = pvh::parse(start_info);
     clock::init_wall();
     // 物理内存：帧分配器管全部可用内存，内核换上自己的四级页表，堆从此可以向帧分配器扩展
-    mm::init(&boot.regions, &[(boot.start_info, boot.start_info + 4096)]);
+    let mut keep = alloc::vec![(boot.start_info, boot.start_info + 4096)];
+    keep.extend(boot.modules.iter().map(|&(a, n)| (a, a + n)));
+    mm::init(&boot.regions, &keep);
+    if boot.arg("fsgsbase") == Some("off") {
+        entry::NO_FSGSBASE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if boot.arg("pcid") == Some("off") {
+        paging::NO_PCID.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     paging::init(&boot.regions);
+    // 内核的符号表（run-node.sh 用 nm 生成、经 QEMU 的 -initrd 交进来）：崩溃时回溯带函数名
+    for &(a, n) in &boot.modules {
+        crash::set_symbols(a, n);
+    }
     // 机器检查（CR4.MCE、MCA 银行）和 TSC_AUX；AP 上线时各自再调一次（smp.rs）
     entry::cpu_init(0);
     heap::HEAP.enable_growth();
     process::init();
     rng::init();
+    // Linux 程序的 vDSO（时钟校准和墙上时间都好了）
+    vdso::init();
     let name = String::from(boot.arg("node").unwrap_or("node-0"));
     // 命令行里的 token 是加入集群的凭据，不打印到控制台
     let shown: alloc::vec::Vec<&str> = boot
@@ -339,9 +355,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         heap::HEAP_SIZE >> 20
     );
     println!(
-        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages",
-        mm::top().max(4 << 30)
+        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages{}",
+        mm::top().max(4 << 30),
+        if paging::pcid_on() {
+            ", PCID (user TLB entries kept across kernel entries)"
+        } else {
+            ""
+        }
     );
+    if entry::fsgsbase_on() {
+        println!("[cpu]  FSGSBASE on: user programs use rd/wrfsbase and rd/wrgsbase, paranoid entries save and restore GS without rdmsr");
+    }
 
     // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），
     // `apic=xapic` 不用 x2APIC
@@ -455,6 +479,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         .max(1);
     let ncpus = smp::start_aps(want);
     sched::start();
+    // 可纠正的机器检查错误：每个 CPU 定时轮询 MCA 银行（`mcepoll=毫秒`，默认 10 秒，0 关掉）
+    entry::start_mce_poll(
+        boot.arg("mcepoll")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000),
+    );
     if apic_on {
         println!(
             "[smp]  {ncpus} cpu(s) online, preemptive scheduler at {} Hz, {} ms time slices",
@@ -463,6 +493,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         );
     } else {
         println!("[smp]  {ncpus} cpu(s) online, cooperative scheduler (no timer interrupts)");
+    }
+    // 打在 L2 里的 NMI（其余 CPU 起来以后才测得了）：另一个 CPU 一直往启动处理器（L2 在它上面）发 NMI，
+    // guest 里跑一段长的计算；NMI 退出到 L1 处理，guest 接着跑，结果不变
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_nmi_selftest(rt);
+            println!(
+                "[vmtest] {} (NMIs while in L2)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+        }
     }
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP
     let cp = boot.arg("cp").and_then(net::parse_endpoints);
@@ -789,6 +830,57 @@ fn l2_task_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
             );
             "fail"
         }
+    }
+}
+
+fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    if sched::ncpus() < 2 || !apic::enabled() {
+        println!("[l2nmi] skipped (needs 2 cpus with a local APIC)");
+        return "pass";
+    }
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let target = sched::cpu(0).apic_id;
+    let before = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed);
+    RUNNING.store(true, Ordering::SeqCst);
+    sched::spawn("l2-nmi", 1, Some(1), move || {
+        while RUNNING.load(Ordering::SeqCst) {
+            apic::send_nmi(target);
+            SENT.fetch_add(1, Ordering::Relaxed);
+            sched::sleep_ms(2);
+        }
+    });
+    struct NoHost;
+    impl ak_vm::Host for NoHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            Err(alloc::format!("{} not available", tool.name()))
+        }
+    }
+    let src = "0 300000 0 do i + loop \"sum: \" emit .";
+    let lim = ak_vm::Limits {
+        fuel: 50_000_000,
+        ..ak_vm::Limits::default()
+    };
+    let r = rt.run(src, &[], &lim, &mut NoHost);
+    RUNNING.store(false, Ordering::SeqCst);
+    let exits = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed) - before;
+    let ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "sum: 44999850000 ") && exits > 0;
+    println!(
+        "[l2nmi] {:?}: {} NMIs sent to the L2 cpu, {exits} NMI exits handled in L1 -> {}",
+        r.as_ref().map(|e| (e.out.clone(), e.result.clone())),
+        SENT.load(Ordering::Relaxed),
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
     }
 }
 

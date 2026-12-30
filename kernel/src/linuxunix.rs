@@ -131,10 +131,17 @@ fn lookup(lp: LProc, a: &Addr) -> Result<EpRef<FileRef>, i32> {
     let p = pod(lp.sh);
     match a {
         Addr::Unnamed => Err(EINVAL),
-        Addr::Abstract(n) => p.unix.lookup_abstract(n).ok_or(ECONNREFUSED),
+        Addr::Abstract(n) => p.names().lookup_abstract(n).ok_or(ECONNREFUSED),
         Addr::Path(path) => {
-            let id = p.fs.sock_at(&lp.g().files, &path_str(path))?;
-            p.unix.lookup_path(id).ok_or(ECONNREFUSED)
+            let id = p.fs.sock_at(
+                &mut super::Br {
+                    host: super::host(lp.sh),
+                    io: &mut p.io,
+                },
+                &lp.g().files,
+                &path_str(path),
+            )?;
+            p.names().lookup_path(id).ok_or(ECONNREFUSED)
         }
     }
 }
@@ -145,14 +152,18 @@ fn bind(lp: LProc, e: &EpRef<FileRef>, a: Addr) -> Result<(), i32> {
     }
     let p = pod(lp.sh);
     let a = match a {
-        Addr::Unnamed => Addr::Abstract(p.unix.autobind(e)),
+        Addr::Unnamed => Addr::Abstract(p.names().autobind(e)),
         Addr::Abstract(n) => {
-            p.unix.bind_abstract(&n, e)?;
+            p.names().bind_abstract(&n, e)?;
             Addr::Abstract(n)
         }
         Addr::Path(path) => {
-            let id = p.unix.bind_path(e);
+            let id = p.names().bind_path(e);
             p.fs.mksock(
+                &mut super::Br {
+                    host: super::host(lp.sh),
+                    io: &mut p.io,
+                },
                 &lp.g().files,
                 &path_str(&path),
                 id,

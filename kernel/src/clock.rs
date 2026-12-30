@@ -4,6 +4,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
 static T0: AtomicU64 = AtomicU64::new(0);
+/// 纳秒 = (TSC - T0) × MULT >> 32（vDSO 在用户态用同一个公式，见 vdso.rs）
+static MULT: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn rdtsc() -> u64 {
@@ -37,8 +39,33 @@ pub fn init() {
         end.wrapping_sub(start) / MS
     };
     // 量不出来（没有 PIT）就按 1 GHz 估
-    TSC_PER_MS.store(tsc.max(1_000), Ordering::Relaxed);
+    let tpm = tsc.max(1_000);
+    TSC_PER_MS.store(tpm, Ordering::Relaxed);
+    MULT.store(
+        ((1_000_000u128 << 32) / tpm as u128) as u64,
+        Ordering::Relaxed,
+    );
     T0.store(rdtsc(), Ordering::Relaxed);
+}
+
+/// 开机以来的纳秒数（和 vDSO 的 clock_gettime 算法一样，两边读到的时间对得上）
+pub fn nanos() -> u64 {
+    let d = rdtsc().wrapping_sub(T0.load(Ordering::Relaxed));
+    ((d as u128 * MULT.load(Ordering::Relaxed) as u128) >> 32) as u64
+}
+
+/// vDSO 的数据页要的参数：(T0, MULT, 开机时刻的 Unix 纳秒)
+pub fn vvar_params() -> (u64, u64, u64) {
+    (
+        T0.load(Ordering::Relaxed),
+        MULT.load(Ordering::Relaxed),
+        BOOT_UNIX.load(Ordering::Relaxed) * 1_000_000_000,
+    )
+}
+
+/// 墙上时间的纳秒数（Unix 纪元起）
+pub fn unix_nanos() -> u64 {
+    BOOT_UNIX.load(Ordering::Relaxed) * 1_000_000_000 + nanos()
 }
 
 /// 开机以来的毫秒数。

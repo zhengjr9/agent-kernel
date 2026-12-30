@@ -462,7 +462,7 @@ fn ref_of(j: &Json, field: &str) -> Option<(String, bool)> {
     ))
 }
 
-fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
+pub(crate) fn parse_env(spec: &Json) -> Result<Vec<EnvVar>, String> {
     let mut out: Vec<EnvVar> = Vec::new();
     // Pod 级别的 env 加上 agent 容器里的（`kubectl set env` 改的是容器的），同名的以后者为准
     let agent = spec
@@ -940,11 +940,24 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                 .unwrap_or_default(),
         )
         .raw("volumes", &crate::storage::volumes_json(&s.volumes))
+        // 多容器 Pod 的 init 容器（原样）
+        .raw_items(
+            s.image
+                .as_ref()
+                .filter(|p| !p.more.is_empty())
+                .map(|p| {
+                    vec![(
+                        "initContainers".to_string(),
+                        crate::oci::multi::spec_parts(&p.more).1,
+                    )]
+                })
+                .unwrap_or_default(),
+        )
         // 给 kubectl 看的：每个 Pod 只有一个“容器”，就是这段 AgentScript（kubectl logs 需要容器名）
         .raw(
             "containers",
             &format!(
-                r#"[{{{}{}"stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}]"#,
+                r#"[{{{}{}"stdin":{},"tty":{},"env":{},"envFrom":{},"volumeMounts":{},"resources":{},"ports":{}}}{}]"#,
                 // OCI 镜像的容器：镜像、command、args、workingDir、imagePullPolicy；AgentScript 是一个叫 agent 的“容器”
                 match &s.image {
                     Some(p) => format!("{},", crate::oci::container_fields(p)),
@@ -972,7 +985,12 @@ pub fn spec_json_on(s: &TaskSpec, bound: Option<&str>) -> String {
                         ),
                         None => format!(r#"{{"containerPort":{p},"protocol":"{proto}"}}"#),
                     }
-                }))
+                })),
+                // 多容器 Pod 的其余容器（原样）
+                s.image
+                    .as_ref()
+                    .map(|p| crate::oci::multi::spec_parts(&p.more).0)
+                    .unwrap_or_default()
             ),
         )
         .raw("tolerations", &crate::placement::tolerations_json(&s.tolerations))
@@ -1214,9 +1232,15 @@ pub fn pod_json(t: &Task) -> String {
         .n("requestsFailed", t.serve_errors)
         .n("requestsDenied", t.denied)
         .s("qosClass", crate::resources::qos(&t.spec.resources))
-        .raw("conditions", &pod_conditions(t))
-        .raw("containerStatuses", &container_status(t))
-        .finish();
+        .raw("conditions", &pod_conditions(t));
+    // 多容器 Pod：每个容器的状态是节点报的（oci/multi.rs）
+    let status = match crate::oci::multi::status_json(t) {
+        Some((inits, mains)) => status
+            .raw("initContainerStatuses", &inits)
+            .raw("containerStatuses", &mains),
+        None => status.raw("containerStatuses", &container_status(t)),
+    }
+    .finish();
     Obj::new()
         .s("apiVersion", "v1")
         .s("kind", "Pod")
@@ -1253,10 +1277,12 @@ fn pod_conditions(t: &Task) -> String {
     } else {
         ""
     };
+    // 多容器 Pod：init 容器都跑完才 Initialized，主容器和 sidecar 都在跑才 Ready
+    let (initialized, ready) = crate::oci::multi::conditions(t).unwrap_or((true, running));
     json::arr([
-        cond("Initialized", true, ""),
-        cond("Ready", running, done),
-        cond("ContainersReady", running, done),
+        cond("Initialized", initialized, ""),
+        cond("Ready", ready, done),
+        cond("ContainersReady", ready, done),
         cond(
             "PodScheduled",
             t.node.is_some() || t.phase.finished(),

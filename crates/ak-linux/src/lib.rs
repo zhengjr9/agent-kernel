@@ -21,6 +21,7 @@ pub mod archive;
 pub mod evfd;
 pub mod fs;
 pub mod futex;
+pub mod inotify;
 pub mod memfs;
 pub mod sha256;
 pub mod signal;
@@ -119,6 +120,8 @@ pub mod nr {
     pub const SCHED_YIELD: u64 = 24;
     pub const MREMAP: u64 = 25;
     pub const MADVISE: u64 = 28;
+    pub const MSYNC: u64 = 26;
+    pub const GETCPU: u64 = 309;
     pub const FADVISE64: u64 = 221;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
@@ -245,6 +248,10 @@ pub mod nr {
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
     pub const SIGNALFD4: u64 = 289;
+    pub const INOTIFY_INIT: u64 = 253;
+    pub const INOTIFY_ADD_WATCH: u64 = 254;
+    pub const INOTIFY_RM_WATCH: u64 = 255;
+    pub const INOTIFY_INIT1: u64 = 294;
     pub const EVENTFD2: u64 = 290;
     pub const EPOLL_CREATE1: u64 = 291;
     pub const DUP3: u64 = 292;

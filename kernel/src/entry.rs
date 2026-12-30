@@ -117,6 +117,19 @@ ak_paranoid_entry:
     mov cr3, rax
     lock inc qword ptr [rip + AK_IST_CR3_WINDOW]
 4:
+    // 开了 FSGSBASE（这个 CPU 的 [D + 8] 是 1）：存下进来时的 GS 基址（r13），装上内核的，返回前装回去，
+    // 不用判断在不在窗口里（用户态能自己写 GS 基址，按值判断不再可靠；和 Linux 的 paranoid_entry 一样）
+    cmp qword ptr [rsp + 23*8], 0
+    je 6f
+    rdgsbase r13
+    mov rax, [rsp + 22*8]
+    wrgsbase rax
+    mov ebx, 2
+    cmp r13, rax
+    je 2f
+    lock inc qword ptr [rip + AK_IST_GS_WINDOW]
+    jmp 2f
+6:
     // 再按值判断 GS（可能正好在 swapgs 前后的窗口里）
     mov ecx, 0xC0000101
     rdmsr
@@ -135,6 +148,11 @@ ak_paranoid_entry:
     mov rax, offset ak_kernel_trap
     call rax
     mov rsp, r12
+    cmp ebx, 2
+    jne 7f
+    wrgsbase r13
+    jmp 3f
+7:
     test ebx, ebx
     jz 3f
     swapgs
@@ -237,11 +255,22 @@ ak_nmi_body:
     push r14
     push r15
     // rsp = W - 176
+    // 开了 FSGSBASE（[W + 32] 是 1）：存下 GS 基址（rbx），装上内核的，返回前装回去；r12d 记着在不在窗口里
+    xor r12d, r12d
+    cmp qword ptr [rsp + 176 + 32], 0
+    je 5f
+    rdgsbase rbx
+    mov rax, [rsp + 176 + 24]
+    wrgsbase rax
+    cmp rbx, rax
+    je 1f
+    mov r12d, 1
+    jmp 1f
+5:
     mov ecx, 0xC0000101
     rdmsr
     shl rdx, 32
     or rax, rdx
-    xor r12d, r12d
     cmp rax, [rsp + 176 + 24]
     je 1f
     swapgs
@@ -267,6 +296,11 @@ ak_nmi_body:
     je 4f
     mov cr3, r14
 4:
+    cmp qword ptr [rsp + 176 + 32], 0
+    je 6f
+    wrgsbase rbx
+    jmp 2f
+6:
     test r12d, r12d
     jz 2f
     swapgs
@@ -477,6 +511,10 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
     let db = data(s.db.0);
     let nmi = data(s.nmi.0);
     let w = data(s.nmi_work.0);
+    // FSGSBASE 的开关（[D + 8]、[W + 32]）在这个 CPU 打开 CR4.FSGSBASE 时才置上（见 [`cpu_init`]）
+    unsafe {
+        (*core::ptr::addr_of_mut!(IST_DATA))[c] = [df, mc, db, w];
+    }
     unsafe {
         // [D + 24] = W；[W + 8] NEST、[W + 16] PENDING 清零，[W + 24] 内核 GS
         ((nmi + 24) as *mut u64).write(w);
@@ -539,6 +577,109 @@ pub fn cpu_init(c: usize) {
         if edx81 & (1 << 27) != 0 {
             crate::io::wrmsr(MSR_TSC_AUX, c as u64);
         }
+        // FSGSBASE（CPUID.7.0:EBX[0]）：用户态能用 rd/wrfsbase、rd/wrgsbase（不用陷进内核改 TLS 指针），
+        // 偏执入口不用 rdmsr；内核命令行 `fsgsbase=off` 关掉
+        let ebx7 = core::arch::x86_64::__cpuid_count(7, 0).ebx;
+        if ebx7 & 1 != 0 && !NO_FSGSBASE.load(Ordering::Relaxed) {
+            crate::io::write_cr4(crate::io::read_cr4() | (1 << 16));
+            let d = (*core::ptr::addr_of!(IST_DATA))[c];
+            for a in &d[..3] {
+                ((a + 8) as *mut u64).write(1);
+            }
+            ((d[3] + 32) as *mut u64).write(1);
+            FSGSBASE_CPUS.fetch_add(1, Ordering::Relaxed);
+            if c == 0 {
+                FSGSBASE.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// 每个 CPU 的 IST 数据区（#DF、#MC、#DB 的 D 和 NMI 工作栈的 W，别名地址）
+static mut IST_DATA: [[u64; 4]; MAX_CPUS] = [[0; 4]; MAX_CPUS];
+/// 开了 FSGSBASE（启动处理器上；别的 CPU 和它一样）
+static FSGSBASE: AtomicBool = AtomicBool::new(false);
+/// 打开了 FSGSBASE 的 CPU 数
+pub static FSGSBASE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// 内核命令行 `fsgsbase=off`
+pub static NO_FSGSBASE: AtomicBool = AtomicBool::new(false);
+
+/// 用户态能不能自己读写 FS / GS 基址（CR4.FSGSBASE 开着）：进出用户态时要把它们存回线程
+pub fn fsgsbase_on() -> bool {
+    FSGSBASE.load(Ordering::Relaxed)
+}
+
+/// 机器检查隔离掉的坏页数（[`user_trap_fixup`]）
+pub static MCE_POISONED: AtomicU64 = AtomicU64::new(0);
+/// 轮询读到的可纠正错误数（[`mce_poll`]）
+pub static MCE_CORRECTED: AtomicU64 = AtomicU64::new(0);
+/// 最近一次可纠正错误：(CPU, 银行, 状态, 地址)
+static LAST_CE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// 轮询这个 CPU 的 MCA 银行里的可纠正错误（有效、不是 UC 的；它们不触发 #MC，和 Linux 的 machine_check_poll
+/// 一样定时读、记下、清掉）。返回这次读到几个。只在普通的内核线程里调（关着中断读写 MSR）。
+pub fn mce_poll(c: usize) -> u32 {
+    if !mca() {
+        return 0;
+    }
+    let mut n = 0;
+    let irq = crate::sync::irq_save();
+    unsafe {
+        for i in 0..mc_banks() {
+            let st = crate::io::rdmsr(0x401 + 4 * i);
+            if st & (1 << 63) == 0 || st & (1 << 61) != 0 {
+                continue;
+            }
+            let addr = if st & (1 << 58) != 0 {
+                crate::io::rdmsr(0x402 + 4 * i)
+            } else {
+                0
+            };
+            crate::io::wrmsr(0x401 + 4 * i, 0);
+            LAST_CE[0].store(c as u64, Ordering::Relaxed);
+            LAST_CE[1].store(i as u64, Ordering::Relaxed);
+            LAST_CE[2].store(st, Ordering::Relaxed);
+            LAST_CE[3].store(addr, Ordering::Relaxed);
+            n += 1;
+        }
+    }
+    crate::sync::irq_restore(irq);
+    if n > 0 {
+        MCE_CORRECTED.fetch_add(n as u64, Ordering::Relaxed);
+        let (c, b, st, a) = last_corrected();
+        crate::println!(
+            "[mce]  corrected error on cpu {c}: bank {b} status={st:#x} addr={a:#x} ({} so far)",
+            MCE_CORRECTED.load(Ordering::Relaxed)
+        );
+    }
+    n
+}
+
+/// 最近一次可纠正错误：(CPU, 银行, 状态, 地址)
+pub fn last_corrected() -> (u64, u64, u64, u64) {
+    (
+        LAST_CE[0].load(Ordering::Relaxed),
+        LAST_CE[1].load(Ordering::Relaxed),
+        LAST_CE[2].load(Ordering::Relaxed),
+        LAST_CE[3].load(Ordering::Relaxed),
+    )
+}
+
+/// 每个 CPU 一个轮询可纠正错误的线程（钉在那个 CPU 上），隔 `ms` 毫秒读一遍银行
+pub fn start_mce_poll(ms: u64) {
+    if !mca() || ms == 0 {
+        return;
+    }
+    for c in 0..crate::sched::ncpus() {
+        crate::sched::spawn(&alloc::format!("mce-poll{c}"), 3, Some(c), move || loop {
+            crate::sched::sleep_ms(ms);
+            mce_poll(c);
+        });
     }
 }
 
@@ -737,6 +878,10 @@ pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) -> u64 {
                 crate::crash::exception(f);
             }
             MCE_USER.fetch_add(1, Ordering::Relaxed);
+            // 不可纠正、银行里有物理地址（ADDRV）：那一页不再分配出去（坏页隔离；用它的进程这就被杀掉）
+            if m.status & (1 << 61) != 0 && m.status & (1 << 58) != 0 && crate::mm::poison(m.addr) {
+                MCE_POISONED.fetch_add(1, Ordering::Relaxed);
+            }
             *error = m.status;
             *cr2 = m.addr;
         }

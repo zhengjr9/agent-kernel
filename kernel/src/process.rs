@@ -288,6 +288,8 @@ pub struct UThread {
     pub ctx: Box<UserCtx>,
     pub fx: Box<Fx>,
     pub fs_base: u64,
+    /// 用户态的 GS 基址（`arch_prctl(ARCH_SET_GS)`，开了 FSGSBASE 时用户态也能直接写）
+    pub gs_base: u64,
     pub cpu_tsc: u64,
 }
 
@@ -297,6 +299,7 @@ impl UThread {
             ctx: Box::default(),
             fx: Fx::initial(),
             fs_base: 0,
+            gs_base: 0,
             cpu_tsc: 0,
         }
     }
@@ -307,17 +310,19 @@ impl UThread {
             ctx: self.ctx.clone(),
             fx: Box::new((*self.fx).clone()),
             fs_base: self.fs_base,
+            gs_base: self.gs_base,
             cpu_tsc: 0,
         }
     }
 
-    /// 在地址空间 `cr3` 里进用户态跑，直到陷入
-    pub fn enter(&mut self, cr3: u64, slice_ms: u64) -> Trap {
+    /// 在地址空间 `asp` 里进用户态跑，直到陷入
+    pub fn enter(&mut self, asp: &AddressSpace, slice_ms: u64) -> Trap {
         let (t, tsc) = enter_raw(
             &mut self.ctx,
             &mut self.fx,
-            self.fs_base,
-            cr3,
+            &mut self.fs_base,
+            &mut self.gs_base,
+            asp,
             slice_ms,
             ak_enter_user,
             true,
@@ -342,8 +347,9 @@ impl Default for UThread {
 pub fn enter_raw(
     ctx: &mut UserCtx,
     fx: &mut Fx,
-    fs_base: u64,
-    cr3: u64,
+    fs_base: &mut u64,
+    gs_base: &mut u64,
+    asp: &AddressSpace,
     slice_ms: u64,
     entry: EnterFn,
     check_rip: bool,
@@ -368,17 +374,35 @@ pub fn enter_raw(
     let irq = crate::sync::irq_save();
     // 进程的 CR3 由进用户态的汇编最后装上（之前要用的内核数据在进程的页表里没有）
     let pc = crate::sched::this_percpu();
-    pc.user_cr3 = cr3;
-    // 奇数：这个 CPU 在用户态跑着这个 CR3（TLB 击落看它，见 [`shootdown`]）
+    // 奇数：这个 CPU 在用户态跑着这个 CR3（TLB 击落看它，见 [`shootdown`]）。先置位再看地址空间改没改过：
+    // 改映射的一方先改代数（`AddressSpace::changed`）再看这个计数，两边总有一方看到另一方
+    // user_cr3 先放页表地址（击落的一方看到计数是奇数时也看得到它），算好 PCID 和要不要刷以后再换成最终的值
+    pc.user_cr3 = asp.cr3();
     pc.user_seq.fetch_add(1, Ordering::SeqCst);
+    pc.user_cr3 = user_cr3(asp);
     unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fxp, options(nostack)) };
     if slice_ms > 0 {
         crate::utimer::arm(slice_ms);
     }
     // IA32_FS_BASE：内核不用 FS，每次都写成这个线程的（别的线程留下的值不会漏过来）
-    unsafe { crate::io::wrmsr(0xC000_0100, fs_base) };
+    unsafe { crate::io::wrmsr(0xC000_0100, *fs_base) };
+    // 用户的 GS 基址在内核态时放在 KERNEL_GS_BASE 里（回用户态的 swapgs 把它换进 GS）
+    let fsgs = crate::entry::fsgsbase_on();
+    if fsgs || *gs_base != 0 {
+        unsafe { crate::io::wrmsr(0xC000_0102, *gs_base) };
+    }
     let t0 = crate::clock::rdtsc();
     let code = unsafe { entry(ctx) };
+    // 开了 FSGSBASE 时用户态可能自己改了 FS / GS 基址（wrfsbase / wrgsbase）：存回线程，下次进用户态再装上
+    if fsgs || *gs_base != 0 {
+        unsafe {
+            if fsgs {
+                *fs_base = crate::io::rdmsr(0xC000_0100);
+            }
+            *gs_base = crate::io::rdmsr(0xC000_0102);
+            crate::io::wrmsr(0xC000_0102, 0);
+        }
+    }
     crate::entry::after_user(ctx);
     let used = crate::clock::rdtsc().wrapping_sub(t0);
     crate::sched::this_percpu()
@@ -405,6 +429,38 @@ pub fn enter_raw(
     (t, used)
 }
 
+/// 每个 CPU 上每个 PCID 现在装着哪个地址空间的哪一代映射
+static mut PCID_TAB: [[(u64, u64); PCIDS]; crate::sched::MAX_CPUS] =
+    [[(0, 0); PCIDS]; crate::sched::MAX_CPUS];
+/// 用户地址空间用 PCID 1..=PCIDS（0 是内核的）：编号取模，撞了就刷一次
+const PCIDS: usize = 63;
+/// 回用户态时 TLB 项还能用（不刷）/ 要刷的次数
+pub static PCID_KEEP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static PCID_FLUSH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 进用户态要装的 CR3：开了 PCID 时带上这个地址空间的 PCID；这个 CPU 上这个 PCID 装的正是这个地址空间、
+/// 映射也没改过时置第 63 位（不刷 TLB），否则让 CPU 刷掉这个 PCID 的旧项。关着中断调。
+fn user_cr3(asp: &AddressSpace) -> u64 {
+    use core::sync::atomic::Ordering;
+    let cr3 = asp.cr3();
+    if !crate::paging::pcid_on() {
+        return cr3;
+    }
+    let slot = (asp.id % PCIDS as u64) as usize;
+    let gen = asp.gen.load(Ordering::SeqCst);
+    let c = crate::sched::this_cpu();
+    let e = unsafe { &mut (*core::ptr::addr_of_mut!(PCID_TAB))[c][slot] };
+    let pcid = slot as u64 + 1;
+    if *e == (asp.id, gen) {
+        PCID_KEEP.fetch_add(1, Ordering::Relaxed);
+        cr3 | pcid | (1 << 63)
+    } else {
+        *e = (asp.id, gen);
+        PCID_FLUSH.fetch_add(1, Ordering::Relaxed);
+        cr3 | pcid
+    }
+}
+
 /// TLB 击落：地址空间 `cr3` 拆了映射或者降了权限之后（页还没还给帧分配器）调。别的 CPU 正在用户态跑
 /// 这个地址空间的（同一个进程的线程），给它发调度 IPI：它陷入内核时换 CR3、TLB 跟着刷掉；
 /// 等到它离开用户态（每 CPU 的 `user_seq` 变了）才返回。在内核态的 CPU 下次进用户态时装 CR3，本来就会刷。
@@ -419,7 +475,7 @@ pub fn shootdown(cr3: u64) {
         }
         let pc = crate::sched::cpu(c);
         let seq = pc.user_seq.load(Ordering::SeqCst);
-        if seq & 1 == 1 && pc.user_cr3 == cr3 {
+        if seq & 1 == 1 && pc.user_cr3 & 0x000F_FFFF_FFFF_F000 == cr3 {
             crate::apic::send_ipi(pc.apic_id, crate::apic::VEC_RESCHED);
             wait.push((c, seq));
         }
@@ -456,6 +512,7 @@ pub struct Process {
     pub gid: u32,
     /// 用户态的 FS 基址（Linux 程序用 arch_prctl(ARCH_SET_FS) 设的 TLS 指针；每次进用户态写进 MSR）
     pub fs_base: u64,
+    pub gs_base: u64,
 }
 
 #[derive(Debug)]
@@ -485,6 +542,7 @@ impl Process {
             uid: 0,
             gid: 0,
             fs_base: 0,
+            gs_base: 0,
         };
         let img = crate::elf::load(elf, &mut p.asp).map_err(|e| {
             if e.contains("out of memory") {
@@ -560,12 +618,12 @@ impl Process {
     /// [`Process::enter`] 的实现：`entry` 是进用户态的汇编，`check_rip` 时先检查返回地址是规范地址。
     /// edgetest 用别的 `entry` / 关掉检查来测 iretq 出错时的修复（entry.rs）。
     pub fn enter_via(&mut self, slice_ms: u64, entry: EnterFn, check_rip: bool) -> Trap {
-        let cr3 = self.asp.cr3();
         let (t, tsc) = enter_raw(
             &mut self.ctx,
             &mut self.fx,
-            self.fs_base,
-            cr3,
+            &mut self.fs_base,
+            &mut self.gs_base,
+            &self.asp,
             slice_ms,
             entry,
             check_rip,

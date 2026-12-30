@@ -218,13 +218,136 @@ pub fn alloc_contig(n: u64) -> Option<u64> {
     None
 }
 
+// ------------------------------------------------------------------ 共享页的引用计数（写时复制的 fork、MAP_SHARED）
+//
+// 大多数页只有一个主人，不记；被两个以上的页表项（或者页缓存）同时引用的页才在这张表里记引用数。
+// [`share`] 加一个引用（第一次共享时从 1 记成 2），[`free`] 先减引用，减到只剩一个才真正释放。
+// 表自己有锁（关中断的自旋锁），和帧位图的锁分开：表扩展时堆可能要来帧分配器要页。
+
+static RLOCK: AtomicBool = AtomicBool::new(false);
+static mut REFS: alloc::collections::BTreeMap<u64, u32> = alloc::collections::BTreeMap::new();
+/// 正在被共享的页数（自检、`/proc/meminfo` 用）
+static SHARED: AtomicU64 = AtomicU64::new(0);
+
+struct RGuard(bool);
+fn rlock() -> RGuard {
+    let irq = crate::sync::irq_save();
+    while RLOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    RGuard(irq)
+}
+impl Drop for RGuard {
+    fn drop(&mut self) {
+        RLOCK.store(false, Ordering::Release);
+        crate::sync::irq_restore(self.0);
+    }
+}
+
+fn refs_map() -> &'static mut alloc::collections::BTreeMap<u64, u32> {
+    unsafe { &mut *core::ptr::addr_of_mut!(REFS) }
+}
+
+/// 给一页多加一个引用（fork 时父子两个页表项指向同一页、页缓存和映射共用一页）。
+pub fn share(pa: u64) {
+    let _g = rlock();
+    let e = refs_map().entry(pa & !(PAGE - 1)).or_insert(1);
+    if *e == 1 {
+        SHARED.fetch_add(1, Ordering::Relaxed);
+    }
+    *e += 1;
+}
+
+/// 这一页现在有几个引用（没共享的页是 1）。
+pub fn refs(pa: u64) -> u32 {
+    let _g = rlock();
+    refs_map().get(&(pa & !(PAGE - 1))).copied().unwrap_or(1)
+}
+
+/// 正在被共享的页数。
+pub fn shared_pages() -> u64 {
+    SHARED.load(Ordering::Relaxed)
+}
+
+/// 共享的页去掉一个引用：还有别的引用时返回 true（页不能释放）。
+fn unshare(pa: u64) -> bool {
+    let _g = rlock();
+    let m = refs_map();
+    match m.get_mut(&pa) {
+        Some(n) => {
+            *n -= 1;
+            if *n <= 1 {
+                m.remove(&pa);
+                SHARED.fetch_sub(1, Ordering::Relaxed);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// 机器检查报了坏的页（[`poison`]）：不再分配出去。固定大小的表（机器检查里、拿着帧分配器的锁时
+/// 都不能用堆：堆扩展时要来这里要页）
+const MAX_POISONED: usize = 256;
+static mut POISONED: [u64; MAX_POISONED] = [0; MAX_POISONED];
+static NPOISONED: AtomicU64 = AtomicU64::new(0);
+
+fn poison_list() -> &'static [u64] {
+    let n = (NPOISONED.load(Ordering::Relaxed) as usize).min(MAX_POISONED);
+    unsafe { &(&*core::ptr::addr_of!(POISONED))[..n] }
+}
+
+/// 机器检查（用户态的可恢复错误，SRAR / SRAO，银行里有地址）报了一页内存坏了：空着的话马上拿走，
+/// 用着的话等最后一个引用放掉（用它的进程被杀）时不放回空闲的页里。返回是不是第一次报这一页。
+pub fn poison(pa: u64) -> bool {
+    let pa = pa & !(PAGE - 1);
+    let _g = lock();
+    if poison_list().contains(&pa) {
+        return false;
+    }
+    let n = NPOISONED.load(Ordering::Relaxed) as usize;
+    if n >= MAX_POISONED {
+        return false;
+    }
+    unsafe { (*core::ptr::addr_of_mut!(POISONED))[n] = pa };
+    NPOISONED.store(n as u64 + 1, Ordering::Relaxed);
+    let fr = frames();
+    let f = pa / PAGE;
+    if f < fr.frames && !fr.used(f) {
+        fr.set(f, true);
+        FREE.fetch_sub(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// 这一页是不是被机器检查标成坏的
+pub fn poisoned(pa: u64) -> bool {
+    let _g = lock();
+    poison_list().contains(&(pa & !(PAGE - 1)))
+}
+
+/// 标成坏的页数
+pub fn poisoned_pages() -> u64 {
+    NPOISONED.load(Ordering::Relaxed)
+}
+
 /// 释放一页。释放没分配过的页、或者不在管理范围里的地址时什么也不做（返回 false）。
+/// 被共享的页（[`share`]）只去掉一个引用，最后一个引用放掉时才真正释放。坏的页（[`poison`]）不放回去。
 pub fn free(pa: u64) -> bool {
+    if pa % PAGE == 0 && unshare(pa) {
+        return true;
+    }
     let _g = lock();
     let fr = frames();
     let f = pa / PAGE;
     if pa % PAGE != 0 || f >= fr.frames || !fr.used(f) {
         return false;
+    }
+    if NPOISONED.load(Ordering::Relaxed) > 0 && poison_list().contains(&pa) {
+        return true;
     }
     fr.set(f, false);
     FREE.fetch_add(1, Ordering::Relaxed);

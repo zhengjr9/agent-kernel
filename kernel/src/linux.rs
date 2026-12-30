@@ -73,6 +73,8 @@ const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (16 << 20);
 const MMAP_BOTTOM: u64 = HEAP_BASE;
 /// 动态链接器（ld.so）的装载基址（mmap 区里，映射记成 VMA，别的 mmap 绕开它）
 const INTERP_BASE: u64 = 0x0000_7fe0_0000_0000;
+/// vDSO 的数据页（vvar）；ELF 映像在它后面一页（栈底下面、mmap 区域上面的空隙里）
+const VDSO_BASE: u64 = STACK_TOP - STACK_SIZE - (4 << 20);
 /// 一个 Pod 里最多同时有几个线程（所有进程加起来）
 const MAX_TASKS: usize = 256;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -213,6 +215,8 @@ struct Task {
     code: i32,
     /// 系统调用被信号打断：调用号（处理函数带 SA_RESTART、或者信号被忽略时重新执行）
     restart: Option<u64>,
+    /// 刚才的缺页落在共享文件映射里文件末尾以后（报 SIGBUS 而不是 SIGSEGV）
+    bus: bool,
 }
 
 /// 一个线程组（Linux 的进程）
@@ -229,8 +233,8 @@ struct Group {
     pending: u64,
     info: [Info; 65],
     threads: Vec<u32>,
-    /// 结束了、还没被 wait 的子进程：(pid, 等待状态)
-    zombies: Vec<(u32, i32)>,
+    /// 结束了、还没被 wait 的子进程：(pid, 等待状态, 进程组)
+    zombies: Vec<(u32, i32, u32)>,
     /// 整个进程要结束：等待状态（exit_group 的码，或者信号）
     exiting: Option<i32>,
     /// 为什么结束（被信号杀掉时写进日志和 terminated.message）
@@ -241,6 +245,12 @@ struct Group {
     alarm: (u64, u64),
     /// 已经结束的线程用掉的 CPU（微秒）
     cpu_done: u64,
+    /// 作业控制：被停止信号停下了（所有线程回用户态之前停住，直到 SIGCONT）
+    stopped: bool,
+    /// 停下了、父进程还没用 WUNTRACED 拿走的那次停止（停它的信号）
+    stop_report: Option<u32>,
+    /// 继续运行了、父进程还没用 WCONTINUED 拿走
+    cont_report: bool,
 }
 
 /// Pod 的输入输出和卷（`ak_linux::fs::Host` 的状态）
@@ -295,6 +305,36 @@ struct Pod<'a> {
     fwds: Vec<net::Fwd>,
     /// AF_UNIX 的名字（抽象名字和路径名字），整个 Pod 一份
     unix: unixsock::Names,
+    /// MAP_SHARED 的文件映射的页缓存（linuxmm.rs）
+    pcache: mmx::Cache,
+    /// inotify 实例（linuxinotify.rs）
+    inotify: inofy::Registry,
+    /// 多容器 Pod：几个容器共用的 AF_UNIX 名字（Linux 的抽象名字按网络命名空间分，Pod 里的容器共用）；
+    /// 空指针时用自己的 [`Pod::unix`]
+    unix_shared: *mut unixsock::Names,
+}
+
+/// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
+pub struct CtrOpts {
+    /// 设置、清除这个 Pod 的出站策略（nat.rs）；多容器时由编排的一方管
+    pub nat: bool,
+    /// 结束时把还没答的转发请求答掉；多容器时别的容器可能还在监听，由编排的一方答
+    pub drain: bool,
+    /// 几个容器共用的 AF_UNIX 名字
+    pub unix: *mut unixsock::Names,
+    /// 容器名（日志用；空的是单容器的 Pod）
+    pub name: String,
+}
+
+impl Default for CtrOpts {
+    fn default() -> CtrOpts {
+        CtrOpts {
+            nat: true,
+            drain: true,
+            unix: core::ptr::null_mut(),
+            name: String::new(),
+        }
+    }
 }
 
 type Sh = *mut Pod<'static>;
@@ -357,15 +397,25 @@ impl Pod<'_> {
             self.rt.notify();
         }
     }
-    /// 所有地址空间加起来的页数（映射的页 + 页表）
+    /// 所有地址空间加起来的页数（映射的页 + 页表；fork 以后父子共用、还没写过的页只算一次，
+    /// 共享文件映射的页算在页缓存上）
     fn mem_pages(&self) -> u64 {
         self.mms
             .iter()
-            .map(|m| unsafe { (**m).asp.pages + (**m).asp.tables })
-            .sum()
+            .map(|m| unsafe { (**m).asp.charged() })
+            .sum::<u64>()
+            + self.pcache.pages()
     }
     fn limit_pages(&self) -> u64 {
         self.limit / 4096
+    }
+    /// 这个容器看到的 AF_UNIX 名字（多容器 Pod 里几个容器共用一份）
+    fn names(&mut self) -> &mut unixsock::Names {
+        if self.unix_shared.is_null() {
+            &mut self.unix
+        } else {
+            unsafe { &mut *self.unix_shared }
+        }
     }
     /// 整个 Pod 用掉的 CPU（微秒）
     fn cpu_us(&self) -> u64 {
@@ -389,6 +439,7 @@ fn new_task(tid: u32, pid: u32, th: UThread, mm: *mut Mm, sigmask: u64) -> Box<T
         kill: false,
         code: 0,
         restart: None,
+        bus: false,
     })
 }
 
@@ -421,6 +472,9 @@ fn new_group(
         vfork_done: false,
         alarm: (0, 0),
         cpu_done: 0,
+        stopped: false,
+        stop_report: None,
+        cont_report: false,
     })
 }
 
@@ -478,6 +532,42 @@ impl Br<'_, '_> {
 }
 
 impl lfs::Host for Br<'_, '_> {
+    fn vrename(&mut self, m: usize, from: &str, to: &str) -> Result<(), i32> {
+        match (self.local_full(m, from), self.local_full(m, to)) {
+            (Some(a), Some(b)) => crate::vfs::rename(&a, &b, self.io.cred).map_err(|e| fs_err(&e)),
+            // 控制面的卷：没有改名
+            _ => Err(EXDEV),
+        }
+    }
+    fn vlink(&mut self, m: usize, from: &str, to: &str) -> Result<(), i32> {
+        match (self.local_full(m, from), self.local_full(m, to)) {
+            (Some(a), Some(b)) => crate::vfs::link(&a, &b, self.io.cred).map_err(|e| fs_err(&e)),
+            _ => Err(EPERM),
+        }
+    }
+    fn vsymlink(&mut self, m: usize, target: &str, rel: &str) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::symlink(target, &p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Err(EPERM),
+        }
+    }
+    fn vmksock(&mut self, m: usize, rel: &str, mode: u32) -> Result<u64, i32> {
+        let p = self.local_full(m, rel).ok_or(EOPNOTSUPP)?;
+        crate::vfs::mknod(
+            &p,
+            ak_proto::akfs2::S_IFSOCK | (mode & 0o7777),
+            self.io.cred,
+        )
+        .map_err(|e| fs_err(&e))?;
+        let st = crate::vfs::stat(&p, self.io.cred).map_err(|e| fs_err(&e))?;
+        Ok(st.ino as u64 + 0x1_0000_0000)
+    }
+    fn vreadlink(&mut self, m: usize, rel: &str) -> Result<String, i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::readlink(&p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Err(EINVAL),
+        }
+    }
     fn vstat(&mut self, m: usize, rel: &str) -> Result<VStat, i32> {
         if let Some(full) = self.local_full(m, rel) {
             let st = crate::vfs::stat(&full, self.io.cred).map_err(|e| fs_err(&e))?;
@@ -489,6 +579,9 @@ impl lfs::Host for Br<'_, '_> {
                 gid: st.gid,
                 mtime: st.mtime,
                 ino: st.ino as u64 + 0x1_0000_0000,
+                link: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFLNK,
+                nlink: st.nlink,
+                sock: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFSOCK,
             });
         }
         // 控制面的卷：文件按整个读出来看大小；读不出来再看是不是目录（列得出东西的才算）
@@ -688,13 +781,21 @@ impl LProc {
         let m = self.m();
         let page = va & !4095;
         if let Some((_, f)) = m.asp.translate(page) {
-            return Ok(!(write && f & W == 0) && !(exec && f & NX != 0));
+            if write && f & W == 0 {
+                // 写时复制的页（fork 以后）：复制一份
+                return mmx::break_cow(*self, page).map(|done| done && !(exec && f & NX != 0));
+            }
+            return Ok(!(exec && f & NX != 0));
         }
         let Some(v) = m.vmas.find(va) else {
             return Ok(false);
         };
         if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) || (exec && v.prot & PROT_EXEC == 0) {
             return Ok(false);
+        }
+        if v.obj != 0 {
+            // 共享映射（文件或者 MAP_SHARED 的匿名映射）：页缓存里的页
+            return mmx::fault(*self, &v, page);
         }
         let p = pod(self.sh);
         if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
@@ -719,7 +820,11 @@ impl LProc {
         while a < end {
             match self.fault_in(a, write, false) {
                 Ok(true) => {}
-                Ok(false) => return Err(EFAULT),
+                Ok(false) => {
+                    // 系统调用里碰到文件末尾以后的页是 EFAULT，不发 SIGBUS
+                    self.t().bus = false;
+                    return Err(EFAULT);
+                }
                 Err(()) => return Err(ENOMEM),
             }
             a += 4096;
@@ -976,7 +1081,7 @@ fn load(
             "exec: arguments and environment are too large".into(),
         ));
     }
-    let auxc = 18;
+    let auxc = 19;
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxc * 2;
     let need = strings + words * 8 + 64;
     let pages = (need as u64).div_ceil(4096) + 1;
@@ -985,7 +1090,7 @@ fn load(
             .map_err(|_| (ENOMEM, "exec: out of memory building the stack".to_string()))?;
     }
     let p = pod(sh);
-    if p.limit_pages() > 0 && held + asp.pages + asp.tables > p.limit_pages() {
+    if p.limit_pages() > 0 && held + asp.charged() > p.limit_pages() {
         return Err((
             ENOMEM,
             format!(
@@ -1014,7 +1119,10 @@ fn load(
     let ev: Vec<u64> = envp.iter().map(|e| put(&asp, &z(e), &mut sp)).collect();
     sp &= !15;
     let (uid, gid) = (p.fs.uid as u64, p.fs.gid as u64);
-    let aux: [(u64, u64); 18] = [
+    // vDSO（clock_gettime 之类在用户态算，见 vdso.rs）；没做好时 AT_SYSINFO_EHDR 是 0，libc 走系统调用
+    let vdso = crate::vdso::map(&mut asp, &mut vmas, VDSO_BASE).unwrap_or(0);
+    let aux: [(u64, u64); 19] = [
+        (33, vdso),
         (3, img.phdr),
         (4, img.phent),
         (5, img.phnum),
@@ -1028,10 +1136,11 @@ fn load(
         (14, gid),
         (15, plat),
         (16, hwcap()),
+        // AT_HWCAP2：HWCAP2_FSGSBASE（用户态可以用 rd/wrfsbase、rd/wrgsbase）
+        (26, if crate::entry::fsgsbase_on() { 2 } else { 0 }),
         (17, 100),
         (23, 0),
         (25, random),
-        (26, 0),
         (31, execfn),
     ];
     let mut w: Vec<u64> = Vec::with_capacity(words);
@@ -1082,8 +1191,11 @@ fn proc_files(fs: &mut Fs, limit: u64) {
     }
     let kb = limit >> 10;
     let free = (crate::mm::free_bytes() >> 10).min(kb);
+    // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
+    let cached = crate::vfs::page_cache().2 as u64 * 4;
+    let shmem = crate::mm::shared_pages() * 4;
     let meminfo = format!(
-        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
     );
     let now = crate::rtc::unix_now();
     for (path, body) in [
@@ -1164,6 +1276,20 @@ fn put_file(fs: &mut Fs, path: &str, body: &[u8], now: u64) {
 
 /// 跑一个镜像容器（ProcessRuntime::run 在 `spec.image` 有值时调过来，拿着大锁）
 pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec, String> {
+    // 多容器 Pod（init 容器、sidecar、几个容器）由 linuxpod.rs 编排，每个容器再回到这里的 run_ctr
+    if !img.more.is_empty() {
+        return podrun::run(spec, img, host);
+    }
+    run_ctr(spec, img, host, &CtrOpts::default())
+}
+
+/// 跑一个容器（单容器 Pod 的那一个，或者多容器 Pod 里的一个）
+pub fn run_ctr(
+    spec: &ProcSpec,
+    img: &ImageRun,
+    host: &mut dyn Host,
+    opts: &CtrOpts,
+) -> Result<Exec, String> {
     let t0 = crate::clock::millis();
     let (archive, hit) = match fetch(img, host) {
         Ok(a) => a,
@@ -1205,6 +1331,27 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         });
     }
     let mut fs = Fs::new(mem, mounts, spec.uid, spec.gid);
+    // 节点磁盘上的卷（hostPath / local）里的符号链接：路径解析时跟随（akfs v2 有符号链接）
+    if !spec.mounts.is_empty() {
+        let prefixes: Vec<String> = spec
+            .mounts
+            .iter()
+            .map(|m| m.prefix.trim_end_matches('/').to_string())
+            .collect();
+        let cred = Cred {
+            uid: spec.uid,
+            gid: spec.gid,
+        };
+        fs.vol_links = Some(Box::new(move |m, rel| {
+            let pre = prefixes.get(m)?;
+            let full = if rel.is_empty() {
+                pre.clone()
+            } else {
+                format!("{pre}/{rel}")
+            };
+            crate::vfs::readlink(&full, cred).ok()
+        }));
+    }
     let limit = if spec.mem > 0 {
         spec.mem as u64
     } else {
@@ -1239,7 +1386,11 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
             },
             host_busy: 0,
         },
-        image: img.image.clone(),
+        image: if opts.name.is_empty() {
+            img.image.clone()
+        } else {
+            format!("{} (container {})", img.image, opts.name)
+        },
         tasks: BTreeMap::new(),
         groups: BTreeMap::new(),
         mms: Vec::new(),
@@ -1259,17 +1410,32 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         strace: spec.env.get("AK_STRACE").is_some_and(|v| v == "1"),
         fwds: Vec::new(),
         unix: Default::default(),
+        pcache: Default::default(),
+        inotify: Default::default(),
+        unix_shared: opts.unix,
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
-    let r = run_pod(sh, spec, img);
+    // 集群外的出站流量（nat.rs）按 Pod 的 NetworkPolicy egress 放行
+    let pod_ip = self::host(sh).pod_ip().and_then(|a| {
+        let v: Vec<u8> = a.split('.').filter_map(|x| x.parse().ok()).collect();
+        <[u8; 4]>::try_from(v).ok()
+    });
+    let pod_ip = pod_ip.filter(|_| opts.nat);
+    if let Some(ip) = pod_ip {
+        crate::nat::set_policy(ip, self::host(sh).egress_policy());
+    }
+    let r = run_pod(sh, spec, img, opts.drain);
+    if let Some(ip) = pod_ip {
+        crate::nat::set_policy(ip, None);
+    }
     if spec.rt.is_none() {
         FALLBACK.unlock();
     }
     r
 }
 
-fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
+fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec, String> {
     let envp: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut files = Files::stdio();
     // 工作目录：镜像里没有就建（和 Docker 的 WORKDIR 一样）
@@ -1344,7 +1510,10 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         host(sh).invoked(f.call, 503, "the container exited\n");
         net::fwd_abort(f);
     }
-    while let Some(inv) = host(sh).take_invoke() {
+    while drain {
+        let Some(inv) = host(sh).take_invoke() else {
+            break;
+        };
         host(sh).invoked(inv.call, 503, "the container exited\n");
     }
     let cpu = p.cpu_us();
@@ -1371,8 +1540,28 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
         ),
         (None, None) => (Err("the container ended without a status".into()), 128),
     };
+    let tlb = if crate::paging::pcid_on() {
+        let k = crate::process::PCID_KEEP.load(core::sync::atomic::Ordering::Relaxed);
+        let f = crate::process::PCID_FLUSH.load(core::sync::atomic::Ordering::Relaxed);
+        format!(
+            ", PCID kept the TLB on {k} of {} returns to user mode",
+            k + f
+        )
+    } else {
+        String::new()
+    };
+    let share = match crate::sched::group_stats() {
+        Some((w, q, _, th)) if q > 0 => {
+            format!(
+                ", cpu weight {w}, quota {q} ms per {} ms, throttled {th} times",
+                crate::sched::PERIOD_MS
+            )
+        }
+        Some((w, _, _, _)) => format!(", cpu weight {w}"),
+        None => String::new(),
+    };
     crate::println!(
-        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls){}",
+        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{share}{tlb}){}",
         p.image,
         cpu / 1000,
         pages * 4,
@@ -1386,6 +1575,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun) -> Result<Exec, String> {
     for m in p.mms.drain(..) {
         drop(unsafe { Box::from_raw(m) });
     }
+    mmx::drop_all(sh);
     host(sh).flush(&p.io.out);
     Ok(done(core::mem::take(&mut p.io.out), result, cpu / 10, code))
 }
@@ -1587,9 +1777,19 @@ fn task_main(sh: Sh, tid: u32) {
         if lp.t().kill {
             break;
         }
-        let cr3 = lp.m().asp.cr3();
+        if lp.g().stopped {
+            // 作业控制：整个进程停着，等 SIGCONT（或者 SIGKILL）
+            let pid = lp.pid();
+            let _ = block(lp, None, false, |p| match p.groups.get(&pid) {
+                Some(g) if g.stopped => None,
+                _ => Some(()),
+            });
+            continue;
+        }
+        // 地址空间在这个线程跑的时候不会被释放（线程拿着它的一份引用）
+        let asp: *const AddressSpace = &lp.m().asp;
         p.rt.unlock();
-        let trap = lp.t().th.enter(cr3, SLICE_MS);
+        let trap = lp.t().th.enter(unsafe { &*asp }, SLICE_MS);
         if trap == Trap::Preempt {
             crate::sched::preempt_point();
         }
@@ -1624,25 +1824,37 @@ fn task_main(sh: Sh, tid: u32) {
                 error,
                 cr2,
                 rip,
-            } => match lp.fault_in(cr2, error & 2 != 0, error & 16 != 0) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let (what, s) = crate::syscall::describe_fault(14, error, cr2);
-                    let code = if error & 1 != 0 {
-                        sig::SEGV_ACCERR
-                    } else {
-                        sig::SEGV_MAPERR
-                    };
-                    force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
-                }
-                Err(()) => {
-                    let why = format!(
-                        "memory limit exceeded (OOMKilled): limit {} KiB",
-                        p.limit >> 10
+            } => {
+                match lp.fault_in(cr2, error & 2 != 0, error & 16 != 0) {
+                    Ok(true) => {}
+                    Ok(false) if core::mem::take(&mut lp.t().bus) => {
+                        // 共享文件映射里文件末尾以后的页
+                        force_signal(
+                        lp,
+                        sig::SIGBUS,
+                        sig::BUS_ADRERR,
+                        cr2,
+                        format!("bus error (beyond the end of a mapped file) at {cr2:#x} rip={rip:#x}"),
                     );
-                    fatal(sh, why, 137);
+                    }
+                    Ok(false) => {
+                        let (what, s) = crate::syscall::describe_fault(14, error, cr2);
+                        let code = if error & 1 != 0 {
+                            sig::SEGV_ACCERR
+                        } else {
+                            sig::SEGV_MAPERR
+                        };
+                        force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
+                    }
+                    Err(()) => {
+                        let why = format!(
+                            "memory limit exceeded (OOMKilled): limit {} KiB",
+                            p.limit >> 10
+                        );
+                        fatal(sh, why, 137);
+                    }
                 }
-            },
+            }
             Trap::Fault {
                 vector,
                 error,
@@ -1701,7 +1913,15 @@ fn exit_thread(sh: Sh, tid: u32) {
     if t.clear_tid != 0 {
         let m = unsafe { &mut *mm };
         if m.refs > 1 {
-            let _ = asp_write(&m.asp, t.clear_tid, &0u32.to_le_bytes());
+            if let Some(g) = p.groups.get_mut(&pid) {
+                let lp = LProc {
+                    sh,
+                    t: core::ptr::null_mut(),
+                    g: &mut **g,
+                    m: mm,
+                };
+                let _ = mmx::write_user(lp, t.clear_tid, &0u32.to_le_bytes());
+            }
             p.futex.wake(mm as u64, t.clear_tid, 1, u32::MAX);
         }
     }
@@ -1729,6 +1949,8 @@ fn release_mm(sh: Sh, m: *mut Mm) {
         p.futex.drop_space(m as u64);
         p.mms.retain(|&x| x != m);
         drop(unsafe { Box::from_raw(m) });
+        // 没人映射的共享文件页写回、释放
+        mmx::sync_all(sh, true);
     }
 }
 
@@ -1758,7 +1980,7 @@ fn group_dead(sh: Sh, pid: u32, last: i32) {
         if let Some(pg) = p.groups.get_mut(&g.ppid) {
             let a = pg.acts[sig::SIGCHLD as usize];
             if a.handler != sig::SIG_IGN && a.flags & sig::SA_NOCLDWAIT == 0 {
-                pg.zombies.push((pid, status));
+                pg.zombies.push((pid, status, g.pgid));
             }
             let (code, st) = if status & 0x7f == 0 {
                 (sig::CLD_EXITED, (status >> 8) & 0xff)
@@ -1809,12 +2031,15 @@ fn group_exit(sh: Sh, pid: u32, status: i32, why: Option<String>) {
 /// 发给进程。1 号进程和 Linux 容器的 init 一样：没装处理函数的信号（SIGKILL 也是）别人发来不起作用。
 fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
     let p = pod(sh);
-    let Some(g) = p.groups.get_mut(&pid) else {
+    if !p.groups.contains_key(&pid) {
         return false;
-    };
+    }
     if s == 0 || s > sig::NSIG {
         return true;
     }
+    jobctl_on_send(sh, pid, s);
+    let p = pod(sh);
+    let g = p.groups.get_mut(&pid).unwrap();
     let a = g.acts[s as usize];
     // 和 Linux 一样，屏蔽着的信号不算“忽略”（处理方式可能在解除屏蔽之前改掉，signalfd / sigtimedwait
     // 也要拿到它）：照样挂起，1 号进程也是
@@ -1841,6 +2066,70 @@ fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
     true
 }
 
+/// 作业控制在发信号的时候就生效（和 Linux 的 prepare_signal 一样）：SIGCONT 让停着的进程继续、
+/// 丢掉挂起的停止信号（处理方式是忽略也一样）；停止信号丢掉挂起的 SIGCONT。
+fn jobctl_on_send(sh: Sh, pid: u32, s: u32) {
+    const STOPS: u64 = sig::bit(sig::SIGSTOP)
+        | sig::bit(sig::SIGTSTP)
+        | sig::bit(sig::SIGTTIN)
+        | sig::bit(sig::SIGTTOU);
+    let p = pod(sh);
+    let Some(g) = p.groups.get_mut(&pid) else {
+        return;
+    };
+    let clear = if s == sig::SIGCONT {
+        STOPS
+    } else if STOPS & sig::bit(s) != 0 {
+        sig::bit(sig::SIGCONT)
+    } else {
+        return;
+    };
+    g.pending &= !clear;
+    let resumed = s == sig::SIGCONT && g.stopped;
+    if resumed {
+        g.stopped = false;
+        g.stop_report = None;
+        g.cont_report = true;
+    }
+    let ts = g.threads.clone();
+    for t in ts {
+        if let Some(t) = p.tasks.get_mut(&t) {
+            t.pending &= !clear;
+        }
+    }
+    if resumed {
+        notify_parent(sh, pid, sig::CLD_CONTINUED, sig::SIGCONT as i32);
+        pod(sh).kick();
+    }
+}
+
+/// 子进程停下 / 继续了：给父进程发 SIGCHLD（父进程的 SIGCHLD 带 SA_NOCLDSTOP 时不发；wait 照样报）
+fn notify_parent(sh: Sh, pid: u32, code: i32, status: i32) {
+    let p = pod(sh);
+    let Some(ppid) = p.groups.get(&pid).map(|g| g.ppid) else {
+        return;
+    };
+    let Some(pg) = p.groups.get(&ppid) else {
+        return;
+    };
+    if pg.acts[sig::SIGCHLD as usize].flags & sig::SA_NOCLDSTOP != 0 {
+        p.kick();
+        return;
+    }
+    send_group(
+        sh,
+        ppid,
+        sig::SIGCHLD,
+        Info {
+            signo: sig::SIGCHLD,
+            code,
+            pid,
+            status,
+            ..Info::default()
+        },
+    );
+}
+
 /// 发给一个线程（tgkill、SIGPIPE）
 fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
     let p = pod(sh);
@@ -1852,6 +2141,8 @@ fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
     }
     let pid = t.pid;
     let blocked = t.sigmask & sig::bit(s) != 0 && s != sig::SIGKILL && s != sig::SIGSTOP;
+    jobctl_on_send(sh, pid, s);
+    let p = pod(sh);
     let a = p.groups[&pid].acts[s as usize];
     if !blocked
         && pid == 1
@@ -1954,6 +2245,22 @@ fn deliver(lp: LProc) {
     if d == sig::Disposition::Terminate {
         let why = format!("process {} killed by signal {s}", g.pid);
         group_exit(lp.sh, g.pid, sig::signal_status(s), Some(why));
+        return;
+    }
+    if d == sig::Disposition::Stop {
+        // 作业控制：整个进程停下（每个线程回用户态之前停住），告诉父进程；
+        // 被打断的系统调用在 SIGCONT 以后重新执行
+        if let Some(n) = restart {
+            t.th.ctx.rip -= 2;
+            t.th.ctx.rax = n;
+        }
+        if !g.stopped {
+            g.stopped = true;
+            g.stop_report = Some(s);
+            g.cont_report = false;
+            let pid = g.pid;
+            notify_parent(lp.sh, pid, sig::CLD_STOPPED, s as i32);
+        }
         return;
     }
     if let Some(n) = restart {
@@ -2180,13 +2487,17 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
         lp.m().refs += 1;
         lp.m() as *mut Mm
     } else {
-        // 新的地址空间：整个复制（没有写时复制）
+        // 新的地址空间：写时复制（父子共用所有的页，私有页两边都只读，谁先写谁复制一份）
         let pm = lp.m();
-        let used = pm.asp.pages + pm.asp.tables;
+        let used = pm.asp.tables;
         if p.limit_pages() > 0 && p.mem_pages() + used > p.limit_pages() {
             return Err(ENOMEM);
         }
-        let asp = pm.asp.clone_user().ok_or(ENOMEM)?;
+        let (asp, downgraded) = pm.asp.clone_cow().ok_or(ENOMEM)?;
+        // 父进程别的线程在别的 CPU 上可能还缓存着可写的映射
+        if downgraded && pm.refs > 1 {
+            crate::process::shootdown(pm.asp.cr3());
+        }
         let m = Box::into_raw(Box::new(Mm {
             asp,
             vmas: pm.vmas.clone(),
@@ -2325,15 +2636,13 @@ fn execve(lp: LProc, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result
 
 /// 现在的时间：(秒, 纳秒)。实时时钟 = 开机时读的 RTC + 单调时钟
 fn clock(id: u64, lp: LProc) -> Option<(u64, u64)> {
-    let tpm = crate::clock::tsc_per_ms().max(1);
-    let tsc = crate::clock::rdtsc();
-    let mono_ns = tsc / tpm * 1_000_000 + (tsc % tpm) * 1_000_000 / tpm;
+    // 和 vDSO 的算法一样（vdso.rs），程序混着用系统调用和 vDSO 时时间不会倒退
+    let mono_ns = crate::clock::nanos();
     match id {
         // REALTIME、REALTIME_COARSE
         0 | 5 => {
-            let ms = crate::clock::millis();
-            let wall = crate::rtc::unix_now();
-            Some((wall, (ms % 1000) * 1_000_000))
+            let ns = crate::clock::unix_nanos();
+            Some((ns / 1_000_000_000, ns % 1_000_000_000))
         }
         // MONOTONIC、MONOTONIC_RAW、MONOTONIC_COARSE、BOOTTIME
         1 | 4 | 6 | 7 => Some((mono_ns / 1_000_000_000, mono_ns % 1_000_000_000)),
@@ -2401,7 +2710,13 @@ enum Act {
 fn syscall(lp: LProc) {
     let c = &lp.t().th.ctx;
     let (n, a, b, d, e, f, g) = (c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9);
-    let r = match sys(lp, n, [a, b, d, e, f, g]) {
+    // inotify：改文件系统的调用之前记下路径，成功以后发事件
+    let pend = inofy::before(lp, n, [a, b, d, e, f, g]);
+    let res = sys(lp, n, [a, b, d, e, f, g]);
+    if let (Some(pd), Ok(r)) = (pend, &res) {
+        inofy::after(lp, pd, r);
+    }
+    let r = match res {
         Ok(Ok(v)) => v,
         Ok(Err(errno)) => -(errno as i64),
         Err(Act::NoRet) => return,
@@ -2435,22 +2750,31 @@ fn proc_path(lp: LProc, path: &str) -> String {
     let now = crate::rtc::unix_now();
     let mut maps = String::new();
     for v in lp.m().vmas.iter() {
+        let tag = match v.start {
+            VDSO_BASE => "                          [vvar]",
+            x if x == VDSO_BASE + 4096 => "                          [vdso]",
+            x if x == STACK_TOP - STACK_SIZE => "                          [stack]",
+            _ => "",
+        };
         maps.push_str(&format!(
-            "{:08x}-{:08x} {}{}{}p 00000000 00:00 0\n",
+            "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0{tag}\n",
             v.start,
             v.end,
             if v.prot & PROT_READ != 0 { 'r' } else { '-' },
             if v.prot & PROT_WRITE != 0 { 'w' } else { '-' },
             if v.prot & PROT_EXEC != 0 { 'x' } else { '-' },
+            if v.shared { 's' } else { 'p' },
+            v.pgoff * 4096,
         ));
     }
     let g = lp.g();
     let name = g.exe.rsplit('/').next().unwrap_or("").to_string();
     let status = format!(
-        "Name:\t{name}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\n",
+        "Name:\t{name}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\n",
+        if g.stopped { "T (stopped)" } else { "R (running)" },
         g.ppid,
         g.threads.len(),
-        (lp.m().asp.pages + lp.m().asp.tables) * 4,
+        lp.m().asp.charged() * 4,
         u = p.fs.uid,
         gg = p.fs.gid,
     );
@@ -2574,6 +2898,9 @@ fn fd_ready(lp: LProc, fd: i32) -> u16 {
     if let Some(x) = lfd::of(files, fd) {
         return lfd::poll(lp, &x);
     }
+    if let Some(x) = inofy::of(files, fd) {
+        return inofy::poll(&x);
+    }
     if let Some(ep) = epoll_of(files, fd) {
         return if epoll_scan(lp, &ep, false).is_empty() {
             0
@@ -2594,16 +2921,49 @@ const FUTEX_WAKE_OP: u64 = 5;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
+const FUTEX_PRIVATE_FLAG: u64 = 128;
+/// 进程之间共享的 futex 的“地址空间”：文件映射按（对象, 偏移）、匿名的共享映射按物理地址。
+/// 这两个值的第 47 位是 1、更高位是 0，不是规范地址，和 `Mm` 的指针（[`futex_key`] 的另一种键）撞不上
+const FUTEX_SHARED_OBJ: u64 = 1 << 47;
+const FUTEX_SHARED_PHYS: u64 = 3 << 46;
+
+/// futex 的键（和 Linux 的 get_futex_key 一样）：没带 FUTEX_PRIVATE_FLAG、地址在 MAP_SHARED 的映射里时，
+/// 映射同一处的几个进程（glibc 的 PTHREAD_PROCESS_SHARED 互斥锁、条件变量、信号量）得到同一个键；
+/// 其余按（地址空间, 用户地址）
+fn futex_key(lp: LProc, ua: u64, op: u64) -> (u64, u64) {
+    let private = (lp.m() as *mut Mm as u64, ua);
+    if op & FUTEX_PRIVATE_FLAG != 0 {
+        return private;
+    }
+    let Some(v) = lp.m().vmas.find(ua) else {
+        return private;
+    };
+    if !v.shared {
+        return private;
+    }
+    if v.obj != 0 {
+        return (
+            FUTEX_SHARED_OBJ | v.obj,
+            v.page_of(ua) * 4096 + (ua & 0xfff),
+        );
+    }
+    match lp.m().asp.translate(ua) {
+        Some((pa, _)) => (FUTEX_SHARED_PHYS, pa),
+        None => private,
+    }
+}
 
 /// futex(uaddr, op, val, timeout / val2, uaddr2, val3)：键是（地址空间，地址）
 fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     let [ua, op, val, timeout, ua2, val3] = x;
     let sh = lp.sh;
-    let space = lp.m() as *mut Mm as u64;
     let cmd = op & 0x7f;
     if ua % 4 != 0 {
         return Err(EINVAL);
     }
+    // 先读一下值：页还没映射时补上（匿名的共享映射按物理页算键）
+    lp.u32_at(ua)?;
+    let (space, ua_k) = futex_key(lp, ua, op);
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT {
@@ -2632,7 +2992,7 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
                 return Err(EAGAIN);
             }
             let tid = lp.tid();
-            pod(sh).futex.wait(space, ua, tid, bitset);
+            pod(sh).futex.wait(space, ua_k, tid, bitset);
             let r = block(lp, deadline, true, |p| p.futex.woken(tid).then_some(()));
             pod(sh).futex.leave(tid);
             r.map(|_| 0)
@@ -2643,7 +3003,7 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             } else {
                 val3 as u32
             };
-            let k = pod(sh).futex.wake(space, ua, val as u32, bitset);
+            let k = pod(sh).futex.wake(space, ua_k, val as u32, bitset);
             pod(sh).kick();
             Ok(k as i64)
         }
@@ -2651,9 +3011,14 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             if cmd == FUTEX_CMP_REQUEUE && lp.u32_at(ua)? != val3 as u32 {
                 return Err(EAGAIN);
             }
+            // 挪到的地址按它自己的键（同一个空间的才能挪：和 Linux 一样，私有和共享的不混）
+            let (space2, ua2_k) = futex_key(lp, ua2, op);
+            if space2 != space {
+                return Err(EINVAL);
+            }
             let k = pod(sh)
                 .futex
-                .requeue(space, ua, val as u32, ua2, timeout as u32);
+                .requeue(space, ua_k, val as u32, ua2_k, timeout as u32);
             pod(sh).kick();
             Ok(k as i64)
         }
@@ -2661,10 +3026,11 @@ fn futex_op(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             let old = lp.u32_at(ua2)?;
             let (new, ok) = futex::wake_op(val3 as u32, old);
             lp.wr(ua2, &new.to_le_bytes())?;
+            let (space2, ua2_k) = futex_key(lp, ua2, op);
             let p = pod(sh);
-            let mut k = p.futex.wake(space, ua, val as u32, u32::MAX);
+            let mut k = p.futex.wake(space, ua_k, val as u32, u32::MAX);
             if ok {
-                k += p.futex.wake(space, ua2, timeout as u32, u32::MAX);
+                k += p.futex.wake(space2, ua2_k, timeout as u32, u32::MAX);
             }
             p.kick();
             Ok(k as i64)
@@ -2862,9 +3228,21 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.wr(b, &data));
                 return Ok(Ok(data.len() as i64));
             }
+            if let Some(x) = inofy::of(&lp.g().files, fd) {
+                let data = match inofy::read(lp, fd, &x, d as usize) {
+                    Err(EINTR) => {
+                        lp.t().restart = Some(nr::READ);
+                        return Ok(Err(EINTR));
+                    }
+                    r => tryr!(r),
+                };
+                tryr!(lp.wr(b, &data));
+                return Ok(Ok(data.len() as i64));
+            }
             if n == nr::READ && fd == 0 {
                 host.flush(&pod.io.out);
             }
+            mmx::before_io(lp, fd);
             let data = tryr!(read_blocking(lp, fd, d as usize, at));
             tryr!(lp.wr(b, &data));
             data.len() as i64
@@ -2878,7 +3256,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             if let Some(x) = lfd::of(&lp.g().files, fd) {
                 return Ok(lfd::write(lp, fd, &x, &data).map(|k| k as i64));
             }
-            tryr!(write_blocking(lp, fd, &data, at)) as i64
+            let k = mmx::before_io(lp, fd);
+            let r = write_blocking(lp, fd, &data, at);
+            mmx::after_write(lp.sh, k);
+            tryr!(r) as i64
         }
         nr::READV | nr::WRITEV => {
             if d > 1024 {
@@ -2909,12 +3290,18 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 if let Some(s) = sock {
                     return Ok(net::send(lp, fd, &s, &all).map(|k| k as i64));
                 }
-                tryr!(write_blocking(lp, fd, &all, None)) as i64
+                let k = mmx::before_io(lp, fd);
+                let r = write_blocking(lp, fd, &all, None);
+                mmx::after_write(lp.sh, k);
+                tryr!(r) as i64
             } else {
                 if fd == 0 {
                     host.flush(&pod.io.out);
                 }
                 let want: usize = parts.iter().map(|p| p.1).sum::<usize>().min(16 << 20);
+                if sock.is_none() {
+                    mmx::before_io(lp, fd);
+                }
                 let data = match &sock {
                     Some(s) => tryr!(net::recv(lp, fd, s, want)),
                     None => tryr!(read_blocking(lp, fd, want, None)),
@@ -3013,7 +3400,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 0x541B => {
                     let k = match net::sock_of(&lp.g().files, fd) {
                         Some(s) => net::pending(&s),
-                        None => tryr!(pod.fs.fstat(br!(), &lp.g().files, fd)).size as usize,
+                        None => match inofy::of(&lp.g().files, fd) {
+                            Some(x) => inofy::pending_bytes(&x),
+                            None => tryr!(pod.fs.fstat(br!(), &lp.g().files, fd)).size as usize,
+                        },
                     };
                     tryr!(lp.wr(d, &(k as u32).to_le_bytes()));
                     0
@@ -3221,6 +3611,24 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             for (s, e) in lp.m().vmas.remove(a, end) {
                 lp.unmap_range(s, e);
             }
+            mmx::sync_all(lp.sh, true);
+            0
+        }
+        nr::GETCPU => {
+            let cpu = crate::sched::this_cpu() as u32;
+            if a != 0 {
+                tryr!(lp.wr(a, &cpu.to_le_bytes()));
+            }
+            if b != 0 {
+                tryr!(lp.wr(b, &0u32.to_le_bytes()));
+            }
+            0
+        }
+        nr::MSYNC => {
+            if a % 4096 != 0 {
+                return Ok(Err(EINVAL));
+            }
+            mmx::sync_all(lp.sh, false);
             0
         }
         nr::MPROTECT => {
@@ -3496,6 +3904,19 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.wr(b, &lp.t().th.fs_base.to_le_bytes()));
                 0
             }
+            // ARCH_SET_GS
+            0x1001 => {
+                if b >= USER_TOP {
+                    return Ok(Err(EPERM));
+                }
+                lp.t().th.gs_base = b;
+                0
+            }
+            // ARCH_GET_GS
+            0x1004 => {
+                tryr!(lp.wr(b, &lp.t().th.gs_base.to_le_bytes()));
+                0
+            }
             _ => return Ok(Err(EINVAL)),
         },
         nr::SET_TID_ADDRESS => {
@@ -3648,7 +4069,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             };
             let from = tryr!(lp.cstr(op));
             let to = tryr!(lp.cstr(np));
-            tryr!(pod.fs.renameat(&lp.g().files, od, &from, nd, &to));
+            tryr!(pod.fs.renameat(br!(), &lp.g().files, od, &from, nd, &to));
             0
         }
         nr::LINK | nr::LINKAT => {
@@ -3659,7 +4080,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             };
             let from = tryr!(lp.cstr(op));
             let to = tryr!(lp.cstr(np));
-            tryr!(pod.fs.linkat(&lp.g().files, od, &from, nd, &to));
+            tryr!(pod.fs.linkat(br!(), &lp.g().files, od, &from, nd, &to));
             0
         }
         nr::SYMLINK | nr::SYMLINKAT => {
@@ -3685,7 +4106,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             let target = if path == "/proc/self/exe" {
                 lp.g().exe.clone()
             } else {
-                tryr!(pod.fs.readlinkat(&lp.g().files, dirfd, &path))
+                tryr!(pod.fs.readlinkat(br!(), &lp.g().files, dirfd, &path))
             };
             let k = target.len().min(cap as usize);
             tryr!(lp.wr(buf, &target.as_bytes()[..k]));
@@ -3756,7 +4177,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             0
         }
         nr::FTRUNCATE => {
-            tryr!(pod.fs.truncate_fd(br!(), &lp.g().files, fd, b));
+            let k = mmx::before_io(lp, fd);
+            let r = pod.fs.truncate_fd(br!(), &lp.g().files, fd, b);
+            mmx::after_write(lp.sh, k);
+            tryr!(r);
             0
         }
         nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::FLOCK => 0,
@@ -3929,6 +4353,13 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             if n == nr::EVENTFD { 0 } else { b as u32 }
         )),
         nr::TIMERFD_CREATE => tryr!(lfd::timerfd_create(lp, a as u32, b as u32)),
+        nr::INOTIFY_INIT => tryr!(inofy::init(lp, 0)),
+        nr::INOTIFY_INIT1 => tryr!(inofy::init(lp, a as u32)),
+        nr::INOTIFY_ADD_WATCH => {
+            let path = tryr!(lp.cstr(b));
+            tryr!(inofy::add_watch(lp, a as i32, &path, d as u32))
+        }
+        nr::INOTIFY_RM_WATCH => tryr!(inofy::rm_watch(lp, a as i32, b as i32)),
         nr::TIMERFD_SETTIME => tryr!(lfd::timerfd_settime(lp, a as i32, b as u32, d, e)),
         nr::TIMERFD_GETTIME => tryr!(lfd::timerfd_gettime(lp, a as i32, b)),
         nr::SIGNALFD | nr::SIGNALFD4 => tryr!(lfd::signalfd(
@@ -3997,18 +4428,31 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             return Err(Act::NoRet);
         }
         nr::WAIT4 => {
-            // wait4(pid, status, options, rusage)：pid > 0 那个子进程，其余是任意一个子进程
-            //（没有作业控制：进程组的区别不管）
+            // wait4(pid, status, options, rusage)：pid > 0 那个子进程，-1 任意一个，0 同一个进程组的，
+            // < -1 进程组 -pid 的；WNOHANG 1、WUNTRACED 2（报停下）、WCONTINUED 8（报继续）
             let pid = a as i32 as i64;
             let nohang = d & 1 != 0;
             let me = lp.pid();
-            let want = move |c: u32| pid <= 0 || c as i64 == pid;
+            let mypg = lp.g().pgid;
+            let want = move |c: u32, pg: u32| match pid {
+                -1 => true,
+                0 => pg == mypg,
+                x if x < 0 => pg as i64 == -x,
+                x => c as i64 == x,
+            };
             let r = block(lp, None, true, |p| {
-                let g = p.groups.get_mut(&me)?;
-                if let Some(i) = g.zombies.iter().position(|(c, _)| want(*c)) {
-                    return Some(Ok(g.zombies.remove(i)));
+                if let Some(r) = wait_jobctl(p, me, &want, d & 2 != 0, d & 8 != 0, true) {
+                    return Some(Ok(r));
                 }
-                let live = p.groups.values().any(|c| c.ppid == me && want(c.pid));
+                let g = p.groups.get_mut(&me)?;
+                if let Some(i) = g.zombies.iter().position(|(c, _, pg)| want(*c, *pg)) {
+                    let (c, st, _) = g.zombies.remove(i);
+                    return Some(Ok((c, st)));
+                }
+                let live = p
+                    .groups
+                    .values()
+                    .any(|c| c.ppid == me && want(c.pid, c.pgid));
                 if !live {
                     return Some(Err(ECHILD));
                 }
@@ -4032,21 +4476,32 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             c as i64
         }
         nr::WAITID => {
-            // waitid(idtype, id, infop, options)：P_ALL 0、P_PID 1；WNOHANG 1、WEXITED 4、WNOWAIT 0x1000000
+            // waitid(idtype, id, infop, options)：P_ALL 0、P_PID 1、P_PGID 2；WNOHANG 1、WSTOPPED 2、
+            // WEXITED 4、WCONTINUED 8、WNOWAIT 0x1000000
             let me = lp.pid();
             let nohang = e & 1 != 0;
             let nowait = e & 0x0100_0000 != 0;
-            let want = move |c: u32| a == 0 || (a == 1 && c as u64 == b);
+            let want = move |c: u32, pg: u32| {
+                a == 0 || (a == 1 && c as u64 == b) || (a == 2 && pg as u64 == b)
+            };
             let r = block(lp, None, true, |p| {
+                if let Some(r) = wait_jobctl(p, me, &want, e & 2 != 0, e & 8 != 0, !nowait) {
+                    return Some(Ok(r));
+                }
                 let g = p.groups.get_mut(&me)?;
-                if let Some(i) = g.zombies.iter().position(|(c, _)| want(*c)) {
-                    let z = g.zombies[i];
+                if e & 4 == 0 {
+                    // 不等结束的子进程
+                } else if let Some(i) = g.zombies.iter().position(|(c, _, pg)| want(*c, *pg)) {
+                    let (c, st, _) = g.zombies[i];
                     if !nowait {
                         g.zombies.remove(i);
                     }
-                    return Some(Ok(z));
+                    return Some(Ok((c, st)));
                 }
-                let live = p.groups.values().any(|c| c.ppid == me && want(c.pid));
+                let live = p
+                    .groups
+                    .values()
+                    .any(|c| c.ppid == me && want(c.pid, c.pgid));
                 if !live {
                     return Some(Err(ECHILD));
                 }
@@ -4057,7 +4512,11 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 let mut info = [0u8; 128];
                 if p != 0 {
                     info[..4].copy_from_slice(&sig::SIGCHLD.to_le_bytes());
-                    let (code, status) = if st & 0x7f == 0 {
+                    let (code, status) = if st == sig::CONTINUED_STATUS {
+                        (sig::CLD_CONTINUED, sig::SIGCONT as i32)
+                    } else if st & 0xff == 0x7f {
+                        (sig::CLD_STOPPED, (st >> 8) & 0xff)
+                    } else if st & 0x7f == 0 {
                         (sig::CLD_EXITED, (st >> 8) & 0xff)
                     } else {
                         (sig::CLD_KILLED, st & 0x7f)
@@ -4082,7 +4541,43 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
     Ok(Ok(v))
 }
 
-/// mmap：匿名映射只记下区域（第一次访问时缺页补页），文件映射马上把文件内容复制进去（MAP_SHARED 也是私有的副本）
+/// wait 的作业控制部分：子进程停下了（`stopped`，WUNTRACED / WSTOPPED）或者继续了（`cont`，WCONTINUED）、
+/// 还没报过的，返回 (pid, 等待状态)；`take` 时报过就清掉（WNOWAIT 不清）
+fn wait_jobctl(
+    p: &mut Pod<'static>,
+    me: u32,
+    want: &dyn Fn(u32, u32) -> bool,
+    stopped: bool,
+    cont: bool,
+    take: bool,
+) -> Option<(u32, i32)> {
+    if !stopped && !cont {
+        return None;
+    }
+    for c in p.groups.values_mut() {
+        if c.ppid != me || !want(c.pid, c.pgid) || c.exiting.is_some() {
+            continue;
+        }
+        if stopped {
+            if let Some(s) = c.stop_report {
+                if take {
+                    c.stop_report = None;
+                }
+                return Some((c.pid, sig::stop_status(s)));
+            }
+        }
+        if cont && c.cont_report {
+            if take {
+                c.cont_report = false;
+            }
+            return Some((c.pid, sig::CONTINUED_STATUS));
+        }
+    }
+    None
+}
+
+/// mmap：匿名映射只记下区域（第一次访问时缺页补页），私有的文件映射马上把文件内容复制进去，
+/// 共享的文件映射映射页缓存里的页（linuxmm.rs）；MAP_SHARED 的匿名映射 fork 以后父子共用
 fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     let [addr, len, prot, flags, fd, off] = x;
     const MAP_FIXED: u64 = 0x10;
@@ -4127,6 +4622,37 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
                 .ok_or(ENOMEM)?
         }
     };
+    const MAP_SHARED: u64 = 0x01;
+    // MAP_SHARED 或者 MAP_SHARED_VALIDATE
+    let shared = flags & MAP_SHARED != 0;
+    if shared && flags & MAP_ANONYMOUS == 0 {
+        // 共享的文件映射：映射页缓存里的页（几个进程映射同一个文件看到的是同一页）
+        let p = pod(sh);
+        let key = p.fs.file_key(&lp.g().files, fd as i32);
+        let Some(key) = key else {
+            // 设备（/dev/zero）之类：当作共享的匿名映射
+            return mmap(lp, [addr, len, prot as u64, flags | MAP_ANONYMOUS, fd, off]);
+        };
+        // 可写的共享映射要求描述符是可写打开的
+        let writable_fd = lp
+            .g()
+            .files
+            .get(fd as i32)
+            .map(|f| f.borrow().flags & lfs::O_ACCMODE != lfs::O_RDONLY)
+            .unwrap_or(false);
+        if prot & PROT_WRITE != 0 && !writable_fd {
+            return Err(EACCES);
+        }
+        mmx::before_io(lp, fd as i32);
+        let obj = p.pcache.new_obj(Some(key));
+        for (s, e) in m
+            .vmas
+            .insert_ext(start, start + size, prot, true, obj, off / 4096)
+        {
+            lp.unmap_range(s, e);
+        }
+        return Ok(start as i64);
+    }
     let data = if flags & MAP_ANONYMOUS == 0 {
         let p = pod(sh);
         Some(p.fs.file_bytes(
@@ -4142,7 +4668,13 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     } else {
         None
     };
-    for (s, e) in m.vmas.insert(start, start + size, prot) {
+    // 共享的匿名映射：背后是页缓存里的一个匿名对象（fork 以后谁先碰的页另一边也看得到）
+    let obj = if shared && data.is_none() {
+        pod(sh).pcache.new_obj(None)
+    } else {
+        0
+    };
+    for (s, e) in m.vmas.insert_ext(start, start + size, prot, shared, obj, 0) {
         lp.unmap_range(s, e);
     }
     if let Some(data) = data {
@@ -4165,9 +4697,17 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     Ok(start as i64)
 }
 
+#[path = "linuxinotify.rs"]
+mod inofy;
 #[path = "linuxfd.rs"]
 mod lfd;
+#[path = "linuxmm.rs"]
+mod mmx;
 #[path = "linuxnet.rs"]
 mod net;
+#[path = "linuxpod.rs"]
+mod podrun;
+#[path = "linuxrelay.rs"]
+mod relay;
 #[path = "linuxunix.rs"]
 mod unixsock;

@@ -31,6 +31,19 @@
 //! 挑线程时严格按优先级，同一级里轮转；为了不让低优先级饿死，排队等了 [`AGE_MS`] 的线程每等
 //! 这么久有效优先级升一级（最多升到 1，不会和内核线程抢）。
 //!
+//! ## CPU 份额（按时间的加权公平调度）
+//!
+//! 同一个优先级里按 Pod 分组（[`set_group`]，Pod 的任务线程开始时设，它起的线程——Linux 程序的线程和进程——
+//! 继承）加权公平地分 CPU 时间，和 Linux 的 CFS / cgroup 的 cpu.shares 一样：
+//! - 权重按 `requests.cpu`：`max(2, 毫核 × 1024 / 1000)`（Kubernetes 给 cgroup 的 cpu.shares 的算法），
+//!   没写 requests 的是 2；内核自己的线程（不在组里）是 1024；
+//! - 每个组一个虚拟运行时间：每跑一个时钟中断加 `1024 × 1000 / 权重`，同一级的队列里先挑虚拟运行时间最小的组的线程，
+//!   所以长期看各组拿到的 CPU 时间和权重成正比；组睡了一阵再醒来时虚拟运行时间提到最小值减一个时间片
+//!   （不能攒着睡觉的时间一下子占满 CPU）；
+//! - `limits.cpu` 是带宽上限（CFS 的 quota / period）：每 [`PERIOD_MS`] 毫秒最多跑 `毫核 × 周期 / 1000` 的时间
+//!   （所有 CPU 上加起来），用完了这个组的线程到下一个周期之前都不挑（throttled），和 Linux 一样。
+//! 不同优先级之间还是严格按优先级（加上老化），份额只在同一级里起作用。
+//!
 //! ## 运行队列和负载均衡
 //!
 //! 每个 CPU 一个按优先级分级的队列，整个调度器一把关中断的自旋锁（CPU 不多，一把锁足够简单可靠）。
@@ -61,6 +74,10 @@ pub const SLICE_TICKS: u32 = 2;
 pub const LEVELS: usize = 4;
 /// 排队这么久有效优先级升一级
 pub const AGE_MS: u64 = 100;
+/// CPU 带宽限制（`limits.cpu`）的周期
+pub const PERIOD_MS: u64 = 100;
+/// 不在组里的线程（内核自己的）的权重
+pub const DEFAULT_WEIGHT: u64 = 1024;
 const STACK_SIZE: usize = 256 * 1024;
 
 pub type Tid = u32;
@@ -98,6 +115,26 @@ pub struct Thread {
     pub runs: u64,
     /// 被抢占（时间片用完或让给高优先级）的次数
     pub preempted: u64,
+    /// CPU 份额的组（0 是不在组里）
+    pub group: u32,
+}
+
+/// CPU 份额的一个组（一个 Pod）
+pub struct CpuGroup {
+    /// 权重（`requests.cpu` 换算）
+    pub weight: u64,
+    /// 虚拟运行时间
+    vruntime: u64,
+    /// 每个周期最多跑多少个时钟中断（0 是不限）
+    quota: u64,
+    /// 这个周期已经跑了多少个时钟中断
+    used: u64,
+    period_start: u64,
+    /// 属于它的线程数（没有了组就删掉）
+    threads: u32,
+    /// 跑了多少个时钟中断、被限流了多少个周期（统计）
+    pub ticks: u64,
+    pub throttled: u64,
 }
 
 /// 每个 CPU 的数据，GS 基址指向它的别名地址（`gs:[0]` 是自己的别名地址；用户态陷入时 CR3 还是
@@ -178,6 +215,10 @@ struct Sched {
     /// 有到点时间的睡眠线程
     timed: Vec<Tid>,
     next_id: Tid,
+    /// CPU 份额的组
+    groups: BTreeMap<u32, CpuGroup>,
+    /// 就绪的组里最小的虚拟运行时间（单调不减）：醒来的组从这里起算
+    min_vr: u64,
 }
 
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
@@ -185,7 +226,96 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     queues: [const { [const { VecDeque::new() }; LEVELS] }; MAX_CPUS],
     timed: Vec::new(),
     next_id: 1,
+    groups: BTreeMap::new(),
+    min_vr: 0,
 });
+
+/// 一个时钟中断记多少虚拟运行时间
+fn vr_tick(weight: u64) -> u64 {
+    DEFAULT_WEIGHT * 1000 / weight.max(1)
+}
+
+/// `requests.cpu`（毫核）→ 权重（Kubernetes 的 cpu.shares 算法）
+pub fn weight_of(req_milli: u64) -> u64 {
+    (req_milli * 1024 / 1000).max(2)
+}
+
+/// 当前线程放进一个 CPU 份额的组（Pod 的任务线程开始时调；它之后起的线程继承这个组）。
+/// `req_milli` 是 `requests.cpu`，`lim_milli` 是 `limits.cpu`（0 是不限）。
+pub fn set_group(id: u32, req_milli: u64, lim_milli: u64) {
+    let mut s = SCHED.lock();
+    let now = now();
+    let min_vr = s.min_vr;
+    let quota = if lim_milli == 0 {
+        0
+    } else {
+        (lim_milli * PERIOD_MS / 1000 / TICK_MS).max(1)
+    };
+    let g = s.groups.entry(id).or_insert(CpuGroup {
+        weight: DEFAULT_WEIGHT,
+        vruntime: min_vr,
+        quota: 0,
+        used: 0,
+        period_start: now,
+        threads: 0,
+        ticks: 0,
+        throttled: 0,
+    });
+    g.weight = weight_of(req_milli);
+    g.quota = quota;
+    let cur = cpu(this_cpu()).current;
+    let old = s.threads.get(&cur).map(|t| t.group).unwrap_or(0);
+    if old == id {
+        return;
+    }
+    if let Some(t) = s.threads.get_mut(&cur) {
+        t.group = id;
+    }
+    if let Some(g) = s.groups.get_mut(&id) {
+        g.threads += 1;
+    }
+    leave_group(&mut s, old);
+}
+
+fn leave_group(s: &mut Sched, id: u32) {
+    if id == 0 {
+        return;
+    }
+    if let Some(g) = s.groups.get_mut(&id) {
+        g.threads = g.threads.saturating_sub(1);
+        if g.threads == 0 {
+            s.groups.remove(&id);
+        }
+    }
+}
+
+/// 组被限流了（这个周期的配额用完）
+fn throttled(s: &Sched, t: &Thread) -> bool {
+    t.group != 0
+        && s.groups
+            .get(&t.group)
+            .is_some_and(|g| g.quota != 0 && g.used >= g.quota)
+}
+
+fn vr_of(s: &Sched, t: &Thread) -> u64 {
+    if t.group == 0 {
+        s.min_vr
+    } else {
+        s.groups
+            .get(&t.group)
+            .map(|g| g.vruntime)
+            .unwrap_or(s.min_vr)
+    }
+}
+
+/// 当前线程所在组的 CPU 统计：(权重, 每个周期的配额毫秒（0 是不限）, 跑了多少毫秒, 被限流的周期数)
+pub fn group_stats() -> Option<(u64, u64, u64, u64)> {
+    let s = SCHED.lock();
+    let id = s.threads.get(&cpu(this_cpu()).current)?.group;
+    s.groups
+        .get(&id)
+        .map(|g| (g.weight, g.quota * TICK_MS, g.ticks * TICK_MS, g.throttled))
+}
 
 pub fn cpu(i: usize) -> &'static PerCpu {
     unsafe { &(*core::ptr::addr_of!(CPUS))[i] }
@@ -294,7 +424,9 @@ extern "C" fn ak_thread_entry() -> ! {
 /// 切换之后（在新线程的栈上、还拿着调度器锁）：释放上一个死掉的线程。
 fn after_switch(s: &mut Sched, c: usize) {
     if let Some(dead) = cpu_mut(c).dead.take() {
-        s.threads.remove(&dead);
+        if let Some(t) = s.threads.remove(&dead) {
+            leave_group(s, t.group);
+        }
     }
 }
 
@@ -347,6 +479,7 @@ fn new_thread(
             ticks: 0,
             runs: 0,
             preempted: 0,
+            group: 0,
         }),
     );
     id
@@ -412,6 +545,18 @@ pub fn start() {
 pub fn spawn(name: &str, prio: u8, pin: Option<usize>, f: impl FnOnce() + Send + 'static) -> Tid {
     let mut s = SCHED.lock();
     let id = new_thread(&mut s, name, prio, pin, Some(Box::new(f)), false);
+    // CPU 份额的组：继承起它的线程的（Pod 的线程起的线程还在这个 Pod 里）
+    let parent = s
+        .threads
+        .get(&cpu(this_cpu()).current)
+        .map(|t| t.group)
+        .unwrap_or(0);
+    if parent != 0 {
+        if let Some(g) = s.groups.get_mut(&parent) {
+            g.threads += 1;
+            s.threads.get_mut(&id).unwrap().group = parent;
+        }
+    }
     prepare_stack(&mut s, id, || {});
     make_ready(&mut s, id);
     id
@@ -420,14 +565,21 @@ pub fn spawn(name: &str, prio: u8, pin: Option<usize>, f: impl FnOnce() + Send +
 /// 线程变成就绪：挑一个 CPU 放进它的队列，需要的话叫醒那个 CPU。
 fn make_ready(s: &mut Sched, id: Tid) {
     let n = NCPUS.load(Ordering::Relaxed);
-    let (prio, pin, last) = {
+    let (prio, pin, last, group) = {
         let t = s.threads.get_mut(&id).unwrap();
         t.state = State::Ready;
         t.ready_at = now();
         t.key = 0;
         t.wake_at = 0;
-        (level(t) as u8, t.pin, t.cpu)
+        (level(t) as u8, t.pin, t.cpu, t.group)
     };
+    // 睡了一阵的组醒来：虚拟运行时间不低于最小值减一个时间片（不能攒着睡觉的时间）
+    let floor = s
+        .min_vr
+        .saturating_sub(vr_tick(DEFAULT_WEIGHT) * SLICE_TICKS as u64);
+    if let Some(g) = s.groups.get_mut(&group) {
+        g.vruntime = g.vruntime.max(floor);
+    }
     s.timed.retain(|&x| x != id);
     // 空闲：在跑空闲线程、而且队列里也没有别人在等（刚放进去还没来得及换上去的也算）
     let idle = |c: usize| {
@@ -479,19 +631,63 @@ fn effective(t: &Thread, now: u64) -> usize {
 
 /// 从 CPU `c` 的队列里挑一个（挑走），没有就从别的 CPU 偷一个没绑定的。
 /// 每一级只看队头（同一级里轮转），在各级队头里挑有效优先级最高的。
+/// 一级队列里该挑谁：没被限流的线程里所在组的虚拟运行时间最小的（一样时按排队顺序）。返回队列里的位置。
+fn candidate(s: &Sched, q: &VecDeque<Tid>, steal: bool) -> Option<usize> {
+    let mut best: Option<(u64, usize)> = None;
+    for (i, id) in q.iter().enumerate() {
+        let t = &s.threads[id];
+        if (steal && t.pin.is_some()) || throttled(s, t) {
+            continue;
+        }
+        let vr = vr_of(s, t);
+        if best.is_none_or(|b| vr < b.0) {
+            best = Some((vr, i));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 fn pick(s: &mut Sched, c: usize) -> Option<Tid> {
     let now = now();
-    let mut best: Option<(usize, usize)> = None; // (有效优先级, 级)
-    for (lvl, q) in s.queues[c].iter().enumerate() {
-        if let Some(id) = q.front() {
-            let e = effective(&s.threads[id], now);
+    let mut best: Option<(usize, usize, usize)> = None; // (有效优先级, 级, 位置)
+    for lvl in 0..LEVELS {
+        let q = &s.queues[c][lvl];
+        if let Some(i) = candidate(s, q, false) {
+            let e = effective(&s.threads[&q[i]], now);
             if best.is_none_or(|b| e < b.0) {
-                best = Some((e, lvl));
+                best = Some((e, lvl, i));
             }
         }
     }
-    if let Some((_, lvl)) = best {
-        return s.queues[c][lvl].pop_front();
+    // CPU 份额是全局的：别的 CPU 上排着同一级、虚拟运行时间更小的组的线程（没绑定的）时，把它拿过来跑
+    //（每个 CPU 只看自己的队列的话，两个组各占一个 CPU 时就分不出权重）
+    if !s.groups.is_empty() {
+        let n = NCPUS.load(Ordering::Relaxed);
+        let mine = best.map(|(e, lvl, i)| (e, vr_of(s, &s.threads[&s.queues[c][lvl][i]])));
+        let mut remote: Option<(usize, u64, usize, usize, usize)> = None; // (有效优先级, vr, cpu, 级, 位置)
+        for o in (0..n).filter(|&o| o != c) {
+            for lvl in 0..LEVELS {
+                let q = &s.queues[o][lvl];
+                if let Some(i) = candidate(s, q, true) {
+                    let t = &s.threads[&q[i]];
+                    let (e, vr) = (effective(t, now), vr_of(s, t));
+                    let better_than_mine =
+                        mine.is_some_and(|(me, mvr)| e < me || (e == me && vr < mvr));
+                    let better_than_remote =
+                        remote.is_none_or(|r| e < r.0 || (e == r.0 && vr < r.1));
+                    if better_than_mine && better_than_remote {
+                        remote = Some((e, vr, o, lvl, i));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, o, lvl, i)) = remote {
+            STEALS.fetch_add(1, Ordering::Relaxed);
+            return s.queues[o][lvl].remove(i);
+        }
+    }
+    if let Some((_, lvl, i)) = best {
+        return s.queues[c][lvl].remove(i);
     }
     // 偷：从排队最长的 CPU 拿一个没绑定的
     let n = NCPUS.load(Ordering::Relaxed);
@@ -499,9 +695,7 @@ fn pick(s: &mut Sched, c: usize) -> Option<Tid> {
         .filter(|&o| o != c)
         .max_by_key(|&o| s.queues[o].iter().map(|q| q.len()).sum::<usize>())?;
     for lvl in 0..LEVELS {
-        let pos = s.queues[victim][lvl]
-            .iter()
-            .position(|id| s.threads[id].pin.is_none());
+        let pos = candidate(s, &s.queues[victim][lvl], true);
         if let Some(p) = pos {
             STEALS.fetch_add(1, Ordering::Relaxed);
             return s.queues[victim][lvl].remove(p);
@@ -528,12 +722,14 @@ fn schedule_locked() {
         .get(&prev)
         .is_some_and(|t| t.state == State::Running);
     let prev_idle = prev == cpu(c).idle;
+    // 当前线程的组被限流了：不能接着跑
+    let prev_throttled = s.threads.get(&prev).is_some_and(|t| throttled(s, t));
     let next = match pick(s, c) {
         Some(n) => {
             // 挑出来的比还想接着跑的当前线程优先级低：当前线程接着跑，挑出来的放回去
             let np = effective(&s.threads[&n], now());
             let pp = s.threads.get(&prev).map(|t| level(t)).unwrap_or(LEVELS);
-            if prev_running && !prev_idle && np > pp {
+            if prev_running && !prev_idle && !prev_throttled && np > pp {
                 let lvl = level(&s.threads[&n]);
                 s.queues[c][lvl].push_front(n);
                 prev
@@ -541,7 +737,7 @@ fn schedule_locked() {
                 n
             }
         }
-        None if prev_running => prev,
+        None if prev_running && !prev_throttled => prev,
         None => cpu(c).idle,
     };
     let pc = cpu_mut(c);
@@ -717,6 +913,7 @@ pub fn timer_tick() {
     let mut s = SCHED.lock();
     let now = now();
     wake_due(&mut s, now);
+    refill(&mut s, now);
     let cur = pc.current;
     if cur == pc.idle {
         pc.idle_ticks.fetch_add(1, Ordering::Relaxed);
@@ -733,21 +930,90 @@ pub fn timer_tick() {
         if mine > 0 || others {
             pc.need_resched.store(true, Ordering::Relaxed);
         }
-    } else if let Some(prio) = s.threads.get_mut(&cur).map(|t| {
+    } else if let Some((prio, group)) = s.threads.get_mut(&cur).map(|t| {
         t.ticks += 1;
-        level(t)
+        (level(t), t.group)
     }) {
+        // CPU 份额：记虚拟运行时间和这个周期用掉的配额；配额用完就换下来
+        let mut over = false;
+        if let Some(g) = s.groups.get_mut(&group) {
+            g.vruntime += vr_tick(g.weight);
+            g.ticks += 1;
+            g.used += 1;
+            if g.quota != 0 && g.used >= g.quota {
+                if g.used == g.quota {
+                    g.throttled += 1;
+                }
+                over = true;
+            }
+        }
+        if over {
+            pc.need_resched.store(true, Ordering::Relaxed);
+        }
         pc.slice = pc.slice.saturating_sub(1);
         if pc.slice == 0 {
-            // 时间片用完：同优先级（或者老化到同一级以上）有人在等才换
-            let waiting = s.queues[c]
-                .iter()
-                .flatten()
-                .any(|id| effective(&s.threads[id], now) <= prio);
+            // 时间片用完：同优先级（或者老化到同一级以上）有人在等才换；有 CPU 份额的组时
+            // 别的 CPU 上排着的（没绑定的）也算
+            let groups = !s.groups.is_empty();
+            let n = NCPUS.load(Ordering::Relaxed);
+            let waiting = (0..n).filter(|&o| o == c || groups).any(|o| {
+                s.queues[o].iter().flatten().any(|id| {
+                    let t = &s.threads[id];
+                    (o == c || t.pin.is_none()) && effective(t, now) <= prio
+                })
+            });
             if waiting {
                 pc.need_resched.store(true, Ordering::Relaxed);
             } else {
                 pc.slice = SLICE_TICKS;
+            }
+        }
+    }
+}
+
+/// CPU 带宽：过了一个周期的组重新给配额（被限流的线程又能挑了：叫排着它们的 CPU 重新挑），
+/// 顺便更新最小的虚拟运行时间
+fn refill(s: &mut Sched, now: u64) {
+    if s.groups.is_empty() {
+        return;
+    }
+    let mut woke = false;
+    let mut min: Option<u64> = None;
+    // 只看有线程在跑或者排队的组（睡着的组的虚拟运行时间不算）
+    let n = NCPUS.load(Ordering::Relaxed);
+    let mut active: Vec<u32> = Vec::new();
+    for c in 0..n {
+        let cur = cpu(c).current;
+        for id in s.queues[c].iter().flatten().chain(core::iter::once(&cur)) {
+            if let Some(t) = s.threads.get(id) {
+                if t.group != 0 && !active.contains(&t.group) {
+                    active.push(t.group);
+                }
+            }
+        }
+    }
+    for (id, g) in s.groups.iter_mut() {
+        if now >= g.period_start + PERIOD_MS {
+            if g.quota != 0 && g.used >= g.quota {
+                woke = true;
+            }
+            g.used = 0;
+            g.period_start = now - (now - g.period_start) % PERIOD_MS;
+        }
+        if active.contains(id) {
+            min = Some(min.map_or(g.vruntime, |m: u64| m.min(g.vruntime)));
+        }
+    }
+    if let Some(m) = min {
+        s.min_vr = s.min_vr.max(m);
+    }
+    if woke {
+        for c in 0..n {
+            if s.queues[c].iter().any(|q| !q.is_empty()) {
+                cpu(c).need_resched.store(true, Ordering::Release);
+                if c != this_cpu() {
+                    crate::apic::send_ipi(cpu(c).apic_id, crate::apic::VEC_RESCHED);
+                }
             }
         }
     }

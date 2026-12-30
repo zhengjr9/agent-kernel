@@ -77,6 +77,8 @@ struct S {
     vq: alloc::collections::VecDeque<(Vec<u8>, IpEndpoint)>,
     /// 连到节点本地名字服务器的 TCP 53 端口：没有 smoltcp 的连接，由内核就地回答
     virt: Option<VirtDns>,
+    /// 经控制面转出去的集群外 TCP 连接（节点没有上联网卡时，linuxrelay.rs）
+    relay: Option<super::relay::Relay>,
 }
 
 /// TCP 上的 DNS（RFC 1035 4.2.2：每条消息前面两字节长度），由内核就地转给集群 DNS
@@ -186,6 +188,7 @@ fn new_sock(family: u16, tcp: bool, ns: Ipv4Address) -> S {
         opts: Vec::new(),
         vq: alloc::collections::VecDeque::new(),
         virt: None,
+        relay: None,
     }
 }
 
@@ -460,6 +463,14 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
             if b == 0 || b == 2 {
                 x.shut_rd = true;
             }
+            if (b == 1 || b == 2) && !x.shut_wr && x.tcp && x.relay.is_some() {
+                x.shut_wr = true;
+                let mut r = x.relay.take().unwrap();
+                drop(x);
+                r.shut(lp);
+                st(&s).borrow_mut().relay = Some(r);
+                return Ok(0);
+            }
             if (b == 1 || b == 2) && !x.shut_wr && x.tcp {
                 x.shut_wr = true;
                 if let (Some(h), Ok(pn)) = (x.h, net()) {
@@ -511,7 +522,15 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
             Ok(0)
         }
         nr::SETSOCKOPT => {
-            let v = if e != 0 && f >= 4 { lp.u32_at(e)? } else { 0 };
+            let mut v = if e != 0 && f >= 4 { lp.u32_at(e)? } else { 0 };
+            // SO_RCVTIMEO / SO_SNDTIMEO（老的 20 / 21 和新的 66 / 67）：struct timeval，记成毫秒
+            if b == 1 && matches!(d, 20 | 21 | 66 | 67) && e != 0 && f >= 16 {
+                let (sec, usec) = (lp.u64_at(e)?, lp.u64_at(e + 8)?);
+                v = sec
+                    .saturating_mul(1000)
+                    .saturating_add(usec / 1000)
+                    .min(u32::MAX as u64) as u32;
+            }
             let mut x = st(&s).borrow_mut();
             x.opts.retain(|o| !(o.0 == b as u32 && o.1 == d as u32));
             x.opts.push((b as u32, d as u32, v));
@@ -900,6 +919,26 @@ fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(
         x.st = St::Connected;
         return Ok(());
     }
+    // 节点没有上联网卡：集群外的地址经控制面连过去（连接是控制面上的，这里没有 smoltcp 的连接）
+    if let IpAddress::Ipv4(a) = ep.addr {
+        if super::relay::wanted(a.octets()) {
+            let (ns, state) = {
+                let x = st(s).borrow();
+                (x.ns, x.st)
+            };
+            match state {
+                St::Connected | St::Connecting => return Err(EISCONN),
+                St::Listen | St::Closed => return Err(EINVAL),
+                St::New | St::Bound => {}
+            }
+            let r = super::relay::Relay::open(lp, ns.octets(), a.octets(), ep.port)?;
+            let mut x = st(s).borrow_mut();
+            x.relay = Some(r);
+            x.peer = Some(ep);
+            x.st = St::Connected;
+            return Ok(());
+        }
+    }
     {
         let mut x = st(s).borrow_mut();
         match x.st {
@@ -1098,6 +1137,13 @@ fn send_impl(
         st(s).borrow_mut().virt = Some(v);
         return Ok(data.len());
     }
+    if st(s).borrow().relay.is_some() {
+        // 调控制面时放开了大锁：先把连接拿出来，免得别的线程借着 RefCell 的时候碰它
+        let mut r = st(s).borrow_mut().relay.take().unwrap();
+        let res = r.send(lp, data);
+        st(s).borrow_mut().relay = Some(r);
+        return res;
+    }
     let mut done = 0;
     let r = block(lp, None, true, |_| {
         let x = st(s).borrow();
@@ -1169,6 +1215,16 @@ fn recv_from(
             return Err(ENOTCONN);
         }
     }
+    if tcp_sock && st(s).borrow().relay.is_some() {
+        let peer = st(s).borrow().peer;
+        if st(s).borrow().shut_rd {
+            return Ok((Vec::new(), peer));
+        }
+        let mut r = st(s).borrow_mut().relay.take().unwrap();
+        let res = r.recv(lp, len, nb, peek);
+        st(s).borrow_mut().relay = Some(r);
+        return res.map(|b| (b, peer));
+    }
     if tcp_sock && st(s).borrow().virt.is_some() {
         // 连着节点本地名字服务器的 TCP：回答是发查询的时候就放好的；没有了就等一会儿（相当于服务器
         // 空闲 10 秒后关掉连接），再读到结束
@@ -1209,7 +1265,16 @@ fn recv_from(
             return Ok((d, Some(from)));
         }
     }
-    let r = block(lp, None, true, |_| {
+    // SO_RCVTIMEO：过了时间还没有数据就 EAGAIN
+    let timeo = st(s)
+        .borrow()
+        .opts
+        .iter()
+        .find(|o| o.0 == 1 && (o.1 == 20 || o.1 == 66))
+        .map(|o| o.2 as u64)
+        .filter(|&ms| ms > 0);
+    let deadline = timeo.map(|ms| crate::clock::millis() + ms);
+    let r = block(lp, deadline, true, |_| {
         if tcp_sock && st(s).borrow().st == St::Connecting {
             match check_connect(s)? {
                 Ok(()) => {}
@@ -1266,14 +1331,22 @@ fn recv_from(
             lp.t().restart = Some(nr::RECVFROM);
             Err(EINTR)
         }
+        Err(ETIMEDOUT) => Err(EAGAIN),
         r => r?,
     }
 }
 
 /// poll / select / epoll 用的就绪状态
-pub fn poll(_lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
     if ux::is_unix(s) {
         return ux::poll(s);
+    }
+    if st(s).borrow().relay.is_some() {
+        let shut_wr = st(s).borrow().shut_wr;
+        let mut r = st(s).borrow_mut().relay.take().unwrap();
+        let ev = r.poll(lp, shut_wr);
+        st(s).borrow_mut().relay = Some(r);
+        return ev;
     }
     if let Ok(pn) = net() {
         pn.poll();
@@ -1340,6 +1413,9 @@ pub fn pending(s: &Rc<dyn ExtFile>) -> usize {
     let x = st(s).borrow();
     if let Some(v) = &x.virt {
         return v.outbuf.len();
+    }
+    if let Some(r) = &x.relay {
+        return r.pending();
     }
     if let Some((d, _)) = x.vq.front() {
         return d.len();
