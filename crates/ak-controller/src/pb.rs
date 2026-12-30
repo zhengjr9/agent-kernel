@@ -62,6 +62,8 @@ enum F {
     RepMsg(&'static [(u64, &'static str, F)]),
     /// 内嵌的消息，JSON 里字段直接放在外层（Go 的 `json:",inline"`，比如 IngressRule.ingressRuleValue）
     Inline(&'static [(u64, &'static str, F)]),
+    /// resource.Quantity（只有一个 string 字段的消息），转成字符串
+    Qty,
 }
 
 type Schema = &'static [(u64, &'static str, F)];
@@ -221,6 +223,85 @@ const JOB_SPEC: Schema = &[
 ];
 
 /// metav1.DeleteOptions（DELETE 的请求体、Eviction 的 deleteOptions）
+// autoscaling/v2 的 HorizontalPodAutoscaler（`kubectl autoscale` 发的）
+const HPA_TARGET: Schema = &[
+    (1, "type", F::Str),
+    (2, "value", F::Qty),
+    (3, "averageValue", F::Qty),
+    (4, "averageUtilization", F::Int),
+];
+const HPA_METRIC_ID: Schema = &[(1, "name", F::Str), (2, "selector", F::Msg(LABEL_SELECTOR))];
+const HPA_POLICY: Schema = &[
+    (1, "type", F::Str),
+    (2, "value", F::Int),
+    (3, "periodSeconds", F::Int),
+];
+const HPA_RULES: Schema = &[
+    (1, "selectPolicy", F::Str),
+    (2, "policies", F::RepMsg(HPA_POLICY)),
+    (3, "stabilizationWindowSeconds", F::Int),
+];
+const XREF: Schema = &[
+    (1, "kind", F::Str),
+    (2, "name", F::Str),
+    (3, "apiVersion", F::Str),
+];
+const HPA_METRIC: Schema = &[
+    (1, "type", F::Str),
+    (
+        2,
+        "object",
+        F::Msg(&[
+            (1, "describedObject", F::Msg(XREF)),
+            (2, "target", F::Msg(HPA_TARGET)),
+            (3, "metric", F::Msg(HPA_METRIC_ID)),
+        ]),
+    ),
+    (
+        3,
+        "pods",
+        F::Msg(&[
+            (1, "metric", F::Msg(HPA_METRIC_ID)),
+            (2, "target", F::Msg(HPA_TARGET)),
+        ]),
+    ),
+    (
+        4,
+        "resource",
+        F::Msg(&[(1, "name", F::Str), (2, "target", F::Msg(HPA_TARGET))]),
+    ),
+    (
+        5,
+        "external",
+        F::Msg(&[
+            (1, "metric", F::Msg(HPA_METRIC_ID)),
+            (2, "target", F::Msg(HPA_TARGET)),
+        ]),
+    ),
+    (
+        7,
+        "containerResource",
+        F::Msg(&[
+            (1, "name", F::Str),
+            (2, "target", F::Msg(HPA_TARGET)),
+            (3, "container", F::Str),
+        ]),
+    ),
+];
+const HPA_SPEC: Schema = &[
+    (1, "scaleTargetRef", F::Msg(XREF)),
+    (2, "minReplicas", F::Int),
+    (3, "maxReplicas", F::Int),
+    (4, "metrics", F::RepMsg(HPA_METRIC)),
+    (
+        5,
+        "behavior",
+        F::Msg(&[
+            (1, "scaleUp", F::Msg(HPA_RULES)),
+            (2, "scaleDown", F::Msg(HPA_RULES)),
+        ]),
+    ),
+];
 const DELETE_OPTIONS: Schema = &[
     (1, "gracePeriodSeconds", F::Int),
     (
@@ -358,6 +439,9 @@ fn schema(kind: &str) -> Option<Schema> {
             ),
         ],
         "Pod" => &[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(POD_SPEC))],
+        "HorizontalPodAutoscaler" => {
+            &[(1, "metadata", F::Msg(META)), (2, "spec", F::Msg(HPA_SPEC))]
+        }
         _ => return None,
     })
 }
@@ -453,6 +537,15 @@ fn decode(b: &[u8], s: Schema) -> Result<Json, String> {
                     })
                     .collect::<Result<_, String>>()?,
             ),
+            F::Qty => match fields(bytes(last)?)?
+                .into_iter()
+                .find(|(n, _)| *n == 1)
+                .map(|(_, v)| text(v))
+                .transpose()?
+            {
+                Some(q) if !q.is_empty() => Json::Str(q),
+                _ => continue,
+            },
             F::Msg(sub) => decode(bytes(last)?, sub)?,
             F::Inline(sub) => {
                 if let Json::Obj(inner) = decode(bytes(last)?, sub)? {

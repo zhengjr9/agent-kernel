@@ -686,6 +686,7 @@ fn pod_json(_: &u64, t: &Task) -> String {
         .n("served", t.served)
         .n("serve_errors", t.serve_errors)
         .n("denied", t.denied)
+        .raw("deleting", &crate::lifecycle::persist_json(t))
         .finish()
 }
 
@@ -722,6 +723,7 @@ fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
                 .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE),
             sched_event_at: None,
             nominated: None,
+            life: crate::lifecycle::restore(p.get("deleting")),
         },
     );
     s.next_task = s.next_task.max(id);
@@ -739,6 +741,7 @@ fn job_json(_: &(String, String), j: &Job) -> String {
         .n("seq", j.seq)
         .opt_s("condition", j.condition)
         .raw("completion_time", &opt_num(j.completion_time))
+        .raw("ext", &j.ext.persist_json(&j.ext.spec_json()))
         .finish()
 }
 
@@ -765,6 +768,10 @@ fn restore_job(s: &mut State, x: &Json) -> Result<(), String> {
             active: 0,
             condition: cond,
             completion_time: opt_u(x, "completion_time"),
+            ext: x
+                .get("ext")
+                .map(|e| crate::jobx::JobExt::restore(e, u(x, "completions").max(1)))
+                .unwrap_or_default(),
         },
     );
     Ok(())
@@ -1059,6 +1066,7 @@ fn service_json(_: &(String, String), v: &Service) -> String {
         .n("calls_ok", v.calls_ok)
         .n("calls_failed", v.calls_failed)
         .raw("net", &crate::dualstack::persist_json(&v.net))
+        .raw("aff", &crate::svcaff::persist_json(&v.aff))
         .raw(
             "lb",
             &v.lb
@@ -1097,6 +1105,7 @@ fn restore_service(s: &mut State, x: &Json) -> Result<(), String> {
         calls_failed: u(x, "calls_failed"),
         net: crate::dualstack::persist_from(x.get("net")),
         lb: crate::lb::persist_from(x.get("lb")),
+        aff: crate::svcaff::persist_from(x.get("aff")),
     };
     s.services.insert(key, svc);
     Ok(())
@@ -1349,6 +1358,7 @@ fn cronjob_json(_: &(String, String), c: &crate::workloads::CronJob) -> String {
         .n("seq", c.seq)
         .raw("last_schedule", &opt_num(c.last_schedule))
         .n("skipped", c.skipped)
+        .raw("last_success", &opt_num(c.last_success))
         .finish()
 }
 
@@ -1363,6 +1373,7 @@ fn restore_cronjob(s: &mut State, x: &Json) -> Result<(), String> {
     c.seq = u(x, "seq");
     c.last_schedule = opt_u(x, "last_schedule");
     c.skipped = u(x, "skipped");
+    c.last_success = opt_u(x, "last_success");
     s.cronjobs.insert(key, c);
     Ok(())
 }

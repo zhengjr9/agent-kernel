@@ -1291,6 +1291,10 @@ pub struct CronJob {
     pub starting_deadline: Option<u64>,
     /// 最近一次因为超过 startingDeadlineSeconds 而放弃的计划时间（只记一次事件）
     pub missed: Option<u64>,
+    /// jobTemplate.spec 里 Job 控制器的其余字段（suspend、completionMode、podFailurePolicy……，见 jobx.rs）
+    pub job_ext: crate::jobx::JobExt,
+    /// status.lastSuccessfulTime：最近一个成功的 Job 的结束时间
+    pub last_success: Option<u64>,
 }
 
 impl CronJob {
@@ -1310,6 +1314,15 @@ impl CronJob {
                 .ok_or("spec.jobTemplate.spec.template is required")?,
         )?;
         let u = |k: &str, d: u64| jspec.get(k).and_then(Json::u64).unwrap_or(d);
+        let completions = u("completions", 1).clamp(1, 10_000);
+        let job_ext =
+            crate::jobx::JobExt::parse(jspec, jspec.get("completions").is_some(), completions)
+                .map_err(|e| format!("spec.jobTemplate.{e}"))?;
+        let default_backoff = if job_ext.per_index.is_some() {
+            2_147_483_647
+        } else {
+            6
+        };
         if sched.contains("TZ=") {
             return Err(
                 "spec.schedule: CRON_TZ or TZ is not supported, use spec.timeZone instead".into(),
@@ -1341,9 +1354,11 @@ impl CronJob {
             schedule: Schedule::parse(sched)?,
             template,
             job_labels: crate::k8s::labels_of(jt.at(&["metadata", "labels"])),
-            completions: u("completions", 1).clamp(1, 10_000),
+            completions,
             parallelism: u("parallelism", 1).clamp(1, 1000),
-            backoff_limit: u("backoffLimit", 6),
+            backoff_limit: u("backoffLimit", default_backoff),
+            job_ext,
+            last_success: None,
             concurrency: concurrency_of(spec)?,
             suspend: spec.get("suspend").and_then(Json::bool).unwrap_or(false),
             success_limit: spec
@@ -1367,6 +1382,7 @@ impl CronJob {
         new.last_schedule = self.last_schedule;
         new.skipped = self.skipped;
         new.missed = self.missed;
+        new.last_success = self.last_success;
         *self = new;
         Ok(())
     }
@@ -1401,10 +1417,14 @@ impl CronJob {
                 )
                 .raw(
                     "spec",
-                    &Obj::new()
-                        .n("completions", self.completions)
-                        .n("parallelism", self.parallelism)
-                        .n("backoffLimit", self.backoff_limit)
+                    &self
+                        .job_ext
+                        .spec_fields(
+                            Obj::new()
+                                .n("completions", self.completions)
+                                .n("parallelism", self.parallelism)
+                                .n("backoffLimit", self.backoff_limit),
+                        )
                         .raw("template", &template_json(&self.template))
                         .finish(),
                 )
@@ -1432,6 +1452,13 @@ impl CronJob {
                         "lastScheduleTime",
                         &self
                             .last_schedule
+                            .map(|t| json::esc(&crate::k8s::rfc3339(t)))
+                            .unwrap_or("null".into()),
+                    )
+                    .raw(
+                        "lastSuccessfulTime",
+                        &self
+                            .last_success
                             .map(|t| json::esc(&crate::k8s::rfc3339(t)))
                             .unwrap_or("null".into()),
                     )
@@ -1481,6 +1508,23 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
         let meta = s.cronjobs[&key].meta.clone();
         // 历史清理：成功、失败各留最近几个
         let jobs = cron_jobs(s, &meta);
+        // status.lastSuccessfulTime：成功的 Job 里最晚的结束时间
+        let latest = s
+            .jobs
+            .values()
+            .filter(|j| {
+                j.meta.namespace == *ns
+                    && j.meta.owner.as_ref() == Some(&("CronJob".to_string(), name.clone()))
+                    && j.condition == Some("Complete")
+            })
+            .filter_map(|j| j.completion_time)
+            .max();
+        if let Some(t) = latest {
+            let c = s.cronjobs.get_mut(&key).unwrap();
+            if c.last_success.is_none_or(|x| x < t) {
+                c.last_success = Some(t);
+            }
+        }
         let (sl, fl) = {
             let c = &s.cronjobs[&key];
             (c.success_limit as usize, c.failed_limit as usize)
@@ -1586,6 +1630,7 @@ fn reconcile_cronjobs(s: &mut State, now: u64) {
             active: 0,
             condition: None,
             completion_time: None,
+            ext: c.job_ext.clone(),
         };
         s.jobs.insert((ns.clone(), job_name.clone()), job);
         let msg = format!("{ns}/{name} -> job {job_name}");

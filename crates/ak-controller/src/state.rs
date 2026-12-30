@@ -243,6 +243,8 @@ pub struct TaskSpec {
     pub agent: crate::governance::AgentOpts,
     /// OCI 镜像的容器（没写 program / binary 时的 `containers[0].image`，见 `oci.rs`）
     pub image: Option<crate::oci::PodImage>,
+    /// 探针、preStop / postStart、terminationGracePeriodSeconds（见 `lifecycle.rs`）
+    pub life: crate::lifecycle::Spec,
 }
 
 impl TaskSpec {
@@ -326,6 +328,8 @@ pub struct Task {
     pub sched_event_at: Option<std::time::Instant>,
     /// 抢占后选中的节点（status.nominatedNodeName），等它空出来
     pub nominated: Option<String>,
+    /// 探针结果、优雅终止（见 `lifecycle.rs`）
+    pub life: crate::lifecycle::PodLife,
 }
 
 impl Task {
@@ -642,6 +646,10 @@ pub struct State {
     pub model_rate: Tracked<String, crate::hstore::Window>,
     /// 进行中的 ask / chat / agent 请求和 Agent 循环的状态：(任务, 动词) → 请求
     pub model_runs: Tracked<(u64, String), crate::hstore::Run>,
+    /// 这一轮被驱逐、抢占、NoExecute 污点删掉的 Pod（Job 的 podFailurePolicy 按 DisruptionTarget 处理，见 jobx.rs）
+    pub disrupted: std::collections::BTreeSet<u64>,
+    /// 探针和钩子正在等的回答（只在本进程里，见 lifecycle.rs）
+    pub life_rt: crate::lifecycle::Runtime,
 }
 
 impl State {
@@ -735,6 +743,8 @@ impl State {
             model_usage: self.model_usage.clone(),
             model_rate: self.model_rate.clone(),
             model_runs: self.model_runs.clone(),
+            disrupted: self.disrupted.clone(),
+            life_rt: Default::default(),
         }
     }
 
@@ -789,6 +799,14 @@ impl State {
         };
         // emptyDir 跟着 Pod 走，Pod 自己的记忆、检查点也是
         self.empty_dirs.retain(|(task, _), _| *task != id);
+        // 注解和字段管理者（优雅终止的 Pod 到这里才真的删掉）
+        let akey = (
+            "Pod".to_string(),
+            t.meta.namespace.clone(),
+            t.meta.name.clone(),
+        );
+        self.annotations.remove(&akey);
+        self.managed.remove(&akey);
         crate::memory::on_pod_deleted(self, &t.meta);
         crate::checkpoint::forget(self, id);
         crate::hstore::on_pod_deleted(self, id, &t.meta.namespace, &t.meta.name);
@@ -876,6 +894,7 @@ impl State {
                 adopt_by: None,
                 sched_event_at: None,
                 nominated: None,
+                life: Default::default(),
             },
         );
         let obj = self.tasks.get(&id).map(ObjRef::pod);

@@ -96,6 +96,25 @@ pub mod webhook;
 pub mod workloads;
 pub mod x509;
 pub mod yaml;
+// HorizontalPodAutoscaler 和指标 API（metrics.k8s.io、custom.metrics.k8s.io）
+pub mod hpa;
+pub mod metrics;
+// API 审计日志（audit.k8s.io/v1）
+pub mod audit;
+// 控制面自己发的 HTTPS 请求
+pub mod httpc;
+// OpenID Connect 认证
+pub mod oidc;
+// Job 的 suspend、Indexed、podFailurePolicy、successPolicy、TTL、条件
+pub mod jobx;
+// 探针、preStop / postStart、优雅终止
+pub mod lifecycle;
+// Service 的 sessionAffinity: ClientIP、NodePort 的 externalTrafficPolicy
+pub mod svcaff;
+// OpenAPI v2（由 v3 的文档合成）
+pub mod openapi2;
+// 内置 shell 的参数展开、算术展开、test、printf
+pub mod shexp;
 
 use std::sync::{Arc, Mutex};
 

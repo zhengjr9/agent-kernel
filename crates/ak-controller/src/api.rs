@@ -403,9 +403,29 @@ fn proxy<S: Read + Write>(stream: &mut S, req: &Req, leader: &str) -> std::io::R
 }
 
 fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
-    let Some(mut req) = read_req(stream)? else {
+    let Some(req) = read_req(stream)? else {
         return Ok(());
     };
+    if !crate::audit::enabled() {
+        return handle_req(stream, st, req);
+    }
+    // 审计日志（audit.rs）：记下请求，处理完记 ResponseComplete（出了 panic 记 Panic）
+    let peer = SOCK.with(|c| c.borrow().as_ref().and_then(|s| s.peer_addr().ok()));
+    crate::audit::begin(&req, peer.map(|p| p.ip()));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_req(stream, st, req)));
+    match r {
+        Ok(r) => {
+            crate::audit::end(false);
+            r
+        }
+        Err(p) => {
+            crate::audit::end(true);
+            std::panic::resume_unwind(p)
+        }
+    }
+}
+
+fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std::io::Result<()> {
     // 上一个请求剩下的警告不能带到这个请求的回答里
     crate::webhook::take_warnings();
     // 高可用：副本自己的状态（成员管理 /ha/members 要认证，走下面的流程）
@@ -455,8 +475,14 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     }
     // 认证 + RBAC 授权（/healthz 除外）
     if req.path != "/healthz" {
+        // OIDC 的 ID 令牌（oidc.rs）：可能要取签发者的公钥，在拿状态锁之前验
+        let oidc_user = if crate::oidc::enabled() {
+            crate::oidc::authenticate(req.auth.as_deref())
+        } else {
+            None
+        };
         let s = st.lock().unwrap();
-        // 先认静态令牌，再认 ServiceAccount 令牌，都没有时认客户端证书
+        // 先认静态令牌，再认 ServiceAccount 令牌和 OIDC 令牌，都没有时认客户端证书
         let user = s
             .auth
             .authenticate(req.auth.as_deref())
@@ -466,6 +492,7 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
                     .and_then(|h| h.strip_prefix("Bearer "))
                     .and_then(|t| crate::serviceaccount::verify(&s, t.trim()))
             })
+            .or(oidc_user)
             .or_else(|| req.auth.is_none().then(crate::x509::current).flatten());
         let Some(user) = user else {
             drop(s);
@@ -486,19 +513,30 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             );
         };
         // 身份伪装：Impersonate-User / Impersonate-Group（kubectl --as / --as-group），要有 impersonate 权限
+        let original = user.clone();
         let user = match crate::auth::impersonate(&s, &user, &req) {
             Ok(u) => u,
             Err(msg) => {
                 drop(s);
+                crate::audit::authenticated(&original, None, attr_for(&req).as_ref());
+                crate::audit::decision(false, &msg);
                 return write_resp(stream, &crate::k8s_api::status_err(403, "Forbidden", &msg));
             }
         };
-        if let Some(a) = attr_for(&req) {
-            if !crate::auth::authorize(&s, &user, &a) {
-                let msg = crate::auth::deny_message(&user, &a);
+        let attr = attr_for(&req);
+        crate::audit::authenticated(
+            &user,
+            (original.name != user.name || original.groups != user.groups).then_some(&original),
+            attr.as_ref(),
+        );
+        if let Some(a) = &attr {
+            if !crate::auth::authorize(&s, &user, a) {
+                let msg = crate::auth::deny_message(&user, a);
                 drop(s);
+                crate::audit::decision(false, "");
                 return write_resp(stream, &crate::k8s_api::status_err(403, "Forbidden", &msg));
             }
+            crate::audit::decision(true, "RBAC: allowed");
         }
         req.user = Some(user);
     }
@@ -515,11 +553,13 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         .unwrap_or(false);
     if let Some((ns, name)) = crate::exec::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
+            crate::audit::started(200);
             return crate::exec::serve(stream, &req, &st, &ns, &name);
         }
     }
     if let Some((ns, name)) = crate::exec::parse_attach(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
+            crate::audit::started(200);
             return crate::exec::serve_attach(stream, &req, &st, &ns, &name);
         }
     }
@@ -531,11 +571,13 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
             .is_some_and(|v| v == "true" || v == "1")
     {
         if let Some((ns, name)) = log_path(&req.path) {
+            crate::audit::started(200);
             return crate::exec::serve_logs_follow(stream, &st, &ns, &name);
         }
     }
     if let Some((ns, name)) = crate::portforward::parse(&req.path) {
         if matches!(req.method.as_str(), "GET" | "POST") {
+            crate::audit::started(200);
             return crate::portforward::serve(stream, &req, &st, &ns, &name);
         }
     }
@@ -551,6 +593,7 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
         );
     }
     if is_k8s && watch && req.method == "GET" {
+        crate::audit::started(200);
         return crate::k8s_api::watch(stream, &req, &st);
     }
     let mut resp = route(&req, &st);
@@ -713,6 +756,7 @@ fn attr_for(req: &Req) -> Option<crate::auth::Attr> {
 }
 
 pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<()> {
+    crate::audit::response(resp.code, &resp.body);
     let reason = match resp.code {
         200 => "OK",
         201 => "Created",
@@ -765,6 +809,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+    if req.method == "GET" && req.path.trim_end_matches('/') == "/openapi/v2" {
+        if crate::openapi2::wants_protobuf_only(&req.accept) {
+            return crate::k8s_api::status_err(
+                406,
+                "NotAcceptable",
+                "only application/json is supported for /openapi/v2",
+            );
+        }
+        return Resp::json(200, crate::openapi2::document(&st.lock().unwrap()));
+    }
     if req.method == "GET" && segs.first() == Some(&"openapi") {
         let custom = crate::crd::openapi(&st.lock().unwrap(), &req.path);
         return match custom.or_else(|| crate::openapi::serve(&req.path)) {
@@ -772,7 +826,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => crate::k8s_api::status_err(
                 404,
                 "NotFound",
-                "the server could not find the requested resource (only /openapi/v3 is served)",
+                "the server could not find the requested resource (/openapi/v2 and /openapi/v3 are served)",
             ),
         };
     }

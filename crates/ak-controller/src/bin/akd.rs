@@ -64,6 +64,20 @@ const HELP: &str = "akd [选项]
   --fed-pull ADDR[,ADDR…] --fed-cluster NAME --fed-pull-token T --fed-ca FILE [--fed-pull-as USER[:GROUP,…]]
                       成员集群的拉模式：自己连到联邦的 --fed-tunnel（akctl fed join NAME --pull 给出令牌和 CA），
                       联邦经这条连接访问本集群的 API，按 --fed-pull-as 的身份执行（默认管理员）
+  --hpa-sync-period SECS HorizontalPodAutoscaler 控制器一轮的间隔（默认 15）
+  --oidc-issuer-url URL  OpenID Connect 认证：签发者（https://，ID 令牌的 iss；公钥从它的发现文档取）
+  --oidc-client-id ID   ID 令牌的 aud 要包含它（和 --oidc-issuer-url 一起用）
+  --oidc-ca-file FILE   校验签发者 HTTPS 证书的 CA（默认系统根证书和 --egress-ca）
+  --oidc-username-claim C  用户名取哪个声明（默认 sub）
+  --oidc-username-prefix P 用户名前缀（默认：声明不是 email 时是 <issuer>#；- 表示不加）
+  --oidc-groups-claim C    组取哪个声明（字符串或字符串数组）
+  --oidc-groups-prefix P   组的前缀
+  --oidc-required-claim K=V 令牌里必须有这个声明（可写多次）
+  --oidc-signing-algs LIST 能用的签名算法（默认 RS256；还有 RS384、RS512、ES256、ES384）
+  --audit-policy-file FILE  审计策略（audit.k8s.io/v1 的 Policy，YAML 或 JSON）
+  --audit-log-path FILE 审计日志（一行一个 JSON 事件，`-` 是标准输出；要和 --audit-policy-file 一起用）
+  --audit-log-maxsize MB  审计日志到这么大就换一个文件（默认 0，不换）
+  --audit-log-maxbackup N 换下来的旧审计日志最多留几个（默认 0，都留）
 环境变量：
   AK_LLM_CMD=<shell 命令>  ask 工具的模型后端（stdin 是问题，stdout 是答案）
   AK_PODNET_STATS_SECS=N   每 N 秒（有变化时）打一行覆盖网络的计数（默认 30，0 不打）";
@@ -111,6 +125,11 @@ fn main() {
     let mut image_cache: Option<PathBuf> = None;
     let mut insecure_registries: Vec<String> = Vec::new();
     let mut require_signed = false;
+    let mut oidc = ak_controller::oidc::Config::default();
+    let mut audit_policy: Option<String> = None;
+    let mut audit_log: Option<String> = None;
+    let mut audit_max: u64 = 0;
+    let mut audit_backup: usize = 0;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
@@ -240,12 +259,75 @@ fn main() {
                     f.display()
                 );
             }
+            "--oidc-issuer-url" => oidc.issuer = val("--oidc-issuer-url"),
+            "--oidc-client-id" => oidc.client_id = val("--oidc-client-id"),
+            "--oidc-ca-file" => {
+                let f = val("--oidc-ca-file");
+                oidc.ca =
+                    Some(std::fs::read(&f).unwrap_or_else(|e| die(&format!("read {f}: {e}"))));
+            }
+            "--oidc-username-claim" => oidc.username_claim = val("--oidc-username-claim"),
+            "--oidc-username-prefix" => oidc.username_prefix = Some(val("--oidc-username-prefix")),
+            "--oidc-groups-claim" => oidc.groups_claim = Some(val("--oidc-groups-claim")),
+            "--oidc-groups-prefix" => oidc.groups_prefix = val("--oidc-groups-prefix"),
+            "--oidc-required-claim" => {
+                let v = val("--oidc-required-claim");
+                let (k, x) = v
+                    .split_once('=')
+                    .unwrap_or_else(|| die("--oidc-required-claim needs KEY=VALUE"));
+                oidc.required.push((k.into(), x.into()));
+            }
+            "--oidc-signing-algs" => {
+                oidc.algs = val("--oidc-signing-algs")
+                    .split(',')
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            }
+            "--audit-policy-file" => audit_policy = Some(val("--audit-policy-file")),
+            "--audit-log-path" => audit_log = Some(val("--audit-log-path")),
+            "--audit-log-maxsize" => {
+                audit_max = val("--audit-log-maxsize")
+                    .parse()
+                    .unwrap_or_else(|_| die("--audit-log-maxsize needs a number of megabytes"))
+            }
+            "--audit-log-maxbackup" => {
+                audit_backup = val("--audit-log-maxbackup")
+                    .parse()
+                    .unwrap_or_else(|_| die("--audit-log-maxbackup needs a number"))
+            }
+            "--hpa-sync-period" => {
+                ak_controller::hpa::set_sync_period(std::time::Duration::from_secs(
+                    val("--hpa-sync-period")
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .unwrap_or_else(|| die("--hpa-sync-period needs a number of seconds")),
+                ))
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 return;
             }
             o => die(&format!("unknown argument {o}")),
         }
+    }
+    if !oidc.issuer.is_empty() || !oidc.client_id.is_empty() {
+        let issuer = oidc.issuer.clone();
+        ak_controller::oidc::configure(oidc).unwrap_or_else(|e| die(&e));
+        eprintln!("[akd] OIDC authentication on: issuer {issuer}");
+    }
+    match (&audit_policy, &audit_log) {
+        (Some(p), Some(l)) => {
+            let text =
+                std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("read {p}: {e}")));
+            let policy = ak_controller::audit::Policy::parse(&text).unwrap_or_else(|e| die(&e));
+            ak_controller::audit::configure(policy, l, audit_max, audit_backup)
+                .unwrap_or_else(|e| die(&e));
+            eprintln!("[akd] audit log on: {l}");
+        }
+        (None, None) => {}
+        _ => die("--audit-policy-file and --audit-log-path go together"),
     }
     let st = new_state();
     st.lock().unwrap().cluster_ca = cluster_ca;
@@ -520,8 +602,13 @@ fn main() {
         {
             ak_controller::csi::set_dir(d);
         }
+        {
+            let st = st.clone();
+            thread::spawn(move || ak_controller::csi::run(st));
+        }
+        // HorizontalPodAutoscaler 和指标采样（见 hpa.rs、metrics.rs）
         let st = st.clone();
-        thread::spawn(move || ak_controller::csi::run(st));
+        thread::spawn(move || ak_controller::hpa::run(st));
     }
     if let Some(dir) = data_dir {
         let st = st.clone();

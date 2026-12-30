@@ -1335,14 +1335,19 @@ fn event_json(e: &crate::state::Event) -> Option<(String, String, String)> {
         "node.rejected" => ("Rejected", true),
         // 外部 CSI 驱动（csi/）的失败事件
         p if crate::csi::WARNING_REASONS.contains(&p) => (p, true),
+        p if crate::hpa::WARNING_REASONS.contains(&p) => (p, true),
+        p if crate::jobx::WARNING_REASONS.contains(&p) => (p, true),
+        "Unhealthy" | "FailedPreStopHook" | "FailedPostStartHook" => (e.point.as_str(), true),
         p => (p, false),
     };
     let ts = crate::k8s::rfc3339(e.ts);
     let first = crate::k8s::rfc3339(e.first_ts);
-    let mut io = Obj::new()
-        .s("kind", &o.kind)
-        .s("name", &o.name)
-        .s("uid", &o.uid);
+    let mut io = Obj::new().s("kind", &o.kind);
+    // kubectl events --for 按 involvedObject.apiVersion 选
+    if let Some(av) = kind_api_version(&o.kind) {
+        io = io.s("apiVersion", &av);
+    }
+    let mut io = io.s("name", &o.name).s("uid", &o.uid);
     if !o.ns.is_empty() {
         io = io.s("namespace", &o.ns);
     }
@@ -1929,7 +1934,11 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     "{:<10} {:<26} {:<10} {:<12} {:>8} {:>9} {:>5}",
                     t.meta.namespace,
                     t.meta.name,
-                    t.phase.name(),
+                    if crate::lifecycle::terminating(t) {
+                        "Terminating"
+                    } else {
+                        t.phase.name()
+                    },
                     t.node.as_deref().unwrap_or("<none>"),
                     t.attempts,
                     t.fuel_used,
@@ -1955,7 +1964,7 @@ fn table(s: &State, kind: Kind, items: &[View]) -> String {
                     format!("{}/{}", j.succeeded, j.completions),
                     j.active,
                     j.failed,
-                    j.condition.unwrap_or("Running"),
+                    crate::jobx::status_word(j),
                     age(j.created)
                 );
             }
@@ -2546,20 +2555,30 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
         Kind::Job => {
             let template = template_of(j).map_err(e400)?;
             let spec = j.get("spec").unwrap();
+            let completions = spec
+                .get("completions")
+                .and_then(Json::u64)
+                .unwrap_or(1)
+                .clamp(1, 10_000);
+            let ext =
+                crate::jobx::JobExt::parse(spec, spec.get("completions").is_some(), completions)
+                    .map_err(|e| fail(422, "Invalid", e))?;
             let job = Job {
                 meta,
                 template,
-                completions: spec
-                    .get("completions")
-                    .and_then(Json::u64)
-                    .unwrap_or(1)
-                    .clamp(1, 10_000),
+                completions,
                 parallelism: spec
                     .get("parallelism")
                     .and_then(Json::u64)
                     .unwrap_or(1)
                     .clamp(1, 1000),
-                backoff_limit: spec.get("backoffLimit").and_then(Json::u64).unwrap_or(6),
+                backoff_limit: spec.get("backoffLimit").and_then(Json::u64).unwrap_or(
+                    if ext.per_index.is_some() {
+                        2_147_483_647
+                    } else {
+                        6
+                    },
+                ),
                 created: now,
                 seq: 0,
                 succeeded: 0,
@@ -2567,6 +2586,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                 active: 0,
                 condition: None,
                 completion_time: None,
+                ext,
             };
             s.jobs.insert(key, job);
         }
@@ -2706,6 +2726,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                     "spec.clusterIP: Invalid value: \"None\": may not be set to 'None' for LoadBalancer services",
                 ));
             }
+            let aff = crate::svcaff::parse(j).map_err(|e| fail(422, "Invalid", e))?;
             s.services.insert(
                 key,
                 Service {
@@ -2721,6 +2742,7 @@ fn create_inner(s: &mut State, kind: Kind, ns: &str, j: &Json) -> Result<(), Fai
                     calls_failed: 0,
                     net,
                     lb,
+                    aff,
                 },
             );
         }
@@ -2950,6 +2972,12 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             }
             if let Some(b) = j.at(&["spec", "backoffLimit"]).and_then(Json::u64) {
                 job.backoff_limit = b;
+            }
+            if let Some(spec) = j.get("spec") {
+                let c = job.completions;
+                job.ext
+                    .update(spec, c)
+                    .map_err(|e| fail(422, "Invalid", e))?;
             }
             job.meta.labels = labels;
         }
@@ -3183,6 +3211,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             let net = crate::dualstack::update(s, &key, j).map_err(|e| fail(422, "Invalid", e))?;
             let lb =
                 crate::lb::parse_spec(j, old_lb.as_ref()).map_err(|e| fail(422, "Invalid", e))?;
+            let aff = crate::svcaff::parse(j).map_err(|e| fail(422, "Invalid", e))?;
             if lb.is_some() && headless {
                 return Err(fail(
                     422,
@@ -3197,6 +3226,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
             sv.meta.labels = labels;
             sv.net = net;
             sv.lb = lb;
+            sv.aff = aff;
         }
         Kind::Role | Kind::ClusterRole => {
             let rules = crate::auth::parse_rules(j).map_err(e400)?;
@@ -3502,8 +3532,24 @@ fn resource_entry(name: &str, kind: &str, namespaced: bool, verbs: &str, short: 
         .finish()
 }
 
+/// 内置类型和内置扩展资源的 kind → apiVersion（事件的 involvedObject 用）
+fn kind_api_version(kind: &str) -> Option<String> {
+    if let Some(k) = Kind::ALL.iter().find(|k| k.name() == kind) {
+        return Some(k.api().to_string());
+    }
+    crate::extres::all()
+        .iter()
+        .find(|c| c.kind == kind)
+        .map(|c| format!("{}/{}", c.group, c.versions[0].name))
+}
+
 /// scale 子资源的对象（autoscaling/v1 的 Scale）
-fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
+fn scale_json(name: &str, ns: &str, replicas: u64, active: u64, selector: &str) -> String {
+    let mut status = Obj::new().n("replicas", active);
+    // HPA 按它选 Pod（k8s 的 Scale 也有，是模板标签的选择器）
+    if !selector.is_empty() {
+        status = status.s("selector", selector);
+    }
     Obj::new()
         .s("apiVersion", "autoscaling/v1")
         .s("kind", "Scale")
@@ -3512,8 +3558,25 @@ fn scale_json(name: &str, ns: &str, replicas: u64, active: u64) -> String {
             &Obj::new().s("name", name).s("namespace", ns).finish(),
         )
         .raw("spec", &Obj::new().n("replicas", replicas).finish())
-        .raw("status", &Obj::new().n("replicas", active).finish())
+        .raw("status", &status.finish())
         .finish()
+}
+
+/// 工作负载模板标签的选择器字符串（Scale 的 status.selector）
+fn template_selector(s: &State, kind: Kind, key: &(String, String)) -> String {
+    let labels = if kind != Kind::StatefulSet {
+        crate::k8s::sets(s, kind.name())
+            .get(key)
+            .map(|d| d.template.labels.clone())
+    } else {
+        s.statefulsets.get(key).map(|d| d.template.labels.clone())
+    };
+    labels
+        .unwrap_or_default()
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `/api/v1`、`/apis/{group}/{version}` 的 APIResourceList。
@@ -4071,6 +4134,10 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         Ok(true) if !crate::dryrun::active() => return crate::dryrun::run(req, st, route),
         Ok(_) => {}
     }
+    // 指标 API（metrics.rs）
+    if let Some(r) = crate::metrics::route(req, st) {
+        return r;
+    }
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -4193,7 +4260,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
             None => status_err(
                 415,
                 "UnsupportedMediaType",
-                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
+                "protobuf request bodies are only supported for ServiceAccount, TokenRequest, Namespace, ConfigMap, Secret, Service, Ingress, ResourceQuota, PodDisruptionBudget, CertificateSigningRequest, HorizontalPodAutoscaler, RBAC objects, Pod, Deployment, Job and CronJob; send JSON (kubectl apply does)",
             ),
         };
     }
@@ -4685,8 +4752,9 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
                 };
                 if let Some((old_r, active)) = cur_replicas {
+                    let sel = template_selector(&s, t.kind, &key);
                     let scale_obj = |n: u64| {
-                        Json::parse(&scale_json(name, &ns, n, active)).unwrap_or(Json::Null)
+                        Json::parse(&scale_json(name, &ns, n, active, &sel)).unwrap_or(Json::Null)
                     };
                     let old = scale_obj(old_r);
                     let mut new = scale_obj(r);
@@ -4742,9 +4810,16 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 s.statefulsets.get(&key).map(|d| (d.replicas, d.current))
             };
             match cur {
-                Some((replicas, active)) => {
-                    Resp::json(200, scale_json(name, &ns, replicas, active))
-                }
+                Some((replicas, active)) => Resp::json(
+                    200,
+                    scale_json(
+                        name,
+                        &ns,
+                        replicas,
+                        active,
+                        &template_selector(&s, t.kind, &key),
+                    ),
+                ),
                 None => not_found(t.kind, name),
             }
         }
@@ -4835,7 +4910,25 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     return r;
                 }
             }
-            if t.kind.writable() && delete(&mut s, t.kind, &ns, name) {
+            let deleted = if t.kind == Kind::Pod {
+                // gracePeriodSeconds：查询参数或请求体里的 DeleteOptions（kubectl delete --grace-period）
+                let grace = req
+                    .query
+                    .get("gracePeriodSeconds")
+                    .and_then(|g| g.parse::<i64>().ok())
+                    .or_else(|| {
+                        Json::parse(&req.body)
+                            .ok()?
+                            .get("gracePeriodSeconds")?
+                            .i64()
+                    })
+                    .map(|g| g.max(0) as u64);
+                s.find_pod(&ns, name)
+                    .is_some_and(|id| crate::lifecycle::delete(&mut s, id, grace))
+            } else {
+                t.kind.writable() && delete(&mut s, t.kind, &ns, name)
+            };
+            if deleted {
                 Resp::json(200, cur.map(|v| v.json).unwrap_or_default())
             } else if !t.kind.writable() {
                 status_err(
@@ -5174,12 +5267,22 @@ pub(crate) fn watch_loop<W: Write>(
         Ok(f) => f,
         Err(e) => return crate::api::write_resp(stream, &bad(&e)),
     };
-    let timeout: u64 = req
+    let mut timeout: u64 = req
         .query
         .get("timeoutSeconds")
         .and_then(|v| v.parse().ok())
         .unwrap_or(300)
         .min(1800);
+    // 请求的 `timeout`（Go 的时长写法，kubectl --request-timeout 发的）也管住 watch，和 k8s 一样
+    // （0 是不限）
+    if let Some(t) = req
+        .query
+        .get("timeout")
+        .and_then(|v| go_duration_secs(v))
+        .filter(|t| *t > 0)
+    {
+        timeout = timeout.min(t);
+    }
     let from_rv = req
         .query
         .get("resourceVersion")
@@ -5324,6 +5427,37 @@ pub(crate) fn watch_loop<W: Write>(
     }
     stream.write_all(b"0\r\n\r\n")?;
     stream.flush()
+}
+
+/// Go 的时长（`2s`、`1m30s`、`500ms`、`1h`）→ 秒（向上取整）
+pub fn go_duration_secs(v: &str) -> Option<u64> {
+    let mut total = 0f64;
+    let mut rest = v.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let n_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..n_end].parse().ok()?;
+        rest = &rest[n_end..];
+        let u_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let mul = match &rest[..u_end] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += n * mul;
+        rest = &rest[u_end..];
+    }
+    Some(total.ceil() as u64)
 }
 
 fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Result<()> {

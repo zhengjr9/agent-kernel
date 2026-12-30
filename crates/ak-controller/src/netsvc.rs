@@ -766,6 +766,7 @@ pub fn endpoints(
             t.meta.namespace == ns
                 && t.phase == crate::state::Phase::Running
                 && t.reason.is_empty()
+                && crate::lifecycle::ready(t)
                 && (!t.spec.ports.is_empty() || image_server(t))
                 && selected(svc, t)
         })
@@ -917,13 +918,17 @@ pub fn endpointslice_json(s: &State, svc: &crate::k8s::Service) -> String {
 /// 选一个端点（轮流）。
 pub fn pick_endpoint(s: &mut State, ns: &str, name: &str) -> Option<(u64, String, String, u16)> {
     let svc = s.services.get(&(ns.to_string(), name.to_string()))?.clone();
-    let eps = endpoints(s, ns, &svc);
+    let mut eps = endpoints(s, ns, &svc);
+    // NodePort 的 externalTrafficPolicy: Local 和 sessionAffinity: ClientIP（见 svcaff.rs）
+    let sticky = crate::svcaff::choose(s, ns, name, &mut eps, |e| e.0, |e| e.1.clone());
     if eps.is_empty() {
         return None;
     }
     let sv = s.services.get_mut(&(ns.to_string(), name.to_string()))?;
     sv.seq += 1;
-    Some(eps[(sv.seq as usize) % eps.len()].clone())
+    let ep = eps[sticky.unwrap_or((sv.seq as usize) % eps.len())].clone();
+    crate::svcaff::remember(s, ns, name, ep.0);
+    Some(ep)
 }
 
 /// 经节点链路把请求转给服务型 Pod（`INVOKE`），结果交给 `to`。

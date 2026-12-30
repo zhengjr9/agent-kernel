@@ -296,29 +296,68 @@ impl P<'_> {
     }
 
     /// `$` 后面的变量名：`NAME`、`{NAME}`、`?` `$` `!` `#` 和数字。不是变量时返回 None（`$` 是字面的）。
+    /// `${…}` 里可以是参数展开的表达式（`X:-默认`、`#X`、`X%%.*`……），`$((…))` 返回 `((表达式`，
+    /// 都在执行时由 `shexp::expand` 求值。
     fn var(&mut self) -> Result<Option<String>, String> {
         match self.peek() {
+            Some('(') if self.at(1) == Some('(') => {
+                let rest: String = self.c[self.i + 2..].iter().collect();
+                let end = crate::shexp::arith_end(&rest).ok_or("bad substitution: missing `))'")?;
+                let expr = &rest[..end];
+                self.i += 2 + expr.chars().count() + 2;
+                Ok(Some(format!("(({expr}")))
+            }
+            Some('(') => Err("command substitution $( … ) is not supported".into()),
             Some('{') => {
                 let mut name = String::new();
+                let mut depth = 0;
                 self.i += 1;
                 loop {
                     match self.peek() {
                         None => return Err("bad substitution: missing `}'".into()),
-                        Some('}') => {
+                        Some('}') if depth == 0 => {
                             self.i += 1;
                             break;
                         }
                         Some(c) => {
+                            match c {
+                                '{' => depth += 1,
+                                '}' => depth -= 1,
+                                _ => {}
+                            }
                             name.push(c);
                             self.i += 1;
                         }
                     }
                 }
-                let ok = name.chars().next().is_some_and(is_name_start)
+                let simple = name.chars().next().is_some_and(is_name_start)
                     && name.chars().all(is_name)
                     || matches!(name.as_str(), "?" | "$" | "!" | "#")
                     || (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit()));
-                if !ok {
+                // 参数展开的表达式：`#名字`，或者开头是变量名（数字开头的只能是数字）、特殊参数，
+                // 后面跟着 `:` `-` `+` `?` `=` `#` `%` 之一
+                let expr = match name.strip_prefix('#') {
+                    Some(n) if !n.is_empty() => {
+                        n.chars().next().is_some_and(is_name_start) && n.chars().all(is_name)
+                    }
+                    _ => {
+                        let head = match name.chars().next() {
+                            Some(c) if is_name_start(c) => {
+                                name.chars().take_while(|c| is_name(*c)).count()
+                            }
+                            Some(c) if c.is_ascii_digit() => {
+                                name.chars().take_while(|c| c.is_ascii_digit()).count()
+                            }
+                            Some('?' | '$' | '!' | '#' | '@' | '*') => 1,
+                            _ => 0,
+                        };
+                        head > 0
+                            && name.chars().nth(head).is_some_and(|c| {
+                                matches!(c, ':' | '-' | '+' | '?' | '=' | '#' | '%')
+                            })
+                    }
+                };
+                if !simple && !expr {
                     return Err(format!("${{{name}}}: bad substitution"));
                 }
                 Ok(Some(name))
@@ -412,6 +451,10 @@ impl P<'_> {
                     Some(v) => w.push(Part::Var(v)),
                     None => push(&mut w, false, "$"),
                 },
+                // 词首没加引号的 `~`（后面是 `/` 或者词结束）：家目录
+                '~' if w.is_empty() && self.peek().is_none_or(|n| n == '/' || is_meta(n)) => {
+                    w.push(Part::QVar("~".into()))
+                }
                 c => push(&mut w, false, &c.to_string()),
             }
         }

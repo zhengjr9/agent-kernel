@@ -130,7 +130,8 @@ pub fn tick(s: &mut State) -> usize {
             "TaintManagerEviction",
             &format!("Marking for deletion Pod {who} (NoExecute taint on node {node})"),
         );
-        s.delete_pod(id);
+        s.disrupted.insert(id);
+        crate::lifecycle::delete(s, id, None);
     }
     s.expire_adoptions();
     crate::governance::expire(s);
@@ -687,6 +688,7 @@ fn preempt(s: &mut State, id: u64, pin: Option<&str>, disk: bool) -> Option<Stri
         let obj = s.tasks.get(v).map(crate::state::ObjRef::pod);
         let msg = format!("Preempted by pod {pns}/{pname} on node {node}");
         s.event_for(obj, "scheduler", "default-scheduler", "Preempted", &msg);
+        s.disrupted.insert(*v);
         s.delete_pod(*v);
     }
     let obj = s.tasks.get(&id).map(crate::state::ObjRef::pod);
