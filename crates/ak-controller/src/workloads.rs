@@ -330,7 +330,10 @@ fn spawn(
         owner_uid: owner.uid.clone(),
         ..Default::default()
     };
-    let _ = s.create_pod(meta, spec);
+    let (ns, pod) = (meta.namespace.clone(), meta.name.clone());
+    if s.create_pod(meta, spec).is_ok() {
+        crate::k8s::set_template_annotations(s, &ns, &pod, t);
+    }
 }
 
 fn reconcile_daemonsets(s: &mut State) {

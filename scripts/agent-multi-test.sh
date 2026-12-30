@@ -440,4 +440,14 @@ expect_not "and not on the killed node" "on $first" "$out"
 start_node "$first"
 wait_for "$first joins again" 15 has "$first +Ready" $A nodes
 
+echo "== workload pods inherit the template's annotations (model configuration)"
+mkns wl
+prog='"k" "from-job" kv! "TOOL kv_get {\"key\":\"k\"}" agent .'
+python3 -c 'import json,sys; print(json.dumps({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"agentjob"},"spec":{"template":{"metadata":{"labels":{"app":"aj"},"annotations":{"model.ak.dev/tools":"kv"}},"spec":{"program":sys.argv[1],"caps":["ask","kv"],"fuel":2000000}}}}))' "$prog" >$OUT/job.json
+curl -sf -XPOST "http://$API/apis/batch/v1/namespaces/wl/jobs" --data-binary @$OUT/job.json >/dev/null || fail "create job"
+wait_for "the job's pod finishes" 30 has '"phase":"Succeeded"' curl -s "http://$API/api/v1/namespaces/wl/pods"
+jp=$(curl -s "http://$API/api/v1/namespaces/wl/pods" | python3 -c 'import json,sys; print(json.load(sys.stdin)["items"][0]["metadata"]["name"])')
+expect "the job's pod used the tools named in the template's annotations" "kv_get=from-job" "$(curl -s "http://$API/api/v1/namespaces/wl/pods/$jp/log")"
+expect "the pod shows the template's annotation" '"model.ak.dev/tools":"kv"' "$(curl -s "http://$API/api/v1/namespaces/wl/pods/$jp")"
+
 echo "all $PASSED agent multi checks passed"

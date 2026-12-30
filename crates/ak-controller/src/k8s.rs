@@ -36,6 +36,8 @@ pub const KEEP_FINISHED: usize = 5;
 pub struct PodTemplate {
     pub labels: Vec<(String, String)>,
     pub spec: TaskSpec,
+    /// 模板的 `metadata.annotations`：控制器建的 Pod 带上（比如 Agent 的 `model.ak.dev/*` 配置）
+    pub annotations: Vec<(String, String)>,
 }
 
 impl PodTemplate {
@@ -994,17 +996,32 @@ pub fn template_from(t: &Json) -> Result<PodTemplate, String> {
     Ok(PodTemplate {
         labels: labels_of(t.at(&["metadata", "labels"])),
         spec,
+        annotations: labels_of(t.at(&["metadata", "annotations"])),
     })
 }
 
 pub fn template_json(t: &PodTemplate) -> String {
+    // 没有注解时和以前一样（模板哈希不变，升级后不会滚动更新）
+    let mut md = Obj::new().raw("labels", &labels_json(&t.labels));
+    if !t.annotations.is_empty() {
+        md = md.raw("annotations", &labels_json(&t.annotations));
+    }
     Obj::new()
-        .raw(
-            "metadata",
-            &Obj::new().raw("labels", &labels_json(&t.labels)).finish(),
-        )
+        .raw("metadata", &md.finish())
         .raw("spec", &spec_json(&t.spec))
         .finish()
+}
+
+/// 控制器建的 Pod 带上模板的注解（模板没有注解时清掉同名的旧 Pod 可能留下的）
+pub fn set_template_annotations(s: &mut State, ns: &str, pod: &str, t: &PodTemplate) {
+    let key = ("Pod".to_string(), ns.to_string(), pod.to_string());
+    if t.annotations.is_empty() {
+        if s.annotations.contains_key(&key) {
+            s.annotations.remove(&key);
+        }
+    } else {
+        s.annotations.insert(key, t.annotations.clone());
+    }
 }
 
 /// 校验清单的 kind / 名字 / 命名空间，返回元数据。
@@ -2120,7 +2137,10 @@ fn spawn_pod(
         owner: Some((owner_kind.into(), owner.into())),
         ..Default::default()
     };
-    let _ = s.create_pod(meta, t.spec.clone());
+    let name = meta.name.clone();
+    if s.create_pod(meta, t.spec.clone()).is_ok() {
+        set_template_annotations(s, ns, &name, t);
+    }
 }
 
 /// 一轮调和（reconcile）：让 Job / Deployment 的实际状态向期望状态收敛。

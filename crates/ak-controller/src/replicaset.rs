@@ -53,6 +53,7 @@ fn rs_json(
     let t = PodTemplate {
         labels: tl,
         spec: tmpl.spec.clone(),
+        annotations: tmpl.annotations.clone(),
     };
     let mut md = crate::json::Json::parse(&meta_json(meta, created)).unwrap();
     if let Some(r) = revision {
