@@ -401,15 +401,22 @@ impl Mirror {
             let v = match self.defs.get(f) {
                 Some(Def::Plain(j)) => j.clone(),
                 Some(Def::Keyed(_)) => {
-                    // 对象按身份排好（状态里的表本来就是有序的，恢复时不看顺序）
-                    let mut items = Vec::new();
-                    for k in self.elems.get(f).into_iter().flat_map(|m| m.keys()) {
+                    // 对象按键排好（状态里的表本来就是有序的，恢复时不看顺序）
+                    let mut keys: Vec<&String> = self
+                        .elems
+                        .get(f)
+                        .into_iter()
+                        .flat_map(|m| m.keys())
+                        .collect();
+                    keys.sort();
+                    let mut items = Vec::with_capacity(keys.len());
+                    for k in keys {
                         items.push(
                             self.object(f, k)
                                 .ok_or_else(|| format!("object {f}/{k} is missing"))?,
                         );
                     }
-                    Json::Arr(sort_keyed(items))
+                    Json::Arr(items)
                 }
                 None => return Err(format!("field {f} is missing")),
             };
@@ -489,20 +496,19 @@ fn keyed_flag() -> String {
     r#"{"$keyed":true}"#.to_string()
 }
 
-/// 一个列表字段的对象按身份排序
-fn sort_keyed(mut items: Vec<Json>) -> Vec<Json> {
-    items.sort_by_cached_key(|e| elem_key(e).unwrap_or_default());
-    items
-}
-
-/// 比较用：列表字段（每个元素都有身份的数组）的元素按身份排好，和顺序无关
+/// 比较用：顶层的数组（列表字段）的元素按内容排好，和顺序无关（列表字段在 akv 里不记顺序）
 fn canonical(j: &Json) -> Json {
     match j {
         Json::Obj(o) => Json::Obj(
             o.iter()
                 .map(|(k, v)| {
                     let v = match v.arr() {
-                        Some(a) if keyed(a).is_some() => Json::Arr(sort_keyed(a.to_vec())),
+                        Some(a) => {
+                            let mut a: Vec<(String, Json)> =
+                                a.iter().map(|e| (e.to_string(), e.clone())).collect();
+                            a.sort_by(|x, y| x.0.cmp(&y.0));
+                            Json::Arr(a.into_iter().map(|x| x.1).collect())
+                        }
                         _ => v.clone(),
                     };
                     (k.clone(), v)
@@ -2086,6 +2092,28 @@ mod tests {
         assert!(!kv
             .keys()
             .any(|k| k.starts_with(format!("/ak/m/pods/#{id}/").as_bytes())));
+    }
+
+    #[test]
+    fn the_leader_check_does_not_depend_on_object_order() {
+        let st = crate::new_state();
+        for kind in ["configmaps", "secrets"] {
+            let body = r#"{"metadata":{"name":"same","annotations":{"a":"1"}}}"#;
+            assert_eq!(
+                call(
+                    &st,
+                    "POST",
+                    &format!("/api/v1/namespaces/default/{kind}"),
+                    body
+                ),
+                201
+            );
+        }
+        let mut tip = Tip::default();
+        let mut s = st.lock().unwrap();
+        gen_ops(&mut s, &mut tip, true);
+        let want = Json::parse(&crate::persist::snapshot(&s)).unwrap();
+        assert_eq!(canonical(&want), canonical(&tip.to_json().unwrap()));
     }
 
     #[test]
