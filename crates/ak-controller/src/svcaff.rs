@@ -28,6 +28,8 @@ pub struct Ext {
     pub affinity: Option<u64>,
     /// `externalTrafficPolicy: Local`（NodePort 用；LoadBalancer 的在 `lb.rs`）
     pub local: bool,
+    /// `spec.trafficDistribution`（见 `topohints.rs`）
+    pub distribution: Option<String>,
 }
 
 pub fn parse(j: &Json) -> Result<Ext, String> {
@@ -67,11 +69,16 @@ pub fn parse(j: &Json) -> Result<Ext, String> {
             ))
         }
     };
+    e.distribution = crate::topohints::parse_distribution(
+        spec.and_then(|s| s.get("trafficDistribution"))
+            .and_then(Json::str),
+    )?;
     Ok(e)
 }
 
 /// spec 里的 sessionAffinity / sessionAffinityConfig
 pub fn spec_fields(o: Obj, e: &Ext) -> Obj {
+    let o = o.opt_s("trafficDistribution", e.distribution.as_deref());
     match e.affinity {
         None => o.s("sessionAffinity", "None"),
         Some(t) => o.s("sessionAffinity", "ClientIP").raw(
@@ -100,6 +107,9 @@ pub fn persist_json(e: &Ext) -> String {
     if let Some(t) = e.affinity {
         o = o.n("affinity", t);
     }
+    if let Some(d) = &e.distribution {
+        o = o.s("distribution", d);
+    }
     o.finish()
 }
 
@@ -110,7 +120,19 @@ pub fn persist_from(x: Option<&Json>) -> Ext {
             .and_then(|x| x.get("local"))
             .and_then(Json::bool)
             .unwrap_or(false),
+        distribution: x
+            .and_then(|x| x.get("distribution"))
+            .and_then(Json::str)
+            .map(String::from),
     }
+}
+
+/// 现在这次选端点的调用方地址，只在调用方是集群里的 Pod 时（不是节点端口进来的）。
+pub fn client_pod() -> Option<IpAddr> {
+    ENTRY
+        .with(|e| *e.borrow())
+        .filter(|e| !e.node_port)
+        .and_then(|e| e.client)
 }
 
 /// 这次选端点的来历

@@ -122,6 +122,8 @@ pub mod spdy;
 pub mod gatewayapi;
 // RuntimeClass（node.k8s.io/v1）和 Pod 开销
 pub mod runtimeclass;
+// 拓扑感知路由（EndpointSlice 的 zone / hints，trafficDistribution）
+pub mod topohints;
 
 use std::sync::{Arc, Mutex};
 

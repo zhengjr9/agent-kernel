@@ -475,4 +475,69 @@ Y
 ) && fail "ICMP accepted" || { grep -q 'supported values: "SCTP", "TCP", "UDP"' <<<"$out" && pass "an unknown protocol is refused" || fail "bad proto: $out"; }
 kubectl delete netpol udp-only >/dev/null
 
+echo "== EndpointSlice topology hints and trafficDistribution"
+kubectl delete pod spdy-repl --ignore-not-found >/dev/null # 让出 work-b 的任务槽
+kubectl label node work-a topology.kubernetes.io/zone=zone-a --overwrite >/dev/null
+kubectl label node work-b topology.kubernetes.io/zone=zone-b --overwrite >/dev/null
+for n in a b; do
+kubectl apply -f - >/dev/null <<Y
+apiVersion: v1
+kind: Pod
+metadata: {name: zh-$n, labels: {app: zh}}
+spec:
+  nodeName: work-$n
+  containers: [{name: agent, ports: [{containerPort: 8080}]}]
+  program: |
+    "from:" node cat emit
+Y
+done
+kubectl apply -f - >/dev/null <<'Y'
+apiVersion: v1
+kind: Service
+metadata: {name: zh, annotations: {service.kubernetes.io/topology-mode: Auto}}
+spec:
+  selector: {app: zh}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: zh-node}
+spec:
+  trafficDistribution: PreferSameNode
+  selector: {app: zh}
+  ports: [{port: 80, targetPort: 8080}]
+Y
+wait_for "both zoned endpoints are Running" 20 bash -c '[[ $(kubectl get pods -l app=zh --no-headers | grep -c Running) -eq 2 ]]'
+has "^zone-a zone-b$" kubectl get endpointslice zh-ak -o jsonpath='{.endpoints[*].zone}' \
+  && has '"forZones":\[\{"name":"zone-a"\}\]' kubectl get endpointslice zh-ak -o jsonpath='{.endpoints[?(@.zone=="zone-a")].hints}' \
+  && pass "EndpointSlice endpoints carry their zone and hints.forZones (topology-mode: Auto)" \
+  || fail "hints: $(kubectl get endpointslice zh-ak -o jsonpath='{.endpoints}')"
+has '"forNodes":\[\{"name":"work-b"\}\]' kubectl get endpointslice zh-node-ak -o jsonpath='{.endpoints[?(@.nodeName=="work-b")].hints}' \
+  && has '^PreferSameNode$' kubectl get svc zh-node -o jsonpath='{.spec.trafficDistribution}' \
+  && pass "trafficDistribution: PreferSameNode writes hints.forNodes" || fail "forNodes: $(kubectl get endpointslice zh-node-ak -o jsonpath='{.endpoints}')"
+zclient() { # zclient <名字> <节点> <Service>
+  kubectl delete pod "$1" --ignore-not-found >/dev/null
+  printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s}\nspec:\n  nodeName: %s\n  caps: [http]\n  program: |\n%s\n' "$1" "$2" \
+    "$(for i in 1 2 3 4 5 6; do printf '    "GET" "http://%s/" "" http emit " " emit\n' "$3"; done)" | kubectl apply -f - >/dev/null
+}
+zclient zc-a work-a zh
+zclient zc-b work-b zh-node
+wait_for "a client in zone-a only reaches the zone-a endpoint" 20 bash -c '[[ $(kubectl logs zc-a | grep -o "from:work-a" | wc -l) -eq 6 ]]'
+wait_for "PreferSameNode keeps a client on work-b on its own node" 20 bash -c '[[ $(kubectl logs zc-b | grep -o "from:work-b" | wc -l) -eq 6 ]]'
+kubectl label node work-b topology.kubernetes.io/zone- >/dev/null
+wait_for "an endpoint without a zone turns the hints off (safeguard)" 10 bash -c '[[ -z $(kubectl get endpointslice zh-ak -o jsonpath="{.endpoints[*].hints}") ]]'
+zclient zc-a2 work-a zh
+wait_for "without hints the client is spread over both endpoints" 20 bash -c 'l=$(kubectl logs zc-a2); grep -q from:work-a <<<"$l" && grep -q from:work-b <<<"$l"'
+out=$(kubectl apply -f - 2>&1 <<'Y'
+apiVersion: v1
+kind: Service
+metadata: {name: zh-bad}
+spec:
+  trafficDistribution: Anywhere
+  selector: {app: zh}
+  ports: [{port: 80}]
+Y
+) && fail "bad trafficDistribution accepted" || { grep -q "spec.trafficDistribution: Unsupported value" <<<"$out" && pass "an unknown trafficDistribution is refused" || fail "bad td: $out"; }
+kubectl label node work-a topology.kubernetes.io/zone- >/dev/null
+
 echo "ALL PASS"
