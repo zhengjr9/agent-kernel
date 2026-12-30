@@ -593,7 +593,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | `scripts/e2e.sh` | Hook、ask、内核节点上的 Agent 循环、权限、燃料、按 Pod 隔离和共享的记忆、VMX 放置、节点挂掉后重排 |
 | `scripts/ha-test.sh` | 三个跑在 akv 上的 akd 副本：写入刚确认就杀主副本、少数派分区、快照追赶、全部重启后从日志恢复，对象的 uid 一直不变 |
 | `scripts/nested-test.sh` | 内核下面跑一个 L2 guest（有 KVM 用 KVM，没有用 TCG），虚拟机有 2 个 CPU，旁边同时跑调度器自检，往跑着 guest 的 CPU 发的 NMI 退出到 L1；AMD 上两个 guest 同时在两个 CPU 上跑，时钟中断退出到 L1 |
-| `scripts/kernel-edge-test.sh` | 进出内核的边界，QEMU TCG 下 18 项（2 项 SKIP，KVM 下 19–20 项）：1、2、4 个 CPU 上本地 APIC 发的 NMI 风暴里用户程序做系统调用、出异常、换 CPU（检查寄存器、XMM、GS 和每 CPU 数据），NMI 嵌套，`swapgs` 窗口里的 NMI，用户态 `int3` / `ud2` / 单步，非规范的返回地址，`iretq` 出错，经 QEMU 监视器在用户态和内核态注入的机器检查（坏页被隔离、可纠正的错误被轮询读到），开着 FSGSBASE 和 `fsgsbase=off` 的偏执入口，栈溢出经双重错误报告；x2APIC 只在 KVM 下测，NMI 前后 CR2 不变，装 IDT 之前的 NMI 被启动时的临时 IDT 接住，两个 CPU 的机器检查会合 |
+| `scripts/kernel-edge-test.sh` | 进出内核的边界，QEMU TCG 下 18 项（2 项 SKIP，KVM 下 18–20 项）：1、2、4 个 CPU 上本地 APIC 发的 NMI 风暴里用户程序做系统调用、出异常、换 CPU（检查寄存器、XMM、GS 和每 CPU 数据），NMI 嵌套，`swapgs` 窗口里的 NMI，用户态 `int3` / `ud2` / 单步，非规范的返回地址，`iretq` 出错，经 QEMU 监视器在用户态和内核态注入的机器检查（坏页被隔离、可纠正的错误被轮询读到），开着 FSGSBASE 和 `fsgsbase=off` 的偏执入口，栈溢出经双重错误报告；x2APIC 只在 KVM 下测，NMI 前后 CR2 不变，装 IDT 之前的 NMI 被启动时的临时 IDT 接住，两个 CPU 的机器检查会合 |
 | `scripts/smp-test.sh` | 30 项多核内核节点的检查：1、2、4 个 CPU 和关掉中断时的自检，2 个 CPU 的节点上两个 CPU 密集的 Pod 同时跑，L2 Pod 和忙着的 Pod 一起跑（AMD 上两个同时跑），一个 CPU 上有死循环时服务型 Pod 和第二个 Pod 照样及时响应，高优先级的 Pod 先跑完，`sleep` / `time` / `ms`，APIC 定时器、MSI-X 和 IPI 的计数 |
 | `scripts/akv-test.sh` | 3 副本 akv 的 61 项检查：杀主副本、全部重启、WAL 写坏、快照追赶、租约、watch、learner 加入和提升、删主副本、换主、官方 `etcdctl` 走 gRPC，以及回答和 etcdctl 的输出都和 etcd 3.6.4 对照 |
 | `scripts/akv-ext-test.sh` | 对照 etcd 3.6.4 的 58 项 akv 检查：gRPC 的 gzip 和 watch 分片、member update、learner 的提升和自动提升、按时间的压缩、换主副本前后的租约检查点、大快照分块发给新成员、TLS 和客户端证书、认证和 RBAC、akv 的快照恢复成 etcd、etcd 的快照恢复成 akv |
