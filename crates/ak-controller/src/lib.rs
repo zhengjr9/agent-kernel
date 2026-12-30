@@ -93,6 +93,7 @@ pub mod topology;
 pub mod track;
 pub mod tz;
 pub mod uid;
+pub mod vap;
 pub mod webhook;
 pub mod workloads;
 pub mod x509;

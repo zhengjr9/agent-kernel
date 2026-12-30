@@ -235,6 +235,33 @@ const DEFS: &[Def] = &[
             ("Replicas", "integer", ".status.currentReplicas"),
         ],
     },
+    Def {
+        group: ADMISSION,
+        version: "v1",
+        plural: "validatingadmissionpolicies",
+        kind: "ValidatingAdmissionPolicy",
+        namespaced: false,
+        short: &[],
+        categories: &["api-extensions"],
+        status: true,
+        props: &[("spec", "object"), ("status", "object")],
+        columns: &[("ParamKind", "string", ".spec.paramKind.kind")],
+    },
+    Def {
+        group: ADMISSION,
+        version: "v1",
+        plural: "validatingadmissionpolicybindings",
+        kind: "ValidatingAdmissionPolicyBinding",
+        namespaced: false,
+        short: &[],
+        categories: &["api-extensions"],
+        status: false,
+        props: &[("spec", "object")],
+        columns: &[
+            ("PolicyName", "string", ".spec.policyName"),
+            ("ParamRef", "string", ".spec.paramRef.name"),
+        ],
+    },
 ];
 
 fn crd_json(d: &Def) -> String {
@@ -372,6 +399,8 @@ pub fn check(crd: &str, j: &mut Json, old: Option<&Json>) -> Result<Vec<String>,
         SNAPSHOT_RES => snapshot(j, old).map(|_| vec![]),
         SNAP_CONTENT => content(j, old).map(|_| vec![]),
         crate::hpa::CRD => crate::hpa::check(j).map(|_| vec![]),
+        crate::vap::POLICY => crate::vap::check_policy(j).map(|_| vec![]),
+        crate::vap::BINDING => crate::vap::check_binding(j).map(|_| vec![]),
         _ => Ok(vec![]),
     }
 }

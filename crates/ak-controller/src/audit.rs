@@ -284,6 +284,8 @@ struct Info {
     received: (u64, u32),
     request_body: String,
     decision: Option<(bool, String)>,
+    /// 准入时加的注解（ValidatingAdmissionPolicy 的 auditAnnotations 和 Audit 动作，见 `vap.rs`）
+    extra: Vec<(String, String)>,
     /// 算出来的级别（认证之后）
     level: Option<(Level, Vec<String>, bool)>,
     started: bool,
@@ -534,6 +536,17 @@ fn eval_current() -> (Level, Vec<String>, bool) {
     }
 }
 
+/// 给这次请求的审计事件加一条注解（同一个键只留第一次的）
+pub fn annotate(key: &str, value: &str) {
+    CUR.with(|c| {
+        if let Some(i) = c.borrow_mut().as_mut() {
+            if !i.extra.iter().any(|(k, _)| k == key) {
+                i.extra.push((key.to_string(), value.to_string()));
+            }
+        }
+    });
+}
+
 /// RBAC 的结果
 pub fn decision(allowed: bool, reason: &str) {
     CUR.with(|c| {
@@ -710,13 +723,19 @@ fn emit(stage: &str) {
     o = o
         .s("requestReceivedTimestamp", &micro_ts(i.received))
         .s("stageTimestamp", &micro_ts(stage_ts));
-    if let Some((allowed, reason)) = &i.decision {
-        let mut a = Obj::new().s(
-            "authorization.k8s.io/decision",
-            if *allowed { "allow" } else { "forbid" },
-        );
-        if !reason.is_empty() {
-            a = a.s("authorization.k8s.io/reason", reason);
+    if i.decision.is_some() || !i.extra.is_empty() {
+        let mut a = Obj::new();
+        if let Some((allowed, reason)) = &i.decision {
+            a = a.s(
+                "authorization.k8s.io/decision",
+                if *allowed { "allow" } else { "forbid" },
+            );
+            if !reason.is_empty() {
+                a = a.s("authorization.k8s.io/reason", reason);
+            }
+        }
+        for (k, v) in &i.extra {
+            a = a.s(k, v);
         }
         o = o.raw("annotations", &a.finish());
     }

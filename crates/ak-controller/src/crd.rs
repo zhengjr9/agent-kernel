@@ -623,7 +623,11 @@ fn check_rules_at(
         .and_then(Json::arr)
         .unwrap_or_default();
     if !rules.is_empty() {
-        let shape = if root { root_shape(sch) } else { Shape::of(sch) };
+        let shape = if root {
+            root_shape(sch)
+        } else {
+            Shape::of(sch)
+        };
         for (i, r) in rules.iter().enumerate() {
             let rp = format!("{path}.x-kubernetes-validations[{i}]");
             let src = r
@@ -631,7 +635,11 @@ fn check_rules_at(
                 .and_then(Json::str)
                 .ok_or(format!("{rp}.rule: Required value"))?;
             let optional_old = r.get("optionalOldSelf").and_then(Json::bool) == Some(true);
-            let old_shape = if optional_old { Shape::Dyn } else { shape.clone() };
+            let old_shape = if optional_old {
+                Shape::Dyn
+            } else {
+                shape.clone()
+            };
             let vars = [("self", shape.clone()), ("oldSelf", old_shape)];
             let p = cel::compile(src).map_err(|e| {
                 format!("{rp}.rule: Invalid value: {src:?}: compilation failed: {e}")
@@ -657,8 +665,13 @@ fn check_rules_at(
                 ));
             }
             if let Some(me) = r.get("messageExpression").and_then(Json::str) {
-                if r.get("message").and_then(Json::str).is_some_and(|m| m.contains('\n')) {
-                    return Err(format!("{rp}.message: Invalid value: must not contain line breaks"));
+                if r.get("message")
+                    .and_then(Json::str)
+                    .is_some_and(|m| m.contains('\n'))
+                {
+                    return Err(format!(
+                        "{rp}.message: Invalid value: must not contain line breaks"
+                    ));
                 }
                 let mp = cel::compile(me).map_err(|e| {
                     format!("{rp}.messageExpression: Invalid value: {me:?}: messageExpression compilation failed: {e}")
@@ -694,7 +707,14 @@ fn check_rules_at(
     }
     if let Some(props) = sch.get("properties").and_then(Json::obj) {
         for (k, v) in props {
-            check_rules_at(v, &format!("{path}.properties[{k}]"), false, correlatable, card, total)?;
+            check_rules_at(
+                v,
+                &format!("{path}.properties[{k}]"),
+                false,
+                correlatable,
+                card,
+                total,
+            )?;
         }
     }
     if let Some(it @ Json::Obj(_)) = sch.get("items") {
@@ -703,14 +723,28 @@ fn check_rules_at(
             _ => 1.0,
         };
         let map = sch.get("x-kubernetes-list-type").and_then(Json::str) == Some("map");
-        check_rules_at(it, &format!("{path}.items"), false, correlatable && map, card * n, total)?;
+        check_rules_at(
+            it,
+            &format!("{path}.items"),
+            false,
+            correlatable && map,
+            card * n,
+            total,
+        )?;
     }
     if let Some(a @ Json::Obj(_)) = sch.get("additionalProperties") {
         let n = match Shape::of(sch) {
             Shape::Map(n, _) => n as f64,
             _ => 1.0,
         };
-        check_rules_at(a, &format!("{path}.additionalProperties"), false, correlatable, card * n, total)?;
+        check_rules_at(
+            a,
+            &format!("{path}.additionalProperties"),
+            false,
+            correlatable,
+            card * n,
+            total,
+        )?;
     }
     Ok(())
 }
@@ -763,7 +797,11 @@ fn field_path_ok(sch: &Json, fp: &str) -> bool {
             cur = p;
         } else if let Some(a @ Json::Obj(_)) = cur.get("additionalProperties") {
             cur = a;
-        } else if cur.get("x-kubernetes-preserve-unknown-fields").and_then(Json::bool) == Some(true) {
+        } else if cur
+            .get("x-kubernetes-preserve-unknown-fields")
+            .and_then(Json::bool)
+            == Some(true)
+        {
             return true;
         } else {
             return false;
@@ -3166,30 +3204,68 @@ mod tests {
                 {"rule":"!oldSelf.hasValue() || !has(oldSelf.value().mem) || self.mem == oldSelf.value().mem","optionalOldSelf":true,"message":"mem is immutable"}]}"#,
         )
         .unwrap();
-        let e = admit(&c, "v1", Some("d"), obj(r#"{"start":"2024-01-01T00:00:00Z","end":"2024-01-01T03:00:00Z"}"#), false, None).unwrap_err();
-        assert!(e.body.contains("spec: Forbidden: window is 10800s"), "{}", e.body);
+        let e = admit(
+            &c,
+            "v1",
+            Some("d"),
+            obj(r#"{"start":"2024-01-01T00:00:00Z","end":"2024-01-01T03:00:00Z"}"#),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            e.body.contains("spec: Forbidden: window is 10800s"),
+            "{}",
+            e.body
+        );
         // optionalOldSelf：新建时也检查
         let e = admit(&c, "v1", Some("d"), obj(r#"{"mem":"2Gi"}"#), false, None).unwrap_err();
-        assert!(e.body.contains("spec.mem: Invalid value: \\\"object\\\": too much"), "{}", e.body);
+        assert!(
+            e.body
+                .contains("spec.mem: Invalid value: \\\"object\\\": too much"),
+            "{}",
+            e.body
+        );
         let old = obj(r#"{"mem":"1Gi","items":[{"name":"a","v":3},{"name":"b","v":1}]}"#);
         assert!(admit(&c, "v1", Some("d"), old.clone(), false, None).is_ok());
-        let e = admit(&c, "v1", Some("d"), obj(r#"{"mem":"512Mi"}"#), false, Some(&old)).unwrap_err();
+        let e = admit(
+            &c,
+            "v1",
+            Some("d"),
+            obj(r#"{"mem":"512Mi"}"#),
+            false,
+            Some(&old),
+        )
+        .unwrap_err();
         assert!(e.body.contains("mem is immutable"), "{}", e.body);
         // 列表 map 的元素按键对应旧值：b 换到前面不算减少，a 减少了
-        let ok = obj(r#"{"mem":"1Gi","items":[{"name":"b","v":1},{"name":"a","v":3},{"name":"c","v":0}]}"#);
+        let ok = obj(
+            r#"{"mem":"1Gi","items":[{"name":"b","v":1},{"name":"a","v":3},{"name":"c","v":0}]}"#,
+        );
         assert!(admit(&c, "v1", Some("d"), ok, false, Some(&old)).is_ok());
         let bad = obj(r#"{"mem":"1Gi","items":[{"name":"a","v":2}]}"#);
         let e = admit(&c, "v1", Some("d"), bad, false, Some(&old)).unwrap_err();
-        assert!(e.body.contains("spec.items[0].v: Invalid value: \\\"integer\\\": v may not decrease"), "{}", e.body);
+        assert!(
+            e.body
+                .contains("spec.items[0].v: Invalid value: \\\"integer\\\": v may not decrease"),
+            "{}",
+            e.body
+        );
         // 编译时的静态检查：没有的字段、代价超限、不能对应旧值的位置、reason
         let e = rules_crd(r#"{"type":"object","properties":{"a":{"type":"string"}},"x-kubernetes-validations":[{"rule":"self.b == 'x'"}]}"#).unwrap_err();
         assert!(e.contains("undefined field 'b'"), "{e}");
         let e = rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","items":{"type":"string"}}},"x-kubernetes-validations":[{"rule":"self.l.all(x, self.l.all(y, x == y))"}]}"#).unwrap_err();
-        assert!(e.contains("estimated rule cost exceeds budget by factor of"), "{e}");
+        assert!(
+            e.contains("estimated rule cost exceeds budget by factor of"),
+            "{e}"
+        );
         assert!(rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","maxItems":5,"items":{"type":"string","maxLength":8}}},"x-kubernetes-validations":[{"rule":"self.l.all(x, self.l.all(y, x == y))"}]}"#).is_ok());
         let e = rules_crd(r#"{"type":"object","properties":{"l":{"type":"array","items":{"type":"integer","x-kubernetes-validations":[{"rule":"self >= oldSelf"}]}}}}"#).unwrap_err();
         assert!(e.contains("uncorrelatable"), "{e}");
-        let e = rules_crd(r#"{"type":"object","x-kubernetes-validations":[{"rule":"true","reason":"Nope"}]}"#).unwrap_err();
+        let e = rules_crd(
+            r#"{"type":"object","x-kubernetes-validations":[{"rule":"true","reason":"Nope"}]}"#,
+        )
+        .unwrap_err();
         assert!(e.contains("reason: Unsupported value"), "{e}");
         let e = rules_crd(r#"{"type":"object","properties":{"a":{"type":"string"}},"x-kubernetes-validations":[{"rule":"true","fieldPath":".b"}]}"#).unwrap_err();
         assert!(e.contains("fieldPath must be a valid path"), "{e}");
