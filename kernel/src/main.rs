@@ -35,7 +35,6 @@ mod pci;
 mod podnet;
 mod process;
 mod pvh;
-// 上联网卡上的节点端口（NodePort）
 mod rng;
 mod rt;
 mod rtc;
@@ -43,6 +42,7 @@ mod sandbox;
 mod sched;
 mod schedtest;
 mod selftest;
+// 上联网卡上的节点端口（NodePort）
 mod uplinkport;
 #[macro_use]
 mod serial;
