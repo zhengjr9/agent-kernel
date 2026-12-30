@@ -634,19 +634,19 @@ fn background_jobs_and_job_control() {
     assert_eq!(t.sh.status, 130);
     assert_eq!(t.jobs(), 0);
     // fg 一个挂起的 sleep：剩下的时间接着睡，然后跑与或链剩下的
-    t.send("sleep 0.1 && echo woke");
+    t.send("sleep 0.3 && echo woke");
     t.tick(Duration::from_millis(10));
     t.suspend();
     t.settle(Duration::from_secs(1));
     assert_eq!(
-        t.tick(Duration::from_millis(200)),
+        t.tick(Duration::from_millis(500)),
         "",
         "a stopped sleep does not finish"
     );
     t.send("fg %1");
     assert!(t
         .until("\nwoke\n")
-        .starts_with("sleep 0.1 && echo woke\nwoke\n"));
+        .starts_with("sleep 0.3 && echo woke\nwoke\n"));
     t.settle(Duration::from_secs(2));
     // wait 等后台作业
     t.line("sleep 0.05 &");
