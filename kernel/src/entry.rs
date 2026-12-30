@@ -432,6 +432,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// 测试钩子：这个 CPU 下一次 NMI 里先给自己发一个 NMI，再执行一次 int3（返回时解除 NMI 屏蔽）
 static NEST_REQ: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 pub static NEST_DONE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// 测试钩子：这个 CPU 下一次 NMI 里把 CR2 写成别的值（相当于 NMI 处理里缺了一次页）
+pub static CR2_CLOBBER: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// NMI 返回前发现 CR2 变了、改回被打断时的值的次数
+pub static NMI_CR2_RESTORED: AtomicU64 = AtomicU64::new(0);
 
 /// 每个 CPU 的 IST 栈、NMI 工作栈和中转栈的范围 [低, 高)，中断栈检查用
 static mut RANGES: [[(u64, u64); 6]; MAX_CPUS] = [[(0, 0); 6]; MAX_CPUS];
@@ -790,10 +794,34 @@ fn gs0() -> u64 {
 /// `swapped`：进来时 GS 是用户的、入口换过。
 #[no_mangle]
 extern "C" fn ak_nmi(f: &mut Frame, swapped: u32) {
+    // 被打断的可能是缺页处理还没读 CR2 的那几条指令：NMI 处理里要是缺了页（CR2 被改写），
+    // 返回前改回来（和 Linux 的 nmi_cr2 一样）
+    let cr2 = read_cr2();
     let c = cpu_by_apic();
     if STOP.load(Ordering::Relaxed) {
         crate::io::halt_forever();
     }
+    nmi_body(f, swapped, c);
+    if CR2_CLOBBER[c].swap(false, Ordering::AcqRel) {
+        write_cr2(cr2 ^ 0x5a5a_5000);
+    }
+    if read_cr2() != cr2 {
+        write_cr2(cr2);
+        NMI_CR2_RESTORED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn read_cr2() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+pub fn write_cr2(v: u64) {
+    unsafe { asm!("mov cr2, {}", in(reg) v, options(nomem, nostack, preserves_flags)) };
+}
+
+fn nmi_body(f: &mut Frame, swapped: u32, c: usize) {
     NMIS[c].fetch_add(1, Ordering::Relaxed);
     if f.cs & 3 == 3 {
         NMIS_USER[c].fetch_add(1, Ordering::Relaxed);

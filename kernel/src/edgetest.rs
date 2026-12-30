@@ -185,6 +185,29 @@ fn basic_tests(t: &mut Tally) {
             ),
         );
     }
+    // CR2 在 NMI 里保存：NMI 处理里改写了 CR2（像缺了一次页），返回时被打断的代码看到的还是原来的值
+    let r = on_each_cpu(|c| {
+        let restored = counter(&NMI_CR2_RESTORED);
+        let want = 0x0000_7fff_dead_b000u64 + ((c as u64) << 12);
+        let flags = crate::sync::irq_save();
+        write_cr2(want);
+        CR2_CLOBBER[c].store(true, Ordering::Release);
+        let before = nmis(c);
+        crate::apic::send_nmi(apic_of(c));
+        let mut spins = 0u64;
+        while nmis(c) == before && spins < 200_000_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        let got = read_cr2();
+        crate::sync::irq_restore(flags);
+        nmis(c) > before && got == want && counter(&NMI_CR2_RESTORED) > restored
+    });
+    t.check(
+        "CR2 is saved across an NMI (the handler clobbers CR2 as a page fault would; the interrupted code sees its own value)",
+        r.iter().all(|x| *x),
+        &format!("{} cpu(s), restored {}", r.len(), counter(&NMI_CR2_RESTORED)),
+    );
     let (nested, repeats, bp) = (
         counter(&AK_NMI_NESTED),
         counter(&AK_NMI_REPEATS),

@@ -289,6 +289,51 @@ impl Platform for KernelPlatform {
     }
 }
 
+extern "C" {
+    /// boot.rs 的临时 IDT 接住的 NMI 数
+    static ak_early_nmis: u64;
+}
+
+/// 命令行有 `earlynmi=1` 时（直接读 PVH 的 start_info，这时还没有堆）经 xAPIC 的 ICR 给自己发一个 NMI，
+/// 等临时 IDT 的处理计上数。启动页表把 APIC 那 2 MiB 映射成了不可缓存（boot.rs）。
+fn early_nmi_test(start_info: u64) -> bool {
+    let cmdline = unsafe { core::ptr::read_volatile((start_info + 24) as *const u64) };
+    if cmdline == 0 || cmdline >= 1 << 30 {
+        return false;
+    }
+    let want = b"earlynmi=1";
+    let mut found = false;
+    let mut i = 0u64;
+    unsafe {
+        while i < 4096 && core::ptr::read_volatile((cmdline + i) as *const u8) != 0 {
+            if (0..want.len() as u64).all(|k| {
+                core::ptr::read_volatile((cmdline + i + k) as *const u8) == want[k as usize]
+            }) {
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            return false;
+        }
+        let apic = 0xFEE0_0000u64;
+        // 软件打开 APIC（SVR 第 8 位），发 NMI 给自己（目的简写 self、送达方式 NMI、assert）
+        let svr = (apic + 0xF0) as *mut u32;
+        core::ptr::write_volatile(svr, core::ptr::read_volatile(svr) | 0x1FF);
+        core::ptr::write_volatile((apic + 0x310) as *mut u32, 0);
+        core::ptr::write_volatile((apic + 0x300) as *mut u32, 0x0004_4400);
+        let mut spins = 0u64;
+        while core::ptr::read_volatile(core::ptr::addr_of!(ak_early_nmis)) == 0
+            && spins < 100_000_000
+        {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     // GS 基址指向每 CPU 数据（调度器、锁都靠它），所以最先做
@@ -303,7 +348,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "ak-kernel {} — AI Native Agent kernel (x86_64)",
         env!("CARGO_PKG_VERSION")
     );
+    // 测试：装 IDT 之前给自己发一个 NMI（boot.rs 的临时 IDT 接住它）
+    let early_test = early_nmi_test(start_info);
     idt::init();
+    let early = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ak_early_nmis)) };
+    if early > 0 || early_test {
+        println!(
+            "[boot] {early} NMI(s) before the IDT was loaded, handled by the early boot IDT{}",
+            if early_test {
+                " (earlynmi=1 sent one)"
+            } else {
+                ""
+            }
+        );
+    }
     heap::HEAP.init();
     clock::init();
     let boot = pvh::parse(start_info);

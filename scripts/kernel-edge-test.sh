@@ -6,6 +6,7 @@
 #     SYSCALL 正常返回、返回地址非规范的进程被杀、iretq 在 ring 0 出错的修复；然后 NMI 风暴
 #     （每个 CPU 不停地给自己和下一个 CPU 发 NMI，1 个 CPU 时脚本再经 QEMU 监视器的 nmi 命令从 LINT1 送）
 #     里用户程序在所有 CPU 上做系统调用、出异常、换 CPU，检查寄存器 / XMM、GS 和每 CPU 数据；
+#     NMI 处理里改写 CR2 后返回前改回来；`earlynmi=1`：装 IDT 之前的 NMI 由启动时的临时 IDT 接住；
 #   - x2APIC 和 xAPIC 两条路径：有 KVM 时（-cpu host 带 x2APIC）各跑一遍；QEMU TCG 不模拟 x2APIC，
 #     只跑 xAPIC，x2APIC 那一项记为 SKIP；
 #   - 机器检查（edgetest=mce）：经 QEMU 监视器的 mce 命令往第二个 CPU 注入，先打在用户态（进程被杀、
@@ -141,8 +142,11 @@ PY
     [[ -s "$log.qemu" ]] && sed 's/^/      qemu: /' "$log.qemu"
     check_edge "$log" $rc "1 cpu, external NMIs through the QEMU monitor (LINT1)"
   else
-    rc=0; edge $n "$log" "node=t edgetest=1 edgesecs=$SECS" || rc=$?
+    rc=0; edge $n "$log" "node=t edgetest=1 edgesecs=$SECS earlynmi=1" || rc=$?
     check_edge "$log" $rc "$n cpus"
+    # 装 IDT 之前给自己发的 NMI 由 boot.rs 的临时 IDT 接住（不是三重错误）
+    grep -q "\[boot\] 1 NMI(s) before the IDT was loaded, handled by the early boot IDT (earlynmi=1 sent one)" "$log" \
+      && pass "$n cpus: an NMI before the kernel's IDT is handled by the early boot IDT" || fail "$n cpus: early NMI: $(grep '\[boot\]' "$log" | head -2)"
   fi
   mode=$(grep -o "cpu(s), [a-z0-9]* apic" "$log" | head -1 | awk '{print $2}')
   echo "      local APIC mode: $mode"
