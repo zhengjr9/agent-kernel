@@ -289,8 +289,53 @@ fn unshare(pa: u64) -> bool {
     }
 }
 
+/// 机器检查报了坏的页（[`poison`]）：不再分配出去。固定大小的表（机器检查里、拿着帧分配器的锁时
+/// 都不能用堆：堆扩展时要来这里要页）
+const MAX_POISONED: usize = 256;
+static mut POISONED: [u64; MAX_POISONED] = [0; MAX_POISONED];
+static NPOISONED: AtomicU64 = AtomicU64::new(0);
+
+fn poison_list() -> &'static [u64] {
+    let n = (NPOISONED.load(Ordering::Relaxed) as usize).min(MAX_POISONED);
+    unsafe { &(&*core::ptr::addr_of!(POISONED))[..n] }
+}
+
+/// 机器检查（用户态的可恢复错误，SRAR / SRAO，银行里有地址）报了一页内存坏了：空着的话马上拿走，
+/// 用着的话等最后一个引用放掉（用它的进程被杀）时不放回空闲的页里。返回是不是第一次报这一页。
+pub fn poison(pa: u64) -> bool {
+    let pa = pa & !(PAGE - 1);
+    let _g = lock();
+    if poison_list().contains(&pa) {
+        return false;
+    }
+    let n = NPOISONED.load(Ordering::Relaxed) as usize;
+    if n >= MAX_POISONED {
+        return false;
+    }
+    unsafe { (*core::ptr::addr_of_mut!(POISONED))[n] = pa };
+    NPOISONED.store(n as u64 + 1, Ordering::Relaxed);
+    let fr = frames();
+    let f = pa / PAGE;
+    if f < fr.frames && !fr.used(f) {
+        fr.set(f, true);
+        FREE.fetch_sub(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// 这一页是不是被机器检查标成坏的
+pub fn poisoned(pa: u64) -> bool {
+    let _g = lock();
+    poison_list().contains(&(pa & !(PAGE - 1)))
+}
+
+/// 标成坏的页数
+pub fn poisoned_pages() -> u64 {
+    NPOISONED.load(Ordering::Relaxed)
+}
+
 /// 释放一页。释放没分配过的页、或者不在管理范围里的地址时什么也不做（返回 false）。
-/// 被共享的页（[`share`]）只去掉一个引用，最后一个引用放掉时才真正释放。
+/// 被共享的页（[`share`]）只去掉一个引用，最后一个引用放掉时才真正释放。坏的页（[`poison`]）不放回去。
 pub fn free(pa: u64) -> bool {
     if pa % PAGE == 0 && unshare(pa) {
         return true;
@@ -300,6 +345,9 @@ pub fn free(pa: u64) -> bool {
     let f = pa / PAGE;
     if pa % PAGE != 0 || f >= fr.frames || !fr.used(f) {
         return false;
+    }
+    if NPOISONED.load(Ordering::Relaxed) > 0 && poison_list().contains(&pa) {
+        return true;
     }
     fr.set(f, false);
     FREE.fetch_add(1, Ordering::Relaxed);

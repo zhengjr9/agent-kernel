@@ -609,6 +609,80 @@ pub fn fsgsbase_on() -> bool {
     FSGSBASE.load(Ordering::Relaxed)
 }
 
+/// 机器检查隔离掉的坏页数（[`user_trap_fixup`]）
+pub static MCE_POISONED: AtomicU64 = AtomicU64::new(0);
+/// 轮询读到的可纠正错误数（[`mce_poll`]）
+pub static MCE_CORRECTED: AtomicU64 = AtomicU64::new(0);
+/// 最近一次可纠正错误：(CPU, 银行, 状态, 地址)
+static LAST_CE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// 轮询这个 CPU 的 MCA 银行里的可纠正错误（有效、不是 UC 的；它们不触发 #MC，和 Linux 的 machine_check_poll
+/// 一样定时读、记下、清掉）。返回这次读到几个。只在普通的内核线程里调（关着中断读写 MSR）。
+pub fn mce_poll(c: usize) -> u32 {
+    if !mca() {
+        return 0;
+    }
+    let mut n = 0;
+    let irq = crate::sync::irq_save();
+    unsafe {
+        for i in 0..mc_banks() {
+            let st = crate::io::rdmsr(0x401 + 4 * i);
+            if st & (1 << 63) == 0 || st & (1 << 61) != 0 {
+                continue;
+            }
+            let addr = if st & (1 << 58) != 0 {
+                crate::io::rdmsr(0x402 + 4 * i)
+            } else {
+                0
+            };
+            crate::io::wrmsr(0x401 + 4 * i, 0);
+            LAST_CE[0].store(c as u64, Ordering::Relaxed);
+            LAST_CE[1].store(i as u64, Ordering::Relaxed);
+            LAST_CE[2].store(st, Ordering::Relaxed);
+            LAST_CE[3].store(addr, Ordering::Relaxed);
+            n += 1;
+        }
+    }
+    crate::sync::irq_restore(irq);
+    if n > 0 {
+        MCE_CORRECTED.fetch_add(n as u64, Ordering::Relaxed);
+        let (c, b, st, a) = last_corrected();
+        crate::println!(
+            "[mce]  corrected error on cpu {c}: bank {b} status={st:#x} addr={a:#x} ({} so far)",
+            MCE_CORRECTED.load(Ordering::Relaxed)
+        );
+    }
+    n
+}
+
+/// 最近一次可纠正错误：(CPU, 银行, 状态, 地址)
+pub fn last_corrected() -> (u64, u64, u64, u64) {
+    (
+        LAST_CE[0].load(Ordering::Relaxed),
+        LAST_CE[1].load(Ordering::Relaxed),
+        LAST_CE[2].load(Ordering::Relaxed),
+        LAST_CE[3].load(Ordering::Relaxed),
+    )
+}
+
+/// 每个 CPU 一个轮询可纠正错误的线程（钉在那个 CPU 上），隔 `ms` 毫秒读一遍银行
+pub fn start_mce_poll(ms: u64) {
+    if !mca() || ms == 0 {
+        return;
+    }
+    for c in 0..crate::sched::ncpus() {
+        crate::sched::spawn(&alloc::format!("mce-poll{c}"), 3, Some(c), move || loop {
+            crate::sched::sleep_ms(ms);
+            mce_poll(c);
+        });
+    }
+}
+
 /// 一次机器检查的记录
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Mce {
@@ -804,6 +878,10 @@ pub fn user_trap_fixup(f: &Frame, error: &mut u64, cr2: &mut u64) -> u64 {
                 crate::crash::exception(f);
             }
             MCE_USER.fetch_add(1, Ordering::Relaxed);
+            // 不可纠正、银行里有物理地址（ADDRV）：那一页不再分配出去（坏页隔离；用它的进程这就被杀掉）
+            if m.status & (1 << 61) != 0 && m.status & (1 << 58) != 0 && crate::mm::poison(m.addr) {
+                MCE_POISONED.fetch_add(1, Ordering::Relaxed);
+            }
             *error = m.status;
             *cr2 = m.addr;
         }

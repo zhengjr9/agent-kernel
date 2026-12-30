@@ -193,7 +193,7 @@ MACCEL=("${ACCEL[@]}")
 set +e
 timeout 600 qemu-system-x86_64 -machine q35 "${MACCEL[@]}" -smp 2 -m 256M -display none -no-reboot \
   -serial file:"$log" -monitor unix:"$sock",server,nowait -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-  -kernel "$KERNEL" -append "node=t edgetest=mce" \
+  -kernel "$KERNEL" -append "node=t edgetest=mce mcepoll=500" \
   -drive file="$IMG",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on 2>"$log.qemu" &
 QP=$!
 set -e
@@ -204,16 +204,24 @@ MCI_USER=0xb400000000000000
 waitlog "spinning on cpu1 in user mode; inject now" 300 || { cat "$log"; fail "mce: the user process did not start"; }
 sleep 1
 # -b：像 Intel 那样广播，别的 CPU 收到一份没有打开报告（EN）的银行
-mon "$sock" "mce -b 1 1 $MCI_USER 0x3 0x12345000 0" >"$log.mon" 2>&1 || true
+mon "$sock" "mce -b 1 1 $MCI_USER 0x3 0x5abc000 0" >"$log.mon" 2>&1 || true
 BCAST=1
 if grep -q "does not support MCA broadcast" "$log.mon"; then
   BCAST=0
-  mon "$sock" "mce 1 1 $MCI_USER 0x3 0x12345000 0" >>"$log.mon" 2>&1 || true
+  mon "$sock" "mce 1 1 $MCI_USER 0x3 0x5abc000 0" >>"$log.mon" 2>&1 || true
 fi
 # 等那一行写完：前面“inject now”那行也以“[edgetest] mce: ”开头，只等这个前缀会读到写了一半的行
 waitlog "user process killed by the machine check, the kernel keeps running" 60 \
   && pass "#MC in user mode: $(grep -o 'process [0-9]* killed: machine check[^)]*)' "$log" | head -1), exit 135, kernel keeps running" \
   || { cat "$log" "$log.mon"; fail "mce from user mode"; }
+waitlog "inject a corrected error now" 120 && grep -q "page 0x5abc000 poisoned: true, free: false" "$log" \
+  && pass "bad page isolation: the page in the bank's address is out of service ($(grep -o 'poisoned pages: [0-9]*' "$log"))" \
+  || { tail -20 "$log"; fail "poisoned page"; }
+# 可纠正的错误：VAL | EN | ADDRV，没有 UC（不触发 #MC），轮询读到
+mon "$sock" "mce 1 3 0x9400000000000000 0x0 0x4567000 0" >>"$log.mon" 2>&1 || true
+waitlog "corrected errors seen by polling: [1-9]" 60 && grep -q "corrected error on cpu 1: bank 3 status=0x9400000000000000 addr=0x4567000" "$log" \
+  && pass "a corrected error (no #MC) is found by polling the banks: $(grep -o 'corrected error on cpu 1: bank 3[^(]*' "$log" | head -1)" \
+  || { tail -20 "$log"; cat "$log.mon"; fail "corrected error polling"; }
 waitlog "all cpus idle in the kernel; inject now" 120 && grep -q "all cpus still answer NMIs: true" "$log" \
   && pass "after the user-mode #MC every cpu still answers NMIs" || { tail -20 "$log"; fail "cpus after mce"; }
 if [[ $BCAST -eq 1 ]]; then

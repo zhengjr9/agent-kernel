@@ -479,6 +479,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         .max(1);
     let ncpus = smp::start_aps(want);
     sched::start();
+    // 可纠正的机器检查错误：每个 CPU 定时轮询 MCA 银行（`mcepoll=毫秒`，默认 10 秒，0 关掉）
+    entry::start_mce_poll(
+        boot.arg("mcepoll")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000),
+    );
     if apic_on {
         println!(
             "[smp]  {ncpus} cpu(s) online, preemptive scheduler at {} Hz, {} ms time slices",
