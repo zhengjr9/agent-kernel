@@ -1136,10 +1136,11 @@ fn load(
         (14, gid),
         (15, plat),
         (16, hwcap()),
+        // AT_HWCAP2：HWCAP2_FSGSBASE（用户态可以用 rd/wrfsbase、rd/wrgsbase）
+        (26, if crate::entry::fsgsbase_on() { 2 } else { 0 }),
         (17, 100),
         (23, 0),
         (25, random),
-        (26, 0),
         (31, execfn),
     ];
     let mut w: Vec<u64> = Vec::with_capacity(words);
@@ -3901,6 +3902,19 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             // ARCH_GET_FS
             0x1003 => {
                 tryr!(lp.wr(b, &lp.t().th.fs_base.to_le_bytes()));
+                0
+            }
+            // ARCH_SET_GS
+            0x1001 => {
+                if b >= USER_TOP {
+                    return Ok(Err(EPERM));
+                }
+                lp.t().th.gs_base = b;
+                0
+            }
+            // ARCH_GET_GS
+            0x1004 => {
+                tryr!(lp.wr(b, &lp.t().th.gs_base.to_le_bytes()));
                 0
             }
             _ => return Ok(Err(EINVAL)),

@@ -117,6 +117,19 @@ ak_paranoid_entry:
     mov cr3, rax
     lock inc qword ptr [rip + AK_IST_CR3_WINDOW]
 4:
+    // 开了 FSGSBASE（这个 CPU 的 [D + 8] 是 1）：存下进来时的 GS 基址（r13），装上内核的，返回前装回去，
+    // 不用判断在不在窗口里（用户态能自己写 GS 基址，按值判断不再可靠；和 Linux 的 paranoid_entry 一样）
+    cmp qword ptr [rsp + 23*8], 0
+    je 6f
+    rdgsbase r13
+    mov rax, [rsp + 22*8]
+    wrgsbase rax
+    mov ebx, 2
+    cmp r13, rax
+    je 2f
+    lock inc qword ptr [rip + AK_IST_GS_WINDOW]
+    jmp 2f
+6:
     // 再按值判断 GS（可能正好在 swapgs 前后的窗口里）
     mov ecx, 0xC0000101
     rdmsr
@@ -135,6 +148,11 @@ ak_paranoid_entry:
     mov rax, offset ak_kernel_trap
     call rax
     mov rsp, r12
+    cmp ebx, 2
+    jne 7f
+    wrgsbase r13
+    jmp 3f
+7:
     test ebx, ebx
     jz 3f
     swapgs
@@ -237,11 +255,22 @@ ak_nmi_body:
     push r14
     push r15
     // rsp = W - 176
+    // 开了 FSGSBASE（[W + 32] 是 1）：存下 GS 基址（rbx），装上内核的，返回前装回去；r12d 记着在不在窗口里
+    xor r12d, r12d
+    cmp qword ptr [rsp + 176 + 32], 0
+    je 5f
+    rdgsbase rbx
+    mov rax, [rsp + 176 + 24]
+    wrgsbase rax
+    cmp rbx, rax
+    je 1f
+    mov r12d, 1
+    jmp 1f
+5:
     mov ecx, 0xC0000101
     rdmsr
     shl rdx, 32
     or rax, rdx
-    xor r12d, r12d
     cmp rax, [rsp + 176 + 24]
     je 1f
     swapgs
@@ -267,6 +296,11 @@ ak_nmi_body:
     je 4f
     mov cr3, r14
 4:
+    cmp qword ptr [rsp + 176 + 32], 0
+    je 6f
+    wrgsbase rbx
+    jmp 2f
+6:
     test r12d, r12d
     jz 2f
     swapgs
@@ -477,6 +511,10 @@ pub fn setup(c: usize, s: &Stacks) -> [u64; 7] {
     let db = data(s.db.0);
     let nmi = data(s.nmi.0);
     let w = data(s.nmi_work.0);
+    // FSGSBASE 的开关（[D + 8]、[W + 32]）在这个 CPU 打开 CR4.FSGSBASE 时才置上（见 [`cpu_init`]）
+    unsafe {
+        (*core::ptr::addr_of_mut!(IST_DATA))[c] = [df, mc, db, w];
+    }
     unsafe {
         // [D + 24] = W；[W + 8] NEST、[W + 16] PENDING 清零，[W + 24] 内核 GS
         ((nmi + 24) as *mut u64).write(w);
@@ -539,7 +577,36 @@ pub fn cpu_init(c: usize) {
         if edx81 & (1 << 27) != 0 {
             crate::io::wrmsr(MSR_TSC_AUX, c as u64);
         }
+        // FSGSBASE（CPUID.7.0:EBX[0]）：用户态能用 rd/wrfsbase、rd/wrgsbase（不用陷进内核改 TLS 指针），
+        // 偏执入口不用 rdmsr；内核命令行 `fsgsbase=off` 关掉
+        let ebx7 = core::arch::x86_64::__cpuid_count(7, 0).ebx;
+        if ebx7 & 1 != 0 && !NO_FSGSBASE.load(Ordering::Relaxed) {
+            crate::io::write_cr4(crate::io::read_cr4() | (1 << 16));
+            let d = (*core::ptr::addr_of!(IST_DATA))[c];
+            for a in &d[..3] {
+                ((a + 8) as *mut u64).write(1);
+            }
+            ((d[3] + 32) as *mut u64).write(1);
+            FSGSBASE_CPUS.fetch_add(1, Ordering::Relaxed);
+            if c == 0 {
+                FSGSBASE.store(true, Ordering::Relaxed);
+            }
+        }
     }
+}
+
+/// 每个 CPU 的 IST 数据区（#DF、#MC、#DB 的 D 和 NMI 工作栈的 W，别名地址）
+static mut IST_DATA: [[u64; 4]; MAX_CPUS] = [[0; 4]; MAX_CPUS];
+/// 开了 FSGSBASE（启动处理器上；别的 CPU 和它一样）
+static FSGSBASE: AtomicBool = AtomicBool::new(false);
+/// 打开了 FSGSBASE 的 CPU 数
+pub static FSGSBASE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// 内核命令行 `fsgsbase=off`
+pub static NO_FSGSBASE: AtomicBool = AtomicBool::new(false);
+
+/// 用户态能不能自己读写 FS / GS 基址（CR4.FSGSBASE 开着）：进出用户态时要把它们存回线程
+pub fn fsgsbase_on() -> bool {
+    FSGSBASE.load(Ordering::Relaxed)
 }
 
 /// 一次机器检查的记录

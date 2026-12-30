@@ -311,6 +311,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let mut keep = alloc::vec![(boot.start_info, boot.start_info + 4096)];
     keep.extend(boot.modules.iter().map(|&(a, n)| (a, a + n)));
     mm::init(&boot.regions, &keep);
+    if boot.arg("fsgsbase") == Some("off") {
+        entry::NO_FSGSBASE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     if boot.arg("pcid") == Some("off") {
         paging::NO_PCID.store(true, core::sync::atomic::Ordering::Relaxed);
     }
@@ -360,6 +363,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             ""
         }
     );
+    if entry::fsgsbase_on() {
+        println!("[cpu]  FSGSBASE on: user programs use rd/wrfsbase and rd/wrgsbase, paranoid entries save and restore GS without rdmsr");
+    }
 
     // 中断：ACPI MADT → 本地 APIC（有 x2APIC 就用）+ IOAPIC，屏蔽 8259；`irq=poll` 不开中断（全轮询），
     // `apic=xapic` 不用 x2APIC

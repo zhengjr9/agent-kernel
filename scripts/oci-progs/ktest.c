@@ -18,7 +18,10 @@
  *                     回 `side:<那一行>`；SIGTERM 时打印 `serve: SIGTERM` 退出 0
  *   ktest uconn NAME  连抽象名字 @NAME 的 AF_UNIX socket，发一行，打印回答
  *   ktest bulk IP PORT N  连过去发一行 `N`，用 poll + 非阻塞 read 读到对方关闭，打印收到的字节数和按字节的和
- *                     （测经控制面转出去的连接上的大块数据） */
+ *                     （测经控制面转出去的连接上的大块数据）
+ *   ktest fsgsbase    AT_HWCAP2 报 FSGSBASE 时：用户态 wrgsbase 设的 GS 基址经过系统调用、时间片用完被抢占、
+ *                     fork、别的线程设自己的以后都还在，arch_prctl(ARCH_GET_GS / ARCH_GET_FS) 和 rdgsbase / rdfsbase
+ *                     一致；没有 FSGSBASE 时打印 `fsgsbase: not available` */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stddef.h>
@@ -522,6 +525,52 @@ static int bulk(const char *ip, int port, long n) {
   return 0;
 }
 
+#include <asm/prctl.h>
+static unsigned long rdgs(void) { unsigned long v; __asm__ volatile("rdgsbase %0" : "=r"(v)); return v; }
+static unsigned long rdfs(void) { unsigned long v; __asm__ volatile("rdfsbase %0" : "=r"(v)); return v; }
+static void wrgs(unsigned long v) { __asm__ volatile("wrgsbase %0" ::"r"(v) : "memory"); }
+static unsigned long gs0(void) { unsigned long v; __asm__ volatile("movq %%gs:0, %0" : "=r"(v)); return v; }
+static unsigned long blk_main[2] = {0x1111, 0}, blk_thr[2] = {0x2222, 0};
+static volatile int thr_ok;
+static void *gs_thread(void *x) {
+  (void)x;
+  wrgs((unsigned long)blk_thr);
+  for (volatile long i = 0; i < 20000000; i++) {}
+  thr_ok = rdgs() == (unsigned long)blk_thr && gs0() == 0x2222;
+  return 0;
+}
+
+static int fsgsbase(void) {
+  if (!(getauxval(AT_HWCAP2) & 2)) {
+    printf("fsgsbase: not available\n");
+    return 0;
+  }
+  wrgs((unsigned long)blk_main);
+  CHECK(gs0() == 0x1111, "gs:0 after wrgsbase");
+  for (int i = 0; i < 50; i++) {
+    getppid();
+    usleep(1000);
+  }
+  for (volatile long i = 0; i < 100000000; i++) {}
+  CHECK(rdgs() == (unsigned long)blk_main && gs0() == 0x1111, "GS base survives system calls, sleeps and preemption");
+  unsigned long k = 0, f = 0;
+  CHECK(syscall(SYS_arch_prctl, ARCH_GET_GS, &k) == 0 && k == (unsigned long)blk_main, "ARCH_GET_GS %lx", k);
+  CHECK(syscall(SYS_arch_prctl, ARCH_GET_FS, &f) == 0 && f == rdfs() && f != 0, "ARCH_GET_FS %lx vs rdfsbase %lx", f, rdfs());
+  pthread_t t;
+  pthread_create(&t, 0, gs_thread, 0);
+  pthread_join(t, 0);
+  CHECK(thr_ok, "a thread's own GS base");
+  CHECK(rdgs() == (unsigned long)blk_main, "the main thread's GS base is unchanged by the thread");
+  pid_t c = fork();
+  if (c == 0) _exit(rdgs() == (unsigned long)blk_main && gs0() == 0x1111 ? 0 : 1);
+  int st;
+  CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0, "the GS base is inherited by fork");
+  CHECK(syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)blk_thr) == 0 && rdgs() == (unsigned long)blk_thr, "ARCH_SET_GS");
+  wrgs(0);
+  printf("fsgsbase: ok\n");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IONBF, 0);
   if (argc < 2) return 2;
@@ -532,6 +581,7 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "spin")) return spin(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
   if (!strcmp(argv[1], "serve")) return serve(atoi(argv[2]), argc > 3 ? argv[3] : "ktest");
   if (!strcmp(argv[1], "uconn")) return uconn(argv[2]);
+  if (!strcmp(argv[1], "fsgsbase")) return fsgsbase();
   if (!strcmp(argv[1], "bulk")) return bulk(argv[2], atoi(argv[3]), atol(argv[4]));
   if (!strcmp(argv[1], "fsops")) return fsops(argc > 2 ? argv[2] : "/tmp/fs", argc > 3 ? argv[3] : 0);
   return 2;

@@ -288,6 +288,8 @@ pub struct UThread {
     pub ctx: Box<UserCtx>,
     pub fx: Box<Fx>,
     pub fs_base: u64,
+    /// 用户态的 GS 基址（`arch_prctl(ARCH_SET_GS)`，开了 FSGSBASE 时用户态也能直接写）
+    pub gs_base: u64,
     pub cpu_tsc: u64,
 }
 
@@ -297,6 +299,7 @@ impl UThread {
             ctx: Box::default(),
             fx: Fx::initial(),
             fs_base: 0,
+            gs_base: 0,
             cpu_tsc: 0,
         }
     }
@@ -307,6 +310,7 @@ impl UThread {
             ctx: self.ctx.clone(),
             fx: Box::new((*self.fx).clone()),
             fs_base: self.fs_base,
+            gs_base: self.gs_base,
             cpu_tsc: 0,
         }
     }
@@ -316,7 +320,8 @@ impl UThread {
         let (t, tsc) = enter_raw(
             &mut self.ctx,
             &mut self.fx,
-            self.fs_base,
+            &mut self.fs_base,
+            &mut self.gs_base,
             asp,
             slice_ms,
             ak_enter_user,
@@ -342,7 +347,8 @@ impl Default for UThread {
 pub fn enter_raw(
     ctx: &mut UserCtx,
     fx: &mut Fx,
-    fs_base: u64,
+    fs_base: &mut u64,
+    gs_base: &mut u64,
     asp: &AddressSpace,
     slice_ms: u64,
     entry: EnterFn,
@@ -379,9 +385,24 @@ pub fn enter_raw(
         crate::utimer::arm(slice_ms);
     }
     // IA32_FS_BASE：内核不用 FS，每次都写成这个线程的（别的线程留下的值不会漏过来）
-    unsafe { crate::io::wrmsr(0xC000_0100, fs_base) };
+    unsafe { crate::io::wrmsr(0xC000_0100, *fs_base) };
+    // 用户的 GS 基址在内核态时放在 KERNEL_GS_BASE 里（回用户态的 swapgs 把它换进 GS）
+    let fsgs = crate::entry::fsgsbase_on();
+    if fsgs || *gs_base != 0 {
+        unsafe { crate::io::wrmsr(0xC000_0102, *gs_base) };
+    }
     let t0 = crate::clock::rdtsc();
     let code = unsafe { entry(ctx) };
+    // 开了 FSGSBASE 时用户态可能自己改了 FS / GS 基址（wrfsbase / wrgsbase）：存回线程，下次进用户态再装上
+    if fsgs || *gs_base != 0 {
+        unsafe {
+            if fsgs {
+                *fs_base = crate::io::rdmsr(0xC000_0100);
+            }
+            *gs_base = crate::io::rdmsr(0xC000_0102);
+            crate::io::wrmsr(0xC000_0102, 0);
+        }
+    }
     crate::entry::after_user(ctx);
     let used = crate::clock::rdtsc().wrapping_sub(t0);
     crate::sched::this_percpu()
@@ -491,6 +512,7 @@ pub struct Process {
     pub gid: u32,
     /// 用户态的 FS 基址（Linux 程序用 arch_prctl(ARCH_SET_FS) 设的 TLS 指针；每次进用户态写进 MSR）
     pub fs_base: u64,
+    pub gs_base: u64,
 }
 
 #[derive(Debug)]
@@ -520,6 +542,7 @@ impl Process {
             uid: 0,
             gid: 0,
             fs_base: 0,
+            gs_base: 0,
         };
         let img = crate::elf::load(elf, &mut p.asp).map_err(|e| {
             if e.contains("out of memory") {
@@ -598,7 +621,8 @@ impl Process {
         let (t, tsc) = enter_raw(
             &mut self.ctx,
             &mut self.fx,
-            self.fs_base,
+            &mut self.fs_base,
+            &mut self.gs_base,
             &self.asp,
             slice_ms,
             entry,

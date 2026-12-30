@@ -179,6 +179,18 @@ done
 grep -q "\[vdso\] linux-vdso.so.1" "$OUT/lk-node.log" && pass "the kernel built the vDSO at boot" || fail "vdso boot line"
 fi
 
+if section fsgsbase "FSGSBASE"; then
+for v in ktest ktest-dyn; do
+  ok_run $v-fsgs "[$v, fsgsbase]" "^fsgsbase: (ok|not available)" \
+    "$v: user-mode wrgsbase survives system calls, preemption, threads and fork; ARCH_GET_GS / ARCH_GET_FS agree with rdgsbase / rdfsbase"
+done
+if grep -q "FSGSBASE on" "$OUT/lk-node.log"; then
+  has '^fsgsbase: ok' kubectl logs ktest-fsgs && pass "the CPU has FSGSBASE: the kernel turned it on and reports HWCAP2_FSGSBASE" || fail "fsgsbase not used"
+else
+  echo "  SKIP: this CPU has no FSGSBASE"
+fi
+fi
+
 if section jobctl "job control"; then
 ok_run jobctl '[ktest, jobctl]' "^jobctl: " "SIGSTOP / SIGCONT / SIGTSTP, WUNTRACED / WCONTINUED, CLD_STOPPED / CLD_CONTINUED, kill(-pgid)"
 fi

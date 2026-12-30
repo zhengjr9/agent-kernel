@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 进出内核的边界测试（QEMU，不需要控制面）：
-#   - edgetest=1（1 / 2 / 4 个 CPU）：本地 APIC 的自发 NMI 和发给其余 CPU 的 NMI、NMI 嵌套
+#   - edgetest=1（1 / 2 / 4 个 CPU；CPU 有 FSGSBASE 时再用 fsgsbase=off 跑一轮 2 个 CPU 的）：本地 APIC 的自发 NMI 和发给其余 CPU 的 NMI、NMI 嵌套
 #     （NMI 里 int3 解除屏蔽、挂起的 NMI 嵌进来、外层重跑；收尾窗口里的 NMI 改道）、内核态换成用户 GS
 #     的窗口里来 NMI（偏执入口按 MSR_GS_BASE 判断）、用户态 int3 / ud2 / TF 单步被杀、带着 TF 做
 #     SYSCALL 正常返回、返回地址非规范的进程被杀、iretq 在 ring 0 出错的修复；然后 NMI 风暴
@@ -168,6 +168,15 @@ if [[ $KVM -eq 1 ]]; then
 else
   grep -q "cpu(s), xapic apic" "$OUT/edge-2.log" && pass "xAPIC path (MMIO ICR, saving ICR_HI around an NMI send) for self-NMIs and NMI IPIs" || fail "xapic mode"
   skip "x2APIC path: QEMU TCG does not emulate x2APIC (CI's KVM runners run it with -cpu host)"
+fi
+# FSGSBASE：CPU 有的话上面几轮的偏执入口用 rdgsbase / wrgsbase；再用 fsgsbase=off 跑一轮按值判断（rdmsr）的老路径
+if grep -q "FSGSBASE on" "$OUT/edge-2.log"; then
+  echo "      the runs above used FSGSBASE (the paranoid entries save and restore GS with rdgsbase / wrgsbase)"
+  rc=0; edge 2 "$OUT/edge-nofsgs.log" "node=t edgetest=1 edgesecs=$SECS fsgsbase=off" || rc=$?
+  ! grep -q "FSGSBASE on" "$OUT/edge-nofsgs.log" && check_edge "$OUT/edge-nofsgs.log" $rc "2 cpus, fsgsbase=off (the paranoid entries compare MSR_GS_BASE)" \
+    || fail "fsgsbase=off still turned FSGSBASE on"
+else
+  skip "FSGSBASE: this CPU does not have it (the paranoid entries compare MSR_GS_BASE)"
 fi
 
 echo "== machine check (QEMU monitor mce): from user mode the process is killed, from kernel mode the kernel halts with a record"
