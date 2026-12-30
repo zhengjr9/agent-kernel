@@ -404,6 +404,11 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
             .filter(|c| c.kind != "init" && c.kind != "sidecar")
             .map(def_of),
     );
+    // Pod 级的 requests.memory 和 QoS（交换区的份额、oom_score_adj）每个容器都一样
+    for d in defs.iter_mut() {
+        d.img.mem_req = img.mem_req;
+        d.img.qos = img.qos.clone();
+    }
     let mut ctrs: Vec<Box<Ctr>> = defs
         .into_iter()
         .enumerate()

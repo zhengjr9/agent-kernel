@@ -114,6 +114,8 @@ static int file(const char *path) {
   CHECK(m != MAP_FAILED, "mmap MAP_SHARED file");
   char *pv = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
   CHECK(pv != MAP_FAILED, "mmap MAP_PRIVATE file");
+  /* 私有映射写过的页是自己的一份；没写过的页和 Linux 一样还是页缓存里的那页（看得到文件后来的修改） */
+  pv[0] = 'p';
   pid_t p = fork();
   if (p == 0) {
     /* 子进程自己再映射一次（独立的 mmap，不是继承来的） */
@@ -128,7 +130,8 @@ static int file(const char *path) {
   CHECK(wait_ok(p) == 0, "child");
   CHECK(memcmp(m + 100, "written-by-child", 16) == 0, "parent's mapping sees the child's write: %.16s", m + 100);
   CHECK(memcmp(m + 5000, "inherited-map", 13) == 0, "inherited mapping");
-  CHECK(pv[100] == 'a', "MAP_PRIVATE copy does not see it");
+  CHECK(pv[100] == 'a' && pv[0] == 'p', "MAP_PRIVATE copy (a written page) does not see it");
+  CHECK(pv[4096 + 100] == 'a', "MAP_PRIVATE second page");
   memcpy(m + 200, "parent-wrote", 12);
   CHECK(munmap(m, 8192) == 0, "munmap");
   char r[16] = {0};

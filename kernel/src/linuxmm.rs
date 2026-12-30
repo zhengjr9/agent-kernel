@@ -37,6 +37,10 @@ impl Cache {
         self.objs.insert(id, key.unwrap_or(FileKey::Anon(id)));
         id
     }
+    /// 共享映射的对象是不是匿名的（MAP_SHARED | MAP_ANONYMOUS），overcommit 记账用
+    pub fn is_anon(&self, obj: u64) -> bool {
+        matches!(self.objs.get(&obj), Some(FileKey::Anon(_)))
+    }
     fn has(&self, k: &FileKey) -> bool {
         self.pages
             .range((k.clone(), 0)..=(k.clone(), u64::MAX))
@@ -67,28 +71,39 @@ pub fn break_cow(lp: LProc, page: u64) -> Result<bool, ()> {
     if v.prot & ak_linux::vm::PROT_WRITE == 0 {
         return Ok(false);
     }
-    let p = pod(lp.sh);
     // 只剩一个引用时不用新页；要复制时多算一页（借来的页变成自己的也多算一页）
     let grows =
         crate::mm::refs(m.asp.translate(page).map(|x| x.0).unwrap_or(0)) > 1 || f & BORROW != 0;
-    if grows && p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
-        return Err(());
+    if grows {
+        // 超出上限时先换出自己的冷页（linuxswap.rs）
+        super::swp::charge(lp.sh, 1)?;
     }
-    match m.asp.break_cow(page, true) {
-        Ok(true) => {
-            // 别的 CPU 上跑着同一个地址空间的线程可能缓存着旧页的只读映射
-            if m.refs > 1 {
-                crate::process::shootdown(m.asp.cr3());
+    for _ in 0..2 {
+        let m = lp.m();
+        match m.asp.break_cow(page, true) {
+            Ok(true) => {
+                // 别的 CPU 上跑着同一个地址空间的线程可能缓存着旧页的只读映射
+                if m.refs > 1 {
+                    crate::process::shootdown(m.asp.cr3());
+                }
+                return Ok(true);
             }
-            Ok(true)
+            Ok(false) => return Ok(false),
+            Err(MapErr::NoMemory) => {
+                // 节点内存不够：要一页（直接回收、OOM），还回去再复制一次
+                let pa = super::swp::node_page(lp)?;
+                crate::mm::free(pa);
+            }
+            Err(_) => return Err(()),
         }
-        Ok(false) => Ok(false),
-        Err(MapErr::NoMemory) | Err(_) => Err(()),
     }
+    Err(())
 }
 
 /// 内核替程序写用户内存，不走缺页（线程结束时清 `clear_tid`）：写时复制的页先复制
 pub fn write_user(lp: LProc, va: u64, data: &[u8]) -> Result<(), ()> {
+    // 换出去的页先读回来
+    lp.touch(va, data.len(), true).map_err(|_| ())?;
     let mut a = va & !4095;
     while a < va + data.len() as u64 {
         let _ = break_cow(lp, a);
@@ -97,9 +112,11 @@ pub fn write_user(lp: LProc, va: u64, data: &[u8]) -> Result<(), ()> {
     super::asp_write(&lp.m().asp, va, data)
 }
 
-/// 共享映射（VMA 的 `obj` 不是 0）里的缺页：映射页缓存里对象的那一页（没有就从文件读进来，匿名的是零页），
-/// 几个进程映射同一个文件同一段时用的是同一页。超出内存上限返回 Err。
-pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64) -> Result<bool, ()> {
+/// 有背后对象的映射（VMA 的 `obj` 不是 0）里的缺页：映射页缓存里对象的那一页（没有就从文件读进来，
+/// 匿名的是零页）。共享映射（MAP_SHARED）几个进程映射同一个文件同一段时用的是同一页；
+/// 私有的文件映射（MAP_PRIVATE，按需从文件读）也借页缓存里的页、只读、打上写时复制，第一次写时复制一份
+/// （`write`）。超出内存上限返回 Err。
+pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64, write: bool) -> Result<bool, ()> {
     let sh = lp.sh;
     let p = pod(sh);
     let Some(key) = p.pcache.objs.get(&v.obj).cloned() else {
@@ -125,9 +142,8 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64) -> Result<bool, ()> {
                     return Ok(false);
                 }
             }
-            if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
-                return Err(());
-            }
+            let pa = super::swp::get_page(lp)?;
+            let p = pod(sh);
             let data =
                 p.fs.key_read(
                     &mut Br {
@@ -139,7 +155,6 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64) -> Result<bool, ()> {
                     4096,
                 )
                 .unwrap_or_default();
-            let pa = crate::mm::alloc_zeroed().ok_or(())?;
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), pa as *mut u8, data.len());
             }
@@ -148,11 +163,30 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64) -> Result<bool, ()> {
         }
     };
     let flags = super::prot_flags(v.prot);
+    if !v.shared {
+        // 私有的文件映射：借缓存里的页，只读、写时复制
+        match lp.m().asp.map_private(page, pa, flags, v.prot != 0) {
+            Ok(()) | Err(MapErr::Exists) => {}
+            Err(_) => return Err(()),
+        }
+        return if write { break_cow(lp, page) } else { Ok(true) };
+    }
     match lp.m().asp.map_shared(page, pa, flags, v.prot != 0) {
         Ok(()) => Ok(true),
         Err(MapErr::Exists) => Ok(true),
         Err(_) => Err(()),
     }
+}
+
+/// 页缓存里文件（不是匿名对象）的页的物理地址：回收时这些页可以直接丢（linuxswap.rs）
+pub fn file_pages(sh: Sh) -> alloc::collections::BTreeSet<u64> {
+    pod(sh)
+        .pcache
+        .pages
+        .iter()
+        .filter(|((k, _), _)| !matches!(k, FileKey::Anon(_)))
+        .map(|(_, pa)| *pa)
+        .collect()
 }
 
 /// 把缓存里这个文件的页写回文件（内容和文件不一样的页才写）

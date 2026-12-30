@@ -46,6 +46,7 @@ mod selftest;
 mod serial;
 mod smp;
 mod svm;
+mod swap;
 mod sync;
 mod syscall;
 mod utimer;
@@ -569,7 +570,32 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // 本地磁盘：有 virtio-blk 就挂上 akfs v2（空盘格式化，v1 盘迁移，没做完的事务重放）
     let mut disk_mb = 0;
     let mut crash = None;
-    if let Some(b) = virtio_blk::VirtioBlk::probe() {
+    // 交换区：第 0 页开头是 `AKSWAP01` 的那块盘（swap.rs）；别的第一块盘是 akfs 的数据盘
+    let mut data_disk = None;
+    linux::configure_memory(
+        boot.arg("swapbehavior"),
+        boot.arg("overcommit"),
+        boot.arg("overcommit_ratio"),
+    );
+    for i in 0..virtio_blk::MAX_DEVS {
+        let Some(mut b) = virtio_blk::VirtioBlk::probe_nth(i) else {
+            break;
+        };
+        if swap::is_swap(&mut b) && !swap::enabled() {
+            let mb = b.sectors * 512 >> 20;
+            let slots = swap::init(b);
+            println!(
+                "[swap] virtio-blk #{i}: {mb} MiB swap area ({slots} pages; swapbehavior {}, overcommit {})",
+                if linux::swap_behavior_none() { "NoSwap" } else { "LimitedSwap" },
+                linux::overcommit_mode()
+            );
+            devices.push("swap".into());
+        } else if data_disk.is_none() {
+            data_disk = Some(b);
+        }
+    }
+    linux::start_reclaim();
+    if let Some(b) = data_disk {
         let (sectors, flush, irq) = (b.sectors, b.flush, b.irq);
         match vfs::mount_disk(b) {
             Ok(info) => {

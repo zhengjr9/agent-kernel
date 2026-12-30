@@ -41,6 +41,8 @@ jobs:
         run: ./scripts/oci-test.sh
       - name: kernel features for Linux programs (copy-on-write fork, shared mappings, vDSO, job control, inotify, akfs links, CPU shares, egress NAT)
         run: ./scripts/linux-kernel-test.sh
+      - name: node memory for Linux programs (swap to a second disk, LRU reclaim, LimitedSwap, OOM killer by oom_score_adj, overcommit)
+        run: ./scripts/swap-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
         run: ./scripts/agent-harness-test.sh
       - name: model harness state survives akd restarts and HA failover (fake model and tool servers)
@@ -108,6 +110,7 @@ jobs:
             target/netns-test/
             target/oci-test/*.log
             target/linux-kernel-test/*.log
+            target/swap-test/*.log
 
   kernel:
     # 内核本身：内存管理、ring 3 进程和系统调用、设备（virtio-rng / ACPI / vsock）、akfs v2 断电测试、崩溃记录
