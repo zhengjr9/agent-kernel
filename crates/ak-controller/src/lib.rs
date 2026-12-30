@@ -116,6 +116,8 @@ pub mod svcaff;
 pub mod openapi2;
 // 内置 shell 的参数展开、算术展开、test、printf
 pub mod shexp;
+// kubectl exec / attach / port-forward 的老 SPDY/3.1 升级方式
+pub mod spdy;
 
 use std::sync::{Arc, Mutex};
 
