@@ -252,7 +252,7 @@ grep -q "CPU exception 18 (machine check)" "$log" && grep -q "machine check: ban
   && grep -q "crash record written to the node disk" "$log" && [[ $rc -ne 0 && $rc -ne 33 ]] \
   && pass "#MC in kernel mode: halts with the bank status and address printed, crash record on disk" \
   || { tail -30 "$log"; cat "$log.mon"; fail "mce from kernel mode (qemu exit $rc)"; }
-$AKFS crash "$IMG" | grep -q "machine check" && pass "the host tool reads the machine-check crash record (akfs crash)" || fail "akfs crash after mce: $($AKFS crash "$IMG" 2>&1 | head -5)"
+grep -q "machine check" <<<"$($AKFS crash "$IMG")" && pass "the host tool reads the machine-check crash record (akfs crash)" || fail "akfs crash after mce: $($AKFS crash "$IMG" 2>&1 | head -5)"
 
 echo "== kernel stack overflow and double faults (IST1, no triple fault)"
 for kind in kstack stack dfault; do
@@ -265,7 +265,7 @@ for kind in kstack stack dfault; do
     dfault) want="double fault: an exception while delivering another one \(handled on IST1\)" ;;
   esac
   grep -q "CPU exception 8 (double fault)" "$L" && grep -qE "$want" "$L" && grep -q "crash record written to the node disk" "$L" \
-    && [[ $rc -ne 0 && $rc -ne 33 ]] && $AKFS crash "$IMG" | grep -q "double fault" \
+    && [[ $rc -ne 0 && $rc -ne 33 ]] && grep -q "double fault" <<<"$($AKFS crash "$IMG")" \
     && pass "crashtest=$kind: $(grep -m1 -oE 'kernel stack overflow: [a-z ]* hit its guard page|double fault: an exception while delivering another one' "$L") (double fault on IST1), record on disk" \
     || { tail -20 "$L"; fail "crashtest=$kind (qemu exit $rc)"; }
 done

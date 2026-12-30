@@ -139,7 +139,8 @@ ST=$(val "$F" SwapTotal); VS=$(val "$F" VmSwap); RSS=$(val "$F" VmRSS)
 # 节点内存是内核管理的可用页（[mem] 那一行的 usable frames），交换区 65535 页
 NODE_MIB=$(grep -oE '[0-9]+ MiB usable frames' "$OUT/swap-node.log" | head -1 | cut -d' ' -f1)
 WANT=$((64 * 65535 * 4 / NODE_MIB))
-[[ $ST -ge $((WANT - 8)) && $ST -le $((WANT + 8)) ]] && pass "/proc/meminfo SwapTotal is the Pod's LimitedSwap share: $ST kB (64Mi / $NODE_MIB MiB node memory × 256 MiB)" \
+# （日志里的 MiB 是取整过的：差 1% 以内）
+[[ $ST -ge $((WANT * 99 / 100)) && $ST -le $((WANT * 101 / 100)) ]] && pass "/proc/meminfo SwapTotal is the Pod's LimitedSwap share: $ST kB (64Mi / $NODE_MIB MiB node memory × 256 MiB)" \
   || fail "SwapTotal $ST: $F"
 [[ $VS -ge 12000 && $RSS -le 65536 ]] && pass "/proc/self/status: VmRSS $RSS kB stays under the limit, VmSwap $VS kB swapped out" \
   || fail "VmRSS/VmSwap: $F"
