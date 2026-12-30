@@ -119,6 +119,26 @@ static FALLBACK: Fallback = Fallback {
     ev: crate::sched::Event::new(),
 };
 
+/// 内核命令行的内存设置（`swapbehavior=`、`overcommit=`、`overcommit_ratio=`，见 linuxswap.rs）
+pub fn configure_memory(swapbehavior: Option<&str>, overcommit: Option<&str>, ratio: Option<&str>) {
+    swp::configure(swapbehavior, overcommit, ratio);
+}
+
+/// `swapbehavior=NoSwap`
+pub fn swap_behavior_none() -> bool {
+    swp::NO_SWAP.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// vm.overcommit_memory
+pub fn overcommit_mode() -> u8 {
+    swp::OVERCOMMIT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// 起 kswapd（老化、节点内存低时换出）
+pub fn start_reclaim() {
+    swp::start_kswapd();
+}
+
 /// 校验过的根文件系统归档：(摘要, 内容)，最近用的在后面
 static CACHE: SpinLock<Vec<(String, Arc<Vec<u8>>)>> = SpinLock::new(Vec::new());
 
@@ -217,6 +237,12 @@ struct Task {
     restart: Option<u64>,
     /// 刚才的缺页落在共享文件映射里文件末尾以后（报 SIGBUS 而不是 SIGSEGV）
     bus: bool,
+    /// 刚才的缺页碰上节点内存不够、OOM killer 杀了别的进程：等它的内存放出来再试（linuxswap.rs）
+    oom_wait: bool,
+    /// 刚才的缺页碰上节点内存不够、OOM killer 挑中的就是这个进程
+    oom_node: bool,
+    /// 从什么时候开始等 OOM 的内存（毫秒，0 是没在等）
+    oom_since: u64,
 }
 
 /// 一个线程组（Linux 的进程）
@@ -251,6 +277,8 @@ struct Group {
     stop_report: Option<u32>,
     /// 继续运行了、父进程还没用 WCONTINUED 拿走
     cont_report: bool,
+    /// `/proc/<pid>/oom_score_adj`（-1000..1000）：开始时是 Pod 按 QoS 算的值，子进程继承
+    oom_adj: i32,
 }
 
 /// Pod 的输入输出和卷（`ak_linux::fs::Host` 的状态）
@@ -312,6 +340,12 @@ struct Pod<'a> {
     /// 多容器 Pod：几个容器共用的 AF_UNIX 名字（Linux 的抽象名字按网络命名空间分，Pod 里的容器共用）；
     /// 空指针时用自己的 [`Pod::unix`]
     unix_shared: *mut unixsock::Names,
+    /// 这个 Pod 能用多少页交换区（Kubernetes 的 LimitedSwap，见 linuxswap.rs；0 是不换出）
+    swap_limit: u64,
+    /// 按 QoS 算的 `oom_score_adj`（和 kubelet 一样），1 号进程从它开始
+    oom_base: i32,
+    /// 交换区里记在这个 Pod 头上的槽的主人号（swap.rs）
+    swap_owner: u32,
 }
 
 /// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
@@ -440,6 +474,9 @@ fn new_task(tid: u32, pid: u32, th: UThread, mm: *mut Mm, sigmask: u64) -> Box<T
         code: 0,
         restart: None,
         bus: false,
+        oom_wait: false,
+        oom_node: false,
+        oom_since: 0,
     })
 }
 
@@ -475,6 +512,7 @@ fn new_group(
         stopped: false,
         stop_report: None,
         cont_report: false,
+        oom_adj: 0,
     })
 }
 
@@ -793,17 +831,21 @@ impl LProc {
         if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) || (exec && v.prot & PROT_EXEC == 0) {
             return Ok(false);
         }
+        // 换出去的页：从交换区读回来（linuxswap.rs）
+        if m.asp.swapped > 0 && m.asp.swap_entry(page).is_some() {
+            return swp::swap_in(*self, page, &v);
+        }
         if v.obj != 0 {
-            // 共享映射（文件或者 MAP_SHARED 的匿名映射）：页缓存里的页
-            return mmx::fault(*self, &v, page);
+            // 有背后对象的映射（共享映射、私有的文件映射）：页缓存里的页
+            return mmx::fault(*self, &v, page, write);
         }
-        let p = pod(self.sh);
-        if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
-            return Err(());
-        }
-        match m.asp.map_new(page, prot_flags(v.prot)) {
-            Ok(_) => Ok(true),
-            Err(_) => Err(()),
+        let pa = swp::get_page(*self)?;
+        match self.m().asp.map(page, pa, prot_flags(v.prot)) {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                crate::mm::free(pa);
+                Err(())
+            }
         }
     }
 
@@ -817,6 +859,8 @@ impl LProc {
             return Err(EFAULT);
         }
         let mut a = va & !4095;
+        // 这一段在系统调用读写完之前不被回收（linuxswap.rs）
+        swp::pin(self.m, a, end);
         while a < end {
             match self.fault_in(a, write, false) {
                 Ok(true) => {}
@@ -825,7 +869,13 @@ impl LProc {
                     self.t().bus = false;
                     return Err(EFAULT);
                 }
-                Err(()) => return Err(ENOMEM),
+                Err(()) => {
+                    // 节点内存不够时系统调用直接 ENOMEM（不在系统调用中间等别人的内存）
+                    let t = self.t();
+                    t.oom_wait = false;
+                    t.oom_node = false;
+                    return Err(ENOMEM);
+                }
             }
             a += 4096;
         }
@@ -900,6 +950,8 @@ impl LProc {
     /// 拆掉 `[s, e)` 的映射，页还给帧分配器；地址空间有别的线程共用时先做 TLB 击落
     fn unmap_range(&self, s: u64, e: u64) {
         let m = self.m();
+        // 换出去的页：放掉交换区的槽
+        swp::drop_range(m, s, e);
         let mut freed = Vec::new();
         let mut a = s & !4095;
         while a < e {
@@ -1189,14 +1241,7 @@ fn proc_files(fs: &mut Fs, limit: u64) {
             crate::clock::tsc_per_ms() / 1000
         ));
     }
-    let kb = limit >> 10;
-    let free = (crate::mm::free_bytes() >> 10).min(kb);
-    // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
-    let cached = crate::vfs::page_cache().2 as u64 * 4;
-    let shmem = crate::mm::shared_pages() * 4;
-    let meminfo = format!(
-        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
-    );
+    let meminfo = meminfo(limit, 0, 0, 0);
     let now = crate::rtc::unix_now();
     for (path, body) in [
         ("cpuinfo", cpuinfo),
@@ -1212,10 +1257,79 @@ fn proc_files(fs: &mut Fs, limit: u64) {
         ("filesystems", "nodev\tproc\nnodev\ttmpfs\n".to_string()),
         ("sys/kernel/pid_max", "4194304\n".to_string()),
         ("sys/kernel/osrelease", "6.1.0-agent-kernel\n".to_string()),
-        ("sys/vm/overcommit_memory", "0\n".to_string()),
+        (
+            "sys/vm/overcommit_memory",
+            format!(
+                "{}\n",
+                swp::OVERCOMMIT.load(core::sync::atomic::Ordering::Relaxed)
+            ),
+        ),
+        (
+            "sys/vm/overcommit_ratio",
+            format!(
+                "{}\n",
+                swp::OVERCOMMIT_RATIO.load(core::sync::atomic::Ordering::Relaxed)
+            ),
+        ),
+        ("sys/vm/swappiness", "60\n".to_string()),
     ] {
         put_file(fs, &format!("/proc/{path}"), body.as_bytes(), now);
     }
+}
+
+/// `/proc/meminfo`：MemTotal 是 Pod 的内存上限（和 LXCFS 一样按容器看），MemFree 是上限里还剩的
+/// （不超过节点的空闲内存），SwapTotal / SwapFree 是 Pod 的交换区份额和还剩的；CommitLimit / Committed_AS
+/// 是整个节点的（overcommit，见 linuxswap.rs）。`resident` / `swapped` / `swap_limit` 是页数。
+fn meminfo(limit: u64, resident: u64, swapped: u64, swap_limit: u64) -> String {
+    let kb = limit >> 10;
+    let free = (crate::mm::free_bytes() >> 10)
+        .min(kb)
+        .min(kb.saturating_sub(resident * 4));
+    // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
+    let cached = crate::vfs::page_cache().2 as u64 * 4;
+    let shmem = crate::mm::shared_pages() * 4;
+    format!(
+        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\n",
+        swap_limit * 4,
+        swap_limit.saturating_sub(swapped) * 4,
+        swp::commit_limit() * 4,
+        swp::committed() * 4,
+    )
+}
+
+/// 会变的整个 Pod（或节点）的 /proc 文件：meminfo、vmstat、swaps（打开时重新生成）
+fn proc_global(sh: Sh, path: &str) {
+    let p = pod(sh);
+    let now = crate::rtc::unix_now();
+    let body = match path {
+        "/proc/meminfo" => meminfo(p.limit, p.mem_pages(), swp::pod_swapped(sh), p.swap_limit),
+        "/proc/vmstat" => {
+            use core::sync::atomic::Ordering::Relaxed;
+            format!(
+                "nr_free_pages {}\npswpin {}\npswpout {}\npgsteal_anon {}\npgsteal_file {}\noom_kill {}\n",
+                crate::mm::free_pages(),
+                crate::swap::IN.load(Relaxed),
+                crate::swap::OUT.load(Relaxed),
+                swp::STEAL_ANON.load(Relaxed),
+                swp::STEAL_FILE.load(Relaxed),
+                swp::OOM_KILLS.load(Relaxed),
+            )
+        }
+        "/proc/swaps" => {
+            let mut t = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+            if crate::swap::enabled() {
+                let total = crate::swap::total_pages();
+                t.push_str(&format!(
+                    "/dev/vdb                                partition\t{}\t\t{}\t\t-2\n",
+                    total * 4,
+                    (total - crate::swap::free_pages()) * 4
+                ));
+            }
+            t
+        }
+        _ => return,
+    };
+    put_file(&mut p.fs, path, body.as_bytes(), now);
 }
 
 /// 和 kubelet 一样由运行时管的 `/etc/hostname`、`/etc/hosts`（加上 hostAliases）、`/etc/resolv.conf`（控制面按
@@ -1413,6 +1527,9 @@ pub fn run_ctr(
         pcache: Default::default(),
         inotify: Default::default(),
         unix_shared: opts.unix,
+        swap_limit: swp::swap_limit(img),
+        oom_base: swp::oom_base(img),
+        swap_owner: crate::swap::new_owner(),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1425,7 +1542,15 @@ pub fn run_ctr(
     if let Some(ip) = pod_ip {
         crate::nat::set_policy(ip, self::host(sh).egress_policy());
     }
+    // 页回收和 OOM killer 看得到这个 Pod（并发运行时的 Pod：kswapd 拿的是同一把大锁）
+    let registered = spec.rt.is_some();
+    if registered {
+        swp::register(sh);
+    }
     let r = run_pod(sh, spec, img, opts.drain);
+    if registered {
+        swp::unregister(sh);
+    }
     if let Some(ip) = pod_ip {
         crate::nat::set_policy(ip, None);
     }
@@ -1475,6 +1600,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
     p.mms.push(mm);
     let mut g = new_group(1, 0, 1, 1, files, l.exe, l.argv, [Action::default(); 65]);
     g.threads.push(1);
+    g.oom_adj = p.oom_base;
     p.groups.insert(1, g);
     let mut th = l.th;
     th.ctx.rflags = 0x202;
@@ -1813,6 +1939,7 @@ fn task_main(sh: Sh, tid: u32) {
                     tick(sh, true);
                 }
                 syscall(lp);
+                swp::unpin();
                 let p = pod(sh);
                 p.kick();
                 if p.io.overflow {
@@ -1825,8 +1952,11 @@ fn task_main(sh: Sh, tid: u32) {
                 cr2,
                 rip,
             } => {
-                match lp.fault_in(cr2, error & 2 != 0, error & 16 != 0) {
-                    Ok(true) => {}
+                swp::pin(lp.m, cr2 & !4095, (cr2 & !4095) + 4096);
+                let r = lp.fault_in(cr2, error & 2 != 0, error & 16 != 0);
+                swp::unpin();
+                match r {
+                    Ok(true) => lp.t().oom_since = 0,
                     Ok(false) if core::mem::take(&mut lp.t().bus) => {
                         // 共享文件映射里文件末尾以后的页
                         force_signal(
@@ -1845,6 +1975,31 @@ fn task_main(sh: Sh, tid: u32) {
                             sig::SEGV_MAPERR
                         };
                         force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
+                    }
+                    Err(()) if core::mem::take(&mut lp.t().oom_wait) => {
+                        // 节点内存不够、OOM killer 杀了别的进程：放开大锁等它的内存放出来，再试这条指令
+                        let now = crate::clock::millis();
+                        let t = lp.t();
+                        if t.oom_since == 0 {
+                            t.oom_since = now;
+                        }
+                        if now - t.oom_since > 10_000 {
+                            fatal(
+                                sh,
+                                "OOMKilled: the node ran out of memory (waited 10 s for the OOM killer's victim)".into(),
+                                137,
+                            );
+                        } else {
+                            p.rt.unlock();
+                            crate::sched::sleep_ms(20);
+                            p.rt.lock();
+                        }
+                    }
+                    Err(()) if core::mem::take(&mut lp.t().oom_node) => {
+                        // OOM killer 挑中了这个进程（已经杀了），或者没有能杀的
+                        if !lp.t().kill && pod(sh).fatal.is_none() {
+                            fatal(sh, "OOMKilled: the node ran out of memory".into(), 137);
+                        }
                     }
                     Err(()) => {
                         let why = format!(
@@ -2490,9 +2645,10 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
         // 新的地址空间：写时复制（父子共用所有的页，私有页两边都只读，谁先写谁复制一份）
         let pm = lp.m();
         let used = pm.asp.tables;
-        if p.limit_pages() > 0 && p.mem_pages() + used > p.limit_pages() {
-            return Err(ENOMEM);
-        }
+        // 子进程的页表算在 Pod 头上：在上限边上时先换出冷页腾地方（linuxswap.rs），腾不出来才 ENOMEM
+        swp::charge(lp.sh, used).map_err(|_| ENOMEM)?;
+        let p = pod(lp.sh);
+        let pm = lp.m();
         let (asp, downgraded) = pm.asp.clone_cow().ok_or(ENOMEM)?;
         // 父进程别的线程在别的 CPU 上可能还缓存着可写的映射
         if downgraded && pm.refs > 1 {
@@ -2535,6 +2691,7 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
             g.acts,
         );
         ng.threads.push(tid);
+        ng.oom_adj = g.oom_adj;
         p.groups.insert(tid, ng);
         tid
     };
@@ -2735,6 +2892,10 @@ fn syscall(lp: LProc) {
 
 /// /proc/self/… 换成 /proc/<pid>/…，按需生成会变的文件（maps、status、cmdline、stat）
 fn proc_path(lp: LProc, path: &str) -> String {
+    if matches!(path, "/proc/meminfo" | "/proc/vmstat" | "/proc/swaps") {
+        proc_global(lp.sh, path);
+        return path.to_string();
+    }
     let pid = lp.pid();
     let path = if let Some(r) = path
         .strip_prefix("/proc/self/")
@@ -2770,11 +2931,12 @@ fn proc_path(lp: LProc, path: &str) -> String {
     let g = lp.g();
     let name = g.exe.rsplit('/').next().unwrap_or("").to_string();
     let status = format!(
-        "Name:\t{name}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\n",
+        "Name:\t{name}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{gg}\t{gg}\t{gg}\t{gg}\nThreads:\t{}\nVmRSS:\t{} kB\nVmSwap:\t{} kB\n",
         if g.stopped { "T (stopped)" } else { "R (running)" },
         g.ppid,
         g.threads.len(),
         lp.m().asp.charged() * 4,
+        lp.m().asp.swapped * 4,
         u = p.fs.uid,
         gg = p.fs.gid,
     );
@@ -2792,6 +2954,33 @@ fn proc_path(lp: LProc, path: &str) -> String {
         g.threads.len()
     );
     let base = format!("/proc/{pid}");
+    // oom_score_adj 可以写（调高；写的值在 OOM killer 挑进程、下次打开时读回来），oom_score 只读
+    swp::sync_adj(lp.sh, pid);
+    let p = pod(lp.sh);
+    let adj = p.groups.get(&pid).map(|g| g.oom_adj).unwrap_or(0);
+    {
+        let path = format!("{base}/oom_score_adj");
+        let (dir, file) = path.rsplit_once('/').unwrap();
+        let d = p.fs.mem.mkdir_p(dir, now);
+        let _ = p.fs.mem.unlink_name(d, file);
+        let _ = p.fs.mem.create(
+            d,
+            file,
+            ak_linux::memfs::Node::File(format!("{adj}\n").into_bytes()),
+            0o644,
+            p.fs.uid,
+            p.fs.gid,
+            now,
+        );
+    }
+    let score = swp::oom_score(lp.sh, pid);
+    let p = pod(lp.sh);
+    put_file(
+        &mut p.fs,
+        &format!("{base}/oom_score"),
+        format!("{score}\n").as_bytes(),
+        now,
+    );
     put_file(&mut p.fs, &format!("{base}/maps"), maps.as_bytes(), now);
     put_file(&mut p.fs, &format!("{base}/status"), status.as_bytes(), now);
     put_file(&mut p.fs, &format!("{base}/cmdline"), &cmdline, now);
@@ -3671,6 +3860,9 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                         .iter()
                         .any(|v| v.start < new_top && old_top < v.end && v.start >= old_top)
                 {
+                    return Ok(Ok(m.brk as i64));
+                }
+                if !swp::may_commit((new_top - old_top) / 4096) {
                     return Ok(Ok(m.brk as i64));
                 }
                 let start = m.brk_start.div_ceil(4096) * 4096;
@@ -4653,6 +4845,43 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
         }
         return Ok(start as i64);
     }
+    // 私有的文件映射：内存文件系统和节点磁盘上的文件按需从文件读（借页缓存的页，写时复制）；
+    // 控制面那一侧的卷每次读都是链路上的一来一回，还是映射时整段读进来
+    if flags & MAP_ANONYMOUS == 0 {
+        let p = pod(sh);
+        let lazy = match p.fs.file_key(&lp.g().files, fd as i32) {
+            Some(k @ ak_linux::fs::FileKey::Mem(_)) => Some(k),
+            Some(k @ ak_linux::fs::FileKey::Vol(m, _)) if m < p.spec.mounts.len() => Some(k),
+            _ => None,
+        };
+        if let Some(key) = lazy {
+            let readable = lp
+                .g()
+                .files
+                .get(fd as i32)
+                .map(|f| f.borrow().flags & lfs::O_ACCMODE != lfs::O_WRONLY)
+                .unwrap_or(false);
+            if !readable {
+                return Err(EACCES);
+            }
+            if prot & PROT_WRITE != 0 && !swp::may_commit(size / 4096) {
+                return Err(ENOMEM);
+            }
+            mmx::before_io(lp, fd as i32);
+            let obj = p.pcache.new_obj(Some(key));
+            for (s, e) in m
+                .vmas
+                .insert_ext(start, start + size, prot, false, obj, off / 4096)
+            {
+                lp.unmap_range(s, e);
+            }
+            return Ok(start as i64);
+        }
+    }
+    // 私有可写的映射、共享的匿名映射要算进承诺量（overcommit）
+    if (prot & PROT_WRITE != 0 || shared) && !swp::may_commit(size / 4096) {
+        return Err(ENOMEM);
+    }
     let data = if flags & MAP_ANONYMOUS == 0 {
         let p = pod(sh);
         Some(p.fs.file_bytes(
@@ -4682,11 +4911,18 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
         let p = pod(sh);
         let mut va = start;
         let mut i = 0;
+        let _ = p;
         while i < data.len() {
-            if p.limit_pages() > 0 && p.mem_pages() + 1 > p.limit_pages() {
+            let pa = swp::get_page(lp).map_err(|_| {
+                let t = lp.t();
+                t.oom_wait = false;
+                t.oom_node = false;
+                ENOMEM
+            })?;
+            if m.asp.map(va, pa, W | NX).is_err() {
+                crate::mm::free(pa);
                 return Err(ENOMEM);
             }
-            m.asp.map_new(va, W | NX).map_err(|_| ENOMEM)?;
             let k = (data.len() - i).min(4096);
             asp_write(&m.asp, va, &data[i..i + k]).map_err(|_| EFAULT)?;
             m.asp.set_prot(va, prot_flags(prot), prot != 0);
@@ -4709,5 +4945,7 @@ mod net;
 mod podrun;
 #[path = "linuxrelay.rs"]
 mod relay;
+#[path = "linuxswap.rs"]
+mod swp;
 #[path = "linuxunix.rs"]
 mod unixsock;

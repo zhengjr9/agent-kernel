@@ -184,6 +184,37 @@ fn alloc_locked(fr: &mut Frames, end: u64) -> Option<u64> {
     None
 }
 
+/// 给用户程序的页留出的余量：空闲页少于这么多时用户页分配失败（回收、OOM 由调用方处理），
+/// 内核自己（页表、堆扩展、设备缓冲区）还有页可用
+pub fn user_reserve() -> u64 {
+    (TOTAL.load(Ordering::Relaxed) / 64).max(2048)
+}
+
+/// 给用户程序分配一页（不清零）：空闲页不到 [`user_reserve`] 时返回 None
+pub fn alloc_user() -> Option<u64> {
+    if FREE.load(Ordering::Relaxed) <= user_reserve() {
+        return None;
+    }
+    alloc()
+}
+
+/// 给用户程序分配一页并清零（见 [`alloc_user`]）
+pub fn alloc_user_zeroed() -> Option<u64> {
+    let pa = alloc_user()?;
+    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE as usize) };
+    Some(pa)
+}
+
+/// 空闲的页数
+pub fn free_pages() -> u64 {
+    FREE.load(Ordering::Relaxed)
+}
+
+/// 可用内存的总页数
+pub fn total_pages() -> u64 {
+    TOTAL.load(Ordering::Relaxed)
+}
+
 /// 分配一页并清零。
 pub fn alloc_zeroed() -> Option<u64> {
     let pa = alloc()?;

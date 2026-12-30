@@ -513,6 +513,9 @@ pub struct Process {
     /// 用户态的 FS 基址（Linux 程序用 arch_prctl(ARCH_SET_FS) 设的 TLS 指针；每次进用户态写进 MSR）
     pub fs_base: u64,
     pub gs_base: u64,
+    /// 堆（`grow`）和栈里答应了、还没碰过的页（按需分页：第一次访问时缺页才分配；内存上限按
+    /// “已经映射的 + 答应了还没映射的”检查，和 overcommit 的严格模式一样，所以 grow 照旧在超出上限时失败）
+    pub lazy: u64,
 }
 
 #[derive(Debug)]
@@ -543,6 +546,7 @@ impl Process {
             gid: 0,
             fs_base: 0,
             gs_base: 0,
+            lazy: STACK_PAGES,
         };
         let img = crate::elf::load(elf, &mut p.asp).map_err(|e| {
             if e.contains("out of memory") {
@@ -551,12 +555,7 @@ impl Process {
                 SpawnErr::Bad(e)
             }
         })?;
-        p.check_limit()?;
-        for i in 0..STACK_PAGES {
-            p.asp
-                .map_new(STACK_TOP - (i + 1) * 4096, W | NX)
-                .map_err(|_| SpawnErr::NoMemory)?;
-        }
+        // 栈（STACK_PAGES 页）按需分配：下面写 argv / envp 时碰到的页才映射
         p.check_limit()?;
         // 栈布局（从高往低）：字符串区、对齐、auxv(AT_NULL)、envp、NULL、argv、NULL、argc
         let mut sp = STACK_TOP;
@@ -604,10 +603,43 @@ impl Process {
     }
 
     fn check_limit(&self) -> Result<(), SpawnErr> {
-        if self.mem_limit > 0 && self.mem_pages() > self.mem_limit {
+        if self.mem_limit > 0 && self.mem_pages() + self.lazy > self.mem_limit {
             return Err(SpawnErr::OverLimit);
         }
         Ok(())
+    }
+
+    /// 按需分页：`va` 落在堆（`grow` 答应的范围）或栈里、还没映射，就补一页清零的可写内存。
+    /// 返回 true 表示这一页现在映射着。
+    pub fn fault_in(&mut self, va: u64) -> bool {
+        let page = va & !4095;
+        if self.asp.translate(page).is_some() {
+            return true;
+        }
+        let in_heap = (HEAP_BASE..self.heap_end).contains(&page);
+        let in_stack = (STACK_TOP - STACK_PAGES * 4096..STACK_TOP).contains(&page);
+        if !in_heap && !in_stack {
+            return false;
+        }
+        if self.asp.map_new(page, W | NX).is_err() {
+            return false;
+        }
+        self.lazy = self.lazy.saturating_sub(1);
+        true
+    }
+
+    /// 系统调用要访问的用户内存：堆和栈里还没碰过的页先补上
+    fn touch(&mut self, va: u64, len: usize) {
+        let Some(end) = va.checked_add(len as u64) else {
+            return;
+        };
+        let mut a = va & !4095;
+        while a < end {
+            if !self.fault_in(a) {
+                return;
+            }
+            a += 4096;
+        }
     }
 
     /// 进用户态跑，直到陷入。`slice_ms` 是这次的时间片（0 表示不设计时器）。
@@ -636,11 +668,12 @@ impl Process {
         self.cpu_tsc * 1000 / crate::clock::tsc_per_ms().max(1)
     }
 
-    /// 从用户内存读 `len` 字节：每一页都必须是映射了的用户页，否则返回 None（EFAULT）。
-    pub fn read_user(&self, va: u64, len: usize) -> Option<Vec<u8>> {
+    /// 从用户内存读 `len` 字节：每一页都必须是映射了的用户页（堆和栈里没碰过的页先补上），否则返回 None（EFAULT）。
+    pub fn read_user(&mut self, va: u64, len: usize) -> Option<Vec<u8>> {
         if len > 16 << 20 {
             return None;
         }
+        self.touch(va, len);
         let mut out = Vec::with_capacity(len);
         let mut a = va;
         while out.len() < len {
@@ -654,6 +687,7 @@ impl Process {
 
     /// 写用户内存：每一页都必须是映射了的、可写的用户页。
     pub fn write_user(&mut self, va: u64, data: &[u8]) -> Result<(), ()> {
+        self.touch(va, data.len());
         let mut done = 0;
         while done < data.len() {
             let a = va.checked_add(done as u64).ok_or(())?;
@@ -668,23 +702,19 @@ impl Process {
         Ok(())
     }
 
-    /// 扩大堆：映射 `bytes`（向上取整到页）清零的可写内存，返回这段的起始地址。
+    /// 扩大堆：答应 `bytes`（向上取整到页）清零的可写内存，返回这段的起始地址。页不马上分配：
+    /// 第一次访问时缺页补上（[`Process::fault_in`]）。答应的加上已经映射的超过内存上限时失败。
     pub fn grow(&mut self, bytes: u64) -> Result<u64, MapErr> {
         let pages = bytes.div_ceil(4096);
         if pages > (1 << 20) {
             return Err(MapErr::NoMemory);
         }
-        if self.mem_limit > 0 && self.mem_pages() + pages > self.mem_limit {
+        if self.mem_limit > 0 && self.mem_pages() + self.lazy + pages > self.mem_limit {
             return Err(MapErr::NoMemory);
         }
         let start = self.heap_end;
-        for i in 0..pages {
-            self.asp.map_new(start + i * 4096, W | NX)?;
-            if self.mem_limit > 0 && self.mem_pages() > self.mem_limit {
-                return Err(MapErr::NoMemory);
-            }
-        }
         self.heap_end += pages * 4096;
+        self.lazy += pages;
         Ok(start)
     }
 }

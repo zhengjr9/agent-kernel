@@ -46,6 +46,7 @@ mod selftest;
 mod serial;
 mod smp;
 mod svm;
+mod swap;
 mod sync;
 mod syscall;
 mod utimer;
@@ -288,6 +289,51 @@ impl Platform for KernelPlatform {
     }
 }
 
+extern "C" {
+    /// boot.rs 的临时 IDT 接住的 NMI 数
+    static ak_early_nmis: u64;
+}
+
+/// 命令行有 `earlynmi=1` 时（直接读 PVH 的 start_info，这时还没有堆）经 xAPIC 的 ICR 给自己发一个 NMI，
+/// 等临时 IDT 的处理计上数。启动页表把 APIC 那 2 MiB 映射成了不可缓存（boot.rs）。
+fn early_nmi_test(start_info: u64) -> bool {
+    let cmdline = unsafe { core::ptr::read_volatile((start_info + 24) as *const u64) };
+    if cmdline == 0 || cmdline >= 1 << 30 {
+        return false;
+    }
+    let want = b"earlynmi=1";
+    let mut found = false;
+    let mut i = 0u64;
+    unsafe {
+        while i < 4096 && core::ptr::read_volatile((cmdline + i) as *const u8) != 0 {
+            if (0..want.len() as u64).all(|k| {
+                core::ptr::read_volatile((cmdline + i + k) as *const u8) == want[k as usize]
+            }) {
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            return false;
+        }
+        let apic = 0xFEE0_0000u64;
+        // 软件打开 APIC（SVR 第 8 位），发 NMI 给自己（目的简写 self、送达方式 NMI、assert）
+        let svr = (apic + 0xF0) as *mut u32;
+        core::ptr::write_volatile(svr, core::ptr::read_volatile(svr) | 0x1FF);
+        core::ptr::write_volatile((apic + 0x310) as *mut u32, 0);
+        core::ptr::write_volatile((apic + 0x300) as *mut u32, 0x0004_4400);
+        let mut spins = 0u64;
+        while core::ptr::read_volatile(core::ptr::addr_of!(ak_early_nmis)) == 0
+            && spins < 100_000_000
+        {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     // GS 基址指向每 CPU 数据（调度器、锁都靠它），所以最先做
@@ -302,7 +348,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "ak-kernel {} — AI Native Agent kernel (x86_64)",
         env!("CARGO_PKG_VERSION")
     );
+    // 测试：装 IDT 之前给自己发一个 NMI（boot.rs 的临时 IDT 接住它）
+    let early_test = early_nmi_test(start_info);
     idt::init();
+    let early = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ak_early_nmis)) };
+    if early > 0 || early_test {
+        println!(
+            "[boot] {early} NMI(s) before the IDT was loaded, handled by the early boot IDT{}",
+            if early_test {
+                " (earlynmi=1 sent one)"
+            } else {
+                ""
+            }
+        );
+    }
     heap::HEAP.init();
     clock::init();
     let boot = pvh::parse(start_info);
@@ -449,9 +508,32 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         } else {
             sandbox::Backend::Svm
         };
-        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes) {
+        // 槽数（同时跑几个 L2 guest）：AMD 上按 CPU 数（guest 在任何 CPU 上跑），模板和私有页池加起来
+        // 最多占一半内存，命令行 `l2slots=N` 可以改；Intel 上一个（只在启动处理器上）
+        let want = match boot.arg("l2slots").and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) => n,
+            None if backend == sandbox::Backend::Svm => {
+                let room = (boot.ram_bytes / 2).saturating_sub(sandbox::GUEST_SIZE);
+                ncpu_madt.min((room / sandbox::POOL_SIZE) as usize).max(1)
+            }
+            None => 1,
+        };
+        let want = if backend == sandbox::Backend::Vmx {
+            1
+        } else {
+            want
+        };
+        match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes, want) {
             Ok(r) => {
-                println!("[l2]   sandbox runtime ready (runtimeClassName: l2)");
+                println!(
+                    "[l2]   sandbox runtime ready (runtimeClassName: l2, {} guest slot(s){})",
+                    r.slots,
+                    if backend == sandbox::Backend::Svm {
+                        ", any cpu"
+                    } else {
+                        ", boot cpu"
+                    }
+                );
                 runtime = Some(r);
             }
             Err(e) => {
@@ -501,6 +583,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             l2 = l2_nmi_selftest(rt);
             println!(
                 "[vmtest] {} (NMIs while in L2)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    // 几个 L2 guest 同时跑（AMD：每个槽自己的第二层页表、私有页池和 VMCB，在别的 CPU 上），
+    // guest 里的长计算被时钟中断打断退出到 L1（调度器能抢占它）
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2_multi_selftest(rt);
+            println!(
+                "[vmtest] {} (several L2 guests at once)",
                 if l2 == "pass" { "PASS" } else { "FAIL" }
             );
         }
@@ -569,7 +662,32 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // 本地磁盘：有 virtio-blk 就挂上 akfs v2（空盘格式化，v1 盘迁移，没做完的事务重放）
     let mut disk_mb = 0;
     let mut crash = None;
-    if let Some(b) = virtio_blk::VirtioBlk::probe() {
+    // 交换区：第 0 页开头是 `AKSWAP01` 的那块盘（swap.rs）；别的第一块盘是 akfs 的数据盘
+    let mut data_disk = None;
+    linux::configure_memory(
+        boot.arg("swapbehavior"),
+        boot.arg("overcommit"),
+        boot.arg("overcommit_ratio"),
+    );
+    for i in 0..virtio_blk::MAX_DEVS {
+        let Some(mut b) = virtio_blk::VirtioBlk::probe_nth(i) else {
+            break;
+        };
+        if swap::is_swap(&mut b) && !swap::enabled() {
+            let mb = b.sectors * 512 >> 20;
+            let slots = swap::init(b);
+            println!(
+                "[swap] virtio-blk #{i}: {mb} MiB swap area ({slots} pages; swapbehavior {}, overcommit {})",
+                if linux::swap_behavior_none() { "NoSwap" } else { "LimitedSwap" },
+                linux::overcommit_mode()
+            );
+            devices.push("swap".into());
+        } else if data_disk.is_none() {
+            data_disk = Some(b);
+        }
+    }
+    linux::start_reclaim();
+    if let Some(b) = data_disk {
         let (sectors, flush, irq) = (b.sectors, b.flush, b.irq);
         match vfs::mount_disk(b) {
             Ok(info) => {
@@ -875,6 +993,96 @@ fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
         "[l2nmi] {:?}: {} NMIs sent to the L2 cpu, {exits} NMI exits handled in L1 -> {}",
         r.as_ref().map(|e| (e.out.clone(), e.result.clone())),
         SENT.load(Ordering::Relaxed),
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn l2_multi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
+    use ak_agent::Isolator;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    struct NoHost;
+    impl ak_vm::Host for NoHost {
+        fn call(
+            &mut self,
+            tool: ak_vm::Tool,
+            _args: alloc::vec::Vec<ak_vm::Value>,
+        ) -> Result<Option<ak_vm::Value>, String> {
+            Err(alloc::format!("{} not available", tool.name()))
+        }
+    }
+    if rt.slots < 2 || sched::ncpus() < 2 || !rt.any_cpu() {
+        println!(
+            "[l2multi] skipped ({} slot(s), {} cpu(s), any cpu: {})",
+            rt.slots,
+            sched::ncpus(),
+            rt.any_cpu()
+        );
+        return "pass";
+    }
+    let Some(other) = rt.split() else {
+        println!("[l2multi] no free slot -> fail");
+        return "fail";
+    };
+    // 运行时句柄只在这个线程里用（Box<dyn Isolator> 不是 Send）
+    struct SendIso(alloc::boxed::Box<dyn Isolator>);
+    unsafe impl Send for SendIso {}
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    static OK: AtomicUsize = AtomicUsize::new(0);
+    static CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static INTR0: AtomicU64 = AtomicU64::new(0);
+    let lim = ak_vm::Limits {
+        fuel: 50_000_000,
+        ..ak_vm::Limits::default()
+    };
+    let intr0 = sandbox::L2_INTR_EXITS.load(Ordering::Relaxed);
+    INTR0.store(intr0, Ordering::Relaxed);
+    let boxed = SendIso(other);
+    let lim2 = lim.clone();
+    sched::spawn("l2-slot1", 1, Some(1), move || {
+        let mut b = boxed;
+        CPU.store(sched::this_cpu(), Ordering::Relaxed);
+        let r = b.0.run(
+            "0 300000 0 do i 2 * + loop \"slot1: \" emit .",
+            &[],
+            &lim2,
+            &mut NoHost,
+        );
+        if matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot1: 89999700000 ") {
+            OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            println!("[l2multi] slot 1: {:?}", r.map(|e| (e.out, e.result)));
+        }
+        drop(b);
+        DONE.fetch_add(1, Ordering::Release);
+    });
+    let r = rt.run(
+        "0 300000 0 do i + loop \"slot0: \" emit .",
+        &[],
+        &lim,
+        &mut NoHost,
+    );
+    let main_ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "slot0: 44999850000 ");
+    if !main_ok {
+        println!("[l2multi] slot 0: {:?}", r.map(|e| (e.out, e.result)));
+    }
+    while DONE.load(Ordering::Acquire) == 0 {
+        sched::sleep_ms(5);
+    }
+    let both = sandbox::L2_MAX_RUNNING.load(Ordering::Relaxed);
+    let intr = sandbox::L2_INTR_EXITS.load(Ordering::Relaxed) - intr0;
+    let cpu = CPU.load(Ordering::Relaxed);
+    // 句柄扔掉以后槽空出来，可以再分
+    let again = rt.split().is_some();
+    let ok =
+        main_ok && OK.load(Ordering::Relaxed) == 1 && both >= 2 && cpu == 1 && intr > 0 && again;
+    println!(
+        "[l2multi] {} slot(s): two guests at once (max running {both}), the second on cpu {cpu}, {intr} timer-interrupt exits to L1, slot reusable: {again} -> {}",
+        rt.slots,
         if ok { "pass" } else { "fail" }
     );
     if ok {

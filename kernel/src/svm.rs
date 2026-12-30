@@ -70,6 +70,7 @@ pub fn probe_and_enable() -> SvmStatus {
         let f = __cpuid(0x8000_000A);
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, core::ptr::addr_of!(HSAVE) as u64);
+        SVM_ON.store(true, core::sync::atomic::Ordering::Relaxed);
         SvmStatus {
             state: "on",
             nested_paging: f.edx & 1 != 0,
@@ -288,63 +289,120 @@ const EXIT_MSR: u64 = 0x7C;
 /// 拦截 NMI（第 3 个拦截字的 bit 1）和它的退出码
 const I_NMI: u32 = 1 << 1;
 const EXIT_NMI: u64 = 0x61;
+/// 拦截外部中断（bit 0）和它的退出码：guest 跑长计算时时钟中断也让它退出，L1 的调度器能抢占这个线程
+const I_INTR: u32 = 1 << 0;
+const EXIT_INTR: u64 = 0x60;
+/// V_INTR_MASKING（0x60 处的第 24 位）：guest 的 RFLAGS.IF 只管虚拟中断，物理中断按宿主的 IF
+const C_VINTR: usize = 0x060;
+
+/// 每个沙箱槽一个 VMCB（sandbox.rs 的 [`MAX_SLOTS`](crate::sandbox::MAX_SLOTS)）：几个 L2 guest 同时跑，
+/// 各在自己的 CPU 上；VMCB 不绑 CPU，线程换了 CPU 照样 VMRUN（宿主状态存在那个 CPU 自己的 HSAVE 里，
+/// 每次 VMRUN 都刷掉这个 ASID 的 TLB）
+static mut SB_VMCB: [Page; crate::sandbox::MAX_SLOTS] =
+    [const { Page([0; 4096]) }; crate::sandbox::MAX_SLOTS];
+
+/// 一个槽的 VMCB
+#[derive(Clone, Copy)]
+struct V(*mut u8);
+impl V {
+    unsafe fn of(slot: usize) -> V {
+        V((*core::ptr::addr_of_mut!(SB_VMCB))[slot].0.as_mut_ptr())
+    }
+    unsafe fn w16(self, off: usize, v: u16) {
+        (self.0.add(off) as *mut u16).write_volatile(v)
+    }
+    unsafe fn w32(self, off: usize, v: u32) {
+        (self.0.add(off) as *mut u32).write_volatile(v)
+    }
+    unsafe fn w64(self, off: usize, v: u64) {
+        (self.0.add(off) as *mut u64).write_volatile(v)
+    }
+    unsafe fn r64(self, off: usize) -> u64 {
+        (self.0.add(off) as *const u64).read_volatile()
+    }
+    unsafe fn seg(self, off: usize, sel: u16, attrib: u16, limit: u32, base: u64) {
+        self.w16(off, sel);
+        self.w16(off + 2, attrib);
+        self.w32(off + 4, limit);
+        self.w64(off + 8, base);
+    }
+}
+
+/// BSP 上 SVM 开着
+static SVM_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 开了 SVM 的应用处理器数
+pub static SVM_APS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 应用处理器上线时（smp.rs）：启动处理器开了 SVM 的话这个 CPU 也开（EFER.SVME、自己的 HSAVE 页），
+/// L2 guest 就能在任何 CPU 上跑
+pub fn enable_ap() {
+    if !SVM_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(hsave) = crate::mm::alloc_zeroed() else {
+        return;
+    };
+    unsafe {
+        wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SVME);
+        wrmsr(MSR_VM_HSAVE_PA, hsave);
+    }
+    SVM_APS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 
 // PML4 + PDPT + PD + 32 个 PT（4 KiB 页，64 MiB）
 static mut SB_IOPM: [Page; 3] = [Page([0xFF; 4096]), Page([0xFF; 4096]), Page([0xFF; 4096])];
 static mut SB_MSRPM: [Page; 2] = [Page([0xFF; 4096]), Page([0xFF; 4096])];
 
-/// 嵌套页表：guest 物理 [0, size) → 宿主物理 [base, base+size)，4 KiB 页。
-unsafe fn build_sandbox_npt(_base: u64, _size: u64) -> u64 {
-    // 第二层页表由 sandbox 维护（写时复制，4 KiB 粒度）
-    crate::sandbox::slpt_root()
-}
-
-/// 准备一个 64 位长模式的 guest：页表、GDT、IDT 都是 guest 自己那份内核副本里的。
-pub unsafe fn sandbox_setup(e: &crate::sandbox::Entry, base: u64, size: u64) -> Result<(), u64> {
-    let v = vmcb();
-    core::ptr::write_bytes(v, 0, 4096);
-    // NMI 退出：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）
-    w32(
+/// 准备一个 64 位长模式的 guest（槽 `slot`）：页表、GDT、IDT 都是 guest 自己那份内核副本里的。
+pub unsafe fn sandbox_setup(slot: usize, e: &crate::sandbox::Entry) -> Result<(), u64> {
+    let v = V::of(slot);
+    core::ptr::write_bytes(v.0, 0, 4096);
+    // NMI 退出：打在 L2 里的 NMI 由 L1 处理（崩溃时停 CPU 的 NMI 也停得下来）；外部中断退出：
+    // 时钟中断让 guest 退出，L1 处理它（调度器可以抢占这个线程，换别的线程或者把它挪到别的 CPU）
+    v.w32(
         C_INTERCEPT_MISC1,
-        I_HLT | I_SHUTDOWN | I_IOIO | I_MSR | I_NMI,
+        I_HLT | I_SHUTDOWN | I_IOIO | I_MSR | I_NMI | I_INTR,
     );
-    w32(C_INTERCEPT_MISC2, I_VMRUN | I_VMMCALL);
-    w64(C_IOPM_PA, core::ptr::addr_of!(SB_IOPM) as u64);
-    w64(C_MSRPM_PA, core::ptr::addr_of!(SB_MSRPM) as u64);
-    w32(C_ASID, 1);
-    v.add(C_TLB_CONTROL).write_volatile(1);
-    w64(C_NP_ENABLE, 1);
-    w64(C_NCR3, build_sandbox_npt(base, size));
+    v.w32(C_INTERCEPT_MISC2, I_VMRUN | I_VMMCALL);
+    v.w32(C_VINTR, 1 << 24);
+    v.w64(C_IOPM_PA, core::ptr::addr_of!(SB_IOPM) as u64);
+    v.w64(C_MSRPM_PA, core::ptr::addr_of!(SB_MSRPM) as u64);
+    // 每个槽自己的 ASID；每次 VMRUN 都刷掉这个 guest 的 TLB（写时复制改了第二层页表、线程换了 CPU）
+    v.w32(C_ASID, 1 + slot as u32);
+    v.0.add(C_TLB_CONTROL).write_volatile(1);
+    v.w64(C_NP_ENABLE, 1);
+    v.w64(C_NCR3, crate::sandbox::slpt_root(slot));
 
     let code64 = 0x0A9B; // P DPL0 code，L=1 G=1
     let data = 0x0C93;
-    seg(S_CS, 0x08, code64, 0xFFFF_FFFF, 0);
+    v.seg(S_CS, 0x08, code64, 0xFFFF_FFFF, 0);
     for off in [S_DS, S_ES, S_SS, S_FS, S_GS] {
-        seg(off, 0x10, data, 0xFFFF_FFFF, 0);
+        v.seg(off, 0x10, data, 0xFFFF_FFFF, 0);
     }
-    seg(S_GDTR, 0, 0, e.gdt.1 as u32, e.gdt.0);
-    seg(S_IDTR, 0, 0, e.idt.1 as u32, e.idt.0);
-    seg(S_LDTR, 0, 0x0082, 0, 0);
-    seg(S_TR, 0, 0x008B, 0x67, 0);
-    w64(S_EFER, e.efer | EFER_SVME);
-    w64(S_CR0, e.cr0);
-    w64(S_CR3, e.cr3);
-    w64(S_CR4, e.cr4);
-    w64(S_DR6, 0xFFFF_0FF0);
-    w64(S_DR7, 0x400);
-    w64(S_RFLAGS, 0x2);
-    w64(S_RIP, e.rip);
-    w64(S_RSP, e.rsp);
-    w64(S_RAX, 0);
-    w64(S_GPAT, 0x0007_0406_0007_0406);
+    v.seg(S_GDTR, 0, 0, e.gdt.1 as u32, e.gdt.0);
+    v.seg(S_IDTR, 0, 0, e.idt.1 as u32, e.idt.0);
+    v.seg(S_LDTR, 0, 0x0082, 0, 0);
+    v.seg(S_TR, 0, 0x008B, 0x67, 0);
+    v.w64(S_EFER, e.efer | EFER_SVME);
+    v.w64(S_CR0, e.cr0);
+    v.w64(S_CR3, e.cr3);
+    v.w64(S_CR4, e.cr4);
+    v.w64(S_DR6, 0xFFFF_0FF0);
+    v.w64(S_DR7, 0x400);
+    v.w64(S_RFLAGS, 0x2);
+    v.w64(S_RIP, e.rip);
+    v.w64(S_RSP, e.rsp);
+    v.w64(S_RAX, 0);
+    v.w64(S_GPAT, 0x0007_0406_0007_0406);
     Ok(())
 }
 
 /// VMRUN，进入前放回 guest 的通用寄存器，退出后存下来（RAX 由 VMCB 保存）。
-unsafe fn vmrun_regs() -> u64 {
-    w32(C_CLEAN, 0);
-    let regs = core::ptr::addr_of_mut!(crate::sandbox::GUEST_REGS) as u64;
-    let pa = vmcb() as u64;
+unsafe fn vmrun_regs(slot: usize) -> u64 {
+    let v = V::of(slot);
+    v.w32(C_CLEAN, 0);
+    let regs = crate::sandbox::regs_ptr(slot) as u64;
+    let pa = v.0 as u64;
     asm!(
         "push rbp",
         "push rbx",
@@ -393,42 +451,47 @@ unsafe fn vmrun_regs() -> u64 {
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         out("r12") _, out("r13") _, out("r14") _, out("r15") _,
     );
-    r64(C_EXITCODE)
+    v.r64(C_EXITCODE)
 }
 
-pub fn sandbox_run() -> crate::sandbox::Exit {
+pub fn sandbox_run(slot: usize) -> crate::sandbox::Exit {
     use crate::sandbox::Exit;
     unsafe {
+        let v = V::of(slot);
         loop {
-            let code = vmrun_regs();
+            let code = vmrun_regs(slot);
             // NMI 退出：#VMEXIT 以后 GIF 是 0，NMI 挂着；vmrun_regs 里的 STGI 一打开，它就进 L1 的 NMI 处理函数。
             // 处理完接着跑 guest
             if code == EXIT_NMI {
                 crate::sandbox::L2_NMI_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 continue;
             }
+            // 外部中断：STGI 以后（宿主开着中断时）已经进了 L1 的中断处理，回到 sandbox.rs 的循环
+            if code == EXIT_INTR {
+                return Exit::Interrupt;
+            }
             // guest 的串口（COM1）由这里模拟：输出转到 L1 控制台，guest 崩溃时能看到它的 panic 信息
             if code == EXIT_IOIO {
-                let info = r64(C_EXITINFO1);
+                let info = v.r64(C_EXITINFO1);
                 let port = info >> 16 & 0xFFFF;
                 let input = info & 1 != 0;
                 if (0x3F8..0x400).contains(&port) {
                     if input {
-                        let v = if port == 0x3FD { 0x60 } else { 0 };
-                        w64(S_RAX, (r64(S_RAX) & !0xFF) | v);
+                        let x = if port == 0x3FD { 0x60 } else { 0 };
+                        v.w64(S_RAX, (v.r64(S_RAX) & !0xFF) | x);
                     } else if port == 0x3F8 {
-                        crate::sandbox::guest_console(r64(S_RAX) as u8);
+                        crate::sandbox::guest_console(v.r64(S_RAX) as u8);
                     }
-                    w64(S_RIP, r64(C_EXITINFO2));
+                    v.w64(S_RIP, v.r64(C_EXITINFO2));
                     continue;
                 }
             }
             return match code {
                 EXIT_VMMCALL => Exit::Hypercall,
                 EXIT_HLT => Exit::Hlt,
-                EXIT_IOIO => Exit::Io(r64(C_EXITINFO1) >> 16 & 0xFFFF),
+                EXIT_IOIO => Exit::Io(v.r64(C_EXITINFO1) >> 16 & 0xFFFF),
                 EXIT_MSR => Exit::Msr,
-                EXIT_NPF => Exit::Fault(r64(C_EXITINFO2)),
+                EXIT_NPF => Exit::Fault(v.r64(C_EXITINFO2)),
                 EXIT_SHUTDOWN => Exit::Shutdown,
                 c => Exit::Other(c),
             };
@@ -436,6 +499,9 @@ pub fn sandbox_run() -> crate::sandbox::Exit {
     }
 }
 
-pub fn sandbox_skip_hypercall() {
-    unsafe { w64(S_RIP, r64(S_RIP) + 3) }
+pub fn sandbox_skip_hypercall(slot: usize) {
+    unsafe {
+        let v = V::of(slot);
+        v.w64(S_RIP, v.r64(S_RIP) + 3)
+    }
 }

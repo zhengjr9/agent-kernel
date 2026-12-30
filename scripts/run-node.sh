@@ -8,6 +8,8 @@
 #           交换机之间经覆盖网络互联时，不同宿主机上的节点也直连；交换机在别的机器上时用 AK_PODNET_LOCAL=本机地址，
 #           AK_PODNET_NAME=名字 给 Pod 网络起名字（默认 l2；名字不同的节点不直连，经控制面转发），
 #           AK_DISK=节点磁盘镜像（没有就建一个 AK_DISK_SIZE 大小的，默认 64M）给 hostPath / local 卷用，
+#           AK_SWAP=交换区盘镜像（没有就建一个 AK_SWAP_SIZE 大小的，默认 128M，第 0 页写上签名 AKSWAP01）：
+#           内核把冷的匿名页换到上面（Kubernetes 的 LimitedSwap，见 kernel/src/linuxswap.rs），
 #           AK_CPUS=N 给虚拟机 N 个 CPU（默认 1；内核把它们都启动起来，任务槽默认也是 N），
 #           AK_SLOTS=N 任务槽数（内核命令行 slots=N，默认等于 CPU 数），AK_MEM=虚拟机内存（默认 256M；内核按 PVH 内存表管理全部内存），
 #           AK_KARGS="…" 追加到内核命令行的参数（比如 irq=poll 关掉中断、apic=xapic 不用 x2APIC），
@@ -77,6 +79,13 @@ DISK=()
 if [[ -n "${AK_DISK:-}" ]]; then
   [[ -f "$AK_DISK" ]] || truncate -s "${AK_DISK_SIZE:-64M}" "$AK_DISK"
   DISK=(-drive "file=$AK_DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,disable-modern=on")
+fi
+if [[ -n "${AK_SWAP:-}" ]]; then
+  if [[ ! -f "$AK_SWAP" ]]; then
+    truncate -s "${AK_SWAP_SIZE:-128M}" "$AK_SWAP"
+    printf 'AKSWAP01' | dd of="$AK_SWAP" conv=notrunc status=none
+  fi
+  DISK+=(-drive "file=$AK_SWAP,if=none,format=raw,id=swap0" -device "virtio-blk-pci,drive=swap0,disable-modern=on")
 fi
 SYMS=()
 if [[ "${AK_SYMS:-1}" != 0 ]] && "$ROOT/scripts/kernel-syms.sh" "$KERNEL" "$LOGDIR/$NAME.syms" 2>/dev/null; then

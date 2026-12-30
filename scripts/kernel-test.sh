@@ -102,7 +102,8 @@ for kind in stack panic null; do
     && pass "crashtest=$kind: $(sed -n '/\[crashtest\]/,$p' "$OUT/crash-$kind.log" | grep -m1 -E 'kernel stack overflow|null pointer|kernel panic' | sed 's/^ *//;s/!!! //' | cut -c1-80) + backtrace, record on disk" \
     || fail "crash $kind (qemu exit $rc): $(tail -5 "$OUT/crash-$kind.log")"
 done
-$AKFS crash "$IMG" | grep -q "null pointer dereference" && pass "the host tool reads the crash record back (akfs crash)" || fail "akfs crash"
+# 先把输出整个拿下来再找（`| grep -q` 找到就退出，akfs 后面的行写进关掉的管道会报 EPIPE、让管道失败）
+grep -q "null pointer dereference" <<<"$($AKFS crash "$IMG")" && pass "the host tool reads the crash record back (akfs crash)" || fail "akfs crash"
 # 符号表经 -initrd 交给内核（run-node.sh 也这样做）：回溯和崩溃记录带函数名
 if scripts/kernel-syms.sh "$KERNEL" "$OUT/kernel.syms"; then
   SIMG=$OUT/crash-syms.img   # 单独一块盘：上面 null 的崩溃记录后面还要用
@@ -110,7 +111,7 @@ if scripts/kernel-syms.sh "$KERNEL" "$OUT/kernel.syms"; then
   rc=0; q 256M "$OUT/crash-syms.log" "node=t crashtest=panic" -initrd "$OUT/kernel.syms" $(disk "$SIMG") || rc=$?
   grep -qE "\[crash\] kernel symbol table: [0-9]+ symbols" "$OUT/crash-syms.log" \
     && grep -qE "#[0-9]+ 0x[0-9a-f]+ .*(rust_begin_unwind|panic|crash_test|kmain)[^ ]*\+0x[0-9a-f]+" "$OUT/crash-syms.log" \
-    && $AKFS crash "$SIMG" | grep -qE "#[0-9]+ 0x[0-9a-f]+ [a-zA-Z_<].*\+0x" \
+    && grep -qE "#[0-9]+ 0x[0-9a-f]+ [a-zA-Z_<].*\+0x" <<<"$($AKFS crash "$SIMG")" \
     && pass "with the symbol table (-initrd) the backtrace and the crash record name functions: $(grep -m1 -oE '#1 0x[0-9a-f]+ [^ ]+' "$OUT/crash-syms.log" | cut -c1-70)" \
     || fail "symbolized backtrace: $(grep -A6 backtrace "$OUT/crash-syms.log")"
 else

@@ -46,6 +46,26 @@ pub const SHR: u64 = 1 << 10;
 /// 内存上限不算在这个地址空间头上（父进程、页缓存已经算过了），见 [`AddressSpace::charged`]
 pub const BORROW: u64 = 1 << 11;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+/// 硬件位：访问过（A）
+pub const ACCESSED: u64 = 1 << 5;
+/// 软件位（第 52–58 位，CPU 不看）：页“多久没被访问了”（老化扫描的轮数，0–127），回收按它挑最旧的页
+const AGE_SHIFT: u64 = 52;
+const AGE_MASK: u64 = 0x7f << AGE_SHIFT;
+/// 交换项（不在内存里的页表项，P = 0）：第 1 位是记号，槽号在地址那几位（swap.rs）
+const SWP: u64 = 1 << 1;
+
+/// 页表项是不是交换项
+pub const fn is_swap_pte(e: u64) -> bool {
+    e & P == 0 && e & SWP != 0
+}
+/// 交换项的槽号
+pub const fn swap_slot(e: u64) -> u64 {
+    (e & ADDR) >> 12
+}
+/// 槽号做成交换项
+pub const fn swap_pte(slot: u64) -> u64 {
+    ((slot << 12) & ADDR) | SWP
+}
 
 /// 用户地址空间的范围：64 KiB 到 128 TiB（整个低半区；最低的 64 KiB 不映射，和 Linux 的 mmap_min_addr 一样）
 pub const USER_BASE: u64 = 0x0000_0000_0001_0000;
@@ -391,6 +411,12 @@ pub struct AddressSpace {
     pub tables: u64,
     /// 带 [`BORROW`] 的页数（映射着、但不算在这个地址空间头上）
     pub borrowed: u64,
+    /// 换出到交换区的页数（页表项是交换项，不占内存）
+    pub swapped: u64,
+    /// 交换缓存：从还有别的引用的槽读回来的页（用户地址 → 槽，占着槽的一个引用）。页只读、打着 [`COW`]，
+    /// 没写过时回收直接指回这个槽，不再写盘、不占新槽；写的时候（[`break_cow`](Self::break_cow)）、
+    /// 拆映射、换出时放掉。
+    swcache: alloc::collections::BTreeMap<u64, u64>,
 }
 
 static NEXT_AS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -426,6 +452,8 @@ impl AddressSpace {
             pages: 0,
             tables: 1,
             borrowed: 0,
+            swapped: 0,
+            swcache: alloc::collections::BTreeMap::new(),
         })
     }
 
@@ -462,7 +490,8 @@ impl AddressSpace {
             if table(t)[idx] & P != 0 {
                 return Err(MapErr::Exists);
             }
-            table(t)[idx] = pa | P | U | (flags & (W | nx()));
+            // 新映射的页算“刚访问过”（回收不先挑它）
+            table(t)[idx] = pa | P | U | ACCESSED | (flags & (W | nx()));
         }
         self.pages += 1;
         Ok(())
@@ -470,7 +499,7 @@ impl AddressSpace {
 
     /// 分配一页清零的内存映射到 `va`。
     pub fn map_new(&mut self, va: u64, flags: u64) -> Result<u64, MapErr> {
-        let pa = mm::alloc_zeroed().ok_or(MapErr::NoMemory)?;
+        let pa = mm::alloc_user_zeroed().ok_or(MapErr::NoMemory)?;
         if let Err(e) = self.map(va, pa, flags) {
             mm::free(pa);
             return Err(e);
@@ -489,6 +518,9 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
+        for (_, slot) in core::mem::take(&mut self.swcache) {
+            crate::swap::put(slot);
+        }
         unsafe {
             // 只释放用户那一半（第 0–255 项）；第 256 项是共享的内核别名
             for i in 0..256 {
@@ -504,6 +536,10 @@ impl Drop for AddressSpace {
 
 unsafe fn free_level(e: u64, level: u32) {
     if e & P == 0 {
+        // 换出去的页：放掉交换区的槽
+        if level == 0 && is_swap_pte(e) {
+            crate::swap::put(swap_slot(e));
+        }
         return;
     }
     let t = e & ADDR;
@@ -545,6 +581,7 @@ impl AddressSpace {
     /// 调用方做完 TLB 击落再还给帧分配器）。
     pub fn unmap_keep(&mut self, va: u64) -> Option<u64> {
         let p = self.leaf(va)?;
+        self.uncache(va);
         self.changed();
         let pa = unsafe {
             let pa = *p & ADDR;
@@ -614,6 +651,23 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// 把页缓存里的一页借给私有的文件映射：只读、写时复制（[`COW`]）、不算在这个地址空间头上（[`BORROW`]），
+    /// 多加一个引用。第一次写时 [`break_cow`](Self::break_cow) 复制一份自己的。
+    pub fn map_private(&mut self, va: u64, pa: u64, flags: u64, user: bool) -> Result<(), MapErr> {
+        self.map(va, pa, flags & !W)?;
+        mm::share(pa);
+        self.borrowed += 1;
+        if let Some(p) = self.leaf(va) {
+            unsafe {
+                *p |= COW | BORROW;
+                if !user {
+                    *p &= !U;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 给一页打上 [`SHR`] 位（MAP_SHARED 的匿名映射：缺页补上的页在 fork 以后仍然共用）。
     pub fn mark_shared(&mut self, va: u64) {
         if let Some(p) = self.leaf(va & !(PAGE - 1)) {
@@ -641,9 +695,11 @@ impl AddressSpace {
                     self.borrowed = self.borrowed.saturating_sub(1);
                 }
                 *p = (e & !(COW | BORROW)) | w;
+                // 要写了：和交换区里的那份不一样了
+                self.uncache(va & !(PAGE - 1));
                 return Ok(true);
             }
-            let n = mm::alloc().ok_or(MapErr::NoMemory)?;
+            let n = mm::alloc_user().ok_or(MapErr::NoMemory)?;
             core::ptr::copy_nonoverlapping(old as *const u8, n as *mut u8, PAGE as usize);
             if e & BORROW != 0 {
                 self.borrowed = self.borrowed.saturating_sub(1);
@@ -651,6 +707,7 @@ impl AddressSpace {
             *p = (e & !(COW | BORROW | ADDR)) | n | w;
             mm::free(old);
         }
+        self.uncache(va & !(PAGE - 1));
         Ok(true)
     }
 
@@ -679,13 +736,30 @@ impl AddressSpace {
                         for l in 0..512 {
                             let pe = &mut table(e1 & ADDR)[l];
                             let e0 = *pe;
-                            if e0 & P == 0 {
-                                continue;
-                            }
                             let va = (i as u64) << 39
                                 | (j as u64) << 30
                                 | (k as u64) << 21
                                 | (l as u64) << 12;
+                            if e0 & P == 0 {
+                                // 换出去的页：子进程的页表项指着同一个槽（多一个引用），
+                                // 谁先碰谁读回来一份自己的
+                                if is_swap_pte(e0) {
+                                    if !crate::swap::dup(swap_slot(e0)) {
+                                        return None;
+                                    }
+                                    match n.pte_alloc(va) {
+                                        Ok(cp) => {
+                                            *cp = e0;
+                                            n.swapped += 1;
+                                        }
+                                        Err(_) => {
+                                            crate::swap::put(swap_slot(e0));
+                                            return None;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let child = if e0 & SHR != 0 {
                                 e0 | BORROW
                             } else {
@@ -714,5 +788,241 @@ impl AddressSpace {
             self.changed();
         }
         Some((n, downgraded))
+    }
+}
+
+// ------------------------------------------------------------------ 换出、老化（swap.rs、linuxswap.rs）
+
+/// 回收的候选页：(年龄, 用户地址, 访问位还在, 物理页, 和别的页表项共用（写时复制的 fork 以后）)
+pub type Candidate = (u8, u64, bool, u64, bool);
+
+impl AddressSpace {
+    /// `va` 的叶子表项（在不在内存里都行），中间的表没有就建
+    fn pte_alloc(&mut self, va: u64) -> Result<*mut u64, MapErr> {
+        if va % PAGE != 0 || !(USER_BASE..USER_TOP).contains(&va) {
+            return Err(MapErr::BadAddress);
+        }
+        unsafe {
+            let mut t = self.pml4;
+            for level in (1..4).rev() {
+                let idx = ((va >> (12 + 9 * level)) & 511) as usize;
+                let e = table(t)[idx];
+                t = if e & P == 0 {
+                    let n = mm::alloc_zeroed().ok_or(MapErr::NoMemory)?;
+                    self.tables += 1;
+                    table(t)[idx] = n | P | W | U;
+                    n
+                } else {
+                    e & ADDR
+                };
+            }
+            Ok(&mut table(t)[((va >> 12) & 511) as usize] as *mut u64)
+        }
+    }
+
+    /// `va` 的叶子表项（在不在内存里都行）；中间的表没有时 None
+    fn pte(&self, va: u64) -> Option<*mut u64> {
+        if !(USER_BASE..USER_TOP).contains(&va) {
+            return None;
+        }
+        unsafe {
+            let mut t = self.pml4;
+            for level in (1..4).rev() {
+                let e = table(t)[((va >> (12 + 9 * level)) & 511) as usize];
+                if e & P == 0 {
+                    return None;
+                }
+                t = e & ADDR;
+            }
+            Some(&mut table(t)[((va >> 12) & 511) as usize] as *mut u64)
+        }
+    }
+
+    /// `va` 那一页换出去了：返回槽号
+    pub fn swap_entry(&self, va: u64) -> Option<u64> {
+        let p = self.pte(va & !(PAGE - 1))?;
+        let e = unsafe { *p };
+        is_swap_pte(e).then(|| swap_slot(e))
+    }
+
+    /// 把在内存里的一页换成交换项（槽 `slot`），返回原来的表项（地址是 `& ADDR`）。调用方先做 TLB 击落、再写盘、最后放页
+    /// （击落之前别的 CPU 经旧的 TLB 项写进去的内容也在这一页里，写盘时一起带走）。
+    pub fn set_swap(&mut self, va: u64, slot: u64) -> Option<u64> {
+        let p = self.leaf(va)?;
+        self.uncache(va);
+        let old = unsafe {
+            (*(p as *const core::sync::atomic::AtomicU64))
+                .swap(swap_pte(slot), core::sync::atomic::Ordering::SeqCst)
+        };
+        self.changed();
+        self.pages = self.pages.saturating_sub(1);
+        if old & BORROW != 0 {
+            self.borrowed = self.borrowed.saturating_sub(1);
+        }
+        self.swapped += 1;
+        Some(old)
+    }
+
+    /// 换出没成功（写盘出错）：交换项改回原来的表项
+    pub fn unswap(&mut self, va: u64, old: u64) {
+        if let Some(p) = self.pte(va) {
+            unsafe { *p = old };
+            self.swapped = self.swapped.saturating_sub(1);
+            self.pages += 1;
+            if old & BORROW != 0 {
+                self.borrowed += 1;
+            }
+        }
+    }
+
+    /// 在内存里的页的物理地址（不管有没有 U 位，PROT_NONE 的页也算）
+    pub fn present_pa(&self, va: u64) -> Option<u64> {
+        self.leaf(va).map(|p| unsafe { *p & ADDR })
+    }
+
+    /// 拿掉 `va` 的交换项（munmap、brk 缩小）：返回槽号（调用方放掉它）
+    pub fn take_swap(&mut self, va: u64) -> Option<u64> {
+        let p = self.pte(va)?;
+        unsafe {
+            if !is_swap_pte(*p) {
+                return None;
+            }
+            let slot = swap_slot(*p);
+            *p = 0;
+            self.swapped = self.swapped.saturating_sub(1);
+            Some(slot)
+        }
+    }
+
+    /// 换出去的页读回来了：交换项换成物理页 `pa`（权限 `flags` 取 W / NX，`user` 为 false 是 PROT_NONE）
+    pub fn swap_in(&mut self, va: u64, pa: u64, flags: u64, user: bool) -> bool {
+        let Some(p) = self.pte(va) else {
+            return false;
+        };
+        unsafe {
+            if !is_swap_pte(*p) {
+                return false;
+            }
+            *p = pa | P | ACCESSED | (flags & (W | nx())) | if user { U } else { 0 };
+        }
+        self.swapped = self.swapped.saturating_sub(1);
+        self.pages += 1;
+        true
+    }
+
+    /// 读回来的页进交换缓存：交换项换成物理页 `pa`，只读、写时复制（第一次写时才可写），
+    /// 槽的引用留着（[`swcache`](Self::swcache)）
+    pub fn swap_in_cached(&mut self, va: u64, pa: u64, flags: u64, user: bool, slot: u64) -> bool {
+        if !self.swap_in(va, pa, flags & !W, user) {
+            return false;
+        }
+        if let Some(p) = self.leaf(va) {
+            unsafe { *p |= COW };
+        }
+        if let Some(old) = self.swcache.insert(va, slot) {
+            crate::swap::put(old);
+        }
+        true
+    }
+
+    /// 交换缓存里的页没写过：拿走它的槽（引用交给调用方，换出时页表项直接指回去）
+    pub fn take_cached(&mut self, va: u64) -> Option<u64> {
+        self.swcache.remove(&va)
+    }
+
+    /// 交换缓存里的项作废（页要写了、拆映射了）：放掉槽的引用
+    fn uncache(&mut self, va: u64) {
+        if self.swcache.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.swcache.remove(&va) {
+            crate::swap::put(slot);
+        }
+    }
+
+    /// 遍历用户那一半的叶子表项（在内存里的和交换项）：`f(用户地址, 表项指针)`
+    unsafe fn each_leaf(&self, mut f: impl FnMut(u64, *mut u64)) {
+        for i in 0..256 {
+            let e3 = table(self.pml4)[i];
+            if e3 & P == 0 {
+                continue;
+            }
+            for j in 0..512 {
+                let e2 = table(e3 & ADDR)[j];
+                if e2 & P == 0 {
+                    continue;
+                }
+                for k in 0..512 {
+                    let e1 = table(e2 & ADDR)[k];
+                    if e1 & P == 0 {
+                        continue;
+                    }
+                    let t = e1 & ADDR;
+                    for l in 0..512 {
+                        let pe = &mut table(t)[l] as *mut u64;
+                        if *pe == 0 {
+                            continue;
+                        }
+                        let va = (i as u64) << 39
+                            | (j as u64) << 30
+                            | (k as u64) << 21
+                            | (l as u64) << 12;
+                        f(va, pe);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 老化（和 Linux 的 LRU 一样靠 CPU 的访问位）：访问过的页清掉 A 位、年龄归零，没访问过的年龄加一
+    /// （最多 127）。返回 (在内存里的页, 这一轮访问过的页)。不刷 TLB（和 Linux 在 x86 上一样：
+    /// 只会让一页看起来比实际更旧一点）。
+    pub fn age(&mut self) -> (u64, u64) {
+        let (mut n, mut hot) = (0, 0);
+        unsafe {
+            self.each_leaf(|_, pe| {
+                let a = &*(pe as *const core::sync::atomic::AtomicU64);
+                let e = a.load(core::sync::atomic::Ordering::Relaxed);
+                if e & P == 0 {
+                    return;
+                }
+                n += 1;
+                if e & ACCESSED != 0 {
+                    hot += 1;
+                    a.fetch_and(!(ACCESSED | AGE_MASK), core::sync::atomic::Ordering::SeqCst);
+                } else {
+                    let age = ((e & AGE_MASK) >> AGE_SHIFT).min(126) + 1;
+                    // 别的位（硬件可能同时置 D 位）用 CAS 保住
+                    let _ = a.compare_exchange(
+                        e,
+                        (e & !AGE_MASK) | (age << AGE_SHIFT),
+                        core::sync::atomic::Ordering::SeqCst,
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            });
+        }
+        (n, hot)
+    }
+
+    /// 能换出去的页：在内存里的私有页（不是共享映射）。fork 以后还和别的地址空间共用的页（写时复制、
+    /// 借来的）也算，带上“共用”的记号：调用方要找齐指着它的所有页表项一起换出（linuxswap.rs）。
+    /// 放进 `out`，引用数在真正换出时再查（查表要拿锁，候选很多）。
+    pub fn candidates(&self, out: &mut alloc::vec::Vec<Candidate>) {
+        unsafe {
+            self.each_leaf(|va, pe| {
+                let e = *pe;
+                if e & P == 0 || e & SHR != 0 {
+                    return;
+                }
+                out.push((
+                    ((e & AGE_MASK) >> AGE_SHIFT) as u8,
+                    va,
+                    e & ACCESSED != 0,
+                    e & ADDR,
+                    e & (COW | BORROW) != 0,
+                ));
+            });
+        }
     }
 }

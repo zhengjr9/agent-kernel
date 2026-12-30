@@ -47,14 +47,18 @@ struct Hdr {
     sector: u64,
 }
 
-static mut QMEM: QueueMem = QueueMem([0; 4096 * 8]);
-static mut DATA: Data = Data([0; CHUNK]);
-static mut HDR: Hdr = Hdr {
-    kind: 0,
-    _reserved: 0,
-    sector: 0,
-};
-static mut STAT: [u8; 16] = [0xff; 16];
+/// 最多几块盘（第一块是 akfs 的数据盘，第二块可以是交换区，见 swap.rs）；每块盘一份队列和缓冲区
+pub const MAX_DEVS: usize = 2;
+static mut QMEM: [QueueMem; MAX_DEVS] = [const { QueueMem([0; 4096 * 8]) }; MAX_DEVS];
+static mut DATA: [Data; MAX_DEVS] = [const { Data([0; CHUNK]) }; MAX_DEVS];
+static mut HDR: [Hdr; MAX_DEVS] = [const {
+    Hdr {
+        kind: 0,
+        _reserved: 0,
+        sector: 0,
+    }
+}; MAX_DEVS];
+static mut STAT: [[u8; 16]; MAX_DEVS] = [[0xff; 16]; MAX_DEVS];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +70,8 @@ struct Desc {
 }
 
 pub struct VirtioBlk {
+    /// 第几块盘（用哪一份队列和缓冲区）
+    idx: usize,
     io: u16,
     size: usize,
     avail_off: usize,
@@ -80,8 +86,12 @@ pub struct VirtioBlk {
 }
 
 impl VirtioBlk {
-    pub fn probe() -> Option<VirtioBlk> {
-        let dev = pci::find_nth(0x1af4, 0x1001, 0)?;
+    /// 第 `idx` 块 virtio-blk 盘（PCI 枚举的顺序）
+    pub fn probe_nth(idx: usize) -> Option<VirtioBlk> {
+        if idx >= MAX_DEVS {
+            return None;
+        }
+        let dev = pci::find_nth(0x1af4, 0x1001, idx)?;
         let io = pci::io_bar0(&dev)?;
         pci::enable(&dev);
         unsafe {
@@ -100,7 +110,7 @@ impl VirtioBlk {
             if used_off + 6 + 8 * size > 4096 * 8 {
                 return None;
             }
-            let mem = core::ptr::addr_of_mut!(QMEM) as *mut u8;
+            let mem = core::ptr::addr_of_mut!(QMEM[idx]) as *mut u8;
             core::ptr::write_bytes(mem, 0, 4096 * 8);
             out32(io + QUEUE_PFN, (mem as u64 >> 12) as u32);
             let lo = in32(io + CAPACITY) as u64;
@@ -114,6 +124,7 @@ impl VirtioBlk {
             });
             out8(io + STATUS, 1 | 2 | 4);
             Some(VirtioBlk {
+                idx,
                 io,
                 size,
                 avail_off,
@@ -135,9 +146,10 @@ impl VirtioBlk {
     /// `kind` 是 T_IN / T_OUT / T_FLUSH；刷盘请求没有数据描述符（`len` = 0）。
     fn request_kind(&mut self, kind: u32, lba: u64, len: usize) -> Result<(), String> {
         let write = kind == T_OUT;
+        let i = self.idx;
         unsafe {
-            let mem = core::ptr::addr_of_mut!(QMEM) as *mut u8;
-            let hdr = core::ptr::addr_of_mut!(HDR);
+            let mem = core::ptr::addr_of_mut!(QMEM[i]) as *mut u8;
+            let hdr = core::ptr::addr_of_mut!(HDR[i]);
             write_volatile(
                 hdr,
                 Hdr {
@@ -146,7 +158,7 @@ impl VirtioBlk {
                     sector: lba,
                 },
             );
-            let stat = core::ptr::addr_of_mut!(STAT) as *mut u8;
+            let stat = core::ptr::addr_of_mut!(STAT[i]) as *mut u8;
             write_volatile(stat, 0xff);
             let d = mem as *mut Desc;
             let st = if len == 0 { 1 } else { 2 };
@@ -164,7 +176,7 @@ impl VirtioBlk {
                 write_volatile(
                     d.add(1),
                     Desc {
-                        addr: core::ptr::addr_of!(DATA) as u64,
+                        addr: core::ptr::addr_of!(DATA[i]) as u64,
                         len: len as u32,
                         flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
                         next: 2,
@@ -230,7 +242,7 @@ impl BlockDev for VirtioBlk {
             let n = (buf.len() - done).min(CHUNK);
             self.request(false, lba + (done / SECTOR) as u64, n)?;
             unsafe {
-                let src = &*core::ptr::addr_of!(DATA);
+                let src = &*core::ptr::addr_of!(DATA[self.idx]);
                 buf[done..done + n].copy_from_slice(&src.0[..n]);
             }
             done += n;
@@ -248,7 +260,7 @@ impl BlockDev for VirtioBlk {
         while done < buf.len() {
             let n = (buf.len() - done).min(CHUNK);
             unsafe {
-                let dst = &mut *core::ptr::addr_of_mut!(DATA);
+                let dst = &mut *core::ptr::addr_of_mut!(DATA[self.idx]);
                 dst.0[..n].copy_from_slice(&buf[done..done + n]);
             }
             self.request(true, lba + (done / SECTOR) as u64, n)?;
