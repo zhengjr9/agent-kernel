@@ -4,7 +4,8 @@
 #   回答、列表、错误和 watch 事件流都是 protobuf；没有 protobuf 编码的类型（自定义资源）只收 protobuf 时 406；
 #   pb.rs 没有手写解码的类型（PriorityClass）的 protobuf 请求体也能建
 # - 表格：kubectl get 的列和 kube-apiserver 一样，akd 自己的列在 -o wide 里
-# - 字段选择器：每种资源只认 Kubernetes 注册的字段，别的回 400；默认值（spec.restartPolicy=Always）照样匹配
+# - 字段选择器：每种资源只认 Kubernetes 注册的字段，别的回 400；默认值（spec.restartPolicy=Always）照样匹配；
+#   自定义资源只认 CRD 的 selectableFields
 # - watch 缓存：akd 重启（--data-dir）以后，重启前拿到的 resourceVersion 接着 watch，看到重启前后的删除和修改，
 #   太老的回 410；sendInitialEvents 的结束书签；高可用换主副本以后旧主副本给的 resourceVersion 在新主副本上接着有效
 # 只用 16000–16199 的端口。
@@ -86,7 +87,12 @@ spec:
   group: ex.test
   scope: Namespaced
   names: {plural: widgets, singular: widget, kind: Widget}
-  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}]
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    selectableFields: [{jsonPath: .spec.color}]
+    schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, properties: {color: {type: string}, size: {type: integer}}}}}}
 EOF
 sleep 1
 "${C[@]}" -D "$D/h" -o /dev/null -H 'Accept: application/vnd.kubernetes.protobuf' "http://$API/apis/ex.test/v1/namespaces/default/widgets"
@@ -115,6 +121,15 @@ has "^web-" kubectl get pods --field-selector spec.restartPolicy=Always,status.p
 kubectl create secret generic s1 --from-literal=k=v >/dev/null
 has "^s1 +Opaque" kubectl get secrets --field-selector type=Opaque && ! has "^s1" kubectl get secrets --field-selector type=kubernetes.io/tls \
   && pass "secrets select on type" || fail "secret type"
+
+for c in red blue; do
+  printf 'apiVersion: ex.test/v1\nkind: Widget\nmetadata: {name: w-%s}\nspec: {color: %s, size: 1}\n' $c $c | kubectl apply -f - >/dev/null
+done
+has "^w-red " kubectl get widgets --field-selector spec.color=red && ! has "w-blue" kubectl get widgets --field-selector spec.color=red \
+  && has "field label not supported: spec.size" kubectl get widgets --field-selector spec.size=1 \
+  && pass "custom resources select on the CRD's selectableFields and nothing else" || fail "selectableFields: $(kubectl get widgets --field-selector spec.color=red 2>&1)"
+out=$(printf 'apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata: {name: bads.ex.test}\nspec:\n  group: ex.test\n  scope: Namespaced\n  names: {plural: bads, kind: Bad}\n  versions: [{name: v1, served: true, storage: true, selectableFields: [{jsonPath: .spec.obj}], schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, properties: {obj: {type: object}}}}}}}]\n' | kubectl apply -f - 2>&1 || true)
+grep -q "selectable fields must be of type string, integer or boolean" <<<"$out" && pass "a selectableField that is not a scalar is rejected" || fail "selectable check: $out"
 
 echo "== watch cache across an akd restart"
 kubectl create configmap keep --from-literal=v=1 >/dev/null

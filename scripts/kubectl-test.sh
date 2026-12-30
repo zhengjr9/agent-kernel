@@ -627,7 +627,7 @@ csr() { # 名字 subject 用途 [文件]
   printf 'apiVersion: certificates.k8s.io/v1\nkind: CertificateSigningRequest\nmetadata: {name: %s}\nspec:\n  request: %s\n  signerName: kubernetes.io/kube-apiserver-client\n  expirationSeconds: 86400\n  usages: [%s]\n' "$1" "$(base64 -w0 < ${4:-$CC/$1.csr})" "$3" | kubectl apply -f - 2>&1
 }
 csr kim "/O=devs/CN=kim" "client auth" >/dev/null
-has "^kim +[0-9]+s +kubernetes.io/kube-apiserver-client +alice +1d +Pending" kubectl get csr \
+has "^kim +[0-9]+s +kubernetes.io/kube-apiserver-client +alice +24h +Pending" kubectl get csr \
   && pass "kubectl get csr shows the signer, the requestor and Pending" || fail "csr table: $(kubectl get csr 2>&1)"
 has "certificatesigningrequest.certificates.k8s.io/kim approved" kubectl certificate approve kim \
   && has "Approved,Issued" kubectl get csr kim && pass "kubectl certificate approve issues the certificate" || fail "approve: $(kubectl get csr kim -o json 2>&1 | tail -20)"

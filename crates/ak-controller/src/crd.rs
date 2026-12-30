@@ -47,6 +47,9 @@ pub struct Version {
     pub columns: Vec<Column>,
     /// scale 子资源的 labelSelectorPath（HPA 按它选 Pod）
     pub scale_selector: Option<String>,
+    /// `selectableFields` 的字段（`spec.color` 这样，去掉开头的点）：字段选择器除了 metadata.name /
+    /// metadata.namespace 只认这些
+    pub selectable: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +240,9 @@ impl Crd {
                 .and_then(|s| s.at(&["scale", "labelSelectorPath"]))
                 .and_then(Json::str)
                 .map(String::from);
+            let selectable = selectable_fields(v, schema.as_ref(), i)?;
             versions.push(Version {
+                selectable,
                 scale_selector,
                 name: vname,
                 served: v.get("served").and_then(Json::bool).unwrap_or(false),
@@ -1963,6 +1968,85 @@ pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
     Some(handle_custom(req, st, &crd, &t))
 }
 
+/// `spec.versions[i].selectableFields`：最多 8 个，`jsonPath` 是点开头的简单路径，schema 里那个字段是
+/// string、integer 或 boolean（和 kube-apiserver 的校验一样），不能重复
+fn selectable_fields(v: &Json, schema: Option<&Json>, i: usize) -> Result<Vec<String>, String> {
+    let list = v
+        .get("selectableFields")
+        .and_then(Json::arr)
+        .unwrap_or_default();
+    if list.len() > 8 {
+        return Err(format!(
+            "spec.versions[{i}].selectableFields: Too many: {}: must have at most 8 items",
+            list.len()
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (j, f) in list.iter().enumerate() {
+        let at = format!("spec.versions[{i}].selectableFields[{j}].jsonPath");
+        let path = f.get("jsonPath").and_then(Json::str).unwrap_or("");
+        let segs: Vec<&str> = path.strip_prefix('.').unwrap_or("").split('.').collect();
+        if !path.starts_with('.') || segs.iter().any(|s| s.is_empty()) {
+            return Err(format!(
+                "{at}: Invalid value: \"{path}\": must be a simple path like .spec.color"
+            ));
+        }
+        if segs[0] == "metadata" {
+            return Err(format!(
+                "{at}: Invalid value: \"{path}\": metadata fields are always selectable"
+            ));
+        }
+        if let Some(sch) = schema {
+            let mut node = Some(sch);
+            for seg in &segs {
+                node = node.and_then(|n| n.at(&["properties", seg]));
+            }
+            let ty = node.and_then(|n| n.get("type")).and_then(Json::str);
+            if !matches!(ty, Some("string" | "integer" | "boolean")) {
+                return Err(format!(
+                    "{at}: Invalid value: \"{path}\": selectable fields must be of type string, integer or boolean in the schema"
+                ));
+            }
+        }
+        let p = segs.join(".");
+        if out.contains(&p) {
+            return Err(format!("{at}: Duplicate value: \"{path}\""));
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// 自定义资源的字段选择器只认 metadata.name / metadata.namespace 和这个版本的 `selectableFields`
+fn check_fields(req: &Req, vdef: Option<&Version>) -> Result<(), Resp> {
+    let fsel = req
+        .query
+        .get("fieldSelector")
+        .map(String::as_str)
+        .unwrap_or("");
+    for term in fsel.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let k = term
+            .split("!=")
+            .next()
+            .unwrap_or("")
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let ok = k == "metadata.name"
+            || k == "metadata.namespace"
+            || vdef.is_some_and(|v| v.selectable.iter().any(|f| f == k));
+        if !ok {
+            return Err(status_err(
+                400,
+                "BadRequest",
+                &format!("field label not supported: {k}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn selectors(req: &Req) -> Result<(Selector, FieldSel), Resp> {
     let sel = Selector::parse(
         req.query
@@ -2015,6 +2099,9 @@ fn handle_custom(req: &Req, st: &Shared, crd: &Crd, t: &Target) -> Resp {
     }
     match (req.method.as_str(), t.name.as_deref(), t.sub.as_deref()) {
         ("GET", None, None) => {
+            if let Err(r) = check_fields(req, vdef.as_ref()) {
+                return r;
+            }
             let (sel, fsel) = match selectors(req) {
                 Ok(x) => x,
                 Err(r) => return r,
@@ -2694,6 +2781,9 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
     };
     if crd.version(&t.version).is_none() {
         return bad(stream);
+    }
+    if let Err(r) = check_fields(req, crd.version(&t.version)) {
+        return crate::api::write_resp(stream, &r);
     }
     let version = t.version.clone();
     let api = format!("{}/{version}", crd.group);
