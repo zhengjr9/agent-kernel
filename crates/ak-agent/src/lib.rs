@@ -293,6 +293,11 @@ pub struct ImageRun {
     /// `terminationGracePeriodSeconds`（`grace 秒`）：多容器 Pod 的主容器都结束以后，sidecar 收到 SIGTERM
     /// 后最多再等多久
     pub grace: Option<u64>,
+    /// Pod 的 `requests.memory`（`memreq 字节`）：节点按 Kubernetes 的 LimitedSwap 规则算 Pod 能用多少交换区，
+    /// 按 kubelet 的公式算 Burstable Pod 的 `oom_score_adj`
+    pub mem_req: u64,
+    /// Pod 的 QoS 类（`qos Guaranteed|Burstable|BestEffort`；老的控制面不发，是空的）
+    pub qos: String,
 }
 
 /// 多容器 Pod 里的一个容器（RUN 的 `ctrs=` 一行一个，每行是一条 `CTR kind= name= …` 消息的格式）
@@ -364,6 +369,8 @@ impl ImageRun {
                 "name" => r.name = v.into(),
                 "restart" => r.restart = v.into(),
                 "grace" => r.grace = v.parse().ok(),
+                "memreq" => r.mem_req = v.parse().unwrap_or(0),
+                "qos" => r.qos = v.into(),
                 _ => {}
             }
         }
@@ -4661,6 +4668,18 @@ impl TaskHost<'_> {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// RUN 的 `img=` 里控制面附上的 Pod 级内存信息：requests.memory 和 QoS 类（节点的交换区份额、oom_score_adj）
+    #[test]
+    fn image_run_memory_request_and_qos() {
+        let r = ImageRun::parse("ref r/x\nmemreq 67108864\nqos Burstable");
+        assert_eq!(r.mem_req, 64 << 20);
+        assert_eq!(r.qos, "Burstable");
+        // 老的控制面不发：0 和空串（节点按“不换出、不偏向谁”处理）
+        let r = ImageRun::parse("ref r/x");
+        assert_eq!((r.mem_req, r.qos.as_str()), (0, ""));
+        assert_eq!(ImageRun::parse("memreq junk").mem_req, 0);
+    }
 
     /// NetworkPolicy 的来源判断：对端是 Pod 地址时按地址（不信发起方写的名字），`net:` 项是 ipBlock，
     /// 对端不知道或是节点地址时按名字。

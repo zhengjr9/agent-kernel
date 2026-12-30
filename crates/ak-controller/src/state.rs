@@ -1093,7 +1093,10 @@ impl State {
         t.finished = Some(unix_now());
         t.reason = if ok {
             String::new()
-        } else if t.output.contains("memory limit exceeded (OOMKilled)") {
+        } else if t.output.contains("memory limit exceeded (OOMKilled)")
+            // 节点内存耗尽时内核的 OOM killer 挑中的（kernel/src/linuxswap.rs）
+            || t.output.contains("OOMKilled: the node ran out of memory")
+        {
             "OOMKilled".into()
         } else {
             "task error".into()

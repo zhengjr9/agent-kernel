@@ -474,7 +474,16 @@ pub fn tick(s: &mut State) -> usize {
             if r.argv.len() > 1 {
                 line = line.text("args", &r.argv[1..].join("\n"));
             }
-            line = line.text("img", &r.wire);
+            // 节点的交换区和 OOM：Pod 的 requests.memory 和 QoS 类（LimitedSwap、oom_score_adj）
+            line = line.text(
+                "img",
+                &format!(
+                    "{}\nmemreq {}\nqos {}",
+                    r.wire,
+                    t.spec.resources.mem_req,
+                    crate::resources::qos(&t.spec.resources)
+                ),
+            );
             // 多容器 Pod 的其余容器
             if let Some(c) = &r.ctrs {
                 line = line.text("ctrs", c);
