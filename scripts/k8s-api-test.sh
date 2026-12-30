@@ -2,7 +2,7 @@
 # Kubernetes API 机制测试：官方 kubectl + akd（HTTPS）+ 一个模拟节点 + scripts/fake-ext.py（HTTPS，测试用的 CA）。
 # ValidatingAdmissionPolicy（绑定、参数、Deny / Warn / Audit、auditAnnotations、failurePolicy）、
 # CRD 的 conversion webhook（存储版本、storedVersions、各版本的 get / list / patch / scale / watch）、
-# 内置类型嵌套字段的 fieldValidation（Strict / Warn / Ignore）、API Priority and Fairness、聚合的 API 服务器（APIService）。
+# 内置类型嵌套字段的 fieldValidation（Strict / Warn / Ignore）、CBOR、API Priority and Fairness、聚合的 API 服务器（APIService）。
 # 没有 kubectl 时跳过。端口在 15000–15199。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -460,5 +460,76 @@ grep -q 'unknown field "spec.containers\[0\].livenessProbe.httpGet.schem"' <<<"$
   && pass "probes and env sources are checked too" || fail "strict pod: $out"
 out=$(kubectl create rolebinding typo --role=x --user=y --dry-run=client -o json | python3 -c "import json,sys; o=json.load(sys.stdin); o['subjects'][0]['nmespace']='z'; print(json.dumps(o))" | kubectl apply -f - 2>&1 || true)
 grep -q 'unknown field "subjects\[0\].nmespace"' <<<"$out" && pass "RBAC subjects are checked" || fail "strict rb: $out"
+
+echo "== CBOR"
+python3 - "$API" "$TOKEN" "$D/tls/ca.crt" > $D/cbor.txt 2>&1 <<'PY' || true
+import json, ssl, struct, sys, urllib.request
+api, token, ca = sys.argv[1:]
+ctx = ssl.create_default_context(cafile=ca)
+ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+def enc(v):
+    def head(m, n):
+        if n < 24: return bytes([m << 5 | n])
+        for ai, fmt in ((24, ">B"), (25, ">H"), (26, ">I"), (27, ">Q")):
+            if n < 1 << (8 * struct.calcsize(fmt)): return bytes([m << 5 | ai]) + struct.pack(fmt, n)
+    if v is None: return b"\xf6"
+    if v is True: return b"\xf5"
+    if v is False: return b"\xf4"
+    if isinstance(v, int): return head(0, v) if v >= 0 else head(1, -1 - v)
+    if isinstance(v, str): b = v.encode(); return head(3, len(b)) + b
+    if isinstance(v, list): return head(4, len(v)) + b"".join(enc(x) for x in v)
+    if isinstance(v, dict): return head(5, len(v)) + b"".join(enc(k) + enc(x) for k, x in v.items())
+def dec(b, i=0):
+    h = b[i]; m, ai = h >> 5, h & 31; i += 1
+    if ai < 24: n = ai
+    elif ai in (24, 25, 26, 27):
+        sz = {24: 1, 25: 2, 26: 4, 27: 8}[ai]
+        if m == 7 and ai == 27: return struct.unpack(">d", b[i:i+8])[0], i + 8
+        n = int.from_bytes(b[i:i+sz], "big"); i += sz
+    if m == 0: return n, i
+    if m == 1: return -1 - n, i
+    if m == 3: return b[i:i+n].decode(), i + n
+    if m == 4:
+        out = []
+        for _ in range(n): x, i = dec(b, i); out.append(x)
+        return out, i
+    if m == 5:
+        out = {}
+        for _ in range(n): k, i = dec(b, i); out[k], i = dec(b, i)
+        return out, i
+    if m == 6: return dec(b, i)
+    if m == 7: return {20: False, 21: True, 22: None}[ai], i
+def req(method, path, body=None, ctype="application/cbor", accept="application/cbor"):
+    r = urllib.request.Request("https://" + api + path, data=body, method=method,
+        headers={"Authorization": "Bearer " + token, "Content-Type": ctype, "Accept": accept})
+    try:
+        with urllib.request.urlopen(r, context=ctx) as f: return f.status, f.headers.get("Content-Type"), f.read()
+    except urllib.error.HTTPError as e: return e.code, e.headers.get("Content-Type"), e.read()
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cbor-cm", "labels": {"enc": "cbor"}}, "data": {"k": "v", "n": "1"}}
+code, ct, body = req("POST", "/api/v1/namespaces/default/configmaps", enc(cm))
+print("create", code, ct, body[:3].hex())
+obj, _ = dec(body)
+print("created-data", json.dumps(obj.get("data"), sort_keys=True))
+code, ct, body = req("GET", "/api/v1/namespaces/default/configmaps/cbor-cm", accept="application/cbor, application/json")
+obj, _ = dec(body)
+print("get", code, ct, obj["metadata"]["labels"]["enc"])
+code, ct, body = req("GET", "/api/v1/namespaces/default/configmaps?labelSelector=enc%3Dcbor")
+obj, _ = dec(body)
+print("list", code, obj["kind"], len(obj["items"]))
+code, ct, body = req("GET", "/api/v1/namespaces/default/configmaps/cbor-cm", accept="application/json, application/cbor")
+print("json-first", code, ct)
+code, ct, body = req("PATCH", "/api/v1/namespaces/default/configmaps/cbor-cm?fieldManager=cbor-test&force=true", enc({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cbor-cm"}, "data": {"k": "applied"}}), ctype="application/apply-patch+cbor")
+obj, _ = dec(body)
+print("apply", code, obj["data"]["k"])
+code, ct, body = req("POST", "/api/v1/namespaces/default/configmaps", b"\xa1\x61")
+print("bad", code, json.loads(body)["message"])
+PY
+grep -q "^create 201 application/cbor d9d9f7$" $D/cbor.txt && grep -q '^created-data {"k": "v", "n": "1"}$' $D/cbor.txt \
+  && pass "a CBOR request body creates the object and the answer is self-described CBOR" || fail "cbor create: $(cat $D/cbor.txt)"
+grep -q "^get 200 application/cbor cbor$" $D/cbor.txt && grep -q "^list 200 ConfigMapList 1$" $D/cbor.txt \
+  && pass "get and list answer in CBOR when it is preferred" || fail "cbor get: $(cat $D/cbor.txt)"
+grep -q "^json-first 200 application/json$" $D/cbor.txt && pass "JSON first in Accept still gets JSON" || fail "accept order: $(cat $D/cbor.txt)"
+grep -q "^apply 200 applied$" $D/cbor.txt && pass "server-side apply with application/apply-patch+cbor" || fail "cbor apply: $(cat $D/cbor.txt)"
+grep -q "^bad 400 invalid CBOR request body: unexpected end of CBOR data$" $D/cbor.txt && pass "a broken CBOR body is a 400" || fail "cbor bad: $(cat $D/cbor.txt)"
 
 echo "k8s-api-test: all $N checks passed"

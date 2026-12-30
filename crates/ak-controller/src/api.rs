@@ -425,9 +425,47 @@ fn handle<S: Read + Write>(stream: &mut S, st: Shared) -> std::io::Result<()> {
     }
 }
 
+thread_local! {
+    /// 这次请求的回答要编码成 CBOR（cbor.rs）
+    static WANT_CBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std::io::Result<()> {
     // 上一个请求剩下的警告不能带到这个请求的回答里
     crate::webhook::take_warnings();
+    // CBOR（cbor.rs）：请求体先解成 JSON，回答按 Accept 编码
+    // 只有资源的请求（`/api/v1/…`、`/apis/<组>/<版本>/…`）用 CBOR，发现文档和 OpenAPI 照旧是 JSON
+    let segs = req.path.trim_matches('/').split('/').count();
+    let resource_path =
+        (req.path.starts_with("/api/") && segs > 2) || (req.path.starts_with("/apis/") && segs > 3);
+    WANT_CBOR.with(|w| w.set(resource_path && crate::cbor::wanted(&req.accept)));
+    let ct = req.ctype.to_ascii_lowercase();
+    if (ct.starts_with("application/cbor") || ct.starts_with("application/apply-patch+cbor"))
+        && !req.raw.is_empty()
+    {
+        match crate::cbor::decode(&req.raw) {
+            Ok(j) => {
+                req.body = j.to_string();
+                req.raw = req.body.as_bytes().to_vec();
+                req.ctype = if ct.starts_with("application/apply-patch") {
+                    "application/apply-patch+yaml".into()
+                } else {
+                    "application/json".into()
+                };
+            }
+            Err(e) => {
+                WANT_CBOR.with(|w| w.set(false));
+                return write_resp(
+                    stream,
+                    &crate::k8s_api::status_err(
+                        400,
+                        "BadRequest",
+                        &format!("invalid CBOR request body: {e}"),
+                    ),
+                );
+            }
+        }
+    }
     // 高可用：副本自己的状态（成员管理 /ha/members 要认证，走下面的流程）
     if req.path.starts_with("/ha/") && !is_members(&req.path) {
         let (code, body) = crate::ha::handle(
@@ -831,6 +869,21 @@ pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<
     // API Priority and Fairness 的请求头（apf.rs）
     for (k, v) in crate::apf::take_headers() {
         warnings.push_str(&format!("{k}: {v}\r\n"));
+    }
+    // CBOR（cbor.rs）：JSON 的回答按 Accept 编码
+    if WANT_CBOR.with(|c| c.replace(false)) && resp.ctype == "application/json" {
+        if let Ok(j) = crate::json::Json::parse(&resp.body) {
+            let b = crate::cbor::encode(&j);
+            write!(
+                w,
+                "HTTP/1.1 {} {}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n",
+                resp.code,
+                reason,
+                b.len()
+            )?;
+            w.write_all(&b)?;
+            return w.flush();
+        }
     }
     write!(
         w,

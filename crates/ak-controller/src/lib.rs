@@ -25,6 +25,7 @@ pub mod apf;
 pub mod api;
 pub mod approvals;
 pub mod auth;
+pub mod cbor;
 pub mod cel;
 pub mod certs;
 pub mod checkpoint;
