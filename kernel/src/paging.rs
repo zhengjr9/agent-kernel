@@ -1,23 +1,30 @@
 //! 内核自己的四级页表，以及用户进程的地址空间。
 //!
 //! 内核地址空间（内核的 CR3）：
-//! - PML4 第 0 项：物理内存恒等映射（虚拟地址 = 物理地址）：`[0, 4 GiB)` 全部映射（内存表里不是可用内存的
-//!   2 MiB 块按不可缓存映射，留给 LAPIC / IOAPIC / PCI BAR 之类的 MMIO），4 GiB 以上只映射可用内存；
-//!   448 GiB 起是 kstack.rs 的内核栈区。内核的代码、数据、堆、帧分配器给的页都按这个地址访问；
+//! - PML4 第 0–255 项（低半区）：物理内存的直接映射，就是恒等映射（虚拟地址 = 物理地址）：`[0, 4 GiB)`
+//!   全部映射（内存表里不是可用内存的 2 MiB 块按不可缓存映射，留给 LAPIC / IOAPIC / PCI BAR 之类的 MMIO），
+//!   4 GiB 以上只映射可用内存：整 GiB 都是可用内存、CPU 支持 1 GiB 页（PDPE1GB）时用 1 GiB 页，
+//!   其余用 2 MiB 页。四级页表的低半区一共 128 TiB（[`DIRECT_MAX`]），内核能管的物理内存最多到这里
+//!   （再受 CPUID 报的物理地址位数限制；更大的内存要五级页表，没做）。用户进程的页表里没有这一段
+//!   （低半区整个归用户），所以它和用户地址重叠没关系。内核的代码、数据、堆、帧分配器给的页都按这个地址访问；
 //! - PML4 第 256 项（[`ALIAS`] = `0xFFFF_8000_0000_0000` 起）：和第 0 项指向同一张 PDPT，
-//!   于是整个低 512 GiB 在高半区又有一份**别名**（地址 = 低地址 | ALIAS），表是共用的，
-//!   低处补的映射（4 GiB 以上的内存、MMIO、内核栈）别名里自动就有；
+//!   于是低 512 GiB 在高半区又有一份**别名**（地址 = 低地址 | ALIAS），表是共用的，
+//!   低处补的映射（4 GiB 以上的内存、MMIO）别名里自动就有；要给 CPU 别名地址的东西（IDT、GDT、TSS、
+//!   每 CPU 数据、入口代码在内核映像里；退回到堆上的栈）都在 512 GiB 以下（堆只从这以下扩展，见 mm.rs）；
+//! - PML4 第 257 项（[`KSTACK_VA`] = `0xFFFF_8080_0000_0000` 起的 512 GiB）：kstack.rs 的内核栈区，
+//!   自己一张 PDPT（在内核映像里），进程的页表也抄这一项，所以内核栈在内核和用户的 CR3 下地址一样，
+//!   和物理内存有多大无关（以前栈区在第 0 项的 448 GiB 处，内存更大时和恒等映射撞在一起）；
 //! - `[0, 64 MiB)` 用 4 KiB 页，按段设权限：第 0 页不映射（空指针解引用直接缺页）、`.text` 只读可执行、
 //!   `.rodata` 只读不可执行、`.data`/`.bss` 和其余内存可写不可执行（W^X），各个栈下面的保护页不映射；
 //!   64 MiB 以上用 2 MiB 大页，可写不可执行；
 //! - 页表本身（PML4、第一个 PDPT、前 4 GiB 的 4 个 PD、前 64 MiB 的 32 个 PT）都在内核映像的 .bss 里：
 //!   L2 沙箱把内核映像复制成 guest 的模板、guest 直接用同一个 CR3（见 sandbox.rs），
-//!   所以 guest 窗口 `[0, 64 MiB)` 里的页表必须落在映像里；4 GiB 以上的 PD 从帧分配器拿，guest 碰不到那里。
+//!   所以 guest 窗口 `[0, 64 MiB)` 里的页表必须落在映像里；4 GiB 以上的 PDPT / PD 从帧分配器拿，guest 碰不到那里。
 //!
 //! 用户地址空间：每个进程一张 PML4（从帧分配器拿），**低半区（第 0–255 项）整个归用户**：
 //! 用户映射在 `[USER_BASE, USER_TOP)` = `[64 KiB, 128 TiB)`，所有级别的表项带 U 位，链接在 0x400000 的
 //! 传统非 PIE 程序也装得下。内核的恒等映射不在用户的页表里；用户页表里只有第 256 项抄内核的别名
-//! （不带 U 位）。所以进出内核要换 CR3（和 Linux 的 KPTI 一样）：CPU 在用户的 CR3 下投递异常、中断、
+//! 和第 257 项的内核栈区（都不带 U 位）。所以进出内核要换 CR3（和 Linux 的 KPTI 一样）：CPU 在用户的 CR3 下投递异常、中断、
 //! SYSCALL 时要读的东西（IDT、GDT、TSS、中转栈和 IST 栈、入口代码、每 CPU 数据）都按别名地址给 CPU，
 //! 入口代码在别名地址上执行，第一件事是换上内核的 CR3（见 idt.rs、entry.rs、process.rs），
 //! 回用户态时最后一步才换成用户的 CR3、`iretq`。处理系统调用时 CR3 是内核的，用户内存按进程页表
@@ -70,11 +77,19 @@ pub const fn swap_pte(slot: u64) -> u64 {
 /// 用户地址空间的范围：64 KiB 到 128 TiB（整个低半区；最低的 64 KiB 不映射，和 Linux 的 mmap_min_addr 一样）
 pub const USER_BASE: u64 = 0x0000_0000_0001_0000;
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
-/// 内核低 512 GiB（恒等映射 + 内核栈区）的高半区别名：PML4 第 256 项
+/// 内核低 512 GiB（恒等映射的第一个 PML4 项）的高半区别名：PML4 第 256 项
 pub const ALIAS: u64 = 0xFFFF_8000_0000_0000;
 const ALIAS_SLOT: usize = 256;
+/// 别名覆盖的范围：低 512 GiB
+pub const ALIAS_SPAN: u64 = 512 << 30;
+/// 内核栈区：PML4 第 257 项，512 GiB（kstack.rs）
+pub const KSTACK_SLOT: usize = 257;
+pub const KSTACK_VA: u64 = 0xFFFF_0000_0000_0000 | ((KSTACK_SLOT as u64) << 39);
+pub const KSTACK_SPAN: u64 = 512 << 30;
+/// 直接映射（恒等映射）最多到这里：四级页表的低半区，128 TiB
+pub const DIRECT_MAX: u64 = USER_TOP;
 
-/// 低地址（< 512 GiB）的别名：CPU 在用户的 CR3 下也要访问的东西（IDT、GDT、TSS、入口栈、入口代码、
+/// 低地址（< 512 GiB）的别名；内核栈区的地址（第 257 项）在两张页表里本来就一样，原样返回：CPU 在用户的 CR3 下也要访问的东西（IDT、GDT、TSS、入口栈、入口代码、
 /// 每 CPU 数据）都用这个地址。
 pub const fn alias(a: u64) -> u64 {
     a | ALIAS
@@ -101,6 +116,9 @@ static mut KPML4: Table = Table([0; 512]);
 static mut KPDPT: Table = Table([0; 512]);
 static mut KPD: [Table; 4] = [const { Table([0; 512]) }; 4];
 static mut KPT: [Table; LOW_PT] = [const { Table([0; 512]) }; LOW_PT];
+/// 内核栈区（PML4 第 257 项）的 PDPT：在映像里，地址固定，进程的页表抄的就是指向它的那一项，
+/// 之后补的 PD / PT 所有地址空间里自动都有
+static mut KSPDPT: Table = Table([0; 512]);
 
 extern "C" {
     static __text_start: u8;
@@ -196,6 +214,8 @@ pub fn init(regions: &[Region]) {
         pml4.0[0] = pdpt.0.as_ptr() as u64 | P | W;
         // 高半区别名：同一张 PDPT
         pml4.0[ALIAS_SLOT] = pdpt.0.as_ptr() as u64 | P | W;
+        // 内核栈区：自己的 PDPT（下面的 PD / PT 由 kstack.rs 按需从帧分配器拿）
+        pml4.0[KSTACK_SLOT] = core::ptr::addr_of!(KSPDPT) as u64 | P | W;
         AK_KERNEL_CR3 = pml4.0.as_ptr() as u64;
         for (i, pd) in pds.iter().enumerate() {
             pdpt.0[i] = pd.0.as_ptr() as u64 | P | W;
@@ -235,16 +255,39 @@ pub fn init(regions: &[Region]) {
             };
             pds[gi / 512].0[gi % 512] = pa | P | W | PS | global() | nx() | uc;
         }
-        // 4 GiB 以上：只映射可用内存
-        for r in regions.iter().filter(|r| r.kind == 1) {
-            let s = r.addr.max(4 << 30) & !((2 << 20) - 1);
-            let e = (r.addr + r.size).min(mm::top());
-            let mut pa = s;
+        // 4 GiB 以上：只映射可用内存，整 GiB 都是可用内存时用 1 GiB 页（CPU 支持的话），其余 2 MiB 页。
+        // 页表页从 1 GiB 以下拿（还在启动页表上）；拿不到了就停在那里，帧分配器只管映射上了的内存
+        // （mm::init_high 按 [`direct_top`] 截）
+        let gb = edx81 & (1 << 26) != 0 && !NO_1G.load(core::sync::atomic::Ordering::Relaxed);
+        let mut mapped = mm::top().min(4 << 30);
+        let mut rs: alloc::vec::Vec<(u64, u64)> = regions
+            .iter()
+            .filter(|r| r.kind == 1 && r.addr + r.size > 4 << 30)
+            .map(|r| (r.addr.max(4 << 30), (r.addr + r.size).min(mm::top())))
+            .collect();
+        rs.sort_unstable();
+        'outer: for (s, e) in rs {
+            let mut pa = s & !((2 << 20) - 1);
             while pa < e {
-                map_kernel_2m(pa, 0);
-                pa += 2 << 20;
+                let ok = if gb && pa >= s && pa % (1 << 30) == 0 && pa + (1 << 30) <= e {
+                    let ok = map_kernel_1g(pa);
+                    pa += 1 << 30;
+                    ok
+                } else {
+                    let ok = map_kernel_2m(pa, 0);
+                    pa += 2 << 20;
+                    ok
+                };
+                if !ok {
+                    break 'outer;
+                }
+                mapped = pa.min(e);
             }
         }
+        DIRECT_TOP.store(
+            mapped.max(mm::top().min(4 << 30)),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         cpu_init();
     }
 }
@@ -289,37 +332,95 @@ pub fn load_kernel_cr3() {
     unsafe { asm!("mov cr3, {}", in(reg) kernel_cr3(), options(nostack)) };
 }
 
-/// 在内核的恒等映射里补一个 2 MiB 块（4 GiB 以上的内存或 MMIO）；中间那一级 PD 从帧分配器拿。
-unsafe fn map_kernel_2m(pa: u64, extra: u64) -> bool {
-    let pdpt = &mut *core::ptr::addr_of_mut!(KPDPT);
-    let i = (pa >> 30) as usize;
-    if i >= 512 {
+/// 内核命令行 `gbpages=off`：直接映射不用 1 GiB 页（测 2 MiB 页那条路）
+pub static NO_1G: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 直接映射连续映射到了哪里（可用内存都映射上了就是内存顶）
+static DIRECT_TOP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 直接映射里 1 GiB 页和 2 MiB 页（4 GiB 以上的）的个数（启动信息、自检用）
+static N1G: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static N2M: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 直接映射（恒等映射）连续映射到的地址：帧分配器只管这以下的内存
+pub fn direct_top() -> u64 {
+    DIRECT_TOP.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// 4 GiB 以上的直接映射用了几个 1 GiB 页、几个 2 MiB 页
+pub fn direct_pages() -> (u64, u64) {
+    (
+        N1G.load(core::sync::atomic::Ordering::Relaxed),
+        N2M.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 物理地址 `pa` 所在的 512 GiB 的直接映射 PDPT：第 0 项是映像里的 KPDPT，其余的（内存超过 512 GiB 时）
+/// 从帧分配器拿（可能还在启动页表上，只映射了前 1 GiB：页表页从 1 GiB 以下拿）。
+unsafe fn direct_pdpt(pa: u64) -> Option<&'static mut [u64; 512]> {
+    if pa >= DIRECT_MAX {
+        return None;
+    }
+    let i = (pa >> 39) as usize;
+    if i == 0 {
+        return Some(&mut (*core::ptr::addr_of_mut!(KPDPT)).0);
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(KPML4);
+    if pml4.0[i] & P == 0 {
+        let t = mm::alloc_low_zeroed(1 << 30)?;
+        pml4.0[i] = t | P | W;
+    }
+    Some(table(pml4.0[i] & ADDR))
+}
+
+/// 在直接映射里补一个 1 GiB 页（整 GiB 都是可用内存时）
+unsafe fn map_kernel_1g(pa: u64) -> bool {
+    let Some(pdpt) = direct_pdpt(pa) else {
         return false;
-    }
-    if pdpt.0[i] & P == 0 {
-        // 可能还在启动页表上（只映射了前 1 GiB）：页表页从 1 GiB 以下拿
-        let Some(t) = mm::alloc_low_zeroed(1 << 30) else {
-            return false;
-        };
-        pdpt.0[i] = t | P | W;
-    }
-    let pd = table(pdpt.0[i] & ADDR);
-    let j = ((pa >> 21) & 511) as usize;
-    if pd[j] & P == 0 {
-        pd[j] = (pa & !((2 << 20) - 1)) | P | W | PS | global() | nx() | extra;
+    };
+    let i = ((pa >> 30) & 511) as usize;
+    if pdpt[i] & P == 0 {
+        pdpt[i] = (pa & !((1 << 30) - 1)) | P | W | PS | global() | nx();
+        N1G.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     true
 }
 
-/// 在内核地址空间（PML4 第 0 项，别名第 256 项共用同一张表）里把一个 4 KiB 页 `va` 映射到物理页 `pa`（可写、不可执行）。
-/// 中间几级表从帧分配器拿。只给恒等映射以外的专用区间用（kstack.rs 的线程栈区），
-/// 那里的映射建好后不再拆，所以不用做 TLB 击落。`va` 已经映射过时返回 false。
+/// 在内核的恒等映射里补一个 2 MiB 块（4 GiB 以上的内存或 MMIO）；中间那一级 PD 从帧分配器拿。
+/// 已经在一个 1 GiB 页里的什么也不用做。
+unsafe fn map_kernel_2m(pa: u64, extra: u64) -> bool {
+    let Some(pdpt) = direct_pdpt(pa) else {
+        return false;
+    };
+    let i = ((pa >> 30) & 511) as usize;
+    if pdpt[i] & P != 0 && pdpt[i] & PS != 0 {
+        return true;
+    }
+    if pdpt[i] & P == 0 {
+        // 可能还在启动页表上（只映射了前 1 GiB）：页表页从 1 GiB 以下拿
+        let Some(t) = mm::alloc_low_zeroed(1 << 30) else {
+            return false;
+        };
+        pdpt[i] = t | P | W;
+    }
+    let pd = table(pdpt[i] & ADDR);
+    let j = ((pa >> 21) & 511) as usize;
+    if pd[j] & P == 0 {
+        pd[j] = (pa & !((2 << 20) - 1)) | P | W | PS | global() | nx() | extra;
+        if extra == 0 {
+            N2M.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// 在内核栈区（PML4 第 257 项，所有地址空间共用同一张 PDPT）里把一个 4 KiB 页 `va` 映射到物理页 `pa`（可写、不可执行）。
+/// 中间几级表从帧分配器拿。只给 kstack.rs 用，那里的映射建好后不再拆，所以不用做 TLB 击落。
+/// `va` 不在栈区里或者已经映射过时返回 false。
 pub fn map_kernel_page(va: u64, pa: u64) -> bool {
-    if va >> 39 != 0 || va % PAGE != 0 {
+    if !(KSTACK_VA..KSTACK_VA + KSTACK_SPAN).contains(&va) || va % PAGE != 0 {
         return false;
     }
     unsafe {
-        let mut t = core::ptr::addr_of!(KPDPT) as u64;
+        let mut t = core::ptr::addr_of!(KSPDPT) as u64;
         for level in (1..3).rev() {
             let idx = ((va >> (12 + 9 * level)) & 511) as usize;
             let e = table(t)[idx];
@@ -364,6 +465,11 @@ pub fn map_mmio(pa: u64, len: u64) -> bool {
 /// 查内核页表：虚拟地址 → (物理地址, 表项标志)。自检和缺页诊断用。
 pub fn kernel_translate(va: u64) -> Option<(u64, u64)> {
     translate_in(kernel_cr3(), va)
+}
+
+/// 按任意一张 PML4（物理地址）查虚拟地址 → (物理地址, 表项标志)：自检看进程的页表里有什么内核的映射
+pub fn translate_raw(pml4: u64, va: u64) -> Option<(u64, u64)> {
+    translate_in(pml4, va)
 }
 
 fn translate_in(pml4: u64, va: u64) -> Option<(u64, u64)> {
@@ -442,8 +548,9 @@ impl AddressSpace {
     pub fn new() -> Option<AddressSpace> {
         let pml4 = mm::alloc_zeroed()?;
         unsafe {
-            // 只抄内核的别名（不带 U 位）：入口代码、IDT/GDT/TSS、入口栈在用户的 CR3 下也要在
+            // 只抄内核的别名和内核栈区（都不带 U 位）：入口代码、IDT/GDT/TSS、入口栈在用户的 CR3 下也要在
             table(pml4)[ALIAS_SLOT] = (*core::ptr::addr_of!(KPML4)).0[ALIAS_SLOT];
+            table(pml4)[KSTACK_SLOT] = (*core::ptr::addr_of!(KPML4)).0[KSTACK_SLOT];
         }
         Some(AddressSpace {
             pml4,
@@ -522,7 +629,7 @@ impl Drop for AddressSpace {
             crate::swap::put(slot);
         }
         unsafe {
-            // 只释放用户那一半（第 0–255 项）；第 256 项是共享的内核别名
+            // 只释放用户那一半（第 0–255 项）；第 256、257 项是共享的内核别名和内核栈区
             for i in 0..256 {
                 free_level(table(self.pml4)[i], 3);
             }

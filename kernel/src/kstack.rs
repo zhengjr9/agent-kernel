@@ -7,11 +7,13 @@
 //! 崩溃处理按 CR2 报“内核栈溢出”并写崩溃记录，
 //! 而不是悄悄踩坏内存或者三重错误重启。
 //!
-//! 区间放在 PML4 第 0 项的 [`BASE`]（448 GiB）以上，在内核的 CR3 下按这个地址访问；进程的页表里
-//! 没有第 0 项的内核映射，但有共用同一张 PDPT 的高半区别名（paging.rs），所以 AP 的中转栈和 IST 栈
-//! 交给 CPU 的是别名地址（用户态陷入时 CPU 在进程的 CR3 下往上压帧），线程栈在进用户态的那一小段
-//! 汇编里也按别名访问。恒等映射只到物理内存顶，内存超过 448 GiB 的机器上不用这个区间，
-//! 退回到堆上的栈（没有保护页）。
+//! 区间是高半区 PML4 第 257 项（[`BASE`] = `0xFFFF_8080_0000_0000`，paging.rs 的 `KSTACK_VA`），
+//! 和物理内存的直接映射分开（像 Linux 的 vmalloc 区和直接映射分开一样），所以多大的内存都有保护页
+//! （以前栈区在恒等映射里的 448 GiB 处，内存超过 448 GiB 的机器上只好退回到堆上）。
+//! 这一项有自己的一张 PDPT，进程的页表也抄这一项，所以栈在内核和用户的 CR3 下是同一个地址：
+//! AP 的中转栈和 IST 栈交给 CPU 的地址（用户态陷入时 CPU 在进程的 CR3 下往上压帧）、
+//! 进用户态的那一小段汇编里用的线程栈地址都不用再换成别名（`paging::alias` 对它是原样返回）。
+//! 映射不了的时候（帧用完了、槽用完了）才退回到堆上（没有保护页；堆在 512 GiB 以下，别名照样能用）。
 //!
 //! 映射建好后不再拆：线程退出时槽和它的页一起放回空闲表，下一个线程原样复用，
 //! 所以不需要跨 CPU 的 TLB 击落；代价是这些页不还给帧分配器（和堆的扩展一样）。
@@ -20,9 +22,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// 栈区的起点（448 GiB）和大小（64 GiB，13 万多个槽）
-pub const BASE: u64 = 448 << 30;
+/// 栈区的起点（PML4 第 257 项）和大小（64 GiB，13 万多个槽；这一项有 512 GiB，用前 64 GiB）
+pub const BASE: u64 = crate::paging::KSTACK_VA;
 pub const SIZE: u64 = 64 << 30;
+const _: () = assert!(SIZE <= crate::paging::KSTACK_SPAN);
 /// 每个槽 512 KiB：上面最多 256 KiB 是栈，下面至少 256 KiB 是保护区
 pub const SLOT: u64 = 512 << 10;
 pub const MAX_STACK: usize = 256 << 10;
@@ -66,14 +69,10 @@ impl Drop for Stack {
     }
 }
 
-fn usable() -> bool {
-    crate::mm::top() <= BASE
-}
-
 /// 分一块 `bytes` 大的栈（向上取整到页，最多 [`MAX_STACK`]）。
 pub fn alloc(bytes: usize) -> Stack {
     let pages = (bytes.min(MAX_STACK) as u64).div_ceil(PAGE).max(1);
-    if usable() {
+    {
         let mut p = POOL.lock();
         if let Some(i) = p.free.iter().position(|&(_, n)| n == pages) {
             let (slot, pages) = p.free.swap_remove(i);
@@ -102,6 +101,7 @@ pub fn alloc(bytes: usize) -> Stack {
             }
         }
     }
+    HEAP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     Stack::Heap(alloc::vec![0u8; bytes].into_boxed_slice())
 }
 
@@ -127,4 +127,12 @@ pub fn in_guard(va: u64) -> bool {
 /// 已经用掉的槽数（自检用）
 pub fn slots_used() -> u64 {
     USED.load(Ordering::Acquire)
+}
+
+/// 退回到堆上的栈有几块（自检用：正常应该是 0）
+pub static HEAP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// 一块栈是不是带保护区的（自检用）
+pub fn guarded(s: &Stack) -> bool {
+    matches!(s, Stack::Guarded { .. })
 }
