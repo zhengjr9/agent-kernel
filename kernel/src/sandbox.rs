@@ -62,9 +62,19 @@ const STACK_BYTES: usize = 512 * 1024;
 /// guest 里的中断向量：vCPU 之间的 IPI、L1 给 AP 的门铃（有新任务）
 const VEC_IPI: u8 = 0xF0;
 const VEC_JOB: u8 = 0xF1;
+/// guest 自己的本地 APIC 定时器和 APIC 错误（LVT）的向量
+const VEC_TIMER: u8 = 0xEF;
+const VEC_ERROR: u8 = 0xEE;
 /// SIPI 的向量页（guest 物理 0x9000）：每个 AP 一条启动记录（魔数、入口、栈）
 const BOOT_PAGE: u64 = 0x9000;
 const BOOT_MAGIC: u64 = 0x4b41_5f50_4153_5641; // "AVSAP_AK"
+/// 向量页的布局：0x000 起是实模式蹦床的代码（guest 从 `ak_guest_tramp_start` 复制过来），
+/// 0x800 + 32 × k 是 AP k 的启动记录（魔数、入口、栈），0xC00 + 64 × k 是蹦床要的控制寄存器
+/// （CR0、CR3、CR4、EFER、GDTR、IDTR）；0xFF8 是蹦床的魔数（L1 看到它才让 AP 从实模式开始）
+const REC_OFF: u64 = 0x800;
+const TRAMP_REGS: u64 = 0xC00;
+const TRAMP_MAGIC_OFF: u64 = 0xFF8;
+const TRAMP_MAGIC: u64 = 0x4b41_4d41_5254_3631; // "16TRAMAK"
 
 #[repr(C)]
 struct Job {
@@ -83,7 +93,10 @@ struct Job {
     vcpus: u64,
     /// AP 的任务编号：L1 写好新任务后加一（AP 的空闲循环看它变没变）
     seq: u64,
+    /// 标志：bit 0 在跑程序之前先做 guest 里的定时器 / NMI 自检（结果放在输出的第一行）
+    flags: u64,
 }
+const F_TIMER_TEST: u64 = 1;
 
 #[repr(C)]
 struct Mail {
@@ -108,6 +121,7 @@ static mut JOBS: [Job; MAX_VCPUS] = [const {
         caps: [0; 256],
         vcpus: 0,
         seq: 0,
+        flags: 0,
     }
 }; MAX_VCPUS];
 static mut MAILS: [Mail; MAX_VCPUS] = [const {
@@ -127,6 +141,10 @@ static mut GUEST_IDT: GuestIdt = GuestIdt([0; 512]);
 /// guest 里：AP 上线了没有、收到过几个中断
 static ONLINE: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 static GUEST_IRQS: AtomicU64 = AtomicU64::new(0);
+/// guest 里：每个 vCPU 收到过几个定时器中断、几个 NMI，一共几个 APIC 错误中断
+static GUEST_TIMER_IRQS: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
+static GUEST_NMIS: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
+static GUEST_ERR_IRQS: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------------ 编码
 // 值的二进制编码在 ak-vm 里（整数、字符串、浮点、列表、映射），guest 和 L1 共用
@@ -159,6 +177,16 @@ unsafe fn mail_send(id: usize, kind: u64, payload: &[u8]) -> Vec<u8> {
 struct GuestHost(usize);
 impl Host for GuestHost {
     fn call(&mut self, tool: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        // sleep 在 guest 里用自己的 APIC 定时器睡（TSC-deadline），不经 hypercall：L1 那边运行这个 vCPU 的线程
+        // 在 HLT 里睡到定时器到期（照样发心跳、看取消）
+        if tool == Tool::Sleep {
+            let ms = match args.first() {
+                Some(Value::Int(n)) => (*n).clamp(0, 86_400_000) as u64,
+                _ => return Err("sleep needs a number of milliseconds".into()),
+            };
+            unsafe { guest_sleep(self.0, ms) };
+            return Ok(None);
+        }
         let mut o = Vec::new();
         put_str(&mut o, tool.name());
         put_u32(&mut o, args.len() as u32);
@@ -196,7 +224,15 @@ fn guest_run_job(id: usize) {
         max_mem: job.max_mem as usize,
         ..Limits::default()
     };
-    let e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost(id));
+    let pre = if job.flags & F_TIMER_TEST != 0 {
+        unsafe { guest_timer_selftest(id) }
+    } else {
+        String::new()
+    };
+    let mut e = ak_vm::eval(src, &caps, Vec::new(), &lim, &mut GuestHost(id));
+    if !pre.is_empty() {
+        e.out = pre + "\n" + &e.out;
+    }
     let mut o = Vec::new();
     match &e.result {
         Ok(()) => o.push(0),
@@ -232,6 +268,23 @@ core::arch::global_asm!(
     ".global ak_guest_irq_entry",
     "ak_guest_irq_entry:",
     "push rax",
+    "xor eax, eax",
+    "jmp 2f",
+    ".global ak_guest_timer_entry",
+    "ak_guest_timer_entry:",
+    "push rax",
+    "mov eax, 1",
+    "jmp 2f",
+    ".global ak_guest_error_entry",
+    "ak_guest_error_entry:",
+    "push rax",
+    "mov eax, 2",
+    "jmp 2f",
+    ".global ak_guest_nmi_entry",
+    "ak_guest_nmi_entry:",
+    "push rax",
+    "mov eax, 3",
+    "2:",
     "push rcx",
     "push rdx",
     "push rsi",
@@ -240,6 +293,7 @@ core::arch::global_asm!(
     "push r9",
     "push r10",
     "push r11",
+    "mov edi, eax",
     "call {h}",
     "pop r11",
     "pop r10",
@@ -256,12 +310,37 @@ core::arch::global_asm!(
 );
 extern "C" {
     fn ak_guest_irq_entry();
+    fn ak_guest_timer_entry();
+    fn ak_guest_error_entry();
+    fn ak_guest_nmi_entry();
 }
 
-/// guest 里 IPI 和门铃的处理函数：记个数，EOI（写 x2APIC 的 EOI 寄存器，L1 模拟）
-extern "C" fn guest_irq() {
-    GUEST_IRQS.fetch_add(1, Ordering::Relaxed);
-    unsafe { guest_wrmsr(0x80B, 0) };
+/// 当前 vCPU 的编号（guest 里，读模拟的 x2APIC ID）
+unsafe fn guest_cpu() -> usize {
+    (guest_rdmsr(0x802) as usize).min(MAX_VCPUS - 1)
+}
+
+/// guest 里的中断处理函数（`kind`：0 IPI 和门铃、1 定时器、2 APIC 错误、3 NMI）：记个数；
+/// 中断要 EOI（写 x2APIC 的 EOI 寄存器，L1 模拟），NMI 不进 ISR、不 EOI
+extern "C" fn guest_irq(kind: u64) {
+    unsafe {
+        match kind {
+            1 => {
+                GUEST_TIMER_IRQS[guest_cpu()].fetch_add(1, Ordering::Relaxed);
+            }
+            2 => {
+                GUEST_ERR_IRQS.fetch_add(1, Ordering::Relaxed);
+            }
+            3 => {
+                GUEST_NMIS[guest_cpu()].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            _ => {
+                GUEST_IRQS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        guest_wrmsr(0x80B, 0);
+    }
 }
 
 /// 建 guest 自己的 IDT（vCPU 0 开机时一次）：内核 IDT 的副本，加上 VEC_IPI / VEC_JOB 两个中断门
@@ -270,8 +349,15 @@ unsafe fn guest_build_idt() {
     let (base, limit) = sidt();
     let n = ((limit as usize + 1) / 8).min(512);
     core::ptr::copy_nonoverlapping(base as *const u64, idt.0.as_mut_ptr(), n);
-    let h = ak_guest_irq_entry as *const () as u64;
-    for vec in [VEC_IPI, VEC_JOB] {
+    let gates = [
+        (VEC_IPI, ak_guest_irq_entry as *const () as u64),
+        (VEC_JOB, ak_guest_irq_entry as *const () as u64),
+        (VEC_TIMER, ak_guest_timer_entry as *const () as u64),
+        (VEC_ERROR, ak_guest_error_entry as *const () as u64),
+        // NMI 的门不用 IST（guest 的 TSS 不是 L1 的那份，在当前栈上处理）
+        (2, ak_guest_nmi_entry as *const () as u64),
+    ];
+    for (vec, h) in gates {
         let i = vec as usize * 2;
         // 64 位中断门：偏移的低 16 位、选择子 0x08、P=1 DPL=0 type=0xE、偏移的中 16 位；高 8 字节是偏移的高 32 位
         idt.0[i] = (h & 0xFFFF) | (0x08 << 16) | (0x8E << 40) | ((h >> 16) & 0xFFFF) << 48;
@@ -297,17 +383,288 @@ unsafe fn guest_idle() {
     asm!("sti", "hlt", "cli", options(nomem, nostack));
 }
 
+/// 开着中断空转 `tsc` 个 TSC 周期（不 HLT：等的东西不一定会叫醒 HLT，比如屏蔽了的定时器）
+unsafe fn guest_spin_irq(tsc: u64) {
+    let s = crate::clock::rdtsc();
+    asm!("sti", options(nomem, nostack));
+    while crate::clock::rdtsc().wrapping_sub(s) < tsc {
+        core::hint::spin_loop();
+    }
+    asm!("cli", options(nomem, nostack));
+}
+
+/// guest 里的 `sleep`：用自己的本地 APIC 定时器（TSC-deadline 模式）到点叫醒，中间 `sti; hlt`
+unsafe fn guest_sleep(_id: usize, ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    let tpm = crate::clock::tsc_per_ms().max(1);
+    let end = crate::clock::rdtsc().saturating_add(ms.saturating_mul(tpm));
+    guest_wrmsr(
+        vcpu::X2_LVT_TIMER,
+        VEC_TIMER as u64 | vcpu::TIMER_DEADLINE as u64,
+    );
+    while crate::clock::rdtsc() < end {
+        guest_wrmsr(vcpu::MSR_TSC_DEADLINE, end);
+        guest_idle();
+    }
+    guest_wrmsr(vcpu::MSR_TSC_DEADLINE, 0);
+    guest_wrmsr(vcpu::X2_LVT_TIMER, vcpu::LVT_MASKED as u64);
+}
+
+/// guest 里的定时器 / NMI 自检（L1 的 `[l2timer]` 测试让 vCPU 0 在跑程序之前做）：单次、周期（÷2 分频）、
+/// TSC-deadline、屏蔽的定时器，经 ICR 给自己发 NMI，L1 拉 LINT1（设成 NMI 投递）送来的 NMI（拿 TSC-deadline
+/// 定时器当超时），送非法向量时的 ESR 和 LVT 错误中断。返回一行结果
+unsafe fn guest_timer_selftest(id: usize) -> String {
+    use vcpu::{LVT_MASKED, TIMER_DEADLINE, TIMER_PERIODIC};
+    let tpm = crate::clock::tsc_per_ms().max(1);
+    let rd = crate::clock::rdtsc;
+    let ticks = || GUEST_TIMER_IRQS[id].load(Ordering::SeqCst);
+    let nmis = || GUEST_NMIS[id].load(Ordering::SeqCst);
+    let ok = |b: bool| if b { "ok" } else { "fail" };
+    // 1. 单次：2 ms（÷1 分频，100 MHz 的输入时钟），刚开始时当前值在 (0, 初值] 里，到期后是 0，只来一次
+    guest_wrmsr(vcpu::X2_TIMER_DIV, 0xB);
+    guest_wrmsr(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
+    let t0 = ticks();
+    let s = rd();
+    guest_wrmsr(vcpu::X2_TIMER_INIT, 200_000);
+    let cur = guest_rdmsr(vcpu::X2_TIMER_CUR);
+    while ticks() == t0 && rd() - s < 5000 * tpm {
+        guest_idle();
+    }
+    let el = (rd() - s) / tpm;
+    let after = guest_rdmsr(vcpu::X2_TIMER_CUR);
+    guest_spin_irq(10 * tpm);
+    let oneshot = ticks() - t0 == 1 && cur > 0 && cur <= 200_000 && after == 0 && el >= 2;
+    // 2. 周期：5 ms（÷2 分频，250000 个计数），60 ms 里来好几次；初值写 0 停下以后不再来。
+    guest_wrmsr(vcpu::X2_TIMER_DIV, 0x0);
+    guest_wrmsr(vcpu::X2_LVT_TIMER, VEC_TIMER as u64 | TIMER_PERIODIC as u64);
+    let t0 = ticks();
+    let s = rd();
+    guest_wrmsr(vcpu::X2_TIMER_INIT, 250_000);
+    while rd() - s < 60 * tpm {
+        guest_idle();
+    }
+    // 机器忙时（TCG 下 L1 的线程可能半天才轮到一次）落后的周期只送一个：等到来了 4 次（最多 5 秒），
+    // 次数不能比经过的时间里的周期数多
+    while ticks() - t0 < 4 && rd() - s < 5000 * tpm {
+        guest_idle();
+    }
+    let periodic = ticks() - t0;
+    let el = (rd() - s) / tpm;
+    guest_wrmsr(vcpu::X2_TIMER_INIT, 0);
+    let t1 = ticks();
+    guest_spin_irq(15 * tpm);
+    let periodic_ok = periodic >= 4 && periodic <= el / 5 + 1 && ticks() == t1;
+    // 3. TSC-deadline：3 ms 以后；读回写的值，到期后读回 0
+    guest_wrmsr(vcpu::X2_LVT_TIMER, VEC_TIMER as u64 | TIMER_DEADLINE as u64);
+    let t0 = ticks();
+    let dl = rd() + 3 * tpm;
+    guest_wrmsr(vcpu::MSR_TSC_DEADLINE, dl);
+    let readback = guest_rdmsr(vcpu::MSR_TSC_DEADLINE);
+    while ticks() == t0 && rd() < dl + 5000 * tpm {
+        guest_idle();
+    }
+    let at = rd();
+    let deadline =
+        ticks() - t0 == 1 && readback == dl && guest_rdmsr(vcpu::MSR_TSC_DEADLINE) == 0 && at >= dl;
+    // 4. 屏蔽的单次定时器：到期了（当前值变成 0）但不来中断
+    guest_wrmsr(vcpu::X2_TIMER_DIV, 0xB);
+    guest_wrmsr(vcpu::X2_LVT_TIMER, VEC_TIMER as u64 | LVT_MASKED as u64);
+    let t0 = ticks();
+    guest_wrmsr(vcpu::X2_TIMER_INIT, 100_000);
+    guest_spin_irq(12 * tpm);
+    let masked = ticks() == t0 && guest_rdmsr(vcpu::X2_TIMER_CUR) == 0;
+    guest_wrmsr(vcpu::X2_TIMER_INIT, 0);
+    // 5. 经 ICR 给自己发 NMI（投递方式 4、简写“自己”）：下一次进入时就注入，NMI 不管 IF
+    let n0 = nmis();
+    guest_wrmsr(vcpu::X2_ICR, 1 << 18 | 4 << 8);
+    let self_nmi = nmis() - n0;
+    // 6. LINT1 设成 NMI 投递：L1 拉一下 LINT1，NMI 叫醒 HLT；最多等 5 秒（TSC-deadline 定时器当超时）
+    guest_wrmsr(vcpu::X2_LVT_LINT1, 4 << 8);
+    let n1 = nmis();
+    guest_wrmsr(vcpu::X2_LVT_TIMER, VEC_TIMER as u64 | TIMER_DEADLINE as u64);
+    let s = rd();
+    while nmis() == n1 && rd() - s < 5000 * tpm {
+        guest_wrmsr(vcpu::MSR_TSC_DEADLINE, s + 5000 * tpm);
+        guest_idle();
+    }
+    guest_wrmsr(vcpu::MSR_TSC_DEADLINE, 0);
+    let lint1 = nmis() - n1;
+    guest_wrmsr(vcpu::X2_LVT_LINT1, LVT_MASKED as u64);
+    // 7. 送非法向量（固定投递、向量 3）：ESR 记“发送了非法向量”（bit 5），LVT 错误项送它的向量
+    guest_wrmsr(vcpu::X2_LVT_ERROR, VEC_ERROR as u64);
+    let e0 = GUEST_ERR_IRQS.load(Ordering::SeqCst);
+    guest_wrmsr(vcpu::X2_ESR_REG, 0);
+    guest_wrmsr(vcpu::X2_ICR, 1 << 18 | 3);
+    guest_spin_irq(2 * tpm);
+    guest_wrmsr(vcpu::X2_ESR_REG, 0);
+    let esr = guest_rdmsr(vcpu::X2_ESR_REG);
+    let lvterr = GUEST_ERR_IRQS.load(Ordering::SeqCst) - e0;
+    guest_wrmsr(vcpu::X2_LVT_ERROR, LVT_MASKED as u64);
+    guest_wrmsr(vcpu::X2_LVT_TIMER, LVT_MASKED as u64);
+    format!(
+        "l2timer: oneshot={} periodic={}({periodic}) deadline={} masked={} nmi={self_nmi} lint1={lint1} esr={esr:#x} lvterr={lvterr}",
+        ok(oneshot),
+        ok(periodic_ok),
+        ok(deadline),
+        ok(masked),
+    )
+}
+
 /// vCPU `k` 的栈顶
 fn stack_top(k: usize) -> u64 {
     unsafe { core::ptr::addr_of!(STACKS[k]) as u64 + STACK_BYTES as u64 - 8 }
 }
 
+// 实模式的 AP 蹦床（真正的 SMP 启动方式）：SIPI 以后 AP 从向量页的第一个字节、16 位实模式开始，
+// 装一个临时的 GDT 进 32 位保护模式，按 vCPU 0 写好的控制寄存器开 PAE、装内核页表、开 EFER.LME
+// （WRMSR 退出到 L1 模拟）、开分页进入兼容模式，装内核的 GDT，远跳到 64 位代码段，装 IDT、栈，跳到启动记录里的入口。
+// 代码按装在 guest 物理 0x9000 的位置汇编（向量页固定），用到的地址都是 0x9000 + 偏移
+core::arch::global_asm!(
+    ".pushsection .rodata.ak_guest_tramp,\"a\",@progbits",
+    ".global ak_guest_tramp_start",
+    ".global ak_guest_tramp_end",
+    "ak_guest_tramp_start:",
+    ".code16",
+    "cli",
+    "mov ax, cs",
+    "mov ds, ax",
+    // lgdt [偏移]（16 位寻址：0F 01 /2，ModRM 0x16 = disp16）
+    ".byte 0x0F, 0x01, 0x16",
+    ".word 3f - ak_guest_tramp_start",
+    "mov eax, cr0",
+    "or eax, 1",
+    "mov cr0, eax",
+    // o32 jmp far 0x08:(0x9000 + 1f)
+    ".byte 0x66, 0xEA",
+    ".long 0x9000 + (1f - ak_guest_tramp_start)",
+    ".word 0x08",
+    ".code32",
+    "1:",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    // 自己的编号（模拟的 x2APIC ID）→ 控制寄存器那一条：esi = 0x9000 + 0xC00 + 64 × id
+    "mov ecx, 0x802",
+    "rdmsr",
+    "mov edi, eax",
+    "shl eax, 6",
+    "lea esi, [eax + 0x9C00]",
+    // CR4（PCIDE 只能在 64 位模式下开，先去掉），CR3（低 12 位的 PCID 也先去掉）
+    "mov eax, [esi + 16]",
+    "and eax, 0xFFFDFFFF",
+    "mov cr4, eax",
+    "mov eax, [esi + 8]",
+    "and eax, 0xFFFFF000",
+    "mov cr3, eax",
+    "mov ecx, 0xC0000080",
+    "mov eax, [esi + 24]",
+    "mov edx, [esi + 28]",
+    "wrmsr",
+    "mov eax, [esi]",
+    "mov cr0, eax",
+    "lgdt [esi + 32]",
+    // jmp far 0x08:(0x9000 + 2f)：内核 GDT 的 0x08 是 64 位代码段
+    ".byte 0xEA",
+    ".long 0x9000 + (2f - ak_guest_tramp_start)",
+    ".word 0x08",
+    ".code64",
+    "2:",
+    // 从兼容模式进来，寄存器的高 32 位没有定义：先清掉
+    "mov esi, esi",
+    "mov edi, edi",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov rax, [rsi + 16]",
+    "mov cr4, rax",
+    "mov rax, [rsi + 8]",
+    "mov cr3, rax",
+    "lgdt [rsi + 32]",
+    "lidt [rsi + 48]",
+    // 启动记录：0x9000 + 0x800 + 32 × id 的入口和栈
+    "shl edi, 5",
+    "lea rdi, [rdi + 0x9800]",
+    "mov rsp, [rdi + 16]",
+    "jmp qword ptr [rdi + 8]",
+    // 临时 GDT：空、32 位平坦代码段、32 位平坦数据段；GDTR（界限、32 位基址）
+    ".balign 8",
+    "4:",
+    ".quad 0",
+    ".quad 0x00CF9A000000FFFF",
+    ".quad 0x00CF92000000FFFF",
+    "3:",
+    ".word 23",
+    ".long 0x9000 + (4b - ak_guest_tramp_start)",
+    "ak_guest_tramp_end:",
+    ".popsection",
+);
+extern "C" {
+    static ak_guest_tramp_start: u8;
+    static ak_guest_tramp_end: u8;
+}
+
+/// 把 guest 页表里 `va` 所在的页（或者包含它的大页）改成内核态可执行：沿途每一级去掉 NX 和 U。页表不在 guest 窗口里时不改
+unsafe fn guest_make_exec(va: u64) -> bool {
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    let mut t = crate::io::read_cr3() & ADDR;
+    for level in (1..=4u32).rev() {
+        if t >= GUEST_SIZE {
+            return false;
+        }
+        let e = (t as *mut u64).add(((va >> (12 + 9 * (level - 1))) & 511) as usize);
+        let x = e.read_volatile();
+        if x & 1 == 0 {
+            return false;
+        }
+        // 也去掉 U：开着 SMEP 时内核态不能在用户页上取指（guest 里没有用户态）
+        e.write_volatile(x & !crate::paging::NX & !4);
+        if level == 1 || x & 0x80 != 0 {
+            break;
+        }
+        t = x & ADDR;
+    }
+    asm!("invlpg [{}]", in(reg) va, options(nostack));
+    true
+}
+
+/// vCPU 0 准备向量页：蹦床的代码、每个 AP 的控制寄存器（和 vCPU 0 现在的一样）、蹦床的魔数
+unsafe fn guest_write_trampoline(n: usize) {
+    // 开分页以后蹦床还要在向量页上执行两条指令：guest 自己那份内核页表里这一页去掉 NX（写时复制，L1 的页表不变）
+    if !guest_make_exec(BOOT_PAGE) {
+        return;
+    }
+    let start = core::ptr::addr_of!(ak_guest_tramp_start);
+    let len = core::ptr::addr_of!(ak_guest_tramp_end) as usize - start as usize;
+    if len > REC_OFF as usize {
+        return;
+    }
+    core::ptr::copy_nonoverlapping(start, BOOT_PAGE as *mut u8, len);
+    let (gdt, idt) = (sgdt(), sidt());
+    for k in 1..n {
+        let r = (BOOT_PAGE + TRAMP_REGS + 64 * k as u64) as *mut u8;
+        let q = r as *mut u64;
+        q.write_volatile(crate::io::read_cr0());
+        q.add(1).write_volatile(crate::io::read_cr3());
+        q.add(2).write_volatile(crate::io::read_cr4());
+        // EFER：guest 读它时 L1 给的是 vCPU 0 进入时的值
+        q.add(3).write_volatile(guest_rdmsr(0xC000_0080));
+        for (off, (base, limit)) in [(32usize, gdt), (48, idt)] {
+            (r.add(off) as *mut u16).write_unaligned(limit);
+            (r.add(off + 2) as *mut u64).write_unaligned(base);
+        }
+    }
+    ((BOOT_PAGE + TRAMP_MAGIC_OFF) as *mut u64).write_volatile(TRAMP_MAGIC);
+}
+
 /// guest 的 SMP 启动：每个 AP 写一条启动记录，经 x2APIC 的 ICR 发 INIT 和 SIPI，再等它上线（它发 IPI 叫醒我们）
 unsafe fn guest_smp_boot(n: usize) {
-    guest_build_idt();
-    guest_load_idt();
+    guest_write_trampoline(n);
     for k in 1..n {
-        let rec = (BOOT_PAGE + 32 * k as u64) as *mut u64;
+        let rec = (BOOT_PAGE + REC_OFF + 32 * k as u64) as *mut u64;
         rec.write_volatile(BOOT_MAGIC);
         rec.add(1).write_volatile(guest_ap_main as *const () as u64);
         rec.add(2).write_volatile(stack_top(k));
@@ -327,8 +684,14 @@ extern "C" fn guest_main() -> ! {
     // guest 只看得到 [0, 64 MiB)：只用内核映像里的静态堆，不碰 L1 扩展出去的页
     crate::heap::HEAP.arena_only();
     let n = unsafe { (*core::ptr::addr_of!(JOBS[0])).vcpus as usize }.clamp(1, MAX_VCPUS);
-    if n > 1 {
-        unsafe { guest_smp_boot(n) };
+    unsafe {
+        // 自己的 IDT（IPI、门铃、定时器、APIC 错误、NMI 的门），软件打开本地 APIC（SVR bit 8，LVT 才能不屏蔽）
+        guest_build_idt();
+        guest_load_idt();
+        guest_wrmsr(vcpu::X2_SVR_REG, 0x100 | 0xFF);
+        if n > 1 {
+            guest_smp_boot(n);
+        }
     }
     guest_run_job(0);
     loop {
@@ -339,8 +702,9 @@ extern "C" fn guest_main() -> ! {
 /// AP 的入口（SIPI 的启动记录里的地址）：上线、告诉 vCPU 0，然后等任务
 extern "C" fn guest_ap_main() -> ! {
     unsafe {
-        let id = (guest_rdmsr(0x802) as usize).min(MAX_VCPUS - 1);
+        let id = guest_cpu();
         guest_load_idt();
+        guest_wrmsr(vcpu::X2_SVR_REG, 0x100 | 0xFF);
         ONLINE[id].store(1, Ordering::SeqCst);
         // 固定投递的 IPI 给 vCPU 0
         guest_wrmsr(vcpu::X2_ICR, VEC_IPI as u64);
@@ -398,6 +762,33 @@ pub static L2_MAX_RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// 一个 guest 里同时有几个 vCPU 在跑任务（见过的最大值）、加入别的 guest 的任务数
 pub static L2_MAX_TASK_VCPUS: AtomicUsize = AtomicUsize::new(0);
 pub static L2_JOINS: AtomicU64 = AtomicU64::new(0);
+/// AMD 上 AP 从实模式蹦床启动（`l2tramp=0` 关掉，退回半虚拟化的启动记录）；这样启动的 AP 数
+static REALMODE_AP: AtomicBool = AtomicBool::new(true);
+pub static L2_REALMODE_APS: AtomicU64 = AtomicU64::new(0);
+
+/// 命令行 `l2tramp=0`：AP 不走实模式蹦床，SIPI 以后直接从 64 位长模式的启动记录进入。
+/// 打开时在 L1 的物理页 `BOOT_PAGE`（低 1 MiB 里，帧分配器不发）放一页 HLT 当“金丝雀”：AP 在实模式里取指
+/// 本来走第二层页表、看到的是 guest 自己那页蹦床；哪个模拟器在 guest 不分页时不走第二层页表，AP 就执行到这页 HLT，
+/// L1 看到“实模式里 HLT”就退回半虚拟化的启动记录。这一页原来不全是 0（有别的用处）时不用实模式蹦床
+pub fn set_realmode_ap(on: bool) {
+    let mut ok = on;
+    if on {
+        unsafe {
+            let p = BOOT_PAGE as *mut u8;
+            let used = (0..4096).any(|i| {
+                let b = p.add(i).read_volatile();
+                b != 0 && b != 0xF4
+            });
+            if used {
+                ok = false;
+                crate::println!("[l2]   real-mode AP trampoline off: physical page {BOOT_PAGE:#x} is in use (no room for the HLT canary); APs use the paravirtual boot record");
+            } else {
+                core::ptr::write_bytes(p, 0xF4, 4096);
+            }
+        }
+    }
+    REALMODE_AP.store(ok, Ordering::SeqCst);
+}
 
 /// 第二层页表退出的统一表示
 pub enum Exit {
@@ -765,6 +1156,11 @@ enum Stop {
     Done(Exec),
     /// AP 进了空闲循环（bring-up 线程把它停下）
     Parked,
+    /// 从实模式开始的 AP 还在实模式里就 HLT 了：它执行的是 L1 物理内存里那页 HLT（见 `REALMODE_CANARY`），
+    /// 说明这台（模拟的）机器在 guest 不分页时不走第二层页表，改用半虚拟化的启动记录
+    RealModeBroken,
+    /// 从实模式开始的 AP 在蹦床里（还没到 64 位的入口）出了错：也退回半虚拟化的启动记录（不让整个 guest 作废）
+    RealModeFailed(String),
 }
 
 /// 用了哪个槽
@@ -793,6 +1189,15 @@ pub struct L2Runtime {
     pub vcpus: usize,
     /// 这个任务的组（[`split_for`](Isolator::split_for) 设的）
     group: u64,
+    /// 这个任务的 Pod 要几个 vCPU（[`want_vcpus`](Isolator::want_vcpus)，按 `limits.cpu` / `requests.cpu`；
+    /// 0 是没说，用节点的 `l2vcpus`）
+    want: usize,
+    /// 按 Pod 定 vCPU 数时的上限（`l2maxvcpus=N`，默认 4），另外不超过节点的 CPU 数
+    pub max_vcpus: usize,
+    /// 写进 vCPU 0 任务区的标志（测试用：F_TIMER_TEST）
+    flags: u64,
+    /// 上一个开机的 guest 有几个 vCPU
+    pub last_vcpus: usize,
 }
 
 impl Drop for L2Runtime {
@@ -911,7 +1316,40 @@ impl L2Runtime {
             slots,
             vcpus: vcpus.clamp(1, MAX_VCPUS),
             group: 0,
+            want: 0,
+            max_vcpus: MAX_VCPUS,
+            flags: 0,
+            last_vcpus: 0,
         })
+    }
+
+    /// 按 Pod 定 vCPU 数时的上限（命令行 `l2maxvcpus=N`）
+    pub fn set_max_vcpus(&mut self, n: usize) {
+        self.max_vcpus = n.clamp(1, MAX_VCPUS);
+    }
+
+    /// 下一个任务的 guest 在跑程序之前先做定时器 / NMI 自检（`[l2timer]` 测试）
+    pub fn set_timer_selftest(&mut self, on: bool) {
+        self.flags = if on { F_TIMER_TEST } else { 0 };
+    }
+
+    /// 新开的 guest 有几个 vCPU：Pod 说了（`want`）就按它，不超过 `max_vcpus`、4 和节点的 CPU 数；
+    /// 没说就是节点的 `l2vcpus`
+    pub fn guest_vcpus(&self) -> usize {
+        if self.want > 0 {
+            self.want
+                .min(self.max_vcpus)
+                .min(crate::sched::ncpus().max(1))
+                .clamp(1, MAX_VCPUS)
+        } else {
+            self.vcpus
+        }
+    }
+
+    /// 槽 `slot` 的 vCPU `k` 的 LINT1 设成了 NMI 投递时拉一下它（测试用：L1 往 guest 里送 NMI）
+    pub fn pulse_lint1(slot: usize, k: usize) -> bool {
+        let v = vcpu::idx(slot, k);
+        vcpu::lint1_is_nmi(v) && vcpu::lint(v, 1)
     }
 
     fn cfg(&self) -> Cfg {
@@ -947,6 +1385,10 @@ impl L2Runtime {
             slots: self.slots,
             vcpus: self.vcpus,
             group: self.group,
+            want: self.want,
+            max_vcpus: self.max_vcpus,
+            flags: self.flags,
+            last_vcpus: 0,
         }
     }
 
@@ -956,7 +1398,8 @@ impl L2Runtime {
     }
 
     fn join_hash(&mut self, h: u64) -> Option<L2Runtime> {
-        if h == 0 || self.vcpus < 2 {
+        // guest 的 vCPU 数可能按 Pod 定：节点默认 1 个时也可能有多 vCPU 的 guest 可加入
+        if h == 0 || (self.vcpus < 2 && self.max_vcpus < 2) {
             return None;
         }
         for s in 0..self.usable_slots() {
@@ -1023,11 +1466,20 @@ impl L2Runtime {
         let g = &GUESTS[slot];
         // AP 要自己的调度器线程：调度器还没起来时（启动早期的自检）只有 vCPU 0
         let n = if crate::sched::started() {
-            self.vcpus
+            self.guest_vcpus()
         } else {
             1
         };
         g.vcpus.store(n, Ordering::SeqCst);
+        self.last_vcpus = n;
+        if self.want > 0 {
+            crate::println!(
+                "[l2] guest slot {slot}: {n} vCPU(s) (the pod asked for {}; at most {} per guest, {} cpu(s) on the node)",
+                self.want,
+                self.max_vcpus,
+                crate::sched::ncpus()
+            );
+        }
         g.poisoned.store(false, Ordering::SeqCst);
         g.stopping.store(false, Ordering::SeqCst);
         g.group.store(self.group, Ordering::SeqCst);
@@ -1066,6 +1518,7 @@ impl L2Runtime {
         let job = &mut *(host_addr(slot, core::ptr::addr_of!(JOBS[0]) as u64) as *mut Job);
         write_job(job, self.backend, src, caps, lim);
         job.vcpus = n as u64;
+        job.flags = self.flags;
         let e = Entry {
             rip: guest_main as *const () as u64,
             rsp: stack_top(0),
@@ -1092,7 +1545,7 @@ impl L2Runtime {
                     return Ok(Use::Slot(s));
                 }
             }
-            if self.group != 0 && self.vcpus > 1 {
+            if self.group != 0 && (self.vcpus > 1 || self.max_vcpus > 1) {
                 if let Some(mut j) = self.join_hash(self.group) {
                     // 交给这里：句柄扔掉时不再还
                     j.held = false;
@@ -1142,7 +1595,7 @@ impl L2Runtime {
         leave_guest(slot);
         r.map(|s| match s {
             Stop::Done(e) => e,
-            Stop::Parked => unreachable!(),
+            _ => unreachable!(),
         })
     }
 
@@ -1194,6 +1647,7 @@ impl L2Runtime {
             let job = &mut *(host_addr(slot, core::ptr::addr_of!(JOBS[k]) as u64) as *mut Job);
             let mail = &mut *(host_addr(slot, core::ptr::addr_of!(MAILS[k]) as u64) as *mut Mail);
             write_job(job, self.backend, src, caps, lim);
+            job.flags = 0;
             mail.kind = 0;
             job.seq = job.seq.wrapping_add(1);
             vcpu::deliver(v, VEC_JOB);
@@ -1209,7 +1663,7 @@ impl L2Runtime {
         leave_guest(slot);
         r.map(|s| match s {
             Stop::Done(e) => e,
-            Stop::Parked => unreachable!(),
+            _ => unreachable!(),
         })
     }
 }
@@ -1233,7 +1687,7 @@ unsafe fn write_job(job: &mut Job, backend: Backend, src: &str, caps: &[&str], l
 /// SIPI：按启动记录起一个 bring-up 线程运行 AP `v`（直到它进空闲循环）
 fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
     let g = &GUESTS[slot];
-    let rec = host_addr(slot, ((vec as u64) << 12) + 32 * k as u64) as *const u64;
+    let rec = host_addr(slot, ((vec as u64) << 12) + REC_OFF + 32 * k as u64) as *const u64;
     let (magic, rip, rsp) = unsafe { (rec.read(), rec.add(1).read(), rec.add(2).read()) };
     let (start, end) = image();
     if magic != BOOT_MAGIC || !(start..end).contains(&rip) || rsp >= GUEST_SIZE {
@@ -1242,6 +1696,12 @@ fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
     let mut e = unsafe { ENTRIES[slot] };
     e.rip = rip;
     e.rsp = rsp;
+    // AMD：向量页里有蹦床（guest 写了它的魔数）时 AP 真的从 16 位实模式开始；Intel 上实模式要 unrestricted guest，
+    // 还是走半虚拟化的启动记录
+    let tramp =
+        unsafe { (host_addr(slot, ((vec as u64) << 12) + TRAMP_MAGIC_OFF) as *const u64).read() };
+    let real =
+        cfg.backend == Backend::Svm && REALMODE_AP.load(Ordering::SeqCst) && tramp == TRAMP_MAGIC;
     g.threads.fetch_add(1, Ordering::SeqCst);
     let pin = if any_cpu_backend(cfg.backend) {
         None
@@ -1254,8 +1714,36 @@ fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
         c.runner.store(true, Ordering::SeqCst);
         let r = unsafe {
             (*regs_ptr(v)).0 = [0; 16];
-            cfg.setup(v, slot, &e)
-                .and_then(|()| run_vcpu(cfg, slot, k, Role::Bringup))
+            let setup = if real {
+                svm::sandbox_setup_real(v, slot, vec, &e)
+                    .map_err(|c| format!("setting up the L2 guest failed ({c})"))
+            } else {
+                cfg.setup(v, slot, &e)
+            };
+            let r = setup.and_then(|()| run_vcpu(cfg, slot, k, Role::Bringup));
+            let why = match &r {
+                Ok(Stop::RealModeBroken) => Some(String::from(
+                    "it ran outside nested paging (this machine does not apply NPT to unpaged guests)",
+                )),
+                Ok(Stop::RealModeFailed(m)) => Some(format!("the trampoline failed ({m})")),
+                _ => None,
+            };
+            match why {
+                Some(why) => {
+                    if REALMODE_AP.swap(false, Ordering::SeqCst) {
+                        crate::println!("[l2]   an AP started in real mode: {why}; APs use the paravirtual boot record");
+                    }
+                    (*regs_ptr(v)).0 = [0; 16];
+                    cfg.setup(v, slot, &e)
+                        .and_then(|()| run_vcpu(cfg, slot, k, Role::Bringup))
+                }
+                None => {
+                    if real && matches!(r, Ok(Stop::Parked)) {
+                        L2_REALMODE_APS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    r
+                }
+            }
         };
         match r {
             Ok(_) => {}
@@ -1281,6 +1769,14 @@ fn any_cpu_backend(b: Backend) -> bool {
         Backend::Svm => svm::SVM_APS.load(Ordering::Relaxed) + 1 >= crate::sched::ncpus(),
         Backend::Vmx => vmx::multi(),
     }
+}
+
+/// bring-up 线程运行的 AP 还在实模式蹦床里（AMD：还没开分页，或者还在低 1 MiB 里取指）
+fn in_trampoline(cfg: Cfg, v: usize, task: bool) -> bool {
+    !task
+        && cfg.backend == Backend::Svm
+        && vcpu::VCPUS[v].state.load(Ordering::SeqCst) == vcpu::ST_STARTING
+        && svm::sandbox_low(v)
 }
 
 /// 运行槽 `slot` 的 vCPU `k`，处理它的退出，直到它的任务做完（DONE）或者它停进空闲循环（bring-up）。
@@ -1345,6 +1841,18 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                 let regs = unsafe { &mut (*regs_ptr(v)).0 };
                 let ecx = regs[2] as u32;
                 let val = (regs[3] << 32) | (cfg.rax(v) & 0xFFFF_FFFF);
+                // EFER：读的是 vCPU 0 进入时的值（AP 的蹦床要它），写只在 AMD 上（蹦床开 LME），Intel 上照旧让任务失败
+                if ecx == 0xC000_0080 && (!write || cfg.backend == Backend::Svm) {
+                    if write {
+                        svm::sandbox_set_efer(v, val);
+                    } else {
+                        let efer = unsafe { ENTRIES[slot].efer };
+                        cfg.set_rax(v, efer & 0xFFFF_FFFF);
+                        regs[3] = efer >> 32;
+                    }
+                    cfg.skip(v, 2);
+                    continue;
+                }
                 let mut icr = vcpu::Icr::Done;
                 match vcpu::msr(v, vcpu::idx(slot, 0), n, write, ecx, val, &mut icr) {
                     Ok(r) => {
@@ -1370,13 +1878,23 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                 }
                 continue;
             }
+            Exit::Fault(a) if in_trampoline(cfg, v, task) => {
+                return Ok(Stop::RealModeFailed(format!("nested page fault at {a:#x}")))
+            }
             Exit::Fault(a) => {
                 return fail(format!(
                     "guest touched memory outside its sandbox at {a:#x}"
                 ))
             }
             Exit::Hlt => {
+                if !task && cfg.backend == Backend::Svm && svm::sandbox_real_mode(v) {
+                    return Ok(Stop::RealModeBroken);
+                }
+                if in_trampoline(cfg, v, task) {
+                    return Ok(Stop::RealModeFailed("HLT".into()));
+                }
                 cfg.skip(v, 1);
+                vcpu::poll_timer(v);
                 if vcpu::has_irr(v) {
                     continue;
                 }
@@ -1385,14 +1903,16 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                     c.state.store(vcpu::ST_ONLINE, Ordering::SeqCst);
                     return Ok(Stop::Parked);
                 }
-                if n == 1 {
+                // guest 的定时器开着（guest 在 sleep 或者拿定时器当超时）：睡到它到期，没有 30 秒的限制
+                if n == 1 && !vcpu::timer_armed(v) {
                     return fail("guest halted without a result".into());
                 }
-                // 等中断（别的 vCPU 的 IPI）：睡着，不占 CPU；顺便发心跳、看取消
+                // 等中断（别的 vCPU 的 IPI、自己的定时器、NMI）：睡着，不占 CPU；顺便发心跳、看取消
                 vcpu::HLT_SLEEPS.fetch_add(1, Ordering::Relaxed);
                 let t0 = crate::clock::millis();
                 loop {
                     let seen = c.ev.seq();
+                    vcpu::poll_timer(v);
                     if vcpu::has_irr(v) || g.poisoned.load(Ordering::SeqCst) {
                         break;
                     }
@@ -1402,12 +1922,25 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                             return Err(why);
                         }
                     }
-                    if crate::clock::millis() > t0 + 30_000 {
+                    let timer = vcpu::timer_armed(v);
+                    if !timer && crate::clock::millis() > t0 + 30_000 {
                         return fail("the L2 guest's vCPU waited 30 s for an interrupt".into());
                     }
-                    c.ev.wait(seen, 20);
+                    // 最多睡 20 ms（心跳、取消），定时器先到期时睡到那时
+                    let ms = if timer {
+                        vcpu::timer_left_ms(v).unwrap_or(20).clamp(1, 20)
+                    } else {
+                        20
+                    };
+                    c.ev.wait(seen, ms);
                 }
                 continue;
+            }
+            Exit::Shutdown if in_trampoline(cfg, v, task) => {
+                return Ok(Stop::RealModeFailed("triple fault".into()))
+            }
+            Exit::Other(x) if in_trampoline(cfg, v, task) => {
+                return Ok(Stop::RealModeFailed(format!("exit {x:#x}")))
             }
             Exit::Shutdown => return fail("guest triple-faulted".into()),
             Exit::Other(x) => return fail(format!("unexpected exit {x:#x}")),
@@ -1523,6 +2056,11 @@ impl Isolator for L2Runtime {
         self.what == Use::Root
     }
 
+    /// Pod 要几个 vCPU（0 是没说）：下一个在这个句柄上开机的 guest 按它定（加入别的 guest 时不管）
+    fn want_vcpus(&mut self, n: usize) {
+        self.want = n;
+    }
+
     /// AMD 上 guest 能在任何 CPU 上跑（每个 CPU 都开了 SVM）；Intel 上每个 CPU 都 VMXON 成功时也一样，
     /// 否则绑在启动处理器上
     fn any_cpu(&self) -> bool {
@@ -1549,11 +2087,17 @@ impl Isolator for L2Runtime {
         let _running = Running;
         match self.what {
             Use::Root => match self.acquire_slot(host)? {
-                Use::Slot(s) => self.run_boot(s, src, caps, lim, host),
+                Use::Slot(s) => {
+                    let r = self.run_boot(s, src, caps, lim, host);
+                    // 运行时本身：下一个任务的 Pod 自己再说要几个 vCPU
+                    self.want = 0;
+                    r
+                }
                 Use::Join(s, k) => {
                     let mut j = self.handle(Use::Join(s, k));
                     let r = j.run_join(s, k, src, caps, lim, host);
                     self.last_private_pages = j.last_private_pages;
+                    self.want = 0;
                     r
                 }
                 Use::Root => unreachable!(),

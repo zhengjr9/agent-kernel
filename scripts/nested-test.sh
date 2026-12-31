@@ -66,6 +66,28 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
       && echo "PASS: a $L2VCPUS-vCPU L2 guest: the guest started its AP (INIT/SIPI through the emulated x2APIC), IPIs were injected, a second task ran on the AP next to the first ($(grep -oE '[0-9]+ TLB shootdown\(s\), [0-9]+ vCPU migration\(s\)' "$LOG"))" \
       || { echo "FAIL: multi-vCPU L2 guest: $(grep '\[l2smp\]' "$LOG")"; exit 1; }
   fi
+  # guest 自己的本地 APIC 定时器（单次、周期、TSC-deadline、屏蔽）、ICR 和 LINT1 送的 NMI、ESR / LVT 错误中断；
+  # guest 里的 sleep 用自己的定时器，不回到 L1
+  grep -qE "\[l2timer\] guest APIC timer: l2timer: oneshot=ok periodic=ok\([0-9]+\) deadline=ok masked=ok nmi=1 lint1=1 esr=0x[0-9a-f]+ lvterr=1; sleep 30 in the guest: slept [0-9]+ ms, 0 sleep call\(s\) to L1, .* -> pass" "$LOG" \
+    && echo "PASS: the L2 guest kernel runs its own APIC timer (one-shot, periodic, TSC-deadline, masked), gets NMIs (ICR, LINT1) and LVT error interrupts, and sleeps on its timer ($(grep -oE '[0-9]+ timer expiries \([0-9]+ interrupt\(s\) injected\), [0-9]+ NMI\(s\) injected' "$LOG"))" \
+    || { echo "FAIL: L2 guest timer / NMI: $(grep '\[l2timer\]' "$LOG")"; exit 1; }
+  # Pod 的 CPU 定 guest 的 vCPU 数（2 个 CPU 时 2 → 2 个，1 个 CPU 时截到 1）
+  grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $L2VCPUS .* -> pass" "$LOG" \
+    && echo "PASS: a pod's cpu sets its guest's vCPUs ($(grep -oE 'pod cpu 2 -> [0-9]-vCPU guest' "$LOG"), cpu 1 -> 1, none -> node default $L2VCPUS)" \
+    || { echo "FAIL: guest vCPUs from the pod's cpu: $(grep '\[l2vcpus\]' "$LOG")"; exit 1; }
+  # AMD：guest 的 AP 从 16 位实模式的蹦床启动（Intel 上和 l2tramp=0 时走半虚拟化的启动记录）
+  if grep -q "virt=svm" "$LOG" && [[ $L2VCPUS -ge 2 && " ${AK_KARGS:-} " != *" l2tramp=0 "* ]]; then
+    # QEMU TCG（至少 8.2）在 guest 不分页时不走嵌套页表：AP 执行到 L1 的“金丝雀”HLT 页，内核退回半虚拟化的启动记录
+    if grep -qE "\[l2vcpus\] .*APs started from the real-mode trampoline so far: [1-9]" "$LOG"; then
+      echo "PASS: the guest's APs started in 16-bit real mode from its trampoline ($(grep -oE 'real-mode trampoline so far: [0-9]+' "$LOG"))"
+    elif grep -q "real-mode AP trampoline off: physical page" "$LOG"; then
+      echo "SKIP: real-mode AP trampoline ($(grep -o 'physical page [0-9a-fx]* is in use' "$LOG"))"
+    elif [[ $MODE == tcg ]] && grep -q "an AP started in real mode: it ran outside nested paging" "$LOG"; then
+      echo "SKIP: real-mode AP trampoline (QEMU TCG does not apply nested paging to an unpaged guest; the kernel fell back to the paravirtual boot record)"
+    else
+      echo "FAIL: no AP started from the real-mode trampoline: $(grep -E '\[l2vcpus\]|an AP started in real mode' "$LOG")"; exit 1
+    fi
+  fi
   grep -q "\[sched-test\] PASS" "$LOG" \
     && echo "PASS: scheduler self-test on $(grep -oE '[0-9]+ cpu\(s\) online' "$LOG") ($(grep -oE 'apic=[a-z0-9]+' "$LOG" | head -1)) next to the L2 sandbox"
   exit 0

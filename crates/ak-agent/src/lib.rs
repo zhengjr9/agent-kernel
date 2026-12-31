@@ -225,6 +225,16 @@ pub trait Isolator {
     fn shared(&self) -> bool {
         false
     }
+    /// 下一个任务的 Pod 要几个 CPU（按 `limits.cpu`，没有时按 `requests.cpu`，向上取整到整核，见
+    /// [`pod_vcpus`]；0 是没说）：内核的 L2 运行时按它定新开的 guest 有几个 vCPU。默认忽略。
+    fn want_vcpus(&mut self, _n: usize) {}
+}
+
+/// Pod 的 CPU（毫核：`limits.cpu`，没写时 `requests.cpu`）→ 隔离运行时的 vCPU 数：向上取整到整核，最多 4 个
+/// （内核的 L2 guest 最多 4 个 vCPU，另外不超过节点的 CPU 数和 `l2maxvcpus`，由运行时自己再截）。0 是没写
+pub fn pod_vcpus(req_milli: u64, lim_milli: u64) -> usize {
+    let m = if lim_milli > 0 { lim_milli } else { req_milli };
+    m.div_ceil(1000).min(4) as usize
 }
 
 /// 并发运行任务的能力：内核里是调度器的内核线程，模拟节点是宿主线程。
@@ -5246,6 +5256,40 @@ mod tests {
             e.out = format!("[l2] {}", e.out);
             Ok(e)
         }
+    }
+
+    /// Pod 的 CPU → L2 guest 的 vCPU 数，经 Isolator::want_vcpus 交给运行时
+    #[test]
+    fn pod_vcpus_from_cpu_resources() {
+        // limits.cpu 优先，没有时 requests.cpu，向上取整到整核，最多 4 个，都没写是 0（用节点的默认）
+        assert_eq!(pod_vcpus(0, 0), 0);
+        assert_eq!(pod_vcpus(0, 2000), 2);
+        assert_eq!(pod_vcpus(0, 1000), 1);
+        assert_eq!(pod_vcpus(500, 0), 1);
+        assert_eq!(pod_vcpus(3000, 1500), 2);
+        assert_eq!(pod_vcpus(0, 16000), 4);
+        assert_eq!(pod_vcpus(100, 0), 1);
+        struct Rec(usize);
+        impl Isolator for Rec {
+            fn kind(&self) -> &'static str {
+                "rec"
+            }
+            fn run(
+                &mut self,
+                _src: &str,
+                _caps: &[&str],
+                _lim: &Limits,
+                _host: &mut dyn ak_vm::Host,
+            ) -> Result<ak_vm::Exec, String> {
+                Err("not here".into())
+            }
+            fn want_vcpus(&mut self, n: usize) {
+                self.0 = n;
+            }
+        }
+        let mut r = Rec(0);
+        r.want_vcpus(pod_vcpus(0, 2000));
+        assert_eq!(r.0, 2);
     }
 
     /// 默认的 split_for 就是 split，默认不是“全部容量都经句柄发出去”的运行时（任务拿走运行时本身）

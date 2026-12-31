@@ -26,6 +26,7 @@ mod io;
 mod irq;
 mod kstack;
 mod l2;
+mod l2test;
 mod linux;
 mod memtest;
 mod mm;
@@ -579,7 +580,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(1);
         match sandbox::L2Runtime::new(backend, v.revision, boot.ram_bytes, want, vcpus) {
-            Ok(r) => {
+            Ok(mut r) => {
+                // 按 Pod 的 CPU 定 vCPU 数时每个 guest 最多几个（`l2maxvcpus=N`，默认 4；另外不超过 CPU 数）
+                if let Some(m) = boot.arg("l2maxvcpus").and_then(|n| n.parse::<usize>().ok()) {
+                    r.set_max_vcpus(m);
+                }
+                // AMD 上 guest 的 AP 从实模式蹦床启动（`l2tramp=0` 退回半虚拟化的启动记录）
+                sandbox::set_realmode_ap(boot.arg("l2tramp") != Some("0"));
                 runtime = Some(r);
             }
             Err(e) => {
@@ -637,6 +644,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 ""
             }
         );
+        println!(
+            "[l2]   a pod's limits.cpu / requests.cpu sets its guest's vCPUs (rounded up, at most {} and the node's {} cpu(s)); emulated local APIC timer (one-shot, periodic, TSC-deadline), LVT and NMI delivery",
+            r.max_vcpus,
+            sched::ncpus()
+        );
     }
     // 可纠正的机器检查错误：每个 CPU 定时轮询 MCA 银行（`mcepoll=毫秒`，默认 10 秒，0 关掉）
     entry::start_mce_poll(
@@ -684,6 +696,23 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 "[vmtest] {} (a multi-vCPU L2 guest)",
                 if l2 == "pass" { "PASS" } else { "FAIL" }
             );
+        }
+    }
+    // guest 自己的本地 APIC 定时器、LVT、NMI 投递，guest 里的 sleep；按 Pod 的 CPU 定 vCPU 数
+    if vmtest && l2 == "pass" {
+        if let Some(rt) = runtime.as_mut() {
+            l2 = l2test::timer(rt);
+            println!(
+                "[vmtest] {} (the L2 guest's own APIC timer and NMIs)",
+                if l2 == "pass" { "PASS" } else { "FAIL" }
+            );
+            if l2 == "pass" {
+                l2 = l2test::vcpus(rt);
+                println!(
+                    "[vmtest] {} (guest vCPUs from the pod's cpu)",
+                    if l2 == "pass" { "PASS" } else { "FAIL" }
+                );
+            }
         }
     }
     // 网卡（virtio-net）：有就用 DHCP 拿地址；命令行带 cp=IP:端口 时控制面链路走 TCP

@@ -142,6 +142,19 @@ else
   skip "two L2 guests at once: $(grep -oE '\[l2\] +sandbox runtime[^$]*' $LOGS/smp-a.log | head -1)"
 fi
 
+echo "== an L2 pod's guest gets its vCPUs from the pod's cpu on smp-a (limits.cpu 2 -> 2 vCPUs, 1 -> 1; node default l2vcpus=1)"
+L2V='"\"l2v:\" emit node emit 20 sleep"'
+for c in 2 1; do
+  pod l2-cpu$c smp-a "$L2V" "  runtimeClassName: l2
+  containers: [{name: agent, resources: {limits: {cpu: \"$c\"}}}]
+"
+  waitp 120 l2-cpu$c || fail "L2 pod l2-cpu$c: $($A get pods)"
+  has '^l2v:smp-a' $A logs l2-cpu$c && grep -qE "task [0-9]+: start \(.*runtime=l2, vcpus=$c" $LOGS/smp-a.log \
+    && grep -qE "\[l2\] guest slot [0-9]: $c vCPU\(s\) \(the pod asked for $c; at most 4 per guest, 2 cpu\(s\) on the node\)" $LOGS/smp-a.log \
+    && pass "a runtimeClassName: l2 pod with limits.cpu $c ran in a $c-vCPU guest" \
+    || fail "l2-cpu$c: $($A logs l2-cpu$c) / $(grep -E 'runtime=l2|\[l2\] guest slot' $LOGS/smp-a.log | tail -2)"
+done
+
 echo "== two L2 pods of one namespace share a 2-vCPU guest on smp-b (one guest slot, l2vcpus=2)"
 if grep -qE "\[l2\] +2 vCPU\(s\) per guest" $LOGS/smp-b.log; then
   # 第一个 Pod 的任务在 vCPU 0 上（中间 sleep 经 hypercall 回到 L1，guest 一直在），第二个加入这个 guest、在 AP 上跑；

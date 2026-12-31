@@ -196,7 +196,10 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         job.caps.join(","),
         job.iso
             .as_deref()
-            .map(|i| format!(", runtime={i}"))
+            .map(|i| match crate::pod_vcpus(job.cpu_req, job.cpu_lim) {
+                0 => format!(", runtime={i}"),
+                n => format!(", runtime={i}, vcpus={n}"),
+            })
             .unwrap_or_default(),
         job.prio
     ));
@@ -388,6 +391,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
             job.img.clone(),
         ),
         (None, _, Some(i)) => {
+            // 隔离运行时按 Pod 的 CPU 定 guest 的 vCPU 数（L2：limits.cpu / requests.cpu 向上取整）
+            i.want_vcpus(crate::pod_vcpus(job.cpu_req, job.cpu_lim));
             rt.unlock();
             let r = i.run(&job.src, &caps_ref, &lim, &mut Released::new(&mut host, rt));
             rt.lock();
