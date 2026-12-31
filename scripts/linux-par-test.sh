@@ -9,6 +9,9 @@
 #     比单独一个快多少（QEMU TCG 下受宿主机空闲 CPU 的限制，只报告；AK_SMP_STRICT=1（KVM）时要求至少 1.4 倍）；
 #   - 一个 3 个线程的 Pod（互斥锁、条件变量：futex 跨 CPU 的 WAIT / WAKE）和一个 fork / 写时复制的 Pod
 #     同时跑，两边的结果都对（共享计数对得上、写时复制的页没漏到父进程）；
+#   - 一个 Pod 里的两个线程、另一个 Pod 里的两个进程（fork）同时做只碰自己的系统调用和按需分页（Pod 的共享锁、
+#     每个地址空间自己的锁）：两边在重叠的时间里都在前进，节点日志里有系统调用、缺页是在这个 Pod 的另一个线程
+#     也在内核里的时候处理的（一把 Pod 锁时这不可能）；报告两个比一个快多少（AK_SMP_STRICT=1 时要求至少 1.4 倍）；
 #   - 两个 Pod 同时读写各自的 hostPath 文件（盘的请求在 VFS 的锁下、不拿大锁），内容都对。
 #
 # 端口：仓库 16050，akd HTTPS 16043 / HTTP 16080，节点网关 16000，Pod 网络交换机 16060（节点那一头 16061）。
@@ -63,7 +66,7 @@ ents = [["dir", "bin"], ["dir", "tmp", "1777"],
         ["file", "bin/ocibox", {"src": f"{out}/bin/ocibox"}, "755"]] + \
        [["symlink", "bin/" + t, "ocibox"] for t in ["sh", "cat", "echo", "write", "sleep", "true"]]
 images = [{"repo": f"lp/{n}", "tags": ["1.0"], "config": {"Env": ["PATH=/bin"]}, "layers": [{"entries": ents}]}
-          for n in ["solo", "a", "b", "c", "d", "e", "f", "g"]]
+          for n in ["solo", "a", "b", "c", "d", "e", "f", "g", "i1", "it", "ip"]]
 json.dump({"users": {}, "images": images}, open(f"{out}/registry.json", "w"), indent=1)
 PY
 python3 scripts/oci-registry.py --port 16050 --spec "$OUT/registry.json" --digests "$OUT/digests.txt" 2>"$OUT/registry.log" &
@@ -196,6 +199,62 @@ read -r CS CF CP CK <<<"$(stats c)"
 read -r DS DF DP DK <<<"$(stats d)"
 (( CP > 0 && DP > 0 )) && pass "a threaded pod and a forking pod: $CP and $DP syscalls handled in parallel, all results correct" \
   || fail "parallel: c $CP/$CS d $DP/$DS"
+
+echo "== one pod: two threads, and two processes, in the kernel at the same time (shared pod lock, per-address-space locks)"
+# 快路径的统计：只拿共享锁处理完的系统调用、缺页，和这个 Pod 的别的线程也在内核里时处理的（一把 Pod 锁时是 0）
+fast() { # fast <镜像名> → "快的系统调用 快的缺页 同时"
+  exitline "$1" | sed -nE 's/.* ([0-9]+) syscalls and ([0-9]+) page faults on the shared pod lock, ([0-9]+) handled while another thread of the pod was in the kernel.*/\1 \2 \3/p'
+}
+# worker <pod> <号> <字段>：intra 那一行里的数
+wfield() { kubectl logs "$1" | grep "^intra: worker $2 " | grep -oE "$3" | grep -oE '[0-9]+' | sed -n 1p; }
+# winwin <pod> <号> <lo> <hi>：这个 worker 在 [lo, hi]（绝对毫秒）里做的轮数
+winwin() {
+  local s; s=$(wfield "$1" "$2" 'start [0-9]+')
+  kubectl logs "$1" | grep "^intra: worker $2 " | sed -n 's/.*samples: //p' | sed 's/ (sum.*//' | tr ' ' '\n' | \
+    awk -F: -v s="$s" -v lo="$3" -v hi="$4" 'NF == 2 { t = $1 + s; if (t >= lo && first == "") first = $2; if (t <= hi) last = $2 }
+      END { print (last - first) + 0 }'
+}
+pod intra-1 i1 '[partest, intra, "3000", "1", threads]' | kubectl apply -f - >/dev/null
+wait_done intra-1
+ok intra-1
+kubectl logs intra-1 | grep '^intra: worker' | cut -c1-110 | sed 's/^/    /'
+I1=$(wfield intra-1 0 '[0-9]+ iterations')
+[[ -n $I1 ]] || fail "intra-1: $(kubectl logs intra-1 | tail -2)"
+read -r XS XF XP <<<"$(fast i1)"
+[[ -n ${XP:-} ]] || fail "intra-1 exit line: $(exitline i1)"
+(( XS > 1000 && XF > 1000 )) && pass "one worker: $XS syscalls and $XF page faults handled on the shared pod lock (fast path)" \
+  || fail "fast path alone: $XS syscalls, $XF faults"
+for kind in threads procs; do
+  name=intra-${kind:0:1}; img=i${kind:0:1}
+  pod $name $img "[partest, intra, \"3000\", \"2\", $kind]" | kubectl apply -f - >/dev/null
+  wait_done $name
+  ok $name
+  kubectl logs $name | grep '^intra: worker' | cut -c1-110 | sed 's/^/    /'
+  S0=$(wfield $name 0 'start [0-9]+'); E0=$(wfield $name 0 'end [0-9]+')
+  S1=$(wfield $name 1 'start [0-9]+'); E1=$(wfield $name 1 'end [0-9]+')
+  [[ -n $S0 && -n $S1 ]] || fail "$name: $(kubectl logs $name | tail -3)"
+  LO=$(( S0 > S1 ? S0 : S1 )); HI=$(( E0 < E1 ? E0 : E1 ))
+  W0=$(winwin $name 0 $LO $HI); W1=$(winwin $name 1 $LO $HI)
+  N0=$(wfield $name 0 '[0-9]+ iterations'); N1=$(wfield $name 1 '[0-9]+ iterations')
+  (( HI - LO >= 2500 && W0 * 4 > N0 && W1 * 4 > N1 )) \
+    && pass "2 $kind in one pod overlapped $((HI - LO)) ms and both progressed inside it: $W0 of $N0 and $W1 of $N1 iterations" \
+    || fail "$kind progress: $W0/$N0 $W1/$N1 overlap $((HI - LO))"
+  read -r YS YF YP <<<"$(fast $img)"
+  [[ -n ${YP:-} ]] || fail "$name exit line: $(exitline $img)"
+  echo "    $(exitline $img | grep -oE '[0-9]+ syscalls, .*kernel' | cut -c1-400)"
+  (( YP * 50 >= YS + YF )) \
+    && pass "2 $kind: $YP of $YS fast syscalls and $YF fast page faults were handled while another thread of the pod was in the kernel (0 under one pod lock)" \
+    || fail "$kind: in-pod parallel $YP of $YS + $YF"
+  SPEED=$(awk -v a="$N0" -v b="$N1" -v s="$I1" 'BEGIN { printf "%.2f", (a + b) / s }')
+  if [[ ${AK_SMP_STRICT:-0} == 1 ]]; then
+    awk -v x="$SPEED" 'BEGIN { exit !(x >= 1.4) }' && pass "2 $kind did ${SPEED}x the work of one (>= 1.4x)" || fail "$kind speedup ${SPEED}x < 1.4x"
+  else
+    pass "2 $kind did ${SPEED}x the work of one worker (reported only under TCG; AK_SMP_STRICT=1 requires 1.4x)"
+  fi
+done
+kubectl logs intra-t | grep -q 'intra: 2 threads done, counter [1-9]' \
+  && pass "the threads' mutex-protected counter is right ($(kubectl logs intra-t | grep -oE 'counter [0-9]+'))" \
+  || fail "intra-t counter: $(kubectl logs intra-t | tail -1)"
 
 echo "== disk I/O of two pods at once (hostPath, VFS lock, per-disk wait queue)"
 { pod par-e e '[partest, io, "200", /bar/io, e, "3"]'; echo ---; pod par-f f '[partest, io, "200", /bar/io, f, "3"]'

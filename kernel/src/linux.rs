@@ -62,6 +62,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// 时间片（毫秒），和 syscall.rs 一样
 const SLICE_MS: u64 = 10;
@@ -212,6 +213,9 @@ struct Mm {
     brk_start: u64,
     brk: u64,
     refs: u32,
+    /// 地址空间自己的锁（Linux 的 mmap_lock + 页表锁）：只拿着 Pod 的共享锁的快路径（缺页、读写用户内存、
+    /// futex）改、读这个地址空间的页表和区域时拿它；拿着 Pod 的独占锁时不用拿（没有快路径在跑）
+    lk: crate::sched::Mutex,
 }
 
 /// 一个线程（Linux 的 task）
@@ -323,7 +327,7 @@ struct Pod<'a> {
     budget_us: u64,
     /// 内存上限（字节，整个 Pod）
     limit: u64,
-    syscalls: u64,
+    syscalls: AtomicU64,
     next_tick: u64,
     /// 整个 Pod 要停（CPU 时间、内存、输出超限、宽限期过了）：说明和退出码
     fatal: Option<Fatal>,
@@ -333,7 +337,7 @@ struct Pod<'a> {
     /// 还在跑的线程（内核线程）数
     live: u32,
     /// 睡在 [`block`] 里的线程数（有人在等时状态变化才去叫醒）
-    waiters: u32,
+    waiters: AtomicU32,
     /// 收到 CANCEL：(宽限期到点的时刻, 原因)
     term: Option<(u64, String)>,
     /// 容器的环境变量 AK_STRACE=1：每个系统调用（号、参数、结果）记进节点日志，排查用
@@ -355,17 +359,31 @@ struct Pod<'a> {
     oom_base: i32,
     /// 交换区里记在这个 Pod 头上的槽的主人号（swap.rs）
     swap_owner: u32,
-    /// Pod 自己的锁（[`plock`]）：这个 Pod 的进程、线程、地址空间、描述符表、信号、文件系统视图、futex 表
-    /// 都只在拿着它时访问。多容器 Pod 的几个容器共用一把（它们共用 AF_UNIX 的名字和网络命名空间）。
-    /// 内核线程各拿一份引用：最后一个线程放开锁以后 Pod 可能马上就没了，锁本身得活到那之后
-    lk: Arc<crate::sched::Mutex>,
+    /// Pod 自己的锁（[`plock`] 独占、[`plock_shared`] 共享，读写睡眠锁）：这个 Pod 的进程、线程、地址空间、
+    /// 描述符表、信号、文件系统视图、futex 表都只在拿着它时访问——独占时什么都能碰；共享时（快路径，见
+    /// [`fast_syscall`]、[`fast_fault`]）只碰线程自己的状态、自己的地址空间（拿着 [`Mm::lk`]）和 futex 表
+    /// （拿着 [`Pod::futex_lk`]），其余字段只读。多容器 Pod 的几个容器共用一把（它们共用 AF_UNIX 的名字和网络
+    /// 命名空间）。内核线程各拿一份引用：最后一个线程放开锁以后 Pod 可能马上就没了，锁本身得活到那之后
+    lk: Arc<crate::rwsem::RwSem>,
+    /// 拿着共享锁的快路径碰 futex 表时拿（独占锁下不用：没有快路径在跑）
+    futex_lk: SpinLock<()>,
+    /// 现在有几个这个 Pod 的线程拿着 Pod 锁（独占或者共享）在内核里
+    in_kernel: AtomicU32,
+    /// 统计：有几个系统调用、缺页是在这个 Pod 的另一个线程也在内核里处理的时候处理的（一把 Pod 锁时是 0）
+    par_intra: AtomicU64,
+    /// 统计：只拿共享锁处理完的系统调用、缺页
+    fast_syscalls: AtomicU64,
+    fast_faults: AtomicU64,
+    /// 快路径的缺页还能用多少页（页；拿着独占锁时按内存上限减去现在用的算好，快路径用一页减一页，
+    /// 不够时走慢路径：在那里换出、OOM）
+    fast_budget: AtomicI64,
     /// 拿着 Pod 锁的线程现在也替这个 Pod 拿着节点 agent 的大锁（[`node`]，只在拿着 Pod 锁时读写）
     node: bool,
     /// 统计：大锁拿了几次、Pod 锁等过几次、有几个系统调用处理的时候别的 Pod 也正在内核里处理系统调用
     node_taken: u64,
-    par_syscalls: u64,
+    par_syscalls: AtomicU64,
     /// 用户态的缺页（按需分页、写时复制、换入）处理了几次
-    faults: u64,
+    faults: AtomicU64,
     /// 上次送给宿主时输出有多长（没有新输出时不为了送输出去拿大锁）
     flushed: usize,
     /// 正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页）：回收不碰它（linuxswap.rs）
@@ -385,7 +403,7 @@ pub struct CtrOpts {
     /// 容器名（日志用；空的是单容器的 Pod）
     pub name: String,
     /// 几个容器共用的 Pod 锁（多容器 Pod 由编排的一方给；None 时自己建一把）
-    pub lock: Option<Arc<crate::sched::Mutex>>,
+    pub lock: Option<Arc<crate::rwsem::RwSem>>,
 }
 
 impl Default for CtrOpts {
@@ -438,23 +456,65 @@ static NODE_TAKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// 现在有几个 Linux 线程拿着各自 Pod 的锁（统计“别的 Pod 也在内核里”用）
 static IN_POD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// 拿这个 Pod 的锁（不能拿着大锁时调：锁的顺序是 Pod 锁在前）
+/// 拿这个 Pod 的独占锁（不能拿着大锁时调：锁的顺序是 Pod 锁在前）
 fn plock(sh: Sh) {
-    let lk: *const crate::sched::Mutex = unsafe { &*(*sh).lk };
+    let lk: *const crate::rwsem::RwSem = unsafe { &*(*sh).lk };
     unsafe { (*lk).lock() };
-    IN_POD.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    IN_POD.fetch_add(1, Ordering::SeqCst);
+    pod(sh).in_kernel.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 放开这个 Pod 的锁（替它拿着大锁的话先放开大锁）。放开以后不再碰 Pod。
+/// 放开这个 Pod 的独占锁（替它拿着大锁的话先放开大锁）。放开以后不再碰 Pod。
 fn punlock(sh: Sh) {
     let p = pod(sh);
     if p.node {
         p.node = false;
         p.rt.unlock();
     }
-    let lk: *const crate::sched::Mutex = &*p.lk;
-    IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    let lk: *const crate::rwsem::RwSem = &*p.lk;
+    p.in_kernel.fetch_sub(1, Ordering::SeqCst);
+    IN_POD.fetch_sub(1, Ordering::SeqCst);
     unsafe { (*lk).unlock() };
+}
+
+/// 拿这个 Pod 的共享锁（快路径）。拿着它时只能碰线程自己、自己的地址空间（拿着 [`Mm::lk`]）、
+/// futex 表（拿着 [`Pod::futex_lk`]），别的只读；不能再等独占锁（先 [`punlock_shared`]）
+fn plock_shared(sh: Sh) {
+    let lk: *const crate::rwsem::RwSem = unsafe { &*(*sh).lk };
+    unsafe { (*lk).read() };
+    IN_POD.fetch_add(1, Ordering::SeqCst);
+    pod(sh).in_kernel.fetch_add(1, Ordering::SeqCst);
+}
+
+fn punlock_shared(sh: Sh) {
+    let p = pod(sh);
+    let lk: *const crate::rwsem::RwSem = &*p.lk;
+    p.in_kernel.fetch_sub(1, Ordering::SeqCst);
+    IN_POD.fetch_sub(1, Ordering::SeqCst);
+    unsafe { (*lk).read_unlock() };
+}
+
+/// 拿着 Pod 锁的方式：独占（慢路径）或者共享（快路径）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Excl,
+    Shared,
+}
+
+fn unlock_mode(sh: Sh, m: Mode) {
+    match m {
+        Mode::Excl => punlock(sh),
+        Mode::Shared => punlock_shared(sh),
+    }
+}
+
+/// 共享锁换成独占锁（中间放开过：别的线程可能改了 Pod 的状态）
+fn upgrade(sh: Sh, m: &mut Mode) {
+    if *m == Mode::Shared {
+        punlock_shared(sh);
+        plock(sh);
+        *m = Mode::Excl;
+    }
 }
 
 /// 要等控制面回答的宿主调用（工具、标准输入、DNS、Service 的端点、经控制面转出去的连接）：
@@ -467,13 +527,13 @@ fn hcall<R>(sh: Sh, f: impl FnOnce(&mut dyn Host) -> R) -> R {
     p.node = false;
     let rt = p.rt;
     let lk = p.lk.clone();
-    IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    p.in_kernel.fetch_sub(1, Ordering::SeqCst);
+    IN_POD.fetch_sub(1, Ordering::SeqCst);
     lk.unlock();
     let r = f(h);
     // 按顺序重新拿：先放开大锁，再拿 Pod 锁，再拿大锁
     rt.unlock();
-    lk.lock();
-    IN_POD.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    plock(sh);
     node(sh);
     r
 }
@@ -539,7 +599,7 @@ fn lp_of(sh: Sh, tid: u32) -> Option<LProc> {
 impl Pod<'_> {
     /// 状态变了（管道、进程、futex、信号……）：叫醒睡着的线程，让它们重新看条件
     fn kick(&self) {
-        if self.waiters > 0 {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
             self.rt.notify();
         }
     }
@@ -1335,6 +1395,7 @@ fn load(
             brk_start: img.brk,
             brk: img.brk,
             refs: 1,
+            lk: crate::sched::Mutex::new(),
         }),
         th,
         exe: abs,
@@ -1632,13 +1693,13 @@ pub fn run_ctr(
         cpu_done: 0,
         budget_us: spec.fuel.saturating_mul(10),
         limit,
-        syscalls: 0,
+        syscalls: AtomicU64::new(0),
         next_tick: 0,
         fatal: None,
         init_status: None,
         init_why: None,
         live: 0,
-        waiters: 0,
+        waiters: AtomicU32::new(0),
         term: None,
         strace: spec.env.get("AK_STRACE").is_some_and(|v| v == "1"),
         fwds: Vec::new(),
@@ -1652,12 +1713,18 @@ pub fn run_ctr(
         lk: opts
             .lock
             .clone()
-            .unwrap_or_else(|| Arc::new(crate::sched::Mutex::new())),
+            .unwrap_or_else(|| Arc::new(crate::rwsem::RwSem::new())),
         // 进来时拿着大锁（调用方的约定；单线程模式是上面拿的那把）
         node: true,
         node_taken: 0,
-        par_syscalls: 0,
-        faults: 0,
+        par_syscalls: AtomicU64::new(0),
+        faults: AtomicU64::new(0),
+        futex_lk: SpinLock::new(()),
+        in_kernel: AtomicU32::new(0),
+        par_intra: AtomicU64::new(0),
+        fast_syscalls: AtomicU64::new(0),
+        fast_faults: AtomicU64::new(0),
+        fast_budget: AtomicI64::new(0),
         flushed: 0,
         pin: None,
         committed: core::sync::atomic::AtomicU64::new(0),
@@ -1698,7 +1765,8 @@ pub fn run_ctr(
     {
         let p = self::pod(sh);
         p.node = false;
-        IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        p.in_kernel.fetch_sub(1, Ordering::SeqCst);
+        IN_POD.fetch_sub(1, Ordering::SeqCst);
         p.lk.unlock();
     }
     if spec.rt.is_none() {
@@ -1773,13 +1841,13 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         tick(sh, false);
         let p = pod(sh);
         let s = p.rt.seq();
-        p.waiters += 1;
+        p.waiters.fetch_add(1, Ordering::SeqCst);
         let rt = p.rt;
         punlock(sh);
         rt.wait(s, BLOCK_POLL_MS);
         plock(sh);
         let p = pod(sh);
-        p.waiters -= 1;
+        p.waiters.fetch_sub(1, Ordering::SeqCst);
     }
     // 容器结束了：还没答完的、还没取走的请求都答“容器不在了”
     for f in core::mem::take(&mut p.fwds) {
@@ -1837,13 +1905,18 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         None => String::new(),
     };
     // 锁的统计：有几个系统调用处理的时候别的 Pod 也在内核里（大锁下是 0），替这个 Pod 拿了几次大锁，
-    // Pod 锁被抢过几次（同一个 Pod 的几个线程，或者 kswapd、OOM killer）
+    // Pod 锁被抢过几次（同一个 Pod 的几个线程，或者 kswapd、OOM killer）；只拿共享锁处理完的系统调用和缺页、
+    // 其中有几个是这个 Pod 的别的线程也在内核里的时候处理的（一把 Pod 锁时是 0）
     let locks = format!(
-        ", {} page faults, {} of the syscalls in parallel with another pod's, node lock taken {} times, pod lock contended {} times",
-        p.faults,
-        p.par_syscalls,
+        ", {} page faults, {} of the syscalls in parallel with another pod's, node lock taken {} times, pod lock contended {} times, \
+         {} syscalls and {} page faults on the shared pod lock, {} handled while another thread of the pod was in the kernel",
+        p.faults.load(Ordering::Relaxed),
+        p.par_syscalls.load(Ordering::Relaxed),
         p.node_taken,
-        p.lk.contended.load(core::sync::atomic::Ordering::Relaxed)
+        p.lk.contended.load(Ordering::Relaxed) + p.lk.read_contended.load(Ordering::Relaxed),
+        p.fast_syscalls.load(Ordering::Relaxed),
+        p.fast_faults.load(Ordering::Relaxed),
+        p.par_intra.load(Ordering::Relaxed),
     );
     // 节点累计：全节点回收放开别的 Pod 的锁以后写盘的页、写完之前从内存读回的页（swap.rs 的写回表）
     let locks = if crate::swap::enabled() {
@@ -1861,7 +1934,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         p.image,
         cpu / 1000,
         pages * 4,
-        p.syscalls,
+        p.syscalls.load(Ordering::Relaxed),
         match &result {
             Err(e) if code > 128 => format!(": {e}"),
             _ => String::new(),
@@ -1900,6 +1973,9 @@ fn kill_all(sh: Sh) {
         t.kill = true;
     }
     p.kick();
+    for &m in &p.mms {
+        crate::process::kick_user(unsafe { (*m).asp.cr3() });
+    }
 }
 
 /// 隔一个时间片做一次的事：送输出、心跳、看 CANCEL（给 1 号进程发 SIGTERM，宽限期过了整个杀掉）、
@@ -1941,6 +2017,16 @@ fn tick(sh: Sh, force: bool) {
         return;
     }
     p.next_tick = now + SLICE_MS;
+    // CPU 时间（共享锁下的快路径不查，每个时间片在这里查一次）
+    let used = p.cpu_us();
+    if used > p.budget_us && p.fatal.is_none() {
+        let why = format!(
+            "CPU time limit exceeded: used {} ms of {} ms (process killed)",
+            used / 1000,
+            p.budget_us / 1000
+        );
+        fatal(sh, why, 152);
+    }
     let h = host(sh);
     if p.io.host_busy == 0 {
         h.flush(&p.io.out);
@@ -1998,6 +2084,8 @@ fn tick(sh: Sh, force: bool) {
             },
         );
     }
+    // 快路径的缺页还能用多少页（拿着独占锁：这时没有快路径在跑）
+    refresh_budget(sh);
 }
 
 /// 最近一个到点的 alarm（阻塞时最多睡到那时）
@@ -2046,7 +2134,7 @@ fn block<R>(
         ms = ms.min(next_alarm(sh).saturating_sub(now).max(1));
         let p = pod(sh);
         let s = p.rt.seq();
-        p.waiters += 1;
+        p.waiters.fetch_add(1, Ordering::SeqCst);
         let rt = p.rt;
         punlock(sh);
         rt.wait(s, ms);
@@ -2055,50 +2143,179 @@ fn block<R>(
             node(sh);
         }
         let p = pod(sh);
-        p.waiters -= 1;
+        p.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// 一个线程的内核线程：跑到线程结束。调用时拿着 Pod 锁，返回时也拿着。
-fn task_main(sh: Sh, tid: u32) {
+/// [`block`] 的快路径版本：调用方拿着共享锁（`mode` 进来时是 Shared），`cond` 只能看线程自己的状态和
+/// futex 表（自己拿 futex 表的锁）。该 tick 的时候临时换成独占锁 tick 一下（`mode` 跟着变）。
+fn block_shared<R>(
+    lp: LProc,
+    mode: &mut Mode,
+    deadline: Option<u64>,
+    intr: bool,
+    mut cond: impl FnMut(&Pod<'static>) -> Option<R>,
+) -> Result<R, i32> {
+    let sh = lp.sh;
     loop {
         let p = pod(sh);
-        if p.fatal.is_some() {
-            break;
+        // 先登记、记下事件计数，再看条件：叫醒的一方（改了条件以后 kick）不会漏掉
+        p.waiters.fetch_add(1, Ordering::SeqCst);
+        let s = p.rt.seq();
+        let r = (|| {
+            if let Some(r) = cond(p) {
+                return Some(Ok(r));
+            }
+            if lp.t().kill || p.fatal.is_some() {
+                return Some(Err(EINTR));
+            }
+            if intr && deliverable(lp).is_some() {
+                return Some(Err(EINTR));
+            }
+            if deadline.is_some_and(|d| crate::clock::millis() >= d) {
+                return Some(Err(ETIMEDOUT));
+            }
+            None
+        })();
+        if let Some(r) = r {
+            p.waiters.fetch_sub(1, Ordering::SeqCst);
+            return r;
         }
+        let now = crate::clock::millis();
+        if now >= p.next_tick {
+            // 送输出、心跳、看 CANCEL、alarm 要独占锁：换过去 tick 完接着用独占锁等（条件照样看得到）
+            p.waiters.fetch_sub(1, Ordering::SeqCst);
+            upgrade(sh, mode);
+            tick(sh, false);
+            continue;
+        }
+        let mut ms = BLOCK_POLL_MS.min(p.next_tick.saturating_sub(now).max(1));
+        if let Some(d) = deadline {
+            ms = ms.min(d.saturating_sub(now).max(1));
+        }
+        let rt = p.rt;
+        let m = *mode;
+        unlock_mode(sh, m);
+        rt.wait(s, ms);
+        match m {
+            Mode::Excl => plock(sh),
+            Mode::Shared => plock_shared(sh),
+        }
+        pod(sh).waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 一个线程的内核线程：跑到线程结束。调用时拿着 Pod 的独占锁，返回时也拿着。
+///
+/// 回到内核以后先只拿 Pod 的共享锁：时钟中断打断、快路径的系统调用（[`fast_syscall`]）、按需分页和写时复制的
+/// 缺页（[`fast_fault`]）在共享锁下处理，同一个 Pod 的几个线程、几个进程同时处理；要碰 Pod 共享的状态时
+/// （别的系统调用、慢的缺页、tick、投递信号、作业控制、结束）换成独占锁。
+fn task_main(sh: Sh, tid: u32) {
+    let mut mode = Mode::Excl;
+    loop {
+        let p = pod(sh);
         let Some(lp) = lp_of(sh, tid) else {
             break;
         };
-        if lp.t().kill {
-            break;
-        }
-        tick(sh, false);
-        if lp.t().kill {
-            break;
-        }
-        deliver(lp);
-        if lp.t().kill {
-            break;
-        }
-        if lp.g().stopped {
-            // 作业控制：整个进程停着，等 SIGCONT（或者 SIGKILL）
-            let pid = lp.pid();
-            let _ = block(lp, None, false, |p| match p.groups.get(&pid) {
-                Some(g) if g.stopped => None,
-                _ => Some(()),
-            });
-            continue;
+        if mode == Mode::Shared {
+            // 共享锁下只看要不要换成独占锁（看的字段只有拿着独占锁的人改，这时没人在改）
+            let t = lp.t();
+            let need = p.fatal.is_some()
+                || t.kill
+                || crate::clock::millis() >= p.next_tick
+                || lp.g().stopped
+                || p.io.overflow
+                || deliverable(lp).is_some();
+            if need {
+                upgrade(sh, &mut mode);
+                continue;
+            }
+        } else {
+            if p.fatal.is_some() {
+                break;
+            }
+            if lp.t().kill {
+                break;
+            }
+            tick(sh, false);
+            if lp.t().kill || pod(sh).fatal.is_some() {
+                break;
+            }
+            deliver(lp);
+            if lp.t().kill {
+                break;
+            }
+            if lp.g().stopped {
+                // 作业控制：整个进程停着，等 SIGCONT（或者 SIGKILL）
+                let pid = lp.pid();
+                let _ = block(lp, None, false, |p| match p.groups.get(&pid) {
+                    Some(g) if g.stopped => None,
+                    _ => Some(()),
+                });
+                continue;
+            }
+            // 快路径的缺页还能用多少页（这时没有快路径在跑，算得准）
+            refresh_budget(sh);
         }
         // 地址空间在这个线程跑的时候不会被释放（线程拿着它的一份引用）
         let asp: *const AddressSpace = &lp.m().asp;
         let th: *mut UThread = &mut lp.t().th;
         // 用户代码在 Pod 锁和大锁外跑：几个 Pod、一个 Pod 的几个线程在几个 CPU 上真正并行
-        punlock(sh);
+        unlock_mode(sh, mode);
         let trap = unsafe { (*th).enter(&*asp, SLICE_MS) };
         if trap == Trap::Preempt {
             crate::sched::preempt_point();
         }
-        plock(sh);
+        let p = pod(sh);
+        match trap {
+            Trap::Preempt => {
+                plock_shared(sh);
+                mode = Mode::Shared;
+                continue;
+            }
+            Trap::Syscall => {
+                let n = unsafe { (*th).ctx.rax };
+                if FAST_NRS.contains(&n) {
+                    plock_shared(sh);
+                    mode = Mode::Shared;
+                    count_syscall(sh);
+                    if fast_syscall(lp, n, &mut mode) {
+                        let p = pod(sh);
+                        p.fast_syscalls.fetch_add(1, Ordering::Relaxed);
+                        // futex WAKE 叫醒了别的线程（别的快路径调用不改别人等的状态）
+                        if n == nr::FUTEX {
+                            p.kick();
+                        }
+                        continue;
+                    }
+                    // 快路径做不了（要补页、要碰别的状态）：什么都还没做，换独占锁按慢路径重做
+                    upgrade(sh, &mut mode);
+                } else {
+                    plock(sh);
+                    mode = Mode::Excl;
+                    count_syscall(sh);
+                }
+            }
+            Trap::Fault { vector: 14, .. } => {
+                plock_shared(sh);
+                mode = Mode::Shared;
+                p.faults.fetch_add(1, Ordering::Relaxed);
+                count_par(sh);
+                if let Trap::Fault { error, cr2, .. } = trap {
+                    if fast_fault(lp, cr2, error) {
+                        pod(sh).fast_faults.fetch_add(1, Ordering::Relaxed);
+                        lp.t().oom_since = 0;
+                        continue;
+                    }
+                }
+                upgrade(sh, &mut mode);
+            }
+            Trap::Fault { .. } => {
+                plock(sh);
+                mode = Mode::Excl;
+            }
+        }
+        // 慢路径：拿着独占锁
         let p = pod(sh);
         let used = p.cpu_us();
         if used > p.budget_us {
@@ -2113,11 +2330,6 @@ fn task_main(sh: Sh, tid: u32) {
         match trap {
             Trap::Preempt => {}
             Trap::Syscall => {
-                p.syscalls += 1;
-                // 别的 Pod 的线程这时也拿着它们自己的 Pod 锁在内核里（大锁下这不会发生）
-                if IN_POD.load(core::sync::atomic::Ordering::SeqCst) > 1 {
-                    p.par_syscalls += 1;
-                }
                 syscall(lp);
                 swp::unpin(sh);
                 let p = pod(sh);
@@ -2132,7 +2344,6 @@ fn task_main(sh: Sh, tid: u32) {
                 cr2,
                 rip,
             } => {
-                p.faults += 1;
                 swp::pin(sh, lp.m, cr2 & !4095, (cr2 & !4095) + 4096);
                 lp.t().user_fault = true;
                 let r = lp.fault_in(cr2, error & 2 != 0, error & 16 != 0);
@@ -2187,7 +2398,7 @@ fn task_main(sh: Sh, tid: u32) {
                     Err(()) => {
                         let why = format!(
                             "memory limit exceeded (OOMKilled): limit {} KiB",
-                            p.limit >> 10
+                            pod(sh).limit >> 10
                         );
                         fatal(sh, why, 137);
                     }
@@ -2210,7 +2421,460 @@ fn task_main(sh: Sh, tid: u32) {
             }
         }
     }
+    upgrade(sh, &mut mode);
     exit_thread(sh, tid);
+}
+
+/// 数一个系统调用：别的 Pod 的线程这时也拿着它们自己的 Pod 锁在内核里的（一把大锁下这不会发生）、
+/// 这个 Pod 的别的线程也在内核里的（一把 Pod 锁下这不会发生）
+fn count_syscall(sh: Sh) {
+    let p = pod(sh);
+    p.syscalls.fetch_add(1, Ordering::Relaxed);
+    if IN_POD.load(Ordering::SeqCst) > p.in_kernel.load(Ordering::SeqCst) {
+        p.par_syscalls.fetch_add(1, Ordering::Relaxed);
+    }
+    count_par(sh);
+}
+
+/// 这个 Pod 的别的线程也拿着 Pod 锁在内核里（只有共享锁下才会）
+fn count_par(sh: Sh) {
+    let p = pod(sh);
+    if p.in_kernel.load(Ordering::SeqCst) > 1 {
+        p.par_intra.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ------------------------------------------------------------------ 快路径（只拿 Pod 的共享锁）
+
+/// 快路径处理的系统调用：只碰线程自己的状态、自己的地址空间、futex 表的
+const FAST_NRS: [u64; 19] = [
+    nr::GETPID,
+    nr::GETTID,
+    nr::GETPPID,
+    nr::GETUID,
+    nr::GETEUID,
+    nr::GETGID,
+    nr::GETEGID,
+    nr::CLOCK_GETTIME,
+    nr::CLOCK_GETRES,
+    nr::GETTIMEOFDAY,
+    nr::TIME,
+    nr::GETRANDOM,
+    nr::GETCPU,
+    nr::SCHED_GETAFFINITY,
+    nr::SCHED_YIELD,
+    nr::MADVISE,
+    nr::RT_SIGPROCMASK,
+    nr::FUTEX,
+    nr::NANOSLEEP,
+];
+
+/// 快路径的缺页能用多少页：内存上限减去现在用的（拿着独占锁时调，这时没有快路径在跑）
+fn refresh_budget(sh: Sh) {
+    let p = pod(sh);
+    let b = if p.limit_pages() == 0 {
+        i64::MAX / 2
+    } else {
+        p.limit_pages() as i64 - p.mem_pages() as i64
+    };
+    p.fast_budget.store(b, Ordering::SeqCst);
+}
+
+/// 快路径要 `n` 页：预算里扣，扣不出来（快到内存上限了）返回 false（走慢路径，在那里换出、OOM）
+fn reserve(sh: Sh, n: i64) -> bool {
+    let p = pod(sh);
+    if p.fast_budget.fetch_sub(n, Ordering::SeqCst) >= n {
+        true
+    } else {
+        p.fast_budget.fetch_add(n, Ordering::SeqCst);
+        false
+    }
+}
+
+fn refund(sh: Sh, n: i64) {
+    if n != 0 {
+        pod(sh).fast_budget.fetch_add(n, Ordering::SeqCst);
+    }
+}
+
+/// 拿着地址空间的锁读用户内存（每一页都已经映射着；没映射的返回 None，调用方走慢路径去补）
+fn fast_rd(lp: LProc, va: u64, len: usize) -> Option<Vec<u8>> {
+    let m = lp.m();
+    m.lk.lock();
+    let r = asp_read(&m.asp, va, len);
+    m.lk.unlock();
+    r
+}
+
+/// 拿着地址空间的锁写用户内存（每一页都已经映射着、可写；写时复制的页返回 Err，调用方走慢路径）
+fn fast_wr(lp: LProc, va: u64, data: &[u8]) -> Result<(), ()> {
+    let m = lp.m();
+    m.lk.lock();
+    let r = asp_write(&m.asp, va, data);
+    m.lk.unlock();
+    r
+}
+
+/// 写用户内存：快的不行就换成独占锁、按慢路径补页再写（只用在已经做完、不会重做的那一步之后）
+fn wr_any(lp: LProc, mode: &mut Mode, va: u64, data: &[u8]) -> Result<(), i32> {
+    if *mode == Mode::Shared {
+        if fast_wr(lp, va, data).is_ok() {
+            return Ok(());
+        }
+        upgrade(lp.sh, mode);
+    }
+    let r = lp.wr(va, data);
+    swp::unpin(lp.sh);
+    r
+}
+
+/// 系统调用的快路径（拿着共享锁进来）：处理了（结果写进 rax）返回 true；返回 false 时什么都还没做，
+/// 调用方换成独占锁按慢路径重做。处理中间可能换成了独占锁（`mode`）。
+fn fast_syscall(lp: LProc, n: u64, mode: &mut Mode) -> bool {
+    let sh = lp.sh;
+    let c = &lp.t().th.ctx;
+    let x = [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9];
+    let [a, b, d, _e, _f, _g] = x;
+    // strace 要把每个调用记进日志：走慢路径
+    if pod(sh).strace {
+        return false;
+    }
+    let r: Result<i64, i32> = match n {
+        nr::GETPID => Ok(lp.pid() as i64),
+        nr::GETTID => Ok(lp.tid() as i64),
+        nr::GETPPID => Ok(lp.g().ppid as i64),
+        nr::GETUID | nr::GETEUID => Ok(pod(sh).fs.uid as i64),
+        nr::GETGID | nr::GETEGID => Ok(pod(sh).fs.gid as i64),
+        nr::MADVISE => Ok(0),
+        nr::CLOCK_GETTIME | nr::CLOCK_GETRES => {
+            // 进程的 CPU 时间要加别的线程的（它们正在改）：走慢路径
+            if a == 2 {
+                return false;
+            }
+            let Some((s, ns)) = clock(a, lp) else {
+                return false;
+            };
+            if b != 0 {
+                let t = if n == nr::CLOCK_GETRES {
+                    ts(0, 1_000_000)
+                } else {
+                    ts(s, ns)
+                };
+                if fast_wr(lp, b, &t).is_err() {
+                    return false;
+                }
+            }
+            Ok(0)
+        }
+        nr::GETTIMEOFDAY => {
+            let (s, ns) = clock(0, lp).unwrap_or((0, 0));
+            if a != 0 && fast_wr(lp, a, &ts(s, ns / 1000)).is_err() {
+                return false;
+            }
+            Ok(0)
+        }
+        nr::TIME => {
+            let s = crate::rtc::unix_now();
+            if a != 0 && fast_wr(lp, a, &s.to_le_bytes()).is_err() {
+                return false;
+            }
+            Ok(s as i64)
+        }
+        nr::GETRANDOM => {
+            if b > 4096 {
+                return false;
+            }
+            let mut buf = vec![0u8; b as usize];
+            crate::rng::fill(&mut buf);
+            if fast_wr(lp, a, &buf).is_err() {
+                return false;
+            }
+            Ok(buf.len() as i64)
+        }
+        nr::GETCPU => {
+            let cpu = crate::sched::this_cpu() as u32;
+            if a != 0 && fast_wr(lp, a, &cpu.to_le_bytes()).is_err() {
+                return false;
+            }
+            if b != 0 && fast_wr(lp, b, &0u32.to_le_bytes()).is_err() {
+                return false;
+            }
+            Ok(0)
+        }
+        nr::SCHED_GETAFFINITY => {
+            if b < 8 {
+                Err(EINVAL)
+            } else {
+                let n = crate::sched::ncpus().clamp(1, 64);
+                let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                if fast_wr(lp, d, &mask.to_le_bytes()).is_err() {
+                    return false;
+                }
+                Ok(8)
+            }
+        }
+        nr::SCHED_YIELD => {
+            let m = *mode;
+            unlock_mode(sh, m);
+            crate::sched::yield_now();
+            match m {
+                Mode::Excl => plock(sh),
+                Mode::Shared => plock_shared(sh),
+            }
+            Ok(0)
+        }
+        nr::RT_SIGPROCMASK => {
+            // 只改自己的屏蔽字（放开了屏蔽的挂起信号在回用户态之前投递：那时换独占锁）
+            let set = if b != 0 {
+                match fast_rd(lp, b, 8) {
+                    Some(v) => Some(u64::from_le_bytes(v.try_into().unwrap())),
+                    None => return false,
+                }
+            } else {
+                None
+            };
+            if set.is_some() && !(0..=2).contains(&a) {
+                Err(EINVAL)
+            } else {
+                let t = lp.t();
+                if d != 0 && fast_wr(lp, d, &t.sigmask.to_le_bytes()).is_err() {
+                    return false;
+                }
+                if let Some(set) = set {
+                    t.sigmask = match a {
+                        0 => t.sigmask | set,
+                        1 => t.sigmask & !set,
+                        _ => set,
+                    } & !sig::UNBLOCKABLE;
+                }
+                Ok(0)
+            }
+        }
+        nr::FUTEX => match fast_futex(lp, x, mode) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::NANOSLEEP => {
+            // 睡之前要送输出（拿大锁）时走慢路径
+            let p = pod(sh);
+            if p.io.out.len() != p.flushed {
+                return false;
+            }
+            let Some(req) = fast_rd(lp, a, 16) else {
+                return false;
+            };
+            let s = i64::from_le_bytes(req[..8].try_into().unwrap());
+            let ns = i64::from_le_bytes(req[8..].try_into().unwrap());
+            if s < 0 || !(0..1_000_000_000).contains(&ns) {
+                Err(EINVAL)
+            } else {
+                let ms = (s as u64).saturating_mul(1000) + (ns as u64).div_ceil(1_000_000);
+                let until = crate::clock::millis() + ms.min(86_400_000_000);
+                match block_shared(lp, mode, Some(until), true, |_| None::<()>) {
+                    Err(ETIMEDOUT) | Ok(()) => {
+                        if b != 0 {
+                            let _ = wr_any(lp, mode, b, &[0u8; 16]);
+                        }
+                        Ok(0)
+                    }
+                    Err(err) => {
+                        if b != 0 {
+                            let left = until.saturating_sub(crate::clock::millis());
+                            let _ =
+                                wr_any(lp, mode, b, &ts(left / 1000, (left % 1000) * 1_000_000));
+                        }
+                        Err(err)
+                    }
+                }
+            }
+        }
+        _ => return false,
+    };
+    let v = match r {
+        Ok(v) => v,
+        Err(e) => -(e as i64),
+    };
+    lp.t().th.ctx.rax = v as u64;
+    true
+}
+
+/// futex 的快路径：私有的、匿名共享映射里的 futex（键不用页缓存的对象、值所在的页已经映射着）。
+/// 返回 None 时什么都还没做（走慢路径）。值的检查和登记等待在 futex 表的锁里一起做（WAKE 也拿它），
+/// 所以“看到值没变、睡下”和“改了值、叫醒”不会错开。
+fn fast_futex(lp: LProc, x: [u64; 6], mode: &mut Mode) -> Option<Result<i64, i32>> {
+    let [ua, op, val, timeout, _ua2, val3] = x;
+    let sh = lp.sh;
+    let cmd = op & 0x7f;
+    if ua % 4 != 0 {
+        return None;
+    }
+    if !matches!(
+        cmd,
+        FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAKE | FUTEX_WAKE_BITSET
+    ) {
+        return None;
+    }
+    let bitset = match cmd {
+        FUTEX_WAIT | FUTEX_WAKE => u32::MAX,
+        _ => val3 as u32,
+    };
+    if bitset == 0 {
+        return Some(Err(EINVAL));
+    }
+    let wait = matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET);
+    // 超时（只读用户内存，什么都还没改）
+    let deadline = if wait && timeout != 0 {
+        let b = fast_rd(lp, timeout, 16)?;
+        let s = i64::from_le_bytes(b[..8].try_into().unwrap());
+        let ns = i64::from_le_bytes(b[8..].try_into().unwrap());
+        if s < 0 || !(0..1_000_000_000).contains(&ns) {
+            return Some(Err(EINVAL));
+        }
+        let ms = (s as u64).saturating_mul(1000) + (ns as u64).div_ceil(1_000_000);
+        if cmd == FUTEX_WAIT {
+            Some(crate::clock::millis() + ms)
+        } else {
+            let clk = if op & FUTEX_CLOCK_REALTIME != 0 { 0 } else { 1 };
+            let (s, ns) = clock(clk, lp).unwrap_or((0, 0));
+            let now = s * 1000 + ns / 1_000_000;
+            Some(crate::clock::millis() + ms.saturating_sub(now))
+        }
+    } else {
+        None
+    };
+    let p = pod(sh);
+    let m = lp.m();
+    let tid = lp.tid();
+    m.lk.lock();
+    // 键：私有的按（地址空间, 地址）；没带 FUTEX_PRIVATE_FLAG 的在共享文件映射里时要页缓存的对象：走慢路径
+    if op & FUTEX_PRIVATE_FLAG == 0 && m.vmas.find(ua).is_some_and(|v| v.shared && v.obj != 0) {
+        m.lk.unlock();
+        return None;
+    }
+    let Some(cur) = asp_read(&m.asp, ua, 4) else {
+        // 页还没映射：慢路径补上
+        m.lk.unlock();
+        return None;
+    };
+    let (space, key) = futex_key(lp, ua, op);
+    let fl = p.futex_lk.lock();
+    let r = if wait {
+        if u32::from_le_bytes(cur.try_into().unwrap()) != val as u32 {
+            Some(Err(EAGAIN))
+        } else {
+            unsafe { (*core::ptr::addr_of_mut!((*sh).futex)).wait(space, key, tid, bitset) };
+            None
+        }
+    } else {
+        let k =
+            unsafe { (*core::ptr::addr_of_mut!((*sh).futex)).wake(space, key, val as u32, bitset) };
+        Some(Ok(k as i64))
+    };
+    drop(fl);
+    m.lk.unlock();
+    if let Some(r) = r {
+        return Some(r);
+    }
+    // 睡到被叫醒（或者超时、信号、线程要结束）
+    let r = block_shared(lp, mode, deadline, true, |p| {
+        let _g = p.futex_lk.lock();
+        p.futex.woken(tid).then_some(())
+    });
+    {
+        let _g = pod(sh).futex_lk.lock();
+        unsafe { (*core::ptr::addr_of_mut!((*sh).futex)).leave(tid) };
+    }
+    Some(r.map(|_| 0))
+}
+
+/// 用户态缺页的快路径（拿着共享锁进来）：区域里的匿名私有页第一次碰（补一页清零的）、写时复制的页第一次写
+/// （复制一份）、别的线程刚补好的页，拿着地址空间自己的锁在这里处理；文件映射、共享映射、换出去的页、
+/// 快到内存上限、节点内存不够、不该访问的地址返回 false（走慢路径：换入、回收、OOM、信号）。
+fn fast_fault(lp: LProc, cr2: u64, error: u64) -> bool {
+    let sh = lp.sh;
+    let m = lp.m();
+    let page = cr2 & !4095;
+    let write = error & 2 != 0;
+    let exec = error & 16 != 0;
+    m.lk.lock();
+    let r = (|| -> Option<()> {
+        if let Some((pa, f)) = m.asp.translate(page) {
+            if exec && f & NX != 0 {
+                return None;
+            }
+            if !write || f & W != 0 {
+                // 别的线程刚补好（或者刚复制好）
+                return Some(());
+            }
+            // 写时复制：借来的页（页缓存）、交换缓存里的页走慢路径
+            let ef = m.asp.entry_flags(page)?;
+            if ef & crate::paging::COW == 0
+                || ef & crate::paging::BORROW != 0
+                || m.asp.in_swcache(page)
+            {
+                return None;
+            }
+            let v = m.vmas.find(page)?;
+            if v.prot & PROT_WRITE == 0 {
+                return None;
+            }
+            let before = m.asp.charged();
+            let want = if crate::mm::refs(pa) > 1 { 1 } else { 0 };
+            if want > 0 && !reserve(sh, want) {
+                return None;
+            }
+            match m.asp.break_cow(page, true) {
+                Ok(true) => {
+                    // 别的 CPU 上跑着同一个地址空间的线程可能缓存着旧页的只读映射
+                    if m.refs > 1 {
+                        crate::process::shootdown(m.asp.cr3());
+                    }
+                    let used = m.asp.charged() as i64 - before as i64;
+                    refund(sh, want - used);
+                    Some(())
+                }
+                _ => {
+                    refund(sh, want);
+                    None
+                }
+            }
+        } else {
+            let v = m.vmas.find(cr2)?;
+            if v.prot == 0
+                || (write && v.prot & PROT_WRITE == 0)
+                || (exec && v.prot & PROT_EXEC == 0)
+                || v.obj != 0
+            {
+                return None;
+            }
+            if m.asp.swapped > 0 && m.asp.swap_entry(page).is_some() {
+                return None;
+            }
+            // 一页，加上最多三页页表
+            if !reserve(sh, 4) {
+                return None;
+            }
+            let Some(pa) = crate::mm::alloc_user_zeroed() else {
+                refund(sh, 4);
+                return None;
+            };
+            let before = m.asp.charged();
+            match m.asp.map(page, pa, prot_flags(v.prot)) {
+                Ok(()) => {
+                    let used = m.asp.charged() as i64 - before as i64;
+                    refund(sh, 4 - used);
+                    Some(())
+                }
+                Err(_) => {
+                    crate::mm::free(pa);
+                    refund(sh, 4);
+                    None
+                }
+            }
+        }
+    })();
+    m.lk.unlock();
+    r.is_some()
 }
 
 /// 起一个内核线程跑线程 `tid`
@@ -2364,6 +3028,7 @@ fn group_exit(sh: Sh, pid: u32, status: i32, why: Option<String>) {
         }
     }
     p.kick();
+    kick_group(sh, pid);
 }
 
 // ------------------------------------------------------------------ 信号
@@ -2403,7 +3068,21 @@ fn send_group(sh: Sh, pid: u32, s: u32, info: Info) -> bool {
         group_exit(sh, pid, sig::signal_status(s), Some(why));
     }
     p.kick();
+    kick_group(sh, pid);
     true
+}
+
+/// 进程 `pid` 的线程在别的 CPU 的用户态上跑着：叫它们马上回到内核（处理信号、结束）
+fn kick_group(sh: Sh, pid: u32) {
+    let p = pod(sh);
+    let mut seen: Vec<u64> = Vec::new();
+    for t in p.tasks.values().filter(|t| t.pid == pid) {
+        let cr3 = unsafe { (*t.mm).asp.cr3() };
+        if !seen.contains(&cr3) {
+            seen.push(cr3);
+            crate::process::kick_user(cr3);
+        }
+    }
 }
 
 /// 作业控制在发信号的时候就生效（和 Linux 的 prepare_signal 一样）：SIGCONT 让停着的进程继续、
@@ -2497,11 +3176,14 @@ fn send_thread(sh: Sh, tid: u32, s: u32, info: Info) -> bool {
     let t = p.tasks.get_mut(&tid).unwrap();
     t.pending |= sig::bit(s);
     t.info[s as usize] = info;
+    let cr3 = unsafe { (*t.mm).asp.cr3() };
     if s == sig::SIGKILL {
         let why = format!("process {pid} killed by signal {s}");
         group_exit(sh, pid, sig::signal_status(s), Some(why));
     }
     p.kick();
+    // 它在别的 CPU 的用户态上跑着：叫它马上回到内核处理（不等下一个时钟中断）
+    crate::process::kick_user(cr3);
     true
 }
 
@@ -2845,6 +3527,7 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
             brk_start: pm.brk_start,
             brk: pm.brk,
             refs: 1,
+            lk: crate::sched::Mutex::new(),
         }));
         p.mms.push(m);
         m

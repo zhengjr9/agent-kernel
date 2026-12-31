@@ -40,6 +40,7 @@ mod pvh;
 mod rng;
 mod rt;
 mod rtc;
+mod rwsem;
 mod sandbox;
 mod sched;
 mod schedtest;
