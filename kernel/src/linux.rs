@@ -364,6 +364,8 @@ struct Pod<'a> {
     /// 统计：大锁拿了几次、Pod 锁等过几次、有几个系统调用处理的时候别的 Pod 也正在内核里处理系统调用
     node_taken: u64,
     par_syscalls: u64,
+    /// 用户态的缺页（按需分页、写时复制、换入）处理了几次
+    faults: u64,
     /// 上次送给宿主时输出有多长（没有新输出时不为了送输出去拿大锁）
     flushed: usize,
     /// 正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页）：回收不碰它（linuxswap.rs）
@@ -1655,6 +1657,7 @@ pub fn run_ctr(
         node: true,
         node_taken: 0,
         par_syscalls: 0,
+        faults: 0,
         flushed: 0,
         pin: None,
         committed: core::sync::atomic::AtomicU64::new(0),
@@ -1836,7 +1839,8 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
     // 锁的统计：有几个系统调用处理的时候别的 Pod 也在内核里（大锁下是 0），替这个 Pod 拿了几次大锁，
     // Pod 锁被抢过几次（同一个 Pod 的几个线程，或者 kswapd、OOM killer）
     let locks = format!(
-        ", {} in parallel with another pod, node lock taken {} times, pod lock contended {} times",
+        ", {} page faults, {} of the syscalls in parallel with another pod's, node lock taken {} times, pod lock contended {} times",
+        p.faults,
         p.par_syscalls,
         p.node_taken,
         p.lk.contended.load(core::sync::atomic::Ordering::Relaxed)
@@ -2117,6 +2121,7 @@ fn task_main(sh: Sh, tid: u32) {
                 cr2,
                 rip,
             } => {
+                p.faults += 1;
                 swp::pin(sh, lp.m, cr2 & !4095, (cr2 & !4095) + 4096);
                 lp.t().user_fault = true;
                 let r = lp.fault_in(cr2, error & 2 != 0, error & 16 != 0);
