@@ -162,10 +162,11 @@ jobs:
 
   kernel-edges:
     # 进出内核的边界：NMI 风暴和嵌套、IST 上的偏执入口（swapgs 窗口）、iretq 出错、用户态 int3 / ud2 / 单步、
-    # 机器检查注入、内核栈溢出经双重错误报告（QEMU TCG；KVM 上的那一遍在 nested-virt 里）
+    # 机器检查注入、内核栈溢出经双重错误报告（QEMU TCG；KVM 上的那一遍在 nested-virt 里）；
+    # 大内存（600 GiB / 2 TiB 的虚拟机，内存按需分配）
     name: kernel entry edges (NMI, IST, #MC, #DF; QEMU TCG)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -181,12 +182,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
       - name: kernel entry edge cases (1/2/4 cpus, xAPIC; x2APIC only under KVM)
         run: ./scripts/kernel-edge-test.sh
+      - name: large memory (600 GiB and 2 TiB guests backed on demand; guarded kernel stacks, direct map, frame bitmap, stack overflow)
+        run: ./scripts/bigmem-test.sh
       - name: upload logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-edge-logs
-          path: target/kernel-edge-test/
+          path: |
+            target/kernel-edge-test/
+            target/bigmem-test/
 
   akv:
     name: akv (etcd-style store, checked against etcd 3.6.4)

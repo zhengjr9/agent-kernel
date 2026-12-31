@@ -27,6 +27,7 @@ mod irq;
 mod kstack;
 mod l2;
 mod linux;
+mod memtest;
 mod mm;
 mod nat;
 mod net;
@@ -422,7 +423,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     if boot.arg("pcid") == Some("off") {
         paging::NO_PCID.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    if boot.arg("gbpages") == Some("off") {
+        paging::NO_1G.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     paging::init(&boot.regions);
+    // 4 GiB 以上的内存：页表建好以后帧分配器换一张管全部内存的位图
+    mm::init_high(&boot.regions, &keep);
     // 内核的符号表（run-node.sh 用 nm 生成、经 QEMU 的 -initrd 交进来）：崩溃时回溯带函数名
     for &(a, n) in &boot.modules {
         crash::set_symbols(a, n);
@@ -459,8 +465,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         ke,
         heap::HEAP_SIZE >> 20
     );
+    let (g1, m2) = paging::direct_pages();
     println!(
-        "[mem]  4-level paging: identity map up to {:#x}, W^X kernel sections, guard pages{}",
+        "[mem]  4-level paging: identity map up to {:#x} ({g1} x 1 GiB + {m2} x 2 MiB pages above 4 GiB), W^X kernel sections, guard pages{}",
         mm::top().max(4 << 30),
         if paging::pcid_on() {
             ", PCID (user TLB entries kept across kernel entries)"
@@ -880,6 +887,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         };
         println!("[acpitest] FAIL: {r:?}");
         io::qemu_exit(0x11);
+    }
+    // 大内存的自检（内核栈区、保护页、直接映射、帧分配器的位图，见 memtest.rs）
+    if boot.arg("memtest") == Some("1") {
+        memtest::run(&boot.regions, boot.arg("selftest") == Some("1"));
     }
     if boot.arg("selftest") == Some("1") {
         if vmtest && l2 != "pass" {
