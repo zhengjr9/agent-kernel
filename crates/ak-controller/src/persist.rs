@@ -1,6 +1,6 @@
-//! 状态持久化：`akd --data-dir DIR` 时，控制面状态每秒检查一次，有变化就整体写进 `DIR/state.json`
-//! （先写临时文件再改名，崩溃不会留下半个文件；文件权限 0600，因为里面有 Secret）。
-//! 启动时读回。
+//! 状态持久化：`akd --data-dir DIR` 时，控制面状态每秒检查一次，改了的对象（只序列化改了的）追加到
+//! `DIR/state.log`，日志长了再整个压缩进 `DIR/state.json`（见 `plog.rs`；先写临时文件再改名，崩溃不会留下
+//! 半个文件；文件权限 0600，因为里面有 Secret）。启动时读回快照和日志。
 //!
 //! 保存的内容：Pod（规格、状态、输出）、Job、Deployment（含 revision 和上一个模板）、ConfigMap、
 //! Secret、Service、Role/ClusterRole、RoleBinding/ClusterRoleBinding、AI Agent Hook，以及 id 计数器。
@@ -2008,85 +2008,88 @@ pub fn state_file(dir: &Path) -> PathBuf {
     dir.join("state.json")
 }
 
-/// 启动时调用：有状态文件就读回来。
+/// 启动时调用：有状态文件就读回来（快照加上日志里的改动，见 `plog.rs`），然后马上压缩一次。
 pub fn load(st: &Shared, dir: &Path) -> Result<bool, String> {
     let _ = DIR.set(dir.to_path_buf());
     let f = state_file(dir);
     if !f.exists() {
+        if crate::plog::log_file(dir).exists() {
+            eprintln!(
+                "[persist] {} has no {} to go with it; it is not used",
+                crate::plog::log_file(dir).display(),
+                f.display()
+            );
+        }
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&f).map_err(|e| format!("read {}: {e}", f.display()))?;
-    let mut s = st.lock().unwrap();
-    restore(&mut s, &text)?;
-    // 老的状态文件里没有 uid：这里补上一次（下一次写盘时存下来，之后就不变了）
-    crate::uid::ensure(&mut s);
-    // watch 缓存（rv.rs）：上次给出去的 resourceVersion 接着有效
-    crate::rv::restore(&s);
+    let base = std::fs::read(&f).map_err(|e| format!("read {}: {e}", f.display()))?;
+    {
+        let mut s = st.lock().unwrap();
+        restore(&mut s, &String::from_utf8_lossy(&base))?;
+        let r = crate::plog::replay(&mut s, dir, &base);
+        if r.records > 0 || r.torn || r.stale || r.failed > 0 {
+            eprintln!(
+                "[persist] replayed {} record(s) of {}{}{}{}",
+                r.records,
+                crate::plog::log_file(dir).display(),
+                if r.torn {
+                    "; its torn tail (an interrupted write) was cut off"
+                } else {
+                    ""
+                },
+                if r.stale {
+                    "; it belonged to an older state.json and was not used"
+                } else {
+                    ""
+                },
+                if r.failed > 0 {
+                    "; some changes did not apply"
+                } else {
+                    ""
+                }
+            );
+        }
+        // 老的状态文件里没有 uid：这里补上一次（下面压缩时存下来，之后就不变了）
+        crate::uid::ensure(&mut s);
+        // watch 缓存（rv.rs）：上次给出去的 resourceVersion 接着有效
+        crate::rv::restore(&s);
+    }
+    // 读回来的状态整个写成新的快照，日志从空的开始
+    crate::plog::start(st, dir).map_err(|e| format!("write {}: {e}", f.display()))?;
     Ok(true)
 }
 
 /// `--data-dir`（`run` 开始时记下）；`flush` 用它马上写一次
 static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-/// 后台线程和 `flush` 不能同时写临时文件
-static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 马上把整个状态写盘（模型 harness 在“先落盘再动作”的地方调用，见 `hstore::durable`）。
-/// 没有 `--data-dir` 时什么都不做，返回 true；写盘失败返回 false。
+/// 马上把到现在为止的改动落盘（追加一条日志记录并 fsync；模型 harness 在“先落盘再动作”的地方调用，
+/// 见 `hstore::durable`）。没有 `--data-dir` 时什么都不做，返回 true；写盘失败返回 false。
 pub fn flush(st: &Shared) -> bool {
     let Some(dir) = DIR.get() else {
         return true;
     };
-    // 先拿写锁再取快照：后台线程不会在这之后写一份更旧的
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let snap = {
-        let mut s = st.lock().unwrap();
-        crate::rv::sync(&mut s);
-        snapshot(&s)
-    };
-    match write_atomic(dir, &snap) {
+    match crate::plog::step(st, dir) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("[persist] write {}: {e}", state_file(dir).display());
+            eprintln!(
+                "[persist] write {}: {e}",
+                crate::plog::log_file(dir).display()
+            );
             false
         }
     }
 }
 
-fn write_atomic(dir: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = dir.join("state.json.tmp");
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, state_file(dir))
-}
-
-/// 后台线程：每秒检查一次，有变化就写盘。
+/// 后台线程：每秒一次，把改动追加到日志（该压缩时压缩）。
 pub fn run(st: Shared, dir: PathBuf) {
     let _ = DIR.set(dir.clone());
-    let mut last = String::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = {
-            let mut s = st.lock().unwrap();
-            crate::rv::sync(&mut s);
-            snapshot(&s)
-        };
-        if snap != last {
-            match write_atomic(&dir, &snap) {
-                Ok(()) => last = snap,
-                Err(e) => eprintln!("[persist] write {}: {e}", state_file(&dir).display()),
-            }
+        if let Err(e) = crate::plog::step(&st, &dir) {
+            eprintln!(
+                "[persist] write {}: {e}",
+                crate::plog::log_file(&dir).display()
+            );
         }
     }
 }

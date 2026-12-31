@@ -105,6 +105,8 @@ pub mod topology;
 pub mod track;
 // 字段级的改动记录（Pod 的 meta / spec / output 等贵的字段，见 persist.rs 的成员序列化）
 pub mod fieldtrack;
+// --data-dir 的增量持久化：state.json 加追加写的改动日志 state.log
+pub mod plog;
 pub mod tz;
 pub mod uid;
 pub mod vap;

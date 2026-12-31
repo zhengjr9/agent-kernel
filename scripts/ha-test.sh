@@ -40,6 +40,8 @@ printf '%s,alice,system:masters\n' "$TOKEN" > "$D/tokens.csv"
 export AK_TOKEN=$TOKEN
 export AK_HA_TOKEN=ha-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export AKD_HA_CHECK=1
+# 每个副本的 state.json + state.log（增量持久化，plog.rs）也交叉检查：每追加一条都从磁盘恢复一份比较
+export AKD_PERSIST_CHECK=1
 API=(x 127.0.0.1:48081 127.0.0.1:48082 127.0.0.1:48083 127.0.0.1:48084)
 GW=(x 127.0.0.1:47001 127.0.0.1:47002 127.0.0.1:47003 127.0.0.1:47004)
 REPS=(1 2 3)
@@ -110,12 +112,13 @@ for i in 1 2 3; do
     || fail "configmap missing"
 done
 wait_for "followers applied the replicated state" 10 bash -c \
-  "grep -q '\"mode\"' $D/r$F/state.json"
+  "cat $D/r$F/state.json $D/r$F/state.log 2>/dev/null | grep -qa '\"mode\"'"
 REP=$(status "$L")
 TXNS=$(grep -oE '"transactions":[0-9]+' <<<"$REP" | cut -d: -f2)
 OPS=$(grep -oE '"operations":[0-9]+' <<<"$REP" | cut -d: -f2)
 OB=$(grep -oE '"operationBytes":[0-9]+' <<<"$REP" | cut -d: -f2)
-SNAPB=$(wc -c < "$D/r$L/state.json")
+# 状态在磁盘上的大小：基础快照加追加写的改动日志
+SNAPB=$(cat "$D/r$L/state.json" "$D/r$L/state.log" 2>/dev/null | wc -c)
 [[ ${OPS:-0} -gt 0 && $(( OB / TXNS )) -lt $SNAPB ]] && grep -q '"store":"akv"' <<<"$REP" \
   && pass "the leader writes per-object operations to akv ($TXNS transactions, $OPS operations, $(( OB / TXNS )) bytes per transaction; the whole state is $SNAPB bytes)" \
   || fail "replication stats: $REP"
@@ -262,7 +265,7 @@ start "$LAG"
 wait_for "the lagging replica installs the leader's snapshot" 30 bash -c "tail -n +$((BEFORE + 1)) '$D/r$LAG.log' | grep -q 'installed a snapshot'"
 wait_for "it applies everything the leader committed" 30 bash -c \
   "c=\$(curl -s http://${API[$NL]}/ha/status | grep -oE '\"commitIndex\":[0-9]+' | cut -d: -f2); a=\$(curl -s http://${API[$LAG]}/ha/status | grep -oE '\"lastApplied\":[0-9]+' | cut -d: -f2); [[ \$a -gt 0 && \$(( c - a )) -le 3 ]]"
-wait_for "its own state has the writes it missed" 15 grep -q 'bulk-150' "$D/r$LAG/state.json"
+wait_for "its own state has the writes it missed" 15 bash -c "cat '$D/r$LAG/state.json' '$D/r$LAG/state.log' 2>/dev/null | grep -qa 'bulk-150'"
 [[ $(raft "$NL" snapshotsSent) -gt 0 ]] && pass "the leader sent a snapshot ($(raft "$NL" snapshotsSent) so far)" || fail "no snapshot sent: $(status "$NL")"
 
 echo "== a leader without a majority refuses writes and steps down"
@@ -285,7 +288,7 @@ echo "== all replicas restart; the state comes back from the raft logs"
 for i in 1 2 3; do kill -9 "${RPID[$i]}" 2>/dev/null || true; unset "RPID[$i]"; done
 sleep 0.5
 # 不用 state.json：状态只能从 raft/ 下的快照和日志恢复
-rm -f "$D"/r*/state.json
+rm -f "$D"/r*/state.json "$D"/r*/state.log
 for i in 1 2 3; do start "$i"; done
 wait_for "the restarted replicas elect a leader" 20 leader
 L2=$(leader)
@@ -340,7 +343,7 @@ REPS+=(4)
 wait_for "the leader promotes replica 4 to a voting member once it has caught up" 40 has '^4 .* (voter|leader) ' $A ha members
 wait "$WP" || true
 [[ ! -s "$D/live.out" ]] && pass "all 120 writes made while replica 4 joined were acknowledged" || fail "writes during the join: $(head -5 "$D/live.out")"
-wait_for "replica 4 applied every write" 30 grep -q '"live-120"' "$D/r4/state.json"
+wait_for "replica 4 applied every write" 30 bash -c "cat '$D/r4/state.json' '$D/r4/state.log' 2>/dev/null | grep -qa '\"live-120\"'"
 if grep -q "installed a snapshot" "$D/r4.log"; then
   pass "replica 4 caught up through the leader's snapshot"
 else
@@ -386,4 +389,6 @@ ok=1
 for i in "${REPS[@]}"; do no_mismatch "$i" && [[ $(checked "$i") -gt 0 ]] || ok=""; done
 [[ -n "$ok" ]] && pass "incremental replication still matches the whole state on the remaining replicas" \
   || fail "cross-check: $(for i in "${REPS[@]}"; do status "$i"; echo; done)"
+! grep -l "\[persist\] CHECK FAILED" "$D"/r*.log && grep -q '^ak_persist_check_runs_total [1-9]' <<<"$(curl -s -H "Authorization: Bearer $TOKEN" "http://${API[$(leader)]}/metrics")" \
+  && pass "every replica's state.json plus state.log restored to its state at every append" || fail "state log cross-check"
 echo "ha test passed"

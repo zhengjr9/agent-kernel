@@ -109,6 +109,8 @@ print("%d %d %.9f" % (ns[0]["calls"], ns[0]["inputTokens"]+ns[0]["outputTokens"]
 fx() { printf 'TOOL http_request {\\"method\\":\\"POST\\",\\"url\\":\\"http://127.0.0.1:%s/tool/%s\\",\\"body\\":\\"x\\"}' "$FAKE" "$1"; }
 
 echo "== single control plane with --data-dir: state survives kill -9"
+# state.json + 追加写的 state.log（plog.rs）：每追加一条都从磁盘恢复一份和现在的状态比较
+export AKD_PERSIST_CHECK=1
 start_akd
 ./target/release/ak-node-sim --name hp-sim --server $GW 2>"$D/sim.log" &
 PIDS+=($!)
@@ -224,7 +226,15 @@ expect_not "and its usage ledger" '"pod":"chat-3"' "$(curl -s "http://$API/usage
 curl -sf -XDELETE "http://$API/api/v1/namespaces/hpb" >/dev/null || fail "delete namespace"
 wait_until 20 bash -c "! curl -s http://$API/usage | grep -q '\"namespace\":\"hpb\"'" \
   && pass "deleting a namespace deletes its ledgers" || fail "hpb ledgers left: $(curl -s http://$API/usage)"
+grep -qE '\[persist\] replayed [1-9][0-9]* record' "$D/akd.log" \
+  && pass "after kill -9 the state came back from state.json plus the records appended to state.log" || fail "no log replay: $(grep persist "$D/akd.log" | tail -5)"
+M=$(curl -s "http://$API/metrics")
+[[ $(awk '/^ak_persist_check_runs_total /{print $2}' <<<"$M") -gt 0 && $(awk '/^ak_persist_check_failures_total /{print $2}' <<<"$M") == 0 ]] \
+  && ! grep -q "\[persist\] CHECK FAILED" "$D/akd.log" \
+  && pass "every append to state.log restores to the current state ($(awk '/^ak_persist_log_records_total /{print $2}' <<<"$M") records)" \
+  || fail "state log cross-check: $(grep '^ak_persist' <<<"$M")"
 kill_akd
+unset AKD_PERSIST_CHECK
 
 echo "== high availability: three replicas, the leader is killed"
 export AKD_HA_CHECK=1

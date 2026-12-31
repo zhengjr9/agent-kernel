@@ -2258,7 +2258,7 @@ pub fn parse_peers(s: &str) -> Result<Vec<Peer>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 只写了几个元素的拆开存的对象、跟随者只放了一个元素的次数（测试里看这两条路走到了没有）
@@ -2792,7 +2792,7 @@ mod tests {
         ev
     }
 
-    fn call(st: &Shared, method: &str, path: &str, body: &str) -> u16 {
+    pub(crate) fn call(st: &Shared, method: &str, path: &str, body: &str) -> u16 {
         let ctype = if method == "PATCH" {
             "application/merge-patch+json"
         } else {
@@ -2813,7 +2813,7 @@ mod tests {
 
     /// 随机改一下状态：API 的增删改（ConfigMap、Secret、Deployment、命名空间、Service、带注解的对象、
     /// 自定义资源）、控制器、节点报告的结果、直接改 Pod、Hook。
-    fn mutate(st: &Shared, what: u64, r: u64) {
+    pub(crate) fn mutate(st: &Shared, what: u64, r: u64) {
         let n = r % 7;
         let ns = "/api/v1/namespaces/default";
         match what {

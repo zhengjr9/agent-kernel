@@ -1063,7 +1063,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
         ("GET", ["metrics"]) => Resp {
             code: 200,
             ctype: "text/plain; version=0.0.4; charset=utf-8",
-            body: crate::harness::metrics(&st.lock().unwrap()),
+            body: crate::harness::metrics(&st.lock().unwrap()) + &crate::plog::metrics(),
         },
         ("GET", ["usage"]) => {
             if text {
