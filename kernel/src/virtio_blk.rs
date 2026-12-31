@@ -142,7 +142,7 @@ impl VirtioBlk {
             let lo = in32(io + CAPACITY) as u64;
             let hi = in32(io + CAPACITY + 4) as u64;
             // 容量读完了才能打开 MSI-X（之后设备配置区的偏移变了）
-            let irq = crate::irq::msix_for(&dev, |e| {
+            let irq = crate::irq::msix_for(&dev, "virtio-blk", |e| {
                 outw(io + MSIX_CONFIG, e);
                 outw(io + QUEUE_SEL, 0);
                 outw(io + MSIX_QUEUE, e);
