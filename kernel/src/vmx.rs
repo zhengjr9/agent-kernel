@@ -1212,3 +1212,43 @@ pub fn sandbox_skip(v: usize) {
     }
     crate::sync::irq_restore(irq);
 }
+
+/// 模拟 MMIO 用：guest 的 RIP、CR3 和是不是 64 位代码段（CS 访问权限的 L 位，bit 13）。
+/// 线程在两次退出之间可能被换下去过（VMCS 被 VMCLEAR 了）：先装回来
+pub fn sandbox_insn_state(v: usize) -> (u64, u64, bool) {
+    let irq = crate::sync::irq_save();
+    let r = unsafe {
+        if ensure(v).is_ok() {
+            (
+                vmread(GUEST_RIP),
+                vmread(GUEST_CR3),
+                vmread(GUEST_ES_AR + 2) & (1 << 13) != 0,
+            )
+        } else {
+            (0, 0, false)
+        }
+    };
+    crate::sync::irq_restore(irq);
+    r
+}
+
+/// 模拟完一条指令（EPT violation 不报指令长度，长度是解码出来的）：RIP 往后挪 `len`，清掉 STI / MOV SS 的阻断
+pub fn sandbox_advance(v: usize, len: u64) {
+    let irq = crate::sync::irq_save();
+    unsafe {
+        if ensure(v).is_ok() {
+            let rip = vmread(GUEST_RIP);
+            vmwrite(GUEST_RIP, rip + len);
+            let s = vmread(GUEST_INTERRUPTIBILITY);
+            if s & 3 != 0 {
+                vmwrite(GUEST_INTERRUPTIBILITY, s & !3);
+            }
+        }
+    }
+    crate::sync::irq_restore(irq);
+}
+
+/// VMX 抢占定时器开着没有（guest 忙着时它的定时器靠它准时）
+pub fn ptimer_on() -> bool {
+    PTIMER.load(Ordering::Relaxed) != 0
+}

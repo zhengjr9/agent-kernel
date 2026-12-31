@@ -587,6 +587,16 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 if let Some(m) = boot.arg("l2maxvcpus").and_then(|n| n.parse::<usize>().ok()) {
                     r.set_max_vcpus(m);
                 }
+                // 一个 vCPU 上最多几个任务（`l2threads=N`，默认 2）：同一个命名空间的任务没有空 vCPU 可加入时，
+                // 在已经有任务的 vCPU 上当 guest 的第二个线程（guest 按自己的 APIC 定时器抢占着轮流跑）
+                if let Some(t) = boot.arg("l2threads").and_then(|n| n.parse::<usize>().ok()) {
+                    r.set_threads(t);
+                }
+                // AMD：guest 的定时器比 L1 的时钟中断先到期时临时改 L1 的 APIC 定时器把 guest 踢出来（`l2kick=0` 关掉）
+                svm::KICK.store(
+                    boot.arg("l2kick") != Some("0"),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
                 // AMD 上 guest 的 AP 从实模式蹦床启动（`l2tramp=0` 退回半虚拟化的启动记录）
                 sandbox::set_realmode_ap(boot.arg("l2tramp") != Some("0"));
                 if boot.arg("l2tramp") == Some("spin") {
@@ -648,6 +658,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             } else {
                 ""
             }
+        );
+        println!(
+            "[l2]   up to {} task(s) per guest vCPU (same namespace; the guest kernel preempts them on its own APIC timer, {} ms slices); the guest may switch its local APIC to xAPIC (MMIO, emulated)",
+            r.threads,
+            sandbox::SLICE_MS
         );
         println!(
             "[l2]   a pod's limits.cpu / requests.cpu sets its guest's vCPUs (rounded up, at most {} and the node's {} cpu(s)); emulated local APIC timer (one-shot, periodic, TSC-deadline), LVT and NMI delivery",
@@ -717,6 +732,23 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                     "[vmtest] {} (guest vCPUs from the pod's cpu)",
                     if l2 == "pass" { "PASS" } else { "FAIL" }
                 );
+            }
+            // 同一个 vCPU 上两个任务（guest 的线程、按 guest 的定时器抢占）、xAPIC 的 MMIO、忙着时定时器的精度、
+            // `par` 的线在别的 vCPU 上
+            let more: [(fn(&mut sandbox::L2Runtime) -> &'static str, &str); 4] = [
+                (l2test::threads, "two tasks on one guest vCPU"),
+                (l2test::xapic, "the guest's local APIC in xAPIC mode (MMIO)"),
+                (l2test::tprec, "the guest's timer while it is busy"),
+                (l2test::par, "par lanes on the guest's other vCPUs"),
+            ];
+            for (f, what) in more {
+                if l2 == "pass" {
+                    l2 = f(rt);
+                    println!(
+                        "[vmtest] {} ({what})",
+                        if l2 == "pass" { "PASS" } else { "FAIL" }
+                    );
+                }
             }
         }
     }

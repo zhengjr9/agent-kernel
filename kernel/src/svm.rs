@@ -578,6 +578,10 @@ unsafe fn vmrun_regs(v: usize, irq_on: bool) -> u64 {
     vm.r64(C_EXITCODE)
 }
 
+/// 按 guest 的定时器踢 guest（命令行 `l2kick=0` 关掉，guest 的定时器又只在 L1 的时钟中断时看）、踢了几次
+pub static KICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub static KICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// 运行 vCPU `v` 直到一次 sandbox.rs 要处理的退出（NMI、串口、中断窗口在这里处理掉）。
 /// 返回时中断是关着的，调用方按进来之前的样子恢复。
 pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
@@ -590,6 +594,15 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
             // guest 的 APIC 定时器到期了就记进 IRR（模拟的定时器只在进入前、HLT 里等的时候看）
             crate::vcpu::poll_timer(v);
             inject(v, vm);
+            // guest 的定时器比 L1 的下一次时钟中断先到期：让 L1 的 APIC 定时器在那时来一次中断，把 guest 踢出来
+            // （SVM 没有抢占定时器；见 apic::kick_at）
+            if KICK.load(core::sync::atomic::Ordering::Relaxed) {
+                if let Some(left) = crate::vcpu::timer_left_tsc(v) {
+                    if crate::apic::kick_at(crate::clock::rdtsc().saturating_add(left)) {
+                        KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             let code = vmrun_regs(v, irq_on);
             crate::vcpu::exit(v);
             // 注入的中断（或 guest 自己的异常）送到一半退出了（比如压栈时碰到只读的模板页）：下次进入时重送
@@ -679,5 +692,23 @@ pub fn sandbox_low(v: usize) -> bool {
     unsafe {
         let vm = V::of(v);
         vm.r64(S_CR0) & (1 << 31) == 0 || vm.r64(S_CS + 8) + vm.r64(S_RIP) < 0x10_0000
+    }
+}
+
+/// 模拟 MMIO 用：guest 的 RIP、CR3 和是不是 64 位代码段（CS 属性的 L 位，VMCB 里压缩格式的 bit 9）
+pub fn sandbox_insn_state(v: usize) -> (u64, u64, bool) {
+    unsafe {
+        let vm = V::of(v);
+        let attrib = (vm.0.add(S_CS + 2) as *const u16).read_volatile();
+        (vm.r64(S_RIP), vm.r64(S_CR3), attrib & (1 << 9) != 0)
+    }
+}
+
+/// 模拟完一条指令：RIP 往后挪 `len`，清掉中断影子
+pub fn sandbox_advance(v: usize, len: u64) {
+    unsafe {
+        let vm = V::of(v);
+        vm.w64(S_RIP, vm.r64(S_RIP) + len);
+        vm.w64(C_INT_SHADOW, 0);
     }
 }
