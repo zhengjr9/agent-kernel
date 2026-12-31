@@ -536,6 +536,10 @@ pub fn tick(s: &mut State) -> usize {
             if let Some(a) = &allow {
                 line = line.text("allow", &a.join(","));
             }
+            // 节点上并发处理请求的设置（Pod 的注解，见 ak-agent 的 svcpar.rs）
+            for (k, v) in serve_limits(s, t) {
+                line = line.num(k, v);
+            }
             allow_sent = Some(allow.map(|a| a.join(",")).unwrap_or_else(|| "-".into()));
         }
         // spec.agent：预算、要批准的工具、字符串上限；开了检查点时带上最新的检查点
@@ -1028,5 +1032,64 @@ mod tests {
             s.node_lost("a", "disconnected");
         }
         assert_eq!(s.tasks[&t].phase, Phase::Failed);
+    }
+}
+
+/// 服务型 Pod 在节点上并发处理请求的设置，来自 Pod 的注解（没写或写错的用节点的默认值）：
+/// `ak.agent/max-concurrent-requests`（同时几个，RUN 的 `svcconc=`）、`ak.agent/max-queued-requests`
+/// （最多排队几个，`svcq=`）、`ak.agent/request-timeout`（每个请求最多多久：秒，或者带 `s` / `ms` / `m`，
+/// 0 不限；`svcto=` 是毫秒）
+pub fn serve_limits(s: &State, t: &Task) -> Vec<(&'static str, u64)> {
+    let Some(ann) = s.annotations.get(&(
+        "Pod".to_string(),
+        t.meta.namespace.clone(),
+        t.meta.name.clone(),
+    )) else {
+        return Vec::new();
+    };
+    let get = |k: &str| {
+        ann.iter()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let mut out = Vec::new();
+    if let Some(n) = get("ak.agent/max-concurrent-requests").and_then(|v| v.parse::<u64>().ok()) {
+        if n >= 1 {
+            out.push(("svcconc", n));
+        }
+    }
+    if let Some(n) = get("ak.agent/max-queued-requests").and_then(|v| v.parse::<u64>().ok()) {
+        out.push(("svcq", n));
+    }
+    if let Some(ms) = get("ak.agent/request-timeout").and_then(|v| duration_ms(&v)) {
+        out.push(("svcto", ms));
+    }
+    out
+}
+
+/// `30` / `30s` / `500ms` / `2m` → 毫秒
+fn duration_ms(v: &str) -> Option<u64> {
+    let (num, mul) = if let Some(n) = v.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = v.strip_suffix('s') {
+        (n, 1000)
+    } else if let Some(n) = v.strip_suffix('m') {
+        (n, 60_000)
+    } else {
+        (v, 1000)
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mul)
+}
+
+#[cfg(test)]
+mod serve_limit_tests {
+    #[test]
+    fn durations() {
+        assert_eq!(super::duration_ms("30"), Some(30_000));
+        assert_eq!(super::duration_ms("30s"), Some(30_000));
+        assert_eq!(super::duration_ms("250ms"), Some(250));
+        assert_eq!(super::duration_ms("2m"), Some(120_000));
+        assert_eq!(super::duration_ms("0"), Some(0));
+        assert_eq!(super::duration_ms("x"), None);
     }
 }

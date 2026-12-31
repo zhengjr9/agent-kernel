@@ -37,6 +37,9 @@ mod lanes;
 pub use lanes::{lane_key, LANE_BLOCK, TOOL_LANE_SEQ};
 // 节点自己的地址上的 NodePort
 mod nodeport;
+// 服务型 Pod 的请求并发处理（每个请求一个线程，按 Pod 限并发、排队、超时和取消）
+mod svcpar;
+pub use svcpar::{SVC_DEFAULT_CONC, SVC_DEFAULT_QUEUE, SVC_DEFAULT_TIMEOUT_MS, SVC_NODE_MAX};
 
 use ak_proto::{split_list, Line, Msg};
 use ak_vm::{Exec, Host, Limits, Program, Tool, Value};
@@ -577,6 +580,15 @@ struct Server {
     local: Vec<LocalMount>,
     /// 这个 Pod 的 IPv6 地址（RUN 的 `podip6=`；空表示单栈）
     ip6: String,
+    /// 每个请求的治理设置（RUN 里的 budget= approve= maxstr= …）：每个请求从这一份开始（预算按请求算）
+    opts: TaskOpts,
+    /// Pod 的身份（securityContext.runAsUser / runAsGroup）
+    uid: u32,
+    gid: u32,
+    /// 并发模式下同时处理几个请求、最多排队几个、每个请求最多多久（毫秒，0 不限），见 svcpar.rs
+    conc: u32,
+    qmax: u32,
+    timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -816,6 +828,10 @@ pub struct Agent {
     iso_any_cpu: bool,
     /// 节点自己的地址上的节点端口（nodeport.rs）
     nodeports: nodeport::NodePorts,
+    /// 服务型 Pod 正在处理和排队的请求（并发模式，svcpar.rs）
+    svc: svcpar::Svc,
+    /// 下一次 `exec_program` 是 svcpar 的请求线程：(线号, 取消标志的地址)
+    svc_lane: Option<(u64, usize)>,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -960,6 +976,8 @@ impl Agent {
             task_img: None,
             iso_any_cpu: false,
             nodeports: Default::default(),
+            svc: Default::default(),
+            svc_lane: None,
         }
     }
 
@@ -1142,6 +1160,10 @@ impl Agent {
                 self.serve(req, link, plat);
             }
         }
+        // 服务型 Pod 的请求：超时的回 504、有名额了开始排队的（svcpar.rs）
+        if self.svc_poll(link, plat) {
+            handled = true;
+        }
         self.node_port_expire(plat);
         // 节点端口直接转给别的节点上的 Pod 的请求有回答了（nodeport.rs）
         if self.node_port_poll(plat) {
@@ -1183,9 +1205,11 @@ impl Agent {
             plat.respond(req.conn, 404, "no pod is serving this port\n");
             return;
         };
-        let conn = req.conn;
-        let (code, out) = self.run_request(i, &req, link, plat);
-        plat.respond(conn, code, &out);
+        let reply = svcpar::Reply::Conn {
+            conn: req.conn,
+            raw: false,
+        };
+        self.dispatch_request(i, req, reply, false, link, plat);
     }
 
     /// 服务型 Pod 处理一个请求：按 NetworkPolicy 检查来源，跑一次程序，返回 (状态码, 响应体)。
@@ -1198,11 +1222,21 @@ impl Agent {
     ) -> (u16, String) {
         // 节点端口在本节点上就地交给端点（nodeport.rs）：NetworkPolicy 已经查过了
         let np_trusted = core::mem::take(&mut self.nodeports.trust_next);
+        // svcpar 的请求线程：每一行都在这个线程自己的线（信箱）上跑
+        let svc = self.svc_lane;
         // 按行的端口收到整段字节（控制面转来的、tcp 工具发来的）：一行一行地跑
         if self.servers[i].proto == Proto::Line && req.method == "TCP" {
+            let pod = self.servers[i].id;
             let mut code = 200;
             let mut out = String::new();
             for line in split_lines(&req.body) {
+                // 并发模式下跑一行时放开过大锁，服务型 Pod 的列表可能变了：按编号重新找
+                let Some(i) = self.servers.iter().position(|s| s.id == pod) else {
+                    self.svc_lane = None;
+                    code = 503;
+                    out.push_str("this pod stopped serving\n");
+                    break;
+                };
                 let one = Incoming {
                     conn: req.conn,
                     ip: req.ip.clone(),
@@ -1214,6 +1248,7 @@ impl Agent {
                     peer: req.peer.clone(),
                 };
                 self.nodeports.trust_next = np_trusted;
+                self.svc_lane = svc;
                 let (c, o) = self.run_request(i, &one, link, plat);
                 out.push_str(&o);
                 if c != 200 {
@@ -1246,6 +1281,7 @@ impl Agent {
                             .text("source", &who)
                             .finish(),
                     );
+                    self.svc_lane = None;
                     return (403, "denied by NetworkPolicy\n".into());
                 }
             }
@@ -1253,6 +1289,11 @@ impl Agent {
         let (id, fuel, mem, caps, src) = (s.id, s.fuel, s.mem, s.caps.clone(), s.src.clone());
         self.task_egress = s.egress.clone();
         self.task_local = s.local.clone();
+        // 每个请求按这个 Pod 的 spec.agent 跑一次（预算、要批准的工具、字符串上限），身份是 Pod 的
+        self.task_opts = s.opts.clone();
+        self.task_uid = s.uid;
+        self.task_gid = s.gid;
+        self.task_stream = false;
         // 处理请求的程序在这个 Pod 自己的网络命名空间里发起连接
         self.task_ip4 = Some(s.ip.clone()).filter(|x| !x.is_empty());
         self.task_ip6 = Some(s.ip6.clone()).filter(|x| !x.is_empty());
@@ -1273,7 +1314,9 @@ impl Agent {
         }
         let exec = self.exec_program(id, fuel, mem, &caps, &env, None, &src, link, plat);
         if self.io.routed {
-            self.io.mail.remove(&id);
+            // 请求线程用的是自己的线的信箱
+            let lane = svc.map(|(k, _)| k).unwrap_or(0);
+            self.io.mail.remove(&lanes::lane_key(id, lane));
         }
         let (code, status, mut out) = match &exec.result {
             Ok(()) => (200, "ok", exec.out.clone()),
@@ -1531,7 +1574,10 @@ impl Agent {
                     {
                         let old = self.servers.remove(i);
                         plat.unlisten(&old.ip, old.port);
-                        plat.netns_down(&old.ip);
+                        // 还在处理的请求做完再拆网络命名空间（svcpar.rs）
+                        if !self.svc_stop(old.id, &old.ip, None, link, plat) {
+                            plat.netns_down(&old.ip);
+                        }
                         plat.console(&format!(
                             "[agent] pod task {}: replaced by task {id} on port {port}\n",
                             old.id
@@ -1580,7 +1626,20 @@ impl Agent {
                                 egress: self.task_egress.take(),
                                 local: core::mem::take(&mut self.task_local),
                                 ip6,
+                                opts: core::mem::take(&mut self.task_opts),
+                                uid: core::mem::take(&mut self.task_uid),
+                                gid: core::mem::take(&mut self.task_gid),
+                                conc: m
+                                    .get_u64("svcconc")
+                                    .map(|n| n.clamp(1, SVC_NODE_MAX as u64) as u32)
+                                    .unwrap_or(SVC_DEFAULT_CONC),
+                                qmax: m
+                                    .get_u64("svcq")
+                                    .map(|n| n.min(4096) as u32)
+                                    .unwrap_or(SVC_DEFAULT_QUEUE),
+                                timeout_ms: m.get_u64("svcto").unwrap_or(SVC_DEFAULT_TIMEOUT_MS),
                             });
+                            self.task_stream = false;
                             link.write_str(&reply("ok", ""));
                         }
                         Err(e) => link.write_str(&reply("err", &e)),
@@ -1621,6 +1680,30 @@ impl Agent {
                 let (Some(id), Some(call)) = (m.get_u64("task"), m.get_u64("call")) else {
                     return;
                 };
+                // 并发模式：交给 svcpar（按 Pod 限并发、排队、超时），做完了它回 INVOKED
+                if self.rt.is_some() && self.spawner.is_some() {
+                    if let Some(i) = self.servers.iter().position(|s| s.id == id) {
+                        let req = Incoming {
+                            conn: m.get_u64("conn").unwrap_or(0) as u32,
+                            ip: self.servers[i].ip.clone(),
+                            port: self.servers[i].port,
+                            method: m.get("method").unwrap_or("GET").into(),
+                            path: m.get_text("path").unwrap_or_else(|| "/".into()),
+                            body: m.get_text("body").unwrap_or_default(),
+                            source: m.get_text("source").unwrap_or_default(),
+                            peer: m.get("peer").unwrap_or("").into(),
+                        };
+                        self.dispatch_request(
+                            i,
+                            req,
+                            svcpar::Reply::Invoke(call),
+                            false,
+                            link,
+                            plat,
+                        );
+                        return;
+                    }
+                }
                 let (code, body) = match self.servers.iter().position(|s| s.id == id) {
                     None => (404, String::from("this pod is not serving on this node\n")),
                     Some(i) => {
@@ -1690,7 +1773,12 @@ impl Agent {
                 if let Some(i) = self.servers.iter().position(|s| s.id == id) {
                     let s = self.servers.remove(i);
                     plat.unlisten(&s.ip, s.port);
-                    plat.netns_down(&s.ip);
+                    // 正在处理的请求：宽限期内做完（没给宽限期时按各自的超时），排队的回 503；
+                    // 都做完了再拆网络命名空间（svcpar.rs）
+                    let grace = m.get_u64("grace");
+                    if !self.svc_stop(id, &s.ip, grace, link, plat) {
+                        plat.netns_down(&s.ip);
+                    }
                     plat.console(&format!(
                         "[agent] pod task {id}: stopped serving port {}\n",
                         s.port
@@ -1917,6 +2005,14 @@ impl Agent {
             },
         };
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
+        // svcpar 的请求线程（svcpar.rs）：自己的线（信箱、取消标志），等待时不接别的入站请求（分发线程在接），
+        // 本节点服务型 Pod 的列表用一份快照（分发线程在这个请求放开大锁时可能改它）
+        let svc = self.svc_lane.take();
+        let servers_snap: Vec<Server> = if svc.is_some() {
+            self.servers.clone()
+        } else {
+            Vec::new()
+        };
         let bin = self.task_bin.take();
         let own4 = self.task_ip4.take();
         let own6 = self.task_ip6.take();
@@ -1990,7 +2086,11 @@ impl Agent {
                         hello: &hello,
                         mounts: &mounts,
                         task: id,
-                        local: &self.servers,
+                        local: if svc.is_some() {
+                            &servers_snap
+                        } else {
+                            &self.servers
+                        },
                         pod_ip: self.pod_ip.as_deref(),
                         depth: 0,
                         node_ip: self.info.ip.is_some(),
@@ -2015,7 +2115,7 @@ impl Agent {
                         caps,
                         src,
                         rt: self.rt,
-                        accept: true,
+                        accept: svc.is_none(),
                         uid,
                         gid,
                         own4: own4.as_deref(),
@@ -2023,7 +2123,14 @@ impl Agent {
                         image: img.is_some(),
                         invokes: VecDeque::new(),
                         ctr_kills: VecDeque::new(),
-                        lanes: Default::default(),
+                        lanes: match svc {
+                            Some((lane, cancel)) => lanes::LaneCtx {
+                                lane,
+                                cancel,
+                                ..Default::default()
+                            },
+                            None => Default::default(),
+                        },
                     };
                     match (bin, p) {
                         (Some((path, args)), _) => run_binary(
@@ -6530,6 +6637,12 @@ mod tests {
             egress: None,
             local: Vec::new(),
             ip6: String::new(),
+            opts: TaskOpts::default(),
+            uid: 0,
+            gid: 0,
+            conc: SVC_DEFAULT_CONC,
+            qmax: SVC_DEFAULT_QUEUE,
+            timeout_ms: SVC_DEFAULT_TIMEOUT_MS,
         });
         p.store.insert("n".into(), "42".into());
         p.feed(

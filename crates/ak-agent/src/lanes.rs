@@ -95,9 +95,22 @@ impl<'a> TaskHost<'a> {
         }
     }
 
-    /// 能不能在这里起线：并发模式、任务自己（不是线、不是嵌套运行）
+    /// 能不能在这里起线：并发模式、任务自己或者服务型 Pod 的一个请求（svcpar.rs；不是线、不是嵌套运行）
     fn can_lane(&self) -> bool {
-        self.rt.is_some() && self.io.routed && self.lanes.lane == 0 && self.depth == 0
+        self.rt.is_some()
+            && self.io.routed
+            && self.lanes.up == 0
+            && (self.lanes.lane == 0 || crate::svcpar::is_request_lane(self.lanes.lane))
+            && self.depth == 0
+    }
+
+    /// 这个宿主起的第 `n` 条线的线号：任务的从 1 数，服务型 Pod 的请求的线号接在请求自己的线号后面
+    /// （每个请求占一块线号，见 [`crate::svcpar::REQ_LANE_SPAN`]）；用完了是 None
+    fn sub_lane(&self, n: u64) -> Option<u64> {
+        if self.lanes.lane == 0 {
+            return Some(n);
+        }
+        (n < crate::svcpar::REQ_LANE_SPAN).then_some(self.lanes.lane + n)
     }
 
     /// 线用的宿主：共用节点的状态，自己的信箱、调用编号和取消状态
@@ -174,8 +187,13 @@ impl<'a> TaskHost<'a> {
                 next: 1,
             })
         });
-        let k = set.next;
-        set.next += 1;
+        let n = set.next;
+        let Some(k) = self.sub_lane(n) else {
+            return false;
+        };
+        if let Some(set) = self.lanes.set.as_mut() {
+            set.next += 1;
+        }
         let mailbox = lane_key(self.task, k);
         // 先开信箱：线发出请求之前回答不会来，但线程起来之前链路上可能已经有它的消息了（重发）
         self.io.mail.entry(mailbox).or_default();
@@ -203,7 +221,7 @@ impl<'a> TaskHost<'a> {
             if active == 0 {
                 break;
             }
-            if stop || self.cancelled {
+            if stop || self.cancelled || self.lane_cancelled() {
                 if let Some(s) = self.lanes.set.as_ref() {
                     s.cancel.store(true, Ordering::Relaxed);
                 }
@@ -261,6 +279,10 @@ impl<'a> TaskHost<'a> {
         lim: &Limits,
     ) -> Option<Vec<ak_vm::LaneOut>> {
         if !self.can_lane() || lanes.len() < 2 || self.lanes.set.is_some() {
+            return None;
+        }
+        // 服务型 Pod 的请求：线号不够分时按顺序跑
+        if self.sub_lane(lanes.len() as u64).is_none() {
             return None;
         }
         let base = self.opts.seq;
