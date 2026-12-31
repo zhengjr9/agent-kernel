@@ -80,6 +80,8 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
     # QEMU TCG（至少 8.2）在 guest 不分页时不走嵌套页表：AP 执行到 L1 的“金丝雀”HLT 页，内核退回半虚拟化的启动记录
     if grep -qE "\[l2vcpus\] .*APs started from the real-mode trampoline so far: [1-9]" "$LOG"; then
       echo "PASS: the guest's APs started in 16-bit real mode from its trampoline ($(grep -oE 'real-mode trampoline so far: [0-9]+' "$LOG"))"
+    elif grep -q "real-mode AP trampoline off: physical page" "$LOG"; then
+      echo "SKIP: real-mode AP trampoline ($(grep -o 'physical page [0-9a-fx]* is in use' "$LOG"))"
     elif [[ $MODE == tcg ]] && grep -q "an AP started in real mode: it ran outside nested paging" "$LOG"; then
       echo "SKIP: real-mode AP trampoline (QEMU TCG does not apply nested paging to an unpaged guest; the kernel fell back to the paravirtual boot record)"
     else

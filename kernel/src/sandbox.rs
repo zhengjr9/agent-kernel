@@ -781,6 +781,7 @@ pub fn set_realmode_ap(on: bool) {
             });
             if used {
                 ok = false;
+                crate::println!("[l2]   real-mode AP trampoline off: physical page {BOOT_PAGE:#x} is in use (no room for the HLT canary); APs use the paravirtual boot record");
             } else {
                 core::ptr::write_bytes(p, 0xF4, 4096);
             }
