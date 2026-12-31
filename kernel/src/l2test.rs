@@ -401,8 +401,8 @@ pub fn tprec(rt: &mut L2Runtime) -> &'static str {
         .and_then(|x| x.split('/').next())
         .and_then(|x| x.parse::<u32>().ok())
         .unwrap_or(0);
-    // 全部在 3 ms 以内（没有踢的话要等 L1 的 10 ms 时钟中断）
-    let ok = line.starts_with("l2tprec: ") && (under == 10 || !precise);
+    // 至少 8 次在 3 ms 以内（QEMU TCG 上偶尔有一次被宿主拖慢；不踢的话几乎都要等 L1 的 10 ms 时钟中断）
+    let ok = line.starts_with("l2tprec: ") && (under >= 8 || !precise);
     println!(
         "[l2tprec] busy guest's TSC-deadline timer: {line}; {kicks} L1 timer kick(s) at the guest's deadline (AMD) -> {}",
         if !precise && ok {

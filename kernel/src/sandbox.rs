@@ -2020,6 +2020,8 @@ struct CtxCtl {
     posted: AtomicBool,
     /// 主人等的事件（转来请求、vCPU 没人运行了）
     ev: crate::sched::Event,
+    /// 任务的 L1 线程的优先级（vCPU 线程按这个 vCPU 上的任务里最不急的那个跑）
+    prio: core::sync::atomic::AtomicU8,
 }
 
 impl CtxCtl {
@@ -2030,6 +2032,7 @@ impl CtxCtl {
             vcpu: AtomicUsize::new(0),
             posted: AtomicBool::new(false),
             ev: crate::sched::Event::new(),
+            prio: core::sync::atomic::AtomicU8::new(2),
         }
     }
 }
@@ -2300,7 +2303,10 @@ fn par_start(cfg: Cfg, slot: usize, me: usize, want: usize) -> Result<Vec<usize>
                 break;
             }
             let st = vcpu::VCPUS[vcpu::idx(slot, k)].state.load(Ordering::SeqCst);
-            if k == mine || st != vcpu::ST_ONLINE || live_ctx(slot, k) > 0 {
+            // 正在上线的 AP 也行（guest 里的 AP 已经报了上线，L1 要等它第一次 HLT 才记成上线）：上下文派过去，
+            // 它进空闲循环时就接
+            let up = st == vcpu::ST_ONLINE || st == vcpu::ST_STARTING;
+            if k == mine || !up || live_ctx(slot, k) > 0 {
                 continue;
             }
             let Some(l) = (1..MAX_CTX).find(|&l| {
@@ -2346,7 +2352,21 @@ fn ensure_vthread(cfg: Cfg, slot: usize, k: usize) {
     } else {
         Some(0)
     };
-    let ok = crate::sched::spawn("l2-vcpu", crate::sched::current_prio(), pin, move || {
+    // 优先级取这个 vCPU 上的任务里最不急的（数字最大的）：vCPU 线程一直在算，比哪个任务的 L1 线程急的话，
+    // 只有一个 CPU 时那个任务的线程处理不了自己的工具调用（它的 guest 线程就一直等着）
+    let prio = CTXS[slot]
+        .iter()
+        .filter(|c| {
+            let st = c.state.load(Ordering::SeqCst);
+            (st == C_TASK || st == C_LANE) && c.vcpu.load(Ordering::SeqCst) == k
+        })
+        .map(|c| {
+            let o = c.owner.load(Ordering::SeqCst).min(MAX_CTX - 1);
+            CTXS[slot][o].prio.load(Ordering::SeqCst)
+        })
+        .max()
+        .unwrap_or_else(crate::sched::current_prio);
+    let ok = crate::sched::spawn("l2-vcpu", prio, pin, move || {
         vthread_main(cfg, slot, k);
         GUESTS[slot].threads.fetch_sub(1, Ordering::SeqCst);
     }) != 0;
@@ -2895,6 +2915,8 @@ impl L2Runtime {
             VTHREAD[vcpu::idx(slot, k)].store(false, Ordering::SeqCst);
         }
         let c0 = &CTXS[slot][0];
+        c0.prio
+            .store(crate::sched::current_prio(), Ordering::SeqCst);
         c0.owner.store(0, Ordering::SeqCst);
         c0.vcpu.store(0, Ordering::SeqCst);
         c0.state.store(C_TASK, Ordering::SeqCst);
@@ -2996,6 +3018,9 @@ impl L2Runtime {
         let v = vcpu::idx(slot, k);
         let c = &vcpu::VCPUS[v];
         let cfg = self.cfg();
+        CTXS[slot][t]
+            .prio
+            .store(crate::sched::current_prio(), Ordering::SeqCst);
         let r = (|| {
             if src.len() > SRC_BYTES {
                 return Err(format!("program larger than {SRC_BYTES} bytes"));

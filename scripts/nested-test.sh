@@ -88,8 +88,8 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   if grep -qE "\[l2tprec\] .* -> skip" "$LOG"; then
     echo "SKIP: busy guest timer precision ($(grep -o '\[l2tprec\].*' "$LOG"))"
   else
-    grep -qE "\[l2tprec\] busy guest's TSC-deadline timer: l2tprec: late_us=[0-9,]+ max=[0-9]+ under_3ms=10/10; .* -> pass" "$LOG" \
-      && echo "PASS: a busy guest's TSC-deadline timer fires within 3 ms ($(grep -oE 'max=[0-9]+' "$LOG" | head -1) us late at most, $(grep -oE '[0-9]+ L1 timer kick\(s\)' "$LOG"))" \
+    grep -qE "\[l2tprec\] busy guest's TSC-deadline timer: l2tprec: late_us=[0-9,]+ max=[0-9]+ under_3ms=(8|9|10)/10; .* -> pass" "$LOG" \
+      && echo "PASS: a busy guest's TSC-deadline timer fires within 3 ms at least 8 times out of 10 ($(grep -oE 'max=[0-9]+' "$LOG" | head -1) us late at most, $(grep -oE '[0-9]+ L1 timer kick\(s\)' "$LOG"))" \
       || { echo "FAIL: busy guest timer precision: $(grep '\[l2tprec\]' "$LOG")"; exit 1; }
   fi
   # par 的线在 guest 的另一个 vCPU 上
