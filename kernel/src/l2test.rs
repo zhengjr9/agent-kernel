@@ -425,7 +425,7 @@ pub fn tprec(rt: &mut L2Runtime) -> &'static str {
 /// 一条在 vCPU 1（L1 给的线上下文），线里的工具调用回到这个任务自己的宿主
 pub fn par(rt: &mut L2Runtime) -> &'static str {
     if rt.vcpus < 2 && rt.max_vcpus < 2 || sched::ncpus() < 2 {
-        println!("[l2par] skipped (needs 2 vCPUs per guest)");
+        println!("[l2par] skipped (needs a guest of 2 vCPUs on 2 cpus)");
         return "pass";
     }
     let lanes0 = crate::sandbox::L2_LANES.load(Ordering::Relaxed);
