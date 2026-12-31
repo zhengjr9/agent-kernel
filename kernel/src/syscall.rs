@@ -147,21 +147,33 @@ impl ProcessRuntime for KernelProcs {
             overflow: false,
         };
         let mut next_tick = 0;
+        // 调用时拿着大锁（并发模式）；只有要碰节点共享状态的陷入才再拿（见 [`BigLock`]）
+        let mut big = BigLock {
+            rt: spec.rt,
+            held: true,
+            taken: 0,
+        };
         let (result, code) = loop {
             if let Some(why) = host.cancelled() {
                 break (Err(why), 143);
             }
-            // 用户代码在节点 agent 的大锁外跑（并发模式），陷入内核以后再拿锁处理；
-            // 被时钟中断打断时先在锁外让出 CPU（时间片用完、有更高优先级的线程）
-            if let Some(rt) = spec.rt {
-                rt.unlock();
+            // 每个时间片至少拿一次锁：送出输出、看控制面的消息（CANCEL 等）
+            let now = crate::clock::millis();
+            if now >= next_tick {
+                next_tick = now + SLICE_MS;
+                big.take();
+                host.flush(&run.out);
+                host.tick();
+                if let Some(why) = host.cancelled() {
+                    break (Err(why), 143);
+                }
             }
+            // 用户代码在节点 agent 的大锁外跑（并发模式），陷入内核以后需要时再拿锁处理；
+            // 被时钟中断打断时先在锁外让出 CPU（时间片用完、有更高优先级的线程）
+            big.release();
             let trap = p.enter(SLICE_MS);
             if trap == Trap::Preempt {
                 crate::sched::preempt_point();
-            }
-            if let Some(rt) = spec.rt {
-                rt.lock();
             }
             if p.cpu_us() > budget_us {
                 break (
@@ -174,19 +186,16 @@ impl ProcessRuntime for KernelProcs {
                 );
             }
             match trap {
-                Trap::Preempt => {
-                    // 中断可能很密（设备中断）：最多每个时间片才送一次输出、看一次控制面的消息
-                    let now = crate::clock::millis();
-                    if now >= next_tick {
-                        next_tick = now + SLICE_MS;
-                        host.flush(&run.out);
-                        host.tick();
-                    }
-                }
+                // 输出和控制面的消息在循环开头按时间片处理
+                Trap::Preempt => {}
                 Trap::Syscall => {
                     run.syscalls += 1;
                     if run.syscalls % 256 == 0 {
+                        big.take();
                         host.tick();
+                    }
+                    if !lock_free(p.ctx.rax) {
+                        big.take();
                     }
                     match syscall(&mut p, &mut run, host) {
                         Next::Go => {}
@@ -206,7 +215,7 @@ impl ProcessRuntime for KernelProcs {
                         break (Err("output limit exceeded (process killed)".into()), 153);
                     }
                 }
-                // 按需分页：堆和栈里第一次碰到的页（没映射的缺页）补上再接着跑
+                // 按需分页：堆和栈里第一次碰到的页（没映射的缺页）补上再接着跑（只碰这个进程自己的页表）
                 Trap::Fault {
                     vector: 14,
                     error,
@@ -227,15 +236,18 @@ impl ProcessRuntime for KernelProcs {
                 }
             }
         };
+        // 返回时拿着锁（调用方的约定）
+        big.take();
         let cpu = p.cpu_us();
         let pid = p.pid;
         let pages = p.mem_pages();
         drop(p);
         crate::println!(
-            "[proc] pid {pid} exited with code {code} ({} ms cpu, peak {} KiB, {} syscalls){}",
+            "[proc] pid {pid} exited with code {code} ({} ms cpu, peak {} KiB, {} syscalls, node lock taken {} times){}",
             cpu / 1000,
             pages * 4,
             run.syscalls,
+            big.taken,
             match &result {
                 Err(e) if code > 128 => format!(": {e}"),
                 _ => String::new(),
@@ -244,6 +256,43 @@ impl ProcessRuntime for KernelProcs {
         host.flush(&run.out);
         Ok(done(run.out, result, cpu / 10, code))
     }
+}
+
+/// 节点 agent 的大锁（并发模式；单线程模式没有锁）：用户程序陷入内核以后只在要碰节点共享状态时才拿
+/// （工具调用、标准输入、睡眠和让出、VFS、tick 和送输出），只碰这个进程自己的东西的系统调用
+/// （[`lock_free`]）和按需分页不拿，所以几个用户程序的这些陷入不排队等这把锁。
+struct BigLock {
+    rt: Option<&'static dyn ak_agent::Runtime>,
+    held: bool,
+    /// 用户程序跑起来以后又拿了几次（日志、测试用）
+    taken: u64,
+}
+
+impl BigLock {
+    fn take(&mut self) {
+        if let Some(rt) = self.rt {
+            if !self.held {
+                rt.lock();
+                self.held = true;
+                self.taken += 1;
+            }
+        }
+    }
+    fn release(&mut self) {
+        if let Some(rt) = self.rt {
+            if self.held {
+                rt.unlock();
+                self.held = false;
+            }
+        }
+    }
+}
+
+/// 不用大锁的系统调用：退出、写标准输出 / 标准错误（进程自己的输出缓冲）、扩大堆、读时钟、
+/// 随机数（随机数发生器自己有锁）、getpid、getuid。它们只碰这个进程自己的地址空间和状态
+/// （帧分配器自己有锁）。
+fn lock_free(n: u64) -> bool {
+    matches!(n, 0 | 1 | 5 | 6 | 8 | 9 | 10)
 }
 
 fn done(out: String, result: Result<(), String>, fuel: u64, code: i32) -> Exec {

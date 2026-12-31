@@ -11,6 +11,7 @@
 # 第二部分起 akd + 一个内核节点（带磁盘）：
 #   - 节点报告上次的崩溃（事件 + akctl node crash）、设备标签、内存大小；
 #   - Pod 跑 hostPath 上的 ELF 用户程序（输出、退出码）、ConfigMap 里 base64 的程序；
+#   - 只碰进程自己的系统调用不拿节点 agent 的大锁（节点日志里拿锁的次数远少于系统调用数）；
 #   - 写内核内存的进程被杀、节点照常跑下一个 Pod；
 #   - 系统调用自检程序在 hostPath 卷上跑通；目录和权限（runAsUser）经 hostPath 生效；
 #   - akctl node poweroff：节点经 ACPI 关机，QEMU 退出码 0。
@@ -214,6 +215,21 @@ wait_for "an ELF user program from a hostPath volume runs as a pod" 60 phase_is 
 has "hello from user mode: pid=[0-9]+ uid=0" $A logs hello && has "args: /bin/hello exit=7 from-a-pod" $A logs hello && has "env GREETING=hi" $A logs hello \
   && pass "its output (argv, env) is the pod log" || fail "hello logs: $($A logs hello)"
 [[ $(exitcode hello) == 7 ]] && pass "its exit code (7) is the container's exitCode" || fail "exit code: $(exitcode hello)"
+
+# 只碰进程自己的系统调用（getpid、读时钟、随机数、扩大堆、写标准输出）和按需分页不拿节点 agent 的大锁：
+# 节点日志里这个进程拿锁的次数远少于系统调用数（只在每个时间片的 tick / 送输出、每 256 个系统调用的 tick 时拿）
+pod busy "  binary: /bin/hello
+  args: [\"busy=20000\"]
+  fuel: 3000000
+$BINVOL"
+wait_for "a pod doing 60000 process-local syscalls finishes" 120 phase_is busy Succeeded
+has "busy: 20000 rounds done" $A logs busy || fail "busy logs: $($A logs busy | tail -3)"
+BL=$(tr -d '\r' <"$OUT/ktest.log" | grep -oE "exited with code 0 \([0-9]+ ms cpu, peak [0-9]+ KiB, [0-9]+ syscalls, node lock taken [0-9]+ times\)" \
+  | awk '{s=$(NF-6)+0; k=$(NF-1)+0; if (s >= 60000) print s, k}' | tail -1)
+read -r BS BK <<<"${BL:-0 0}"
+(( BS >= 60000 && BK * 20 < BS )) \
+  && pass "process-local syscalls skip the node agent's big lock: $BS syscalls, the lock taken $BK times" \
+  || fail "big lock: '$BL' $(grep -E 'exited with code 0 .*syscalls' "$OUT/ktest.log" | tail -3)"
 
 pod evil "  binary: /bin/evil
   args: [kwrite]
