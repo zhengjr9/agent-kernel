@@ -2447,7 +2447,9 @@ fn count_par(sh: Sh) {
 // ------------------------------------------------------------------ 快路径（只拿 Pod 的共享锁）
 
 /// 快路径处理的系统调用：只碰线程自己的状态、自己的地址空间、futex 表的
-const FAST_NRS: [u64; 19] = [
+const FAST_NRS: [u64; 21] = [
+    nr::MMAP,
+    nr::MUNMAP,
     nr::GETPID,
     nr::GETTID,
     nr::GETPPID,
@@ -2654,6 +2656,14 @@ fn fast_syscall(lp: LProc, n: u64, mode: &mut Mode) -> bool {
             Some(r) => r,
             None => return false,
         },
+        nr::MMAP => match fast_mmap(lp, x) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::MUNMAP => match fast_munmap(lp, a, b) {
+            Some(r) => r,
+            None => return false,
+        },
         nr::NANOSLEEP => {
             // 睡之前要送输出（拿大锁）时走慢路径
             let p = pod(sh);
@@ -2785,6 +2795,102 @@ fn fast_futex(lp: LProc, x: [u64; 6], mode: &mut Mode) -> Option<Result<i64, i32
         unsafe { (*core::ptr::addr_of_mut!((*sh).futex)).leave(tid) };
     }
     Some(r.map(|_| 0))
+}
+
+/// 匿名私有映射的 mmap（不带 MAP_FIXED）：只改自己的地址空间的区域（拿着它的锁）。文件映射、共享映射、
+/// 固定地址的（可能要拆掉原来的映射）、严格记账的 overcommit（要看全节点的承诺量）返回 None（走慢路径）
+fn fast_mmap(lp: LProc, x: [u64; 6]) -> Option<Result<i64, i32>> {
+    let [addr, len, prot, flags, _fd, off] = x;
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+    if flags & MAP_ANONYMOUS == 0
+        || flags & (MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE) != 0
+        || swp::OVERCOMMIT.load(Ordering::Relaxed) == 2
+    {
+        return None;
+    }
+    if len == 0 || off % 4096 != 0 {
+        return Some(Err(EINVAL));
+    }
+    let prot = prot as u32 & 7;
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return Some(Err(EACCES));
+    }
+    let size = match len.checked_add(4095) {
+        Some(v) => v & !4095,
+        None => return Some(Err(ENOMEM)),
+    };
+    if prot & PROT_WRITE != 0 && !swp::may_commit(lp.sh, size / 4096) {
+        return Some(Err(ENOMEM));
+    }
+    let m = lp.m();
+    m.lk.lock();
+    let hint_ok = addr != 0
+        && addr % 4096 == 0
+        && addr >= MMAP_BOTTOM
+        && addr.saturating_add(size) <= MMAP_TOP
+        && !m.vmas.iter().any(|v| v.start < addr + size && addr < v.end);
+    let start = if hint_ok {
+        Some(addr)
+    } else {
+        m.vmas.find_free(size, MMAP_BOTTOM, MMAP_TOP)
+    };
+    let r = match start {
+        Some(start) => {
+            // 挑的是空着的地方：不会盖住别的映射
+            let old = m.vmas.insert_ext(start, start + size, prot, false, 0, 0);
+            debug_assert!(old.is_empty());
+            Ok(start as i64)
+        }
+        None => Err(ENOMEM),
+    };
+    m.lk.unlock();
+    Some(r)
+}
+
+/// munmap：要拆的全是匿名私有映射、地址空间里没有换出去的页和交换缓存时在这里拆（拿着地址空间的锁；
+/// 有别的线程共用这个地址空间时先做 TLB 击落再放页）。别的返回 None（走慢路径）
+fn fast_munmap(lp: LProc, a: u64, b: u64) -> Option<Result<i64, i32>> {
+    if a % 4096 != 0 || b == 0 {
+        return Some(Err(EINVAL));
+    }
+    let end = a.saturating_add(b.div_ceil(4096) * 4096).min(USER_TOP);
+    let sh = lp.sh;
+    let m = lp.m();
+    m.lk.lock();
+    let simple = m.asp.swapped == 0
+        && !m.asp.has_swcache()
+        && m.vmas
+            .iter()
+            .filter(|v| v.start < end && a < v.end)
+            .all(|v| v.obj == 0 && !v.shared);
+    if !simple {
+        m.lk.unlock();
+        return None;
+    }
+    let before = m.asp.charged();
+    let mut freed = Vec::new();
+    for (s, e) in m.vmas.remove(a, end) {
+        let mut va = s & !4095;
+        while va < e {
+            if let Some(pa) = m.asp.unmap_keep(va) {
+                freed.push(pa);
+            }
+            va += 4096;
+        }
+    }
+    // 别的 CPU 上跑着同一个地址空间的线程可能还缓存着这些页：先击落，再还页
+    if !freed.is_empty() && m.refs > 1 {
+        crate::process::shootdown(m.asp.cr3());
+    }
+    for pa in freed {
+        crate::mm::free(pa);
+    }
+    refund(sh, before as i64 - m.asp.charged() as i64);
+    m.lk.unlock();
+    Some(Ok(0))
 }
 
 /// 用户态缺页的快路径（拿着共享锁进来）：区域里的匿名私有页第一次碰（补一页清零的）、写时复制的页第一次写
