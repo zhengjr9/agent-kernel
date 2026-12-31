@@ -722,6 +722,48 @@ pub fn check_from_outside_p(
     Ok(())
 }
 
+/// 节点自己处理节点端口时用（nodeports.rs）：集群外的客户端访问 Service 时 NetworkPolicy 的结论，
+/// 和 [`check_from_outside_p`] 一样的后端、端口和协议。`None` 是不管客户端地址都放行；`Some(网段)` 是只有
+/// 客户端地址落在这些 `ipBlock` 里才放行（写法和 [`allow_list`] 的 `net:` 项一样，空的就是都不放行）。
+pub fn outside_rules(s: &State, ns: &str, svc: &str, proto: &str) -> Option<Vec<String>> {
+    if check_from_outside_p(s, ns, svc, None, proto).is_ok() {
+        return None;
+    }
+    let dst = backend_end(s, ns, svc).or_else(|| {
+        let sv = s.services.get(&(ns.to_string(), svc.to_string()))?;
+        s.tasks
+            .values()
+            .find(|t| t.meta.namespace == ns && crate::netsvc::selected(sv, t))
+            .map(End::of_task)
+    })?;
+    let port = service_port_p(s, ns, svc, proto);
+    let mut v = Vec::new();
+    for p in selecting(s, &dst, true) {
+        for r in p
+            .ingress
+            .iter()
+            .filter(|r| port_matches(&r.ports, port, proto))
+        {
+            for peer in r.peers.iter().flatten() {
+                if let Peer::IpBlock { cidr, except } = peer {
+                    let ip = |x: u32| {
+                        let b = x.to_be_bytes();
+                        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+                    };
+                    let mut e = format!("net:{}/{}", ip(cidr.0), cidr.1);
+                    for x in except {
+                        e.push_str(&format!("!{}/{}", ip(x.0), x.1));
+                    }
+                    v.push(e);
+                }
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    Some(v)
+}
+
 /// 任务直连 IP 时的出站白名单，写成 `网段[!例外…]:端口`（端口 `*` 表示不限，`a-b` 是范围）；不受出站策略约束时是 None。
 pub fn egress_list(s: &State, t: &Task) -> Option<Vec<String>> {
     let src = End::of_task(t);

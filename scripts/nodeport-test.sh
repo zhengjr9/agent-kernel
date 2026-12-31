@@ -5,8 +5,9 @@
 # 覆盖：节点端口开在每个节点的地址上（模拟节点的 --node-ip、内核节点的上联地址和 Pod 网络地址），
 # externalTrafficPolicy Cluster（所有节点上的端点，Pod 看不到客户端地址）和 Local（只用收到请求的节点上的端点，
 # 保留客户端地址，没有本地端点时 503），sessionAffinity: ClientIP，NetworkPolicy 的 ipBlock，HTTP、按行的 TCP、UDP，
-# akd 自己的 --node-ports 监听照旧，Service 删掉以后节点关掉端口。
-# 端口只用 16200–16399（节点端口 31600–31609，地址 127.20.16.0/24：Linux 上整个 127/8 都在回环上，不要 root）。
+# akd 自己的 --node-ports 监听照旧，Service 删掉以后节点关掉端口；最后停掉 akd，节点按自己手上的端点表接着转发
+# （本节点的端点就地跑、同一个 Pod 网络上的直接连，NetworkPolicy、亲和、按行的、UDP 都照旧）。
+# 端口只用 16200–16399 和 16199（节点端口 31600–31609，地址 127.20.16.0/24：Linux 上整个 127/8 都在回环上，不要 root）。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -88,7 +89,7 @@ PIDS+=($!)
 ./target/release/ak-node-sim --name sim-b --server $GW --node-ip $NB 2>"$OUT/sim-b.log" &
 PIDS+=($!)
 AK_NET=1 AK_PODNET=127.0.0.1:16210 AK_PODNET_PORT=16220 AK_LOGDIR=$OUT/nodes \
-  AK_HOSTFWD="tcp:127.0.0.1:16230-:31600 tcp:127.0.0.1:16231-:31601 udp:127.0.0.1:16232-:31605 tcp:127.0.0.1:16233-:31604" \
+  AK_HOSTFWD="tcp:127.0.0.1:16230-:31600 tcp:127.0.0.1:16231-:31601 udp:127.0.0.1:16232-:31605 tcp:127.0.0.1:16233-:31604 tcp:127.0.0.1:16199-:31607" \
   ./scripts/run-node.sh kernel-k $GW >/dev/null 2>&1 &
 PIDS+=($!)
 wait_for "3 nodes Ready" 180 bash -c "[[ \$($A get nodes | grep -c ' Ready') -ge 3 ]]"
@@ -210,6 +211,14 @@ spec:
   selector: {app: guarded}
   ports: [{port: 80, targetPort: 8080, nodePort: 31606}]
 ---
+apiVersion: v1
+kind: Service
+metadata: {name: web-rr}
+spec:
+  type: NodePort
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080, nodePort: 31607}]
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: guarded-from-99}
@@ -290,5 +299,33 @@ echo "== deleting a service closes its node port on the nodes"
 $A delete svc web >/dev/null
 wait_for "sim-a closed node port 31600" 20 has "nodePort 31600: closed" cat "$OUT/sim-a.log"
 [[ -z $(C "http://$NA:31600/" || true) ]] && pass "nothing answers on sim-a's 31600 any more" || fail "still open"
+
+echo "== akd stopped: the nodes forward node-port traffic themselves (endpoint tables on the nodes)"
+kill "${PIDS[0]}" 2>/dev/null || true
+wait "${PIDS[0]}" 2>/dev/null || true
+sleep 4
+has "^web-a peer=127\\.20\\.16\\.98$" C --interface 127.20.16.98 "http://$NA:31601/" \
+  && pass "akd down: Local on sim-a still answers from web-a with the client address" || fail "down local: $(C --interface 127.20.16.98 "http://$NA:31601/")"
+outs=$(for _ in 1 2 3 4 5 6; do C "http://$NA:31607/"; echo; done | sort -u | tr '\n' ' ')
+[[ "$outs" == "web-a peer= web-b peer= " ]] \
+  && pass "akd down: Cluster on sim-a spreads over web-a (local) and web-b (sim-b, straight over the pod network); the pod sees no client address" || fail "down cluster: $outs"
+[[ $(distinct 6 --interface 127.20.16.98 "http://$NA:31602/") == 1 && $(distinct 6 --interface 127.20.16.97 "http://$NB:31602/") == 1 ]] \
+  && pass "akd down: sessionAffinity ClientIP still sticks per client" || fail "down affinity"
+[[ $(C --interface 127.20.16.99 "http://$NA:31606/") == "guarded peer=127.20.16.99" ]] \
+  && pass "akd down: the NetworkPolicy ipBlock still lets the allowed client in" || fail "down guarded allowed"
+code=$(C -o /dev/null -w '%{http_code}' --interface 127.20.16.98 "http://$NA:31606/")
+[[ $code == 403 ]] && pass "akd down: another client is still denied (403)" || fail "down guarded denied: $code"
+out=$(lineq "$NB:31604" again more)
+[[ "$out" == "chat-a:again|chat-a:more" ]] && pass "akd down: line-based TCP via sim-b reaches chat-a on sim-a directly" || fail "down line: $out"
+out=$(udpq "$NA:31605" dn 127.20.16.98)
+[[ "$out" == "dgram:dn peer=" ]] && pass "akd down: UDP via sim-a reaches udp-b on sim-b directly" || fail "down udp: $out"
+code=$(C -o "$OUT/down503.txt" -w '%{http_code}' "http://$NA:31603/")
+[[ $code == 503 ]] && grep -q "no endpoints on node sim-a" "$OUT/down503.txt" \
+  && pass "akd down: Local without a local endpoint is still 503" || fail "down 503: $code"
+outs=$(for _ in 1 2 3; do C "http://127.0.0.1:16231/"; echo; done | sort -u)
+[[ "$outs" == "web-k peer=10.0.2.2" ]] && pass "akd down: Local via the kernel node's uplink address answers from web-k" || fail "down kernel local: $outs"
+outs=$(for _ in 1 2 3; do C "http://127.0.0.1:16199/"; echo; done | sort -u)
+[[ "$outs" == "web-k peer=" ]] \
+  && pass "akd down: Cluster via the kernel node uses the endpoint it reaches without akd (web-k)" || fail "down kernel cluster: $outs"
 
 echo "all $PASSED nodeport checks passed"

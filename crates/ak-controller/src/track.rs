@@ -10,6 +10,8 @@
 //! - `values_mut`、`iter_mut`、`clear` 这类一下碰到所有对象的方法也记成“全部改过”，提交时这个字段
 //!   的对象都序列化出来和上次提交的比较（只限这一个字段）。
 //! - 记的键太多（远多于表里的对象，比如没开高可用时没人来取）时也退成“全部改过”，内存不会一直涨。
+//! - 表可以套表（`State::custom`：CRD → 它的自定义对象）：外层记下“这个 CRD 的对象可能改了”，里层记下
+//!   “是哪几个对象”，提交时只序列化里层记下的那几个（`persist` 的 `take_custom`）。
 use std::borrow::Borrow;
 use std::collections::btree_map::{self, BTreeMap};
 use std::collections::BTreeSet;
@@ -248,6 +250,21 @@ impl<K: Ord + Clone, V> Tracked<K, V> {
         self.mark(k.clone());
         self.dirt.members = true;
         Some((k, v))
+    }
+
+    /// 拿一个对象来改，但**不记下**：只给取改动的代码用（`persist` 的 `custom` 字段取里面那一层表记下的改动），
+    /// 别的地方改对象要用 [`Tracked::get_mut`]。
+    pub fn get_mut_unrecorded<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.map.get_mut(k)
+    }
+
+    /// 所有对象（可以改），**不记下**：同上，只给取改动的代码用
+    pub fn values_mut_unrecorded(&mut self) -> btree_map::ValuesMut<'_, K, V> {
+        self.map.values_mut()
     }
 
     /// 拿走整个表（留下一个空表，记成全部改过）

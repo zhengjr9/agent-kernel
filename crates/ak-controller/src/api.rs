@@ -445,6 +445,21 @@ fn handle_req<S: Read + Write>(stream: &mut S, st: Shared, mut req: Req) -> std:
     let segs = req.path.trim_matches('/').split('/').count();
     let resource_path =
         (req.path.starts_with("/api/") && segs > 2) || (req.path.starts_with("/apis/") && segs > 3);
+    // Accept 按 kube-apiserver 的协商规整（pbx.rs：protobuf 的 Table 不能用，第一个能用的项说了算）
+    crate::pbx::take_unstructured();
+    crate::pbx::set_meta_target("");
+    if resource_path {
+        match crate::pbx::normalize_accept(&req.accept) {
+            Some(a) => {
+                req.accept = a;
+                crate::pbx::set_meta_target(&req.accept);
+            }
+            None => {
+                let body = r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"only the following media types are accepted: application/json, application/yaml, application/vnd.kubernetes.protobuf","reason":"NotAcceptable","code":406}"#;
+                return write_resp(stream, &Resp::json(406, body.to_string()));
+            }
+        }
+    }
     WANT_CBOR.with(|w| w.set(resource_path && crate::cbor::wanted(&req.accept)));
     // protobuf（pbx.rs）：client-go 和 kubectl 的 typed 客户端发 `application/vnd.kubernetes.protobuf, */*`
     WANT_PB.with(|w| {
@@ -899,9 +914,42 @@ pub fn write_resp<W: Write + ?Sized>(w: &mut W, resp: &Resp) -> std::io::Result<
     }
     // protobuf（pbx.rs）：有 protobuf 编码的类型按 Accept 编码，没有的照旧发 JSON
     // （客户端只收 protobuf 时回 406，和 Kubernetes 对自定义资源的做法一样）
+    // 只要元数据（`as=PartialObjectMetadata[List]`，pbx.rs）：成功的回答转成 PartialObjectMetadata
+    let converted = match crate::pbx::meta_target() {
+        Some((kind, ver))
+            if resp.ctype == "application/json" && (200..300).contains(&resp.code) =>
+        {
+            match crate::pbx::as_partial(&resp.body, &kind, &ver) {
+                Ok(Some(b)) => Some(Resp::json(resp.code, b)),
+                Ok(None) => None,
+                Err(m) => Some(crate::k8s_api::status_err(406, "NotAcceptable", &m)),
+            }
+        }
+        _ => None,
+    };
+    let resp = converted.as_ref().unwrap_or(resp);
     let pb = WANT_PB.with(|c| c.replace(0));
+    let unstructured = crate::pbx::take_unstructured();
     if pb > 0 && resp.ctype == "application/json" {
-        if let Some(b) = crate::pbx::encode_text(&resp.body) {
+        let enc = crate::pbx::encode_text(&resp.body);
+        // 自定义资源：kube-apiserver 协商到 protobuf 以后编不了 unstructured 的对象，回 406 的
+        // protobuf Status（`*/*` 在后面也一样：协商只看第一个能用的项）
+        if enc.is_none() && unstructured {
+            WANT_CBOR.with(|c| c.set(false));
+            let list = crate::json::Json::parse(&resp.body)
+                .ok()
+                .is_some_and(|j| j.get("items").is_some());
+            let b = crate::pbx::not_marshalable_status(list);
+            write!(
+                w,
+                "HTTP/1.1 406 Not Acceptable\r\nContent-Type: {}\r\nContent-Length: {}\r\n{warnings}Connection: close\r\n\r\n",
+                crate::pbx::MEDIA,
+                b.len()
+            )?;
+            w.write_all(&b)?;
+            return w.flush();
+        }
+        if let Some(b) = enc {
             WANT_CBOR.with(|c| c.set(false));
             write!(
                 w,

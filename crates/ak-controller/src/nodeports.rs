@@ -6,9 +6,12 @@
 //! Pod 网络上节点的地址上，模拟节点开在 `--node-ip` 上（没有自己的地址的模拟节点不开，免得和 akd 自己的
 //! `--node-ports 127.0.0.1` 抢同一个地址）。老的节点不认这条消息，什么也不做。
 //!
-//! 连上来的请求节点交给 akd（`NPFWD conn= port= udp= peer=<客户端地址> method= path= body=`，按行的连接
-//! 每一行一条，`lconn=` 是节点上的连接号），akd 在这里选端点、查 NetworkPolicy、经端点所在节点的链路交给 Pod，
-//! 结果用 `NPDONE conn= code= body=` 回给收到请求的节点，节点写回给客户端：
+//! 同一条消息带着端点表（`eps=`，见 [`endpoint_table`]）：节点自己查 NetworkPolicy、选端点、转发，akd 不在
+//! 数据通路上，akd 停了或者换主副本时节点端口照样通（ak-agent 的 nodeport.rs）。节点自己到不了的端点（别的
+//! Pod 网络上的）和 HTTP 端口没有服务型 Pod 时，节点把请求交给 akd（`NPFWD conn= port= udp= peer=<客户端地址>
+//! method= path= body= [ep=<节点选好的 Pod>]`，按行的连接每一行一条，`lconn=` 是节点上的连接号），akd 在这里
+//! （没带 `ep=` 时选端点、）查 NetworkPolicy、经端点所在节点的链路交给 Pod，结果用 `NPDONE conn= code= body=`
+//! 回给收到请求的节点，节点写回给客户端。老的节点不认 `eps=`，所有请求都这样交给 akd：
 //!
 //! - `externalTrafficPolicy: Local`：只用**收到请求的那个节点**上的端点（kube-proxy 的语义），没有就拒绝
 //!   （HTTP 回 503）；客户端地址保留下来（Pod 的 `REQUEST_PEER`），NetworkPolicy 的 `ipBlock` 按它判断；
@@ -16,8 +19,6 @@
 //!   HTTP 端口没有服务型 Pod 时和 `services/proxy` 一样按请求起 Pod；
 //! - `sessionAffinity: ClientIP`：同一个客户端地址在超时之内选同一个端点（不管从哪个节点进来）；
 //! - 按行的连接整条用同一个端点；UDP 每个数据报交给一个端点，回答作为一个数据报回给发送方。
-//!
-//! 数据经过 akd（节点 → akd → 端点所在的节点），控制面不在时节点端口不通（kube-proxy 不靠 apiserver 转发）。
 use crate::state::State;
 use crate::Shared;
 use ak_proto::{Line, Msg};
@@ -72,8 +73,52 @@ fn kind(s: &State, ns: &str, name: &str) -> &'static str {
     k
 }
 
-/// 一直跑：表变了、节点重新连上了就发给它
+/// 节点自己转发用的端点表（`NODEPORTS` 的 `eps=`，所有节点一样），一行一项：
+///
+/// - `svc 节点端口 udp(0/1) local(0/1) 亲和超时(秒，0 是不按客户端) 策略 命名空间 Service名 按请求起Pod(0/1)`：
+///   策略是 `*`（集群外的客户端都放行）或者逗号分隔的 `net:网段[!例外…]`（只放行这些客户端地址，`-` 是都不放行），
+///   见 `netpol::outside_rules`；最后一项是 HTTP 端口没有服务型 Pod 时要不要交给 akd 按请求起 Pod；
+/// - `ep 节点端口 udp(0/1) Pod编号 节点 Pod地址 端口`：这个节点端口的一个端点（Running、Ready 的服务型 Pod）。
+///
+/// 节点按它自己选端点、查 NetworkPolicy，直接交给端点所在的节点（同一个 Pod 网络上直连 Pod 地址），
+/// akd 不在数据通路上；表在节点上留着，akd 停了或者换主副本时节点端口照样通（ak-agent 的 nodeport.rs）。
+pub fn endpoint_table(s: &State) -> String {
+    let mut out = String::new();
+    for ((ns, name), v) in &s.services {
+        if !v.node_port {
+            continue;
+        }
+        let local = v.aff.local || v.lb.as_ref().is_some_and(|l| l.local);
+        let aff = v.aff.affinity.unwrap_or(0);
+        let eps = crate::netsvc::endpoints(s, ns, v);
+        for p in v.ports.iter().filter(|p| p.node_port != 0) {
+            let udp = p.protocol == "UDP";
+            let proto = if udp { "UDP" } else { "TCP" };
+            let pol = match crate::netpol::outside_rules(s, ns, name, proto) {
+                None => "*".to_string(),
+                Some(v) if v.is_empty() => "-".to_string(),
+                Some(v) => v.join(","),
+            };
+            let on_demand = !udp && kind(s, ns, name) == "http";
+            out.push_str(&format!(
+                "svc {} {} {} {aff} {pol} {ns} {name} {}\n",
+                p.node_port, udp as u8, local as u8, on_demand as u8
+            ));
+            for (pod, node, ip, port) in &eps {
+                out.push_str(&format!(
+                    "ep {} {} {pod} {node} {ip} {port}\n",
+                    p.node_port, udp as u8
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 一直跑：表变了、节点重新连上了就发给它；有节点端口时每秒发一次 `NPKEEP`，节点按它知道 akd 还在
+/// （akd 不在时节点只用不经过 akd 就能到的端点）
 pub fn serve(st: Shared) {
+    let mut last_keep = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(200));
         let s = st.lock().unwrap();
@@ -81,6 +126,12 @@ pub fn serve(st: Shared) {
             continue;
         }
         let t = table(&s);
+        let eps = endpoint_table(&s);
+        let all = format!("{t}\0{eps}");
+        let keep = last_keep.elapsed() >= Duration::from_secs(1);
+        if keep {
+            last_keep = Instant::now();
+        }
         let mut sent = SENT.lock().unwrap();
         for (name, n) in &s.nodes {
             if !n.connected {
@@ -88,12 +139,20 @@ pub fn serve(st: Shared) {
             }
             if sent
                 .get(name)
-                .is_some_and(|(c, old)| *c == n.conn && *old == t)
+                .is_some_and(|(c, old)| *c == n.conn && *old == all)
             {
+                if keep && !t.is_empty() {
+                    n.send(Line::new("NPKEEP").finish());
+                }
                 continue;
             }
-            if n.send(Line::new("NODEPORTS").text("ports", &t).finish()) {
-                sent.insert(name.clone(), (n.conn, t.clone()));
+            if n.send(
+                Line::new("NODEPORTS")
+                    .text("ports", &t)
+                    .text("eps", &eps)
+                    .finish(),
+            ) {
+                sent.insert(name.clone(), (n.conn, all.clone()));
             }
         }
     }
@@ -135,6 +194,7 @@ pub fn on_forward(st: &Shared, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
         path: m.get_text("path").unwrap_or_else(|| "/".into()),
         body: m.get_text("body").unwrap_or_default(),
         lconn: m.get_u64("lconn").unwrap_or(0),
+        ep: m.get_u64("ep"),
     };
     let (st, tx) = (st.clone(), tx.clone());
     thread::spawn(move || {
@@ -153,6 +213,8 @@ struct Fwd {
     path: String,
     body: String,
     lconn: u64,
+    /// 节点已经选好的端点（Pod 编号）：节点自己到不了的端点（别的 Pod 网络上的）经 akd 转过去
+    ep: Option<u64>,
 }
 
 fn forward(st: &Shared, r: &Fwd) -> (u16, String) {
@@ -194,25 +256,39 @@ fn forward(st: &Shared, r: &Fwd) -> (u16, String) {
         if let Err(e) = check {
             return (403, format!("{e}\n"));
         }
+        // 节点选好的端点：还是这个 Service 的端点就用它
+        let pinned = r.ep.and_then(|id| {
+            let svc = s.services.get(&(ns.clone(), name.clone()))?;
+            crate::netsvc::endpoints(&s, &ns, svc)
+                .into_iter()
+                .find(|e| e.0 == id)
+                .map(|(pod, n, _, port)| (pod, n, port))
+        });
         let (picked, aconn) = match sticky {
             Some((pod, n, port, c)) if s.tasks.contains_key(&pod) => (Some((pod, n, port)), c),
             _ => {
-                let recv = r.node.clone();
-                let p = crate::svcaff::with_client(client, false, || {
-                    crate::lb::pick(&mut s, &ns, &name, local, &|n| n == recv)
-                });
+                let p = match pinned {
+                    Some(p) => Some(p),
+                    None => {
+                        let recv = r.node.clone();
+                        crate::svcaff::with_client(client, false, || {
+                            crate::lb::pick(&mut s, &ns, &name, local, &|n| n == recv)
+                        })
+                        .map(|(pod, n, port, _)| (pod, n, port))
+                    }
+                };
                 let c = if r.method == "LINE" {
                     crate::netsvc::new_conn()
                 } else {
                     0
                 };
-                if let (Some((pod, n, port, _)), true) = (&p, r.method == "LINE" && r.lconn != 0) {
+                if let (Some((pod, n, port)), true) = (&p, r.method == "LINE" && r.lconn != 0) {
                     LINES
                         .lock()
                         .unwrap()
                         .insert(key, (*pod, n.clone(), *port, c, Instant::now()));
                 }
-                (p.map(|(pod, n, port, _)| (pod, n, port)), c)
+                (p, c)
             }
         };
         (ns, name, svc_port, local, picked, aconn)

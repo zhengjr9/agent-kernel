@@ -1120,6 +1120,8 @@ impl Agent {
         let mut handled = false;
         while let Some(line) = self.io.next(link) {
             handled = true;
+            // 节点端口：最近一次收到控制面的消息（nodeport.rs 按它判断 akd 还在不在）
+            self.nodeports.last_rx = plat.millis();
             self.handle(&line, link, plat);
         }
         // 服务型 Pod 的入站请求：单线程模式下在两个任务之间处理；并发模式下由分发线程处理，
@@ -1131,6 +1133,10 @@ impl Agent {
             }
         }
         self.node_port_expire(plat);
+        // 节点端口直接转给别的节点上的 Pod 的请求有回答了（nodeport.rs）
+        if self.node_port_poll(plat) {
+            handled = true;
+        }
         // 并发模式：有空槽了就开始排队的任务
         if self.rt.is_some() {
             while self.running.len() < self.slots as usize {
@@ -1180,6 +1186,8 @@ impl Agent {
         link: &mut dyn Link,
         plat: &mut dyn Platform,
     ) -> (u16, String) {
+        // 节点端口在本节点上就地交给端点（nodeport.rs）：NetworkPolicy 已经查过了
+        let np_trusted = core::mem::take(&mut self.nodeports.trust_next);
         // 按行的端口收到整段字节（控制面转来的、tcp 工具发来的）：一行一行地跑
         if self.servers[i].proto == Proto::Line && req.method == "TCP" {
             let mut code = 200;
@@ -1195,6 +1203,7 @@ impl Agent {
                     source: req.source.clone(),
                     peer: req.peer.clone(),
                 };
+                self.nodeports.trust_next = np_trusted;
                 let (c, o) = self.run_request(i, &one, link, plat);
                 out.push_str(&o);
                 if c != 200 {
@@ -1208,7 +1217,9 @@ impl Agent {
         // NetworkPolicy：对端是 Pod 网络上的 Pod 地址时按地址判断（Pod 有自己的网络命名空间，
         // 源地址就是它自己），否则按发起方 agent 写的来源名字
         let mut source = req.source.clone();
-        if let Some(allow) = &s.allow {
+        // 节点端口转来的（nodeport.rs）：NetworkPolicy 在收到请求的节点上按端点表查过了
+        let via_node_port = np_trusted || self.node_port_trusted(s.id, &req.source);
+        if let Some(allow) = s.allow.as_ref().filter(|_| !via_node_port) {
             match policy_source(allow, &req.source, &req.peer) {
                 Some(verified) => source = verified,
                 None => {
@@ -1240,7 +1251,13 @@ impl Agent {
         env.insert("REQUEST_METHOD".into(), req.method.clone());
         env.insert("REQUEST_PATH".into(), req.path.clone());
         env.insert("REQUEST_SOURCE".into(), source);
-        env.insert("REQUEST_PEER".into(), req.peer.clone());
+        // 节点端口转来的请求（`Cluster`）：Pod 看不到客户端地址（相当于 SNAT），对端是转发的节点，不给 Pod
+        let peer = if req.source.starts_with("nodeport:") {
+            String::new()
+        } else {
+            req.peer.clone()
+        };
+        env.insert("REQUEST_PEER".into(), peer);
         if req.conn != 0 {
             env.insert("REQUEST_CONN".into(), format!("{}", req.conn));
         }
@@ -1656,6 +1673,8 @@ impl Agent {
             // 节点端口的表、控制面对节点端口上的请求的回答（nodeport.rs）
             "NODEPORTS" => self.on_nodeports(&m, plat),
             "NPDONE" => self.on_npdone(&m, plat),
+            // akd 还在（节点端口用，收到任何消息都会记下时间）
+            "NPKEEP" => {}
             "UNSERVE" => {
                 let Some(id) = m.get_u64("task") else { return };
                 if let Some(i) = self.servers.iter().position(|s| s.id == id) {
