@@ -669,6 +669,8 @@ pub struct State {
     /// 检查点的内容（见 `checkpoint.rs`）：每个 Pod 一份底（整份）和其后的增量，一块一个对象，
     /// 持久化和复制时只写新的那一块（`checkpoints` 里只有概要）
     pub ckpt_parts: Tracked<String, crate::checkpoint::Part>,
+    /// Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 `hookpki.rs`）：随持久化保存、随高可用复制
+    pub hook_trust: crate::hookpki::Trust,
 }
 
 impl State {
@@ -766,6 +768,7 @@ impl State {
             life_rt: Default::default(),
             watch_cache: Default::default(),
             ckpt_parts: self.ckpt_parts.clone(),
+            hook_trust: self.hook_trust.clone(),
         }
     }
 

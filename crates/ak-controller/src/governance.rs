@@ -842,6 +842,15 @@ fn finish(s: &mut State, a: &Approval) {
 /// 调度循环里调用：过了期限还没决定的算超时
 pub fn expire(s: &mut State) {
     let now = unix_now();
+    // 证书签的 Hook：证书到期了就卸载（每秒看一次）
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now
+        && s.hooks
+            .values()
+            .any(|h| h.signer.as_deref().is_some_and(|x| x.starts_with("cert:")))
+    {
+        enforce_trust(s, now);
+    }
     let late: Vec<u64> = s
         .approvals
         .values()
@@ -989,37 +998,56 @@ pub fn signer_key(signer: &str) -> &str {
     signer.split(' ').next().unwrap_or(signer)
 }
 
-/// 换上新的密钥：吊销的密钥签的 Hook 卸载（每个记一条审计）。返回卸载了几个
+/// 换上新的密钥（`--hook-keys` 文件，本副本的）：吊销的密钥签的 Hook 卸载（每个记一条审计）。返回卸载了几个
 pub fn set_keys(s: &mut State, keys: Vec<HookKey>) -> usize {
-    let revoked: Vec<String> = keys
+    s.hook_keys = keys;
+    enforce_trust(s, unix_now())
+}
+
+/// 现在用的密钥：`--hook-keys` 文件的加上复制的信任配置里的（同名的按复制的那份）
+pub fn keys_of(s: &State) -> Vec<HookKey> {
+    crate::hookpki::effective_keys(&s.hook_keys, &s.hook_trust)
+}
+
+/// 按现在的信任配置检查装上的 Hook：吊销的密钥签的、证书被 CRL 吊销的、证书（或它的 CA）过期了的卸载，
+/// 每个记一条审计（`hook.revoked` / `hook.expired`）。返回卸载了几个
+pub fn enforce_trust(s: &mut State, now: u64) -> usize {
+    let keys = keys_of(s);
+    let revoked: Vec<&str> = keys
         .iter()
         .filter(|k| k.revoked)
-        .map(|k| k.name.clone())
+        .map(|k| k.name.as_str())
         .collect();
-    s.hook_keys = keys;
-    let gone: Vec<(u64, String)> = s
+    let gone: Vec<(u64, &'static str, String)> = s
         .hooks
         .values()
         .filter_map(|h| {
-            let k = signer_key(h.signer.as_deref()?);
-            revoked
-                .iter()
-                .any(|r| r == k)
-                .then(|| (h.id, k.to_string()))
+            let signer = h.signer.as_deref()?;
+            if let Some((kind, why)) = crate::hookpki::check_signer(&s.hook_trust, signer, now) {
+                return Some((h.id, kind, why));
+            }
+            let k = signer_key(signer);
+            revoked.contains(&k).then(|| {
+                (
+                    h.id,
+                    "hook.revoked",
+                    format!("it was signed with revoked key {k:?}"),
+                )
+            })
         })
         .collect();
-    for (id, k) in &gone {
+    for (id, kind, why) in &gone {
         let point = s.hooks.get(id).map(|h| h.point.clone()).unwrap_or_default();
         s.remove_hook_by(*id, "akd");
         audit(
             s,
-            "hook.revoked",
+            kind,
             "akd",
             *id,
             "",
             "",
             &point,
-            &format!("hook {id} was signed with revoked key {k:?}; uninstalled"),
+            &format!("hook {id}: {why}; uninstalled"),
         );
     }
     gone.len()

@@ -44,6 +44,16 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
   hook ls                             列出 Hook（注册者、命名空间、签名）
   hook rm <ID>                        卸载 Hook
   hook keygen                         生成 Ed25519 密钥：打印 PKCS#8 私钥（十六进制）和 --hook-keys 里的一行
+  hook ca create <目录> [--cn 名] [--days N]
+                                      建一个签 Hook 签名证书的 CA（Ed25519）：目录/ca.pem、ca.key
+  hook cert issue <目录> <CN> [--days N | --secs N] [--out 前缀]
+                                      用目录里的 CA 签一张签名证书（前缀.pem、前缀.key），打印序列号
+  hook crl <目录> [--revoke 序列号]... [--days N]
+                                      把序列号记进目录/revoked，签一份 CRL（目录/crl.pem）
+  hook trust [--keys 文件] [--ca 文件] [--crl 文件]
+                                      不带参数：看信任配置；带参数：换上（复制给每个副本）
+  hook add … --sign-cert 证书.pem:私钥.pem
+                                      用签名证书签（证书文件里可以跟着中间 CA）
   approval ls [--all]                 等人工批准的工具调用（--all 包括决定过的）
   approval approve|deny <ID> [--note 理由]
   audit [--since N]                   审计记录：Hook 的拒绝和要批准、批准的决定、预算、Hook 的注册
@@ -168,6 +178,44 @@ fn read_src(path: &str) -> String {
     } else {
         std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("read {path}: {e}")))
     }
+}
+
+/// 私钥文件只给自己读写（0600）
+fn write_private(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o
+        .open(path)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    f.write_all(text.as_bytes())
+        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+}
+
+/// `hook ca create` 建的 CA：(证书, 私钥)
+fn load_ca(
+    dir: &str,
+) -> (
+    ak_controller::hookpki::Cert,
+    ak_controller::hookpki::SignKey,
+) {
+    use ak_controller::hookpki as pki;
+    let d = std::path::Path::new(dir);
+    let cert = pki::pem_all(
+        &read_src(&d.join("ca.pem").to_string_lossy()),
+        "CERTIFICATE",
+    );
+    let cert = cert
+        .first()
+        .map(|c| pki::parse_cert(c).unwrap_or_else(|e| die(&e)))
+        .unwrap_or_else(|| die(&format!("{dir}/ca.pem: no CERTIFICATE")));
+    let key = pki::SignKey::from_pem(&read_src(&d.join("ca.key").to_string_lossy()))
+        .unwrap_or_else(|e| die(&format!("{dir}/ca.key: {e}")));
+    (cert, key)
 }
 
 fn die(msg: &str) -> ! {
@@ -958,6 +1006,146 @@ fn main() {
                 ak_proto::hex_encode(kp.public_key().as_ref())
             );
         }
+        ["hook", "ca", "create", dir, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let cn = opt(&rest, "--cn").unwrap_or_else(|| "ak hook signing CA".into());
+            let days: u64 = opt(&rest, "--days")
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(3650);
+            let dir = std::path::Path::new(dir);
+            if dir.join("ca.key").exists() {
+                die(&format!("{} already exists", dir.join("ca.key").display()));
+            }
+            std::fs::create_dir_all(dir).unwrap_or_else(|e| die(&e.to_string()));
+            use ak_controller::hookpki as pki;
+            let (pk, key) = pki::SignKey::generate().unwrap_or_else(|e| die(&e));
+            let subject = pki::name_der(&cn);
+            let now = ak_controller::state::unix_now();
+            let cert = pki::issue_cert(
+                &key,
+                &subject,
+                &subject,
+                &key.spki(),
+                true,
+                now.saturating_sub(300),
+                now + days * 86_400,
+            )
+            .unwrap_or_else(|e| die(&e));
+            write_private(&dir.join("ca.key"), &pki::key_pem(&pk));
+            std::fs::write(dir.join("ca.pem"), pki::cert_pem(&cert))
+                .unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "CA {cn:?} in {}/ca.pem (key ca.key); give it to akd with: akctl hook trust set --ca {}/ca.pem",
+                dir.display(),
+                dir.display()
+            );
+        }
+        ["hook", "cert", "issue", dir, cn, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            use ak_controller::hookpki as pki;
+            let days: u64 = opt(&rest, "--days")
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(365);
+            // --secs N：只有 N 秒的有效期（测到期用）
+            let life = opt(&rest, "--secs")
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(days * 86_400);
+            let out = opt(&rest, "--out").unwrap_or_else(|| cn.replace([' ', '/'], "_"));
+            let (ca, ca_key) = load_ca(dir);
+            let (pk, key) = pki::SignKey::generate().unwrap_or_else(|e| die(&e));
+            let now = ak_controller::state::unix_now();
+            let cert = pki::issue_cert(
+                &ca_key,
+                &ca.subject,
+                &pki::name_der(cn),
+                &key.spki(),
+                false,
+                now.saturating_sub(300),
+                (now + life).min(ca.not_after),
+            )
+            .unwrap_or_else(|e| die(&e));
+            let serial =
+                pki::serial_hex(&pki::parse_cert(&cert).unwrap_or_else(|e| die(&e)).serial);
+            write_private(
+                std::path::Path::new(&format!("{out}.key")),
+                &pki::key_pem(&pk),
+            );
+            std::fs::write(format!("{out}.pem"), pki::cert_pem(&cert))
+                .unwrap_or_else(|e| die(&e.to_string()));
+            println!("signer certificate {cn:?} serial {serial}: {out}.pem (key {out}.key)");
+        }
+        ["hook", "crl", dir, rest @ ..] => {
+            use ak_controller::hookpki as pki;
+            let days: u64 = rest
+                .iter()
+                .position(|a| *a == "--days")
+                .and_then(|i| rest.get(i + 1))
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(7);
+            let (ca, ca_key) = load_ca(dir);
+            let list = std::path::Path::new(dir).join("revoked");
+            let mut serials: Vec<String> = std::fs::read_to_string(&list)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect();
+            for (i, a) in rest.iter().enumerate() {
+                if *a == "--revoke" {
+                    let s = rest
+                        .get(i + 1)
+                        .unwrap_or_else(|| die("--revoke needs a serial"))
+                        .to_lowercase();
+                    if !serials.contains(&s) {
+                        serials.push(s);
+                    }
+                }
+            }
+            let now = ak_controller::state::unix_now();
+            let crl = pki::issue_crl(
+                &ca_key,
+                &ca.subject,
+                &serials,
+                now.saturating_sub(60),
+                now + days * 86_400,
+            )
+            .unwrap_or_else(|e| die(&e));
+            std::fs::write(&list, serials.join("\n") + "\n")
+                .unwrap_or_else(|e| die(&e.to_string()));
+            let path = std::path::Path::new(dir).join("crl.pem");
+            std::fs::write(&path, pki::crl_pem(&crl)).unwrap_or_else(|e| die(&e.to_string()));
+            println!(
+                "CRL with {} revoked serial(s): {} (give it to akd with: akctl hook trust set --crl {})",
+                serials.len(),
+                path.display(),
+                path.display()
+            );
+        }
+        ["hook", "trust", rest @ ..] => {
+            let rest: Vec<String> = rest
+                .iter()
+                .filter(|a| **a != "set")
+                .map(|s| s.to_string())
+                .collect();
+            let mut o = ak_controller::json::Obj::new();
+            let mut any = false;
+            for (flag, field) in [("--keys", "keys"), ("--ca", "ca"), ("--crl", "crl")] {
+                if let Some(f) = opt(&rest, flag) {
+                    o = o.s(field, &read_src(&f));
+                    any = true;
+                }
+            }
+            if !any {
+                print_obj(&get("/hooktrust"), true);
+                return;
+            }
+            let (code, body) =
+                http(&server, "PUT", "/hooktrust", &o.finish()).unwrap_or_else(|e| die(&e));
+            if code != 200 {
+                die(&format!("HTTP {code}: {body}"));
+            }
+            println!("hook trust updated: {body}");
+        }
         ["hook", "add", point, file, rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let mut path = format!("/hooks?point={}", enc(point));
@@ -1020,6 +1208,30 @@ fn main() {
                     .unwrap_or_else(|_| die(&format!("{f}: not an Ed25519 PKCS#8 key")));
                 let sig = ak_proto::hex_encode(kp.sign(msg.as_bytes()).as_ref());
                 path.push_str(&format!("&sig={}", enc(&format!("{name}:{sig}"))));
+            }
+            // --sign-cert 证书.pem:私钥.pem：证书签名（链跟着请求走，akd 按信任列表里的 CA 和 CRL 校验）
+            if let Some(k) = opt(&rest, "--sign-cert") {
+                use ak_controller::hookpki as pki;
+                let (cf, kf) = k
+                    .split_once(':')
+                    .unwrap_or_else(|| die("--sign-cert needs CERT.pem:KEY.pem"));
+                let chain = pki::pem_all(&read_src(cf), "CERTIFICATE");
+                if chain.is_empty() {
+                    die(&format!("{cf}: no CERTIFICATE"));
+                }
+                let key = pki::SignKey::from_pem(&read_src(kf))
+                    .unwrap_or_else(|e| die(&format!("{kf}: {e}")));
+                let sig =
+                    ak_proto::hex_encode(&key.sign(msg.as_bytes()).unwrap_or_else(|e| die(&e)));
+                let chain: Vec<String> = chain
+                    .iter()
+                    .map(|d| ak_controller::json::b64_encode(d))
+                    .collect();
+                path.push_str(&format!(
+                    "&sig={}&chain={}",
+                    enc(&format!("x509:{sig}")),
+                    enc(&chain.join(","))
+                ));
             }
             let (code, body) = http(&server, "POST", &path, &src).unwrap_or_else(|e| die(&e));
             if code != 201 {

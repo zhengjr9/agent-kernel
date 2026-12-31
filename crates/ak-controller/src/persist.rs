@@ -893,6 +893,19 @@ pub static FIELDS: &[Field] = &[
         crate::checkpoint::part_json,
         crate::checkpoint::restore_part
     ),
+    // Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 hookpki.rs）
+    plain!(
+        "hooktrust",
+        |s| crate::hookpki::trust_json(&s.hook_trust),
+        |s, v| {
+            s.hook_trust = if v.obj().is_some() {
+                crate::hookpki::restore_trust(v)
+            } else {
+                crate::hookpki::Trust::default()
+            };
+            Ok(())
+        }
+    ),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {
