@@ -5,7 +5,7 @@
 //!   看到的是同一个映射（第 257 项是共用的），一块也没有退回到堆上；一个线程跑在这样的栈上；
 //! - 内存超过 512 GiB 时：直接映射覆盖了全部内存（1 GiB 页），512 GiB 以上的页帧能分出来、
 //!   按恒等地址读写；帧分配器的位图不在堆上（放在 4 GiB 以上的一段内存里）；
-//!   进程的页表里没有直接映射；堆扩展只在 512 GiB 以下（堆上的东西可能要按别名地址交给 CPU）。
+//!   进程的页表里没有直接映射；堆扩展先在 512 GiB 以下（退回到堆上的栈要按别名地址交给 CPU）。
 //!
 //! 栈溢出本身（踩到保护区，变成双重错误、报“内核栈溢出”）是 `crashtest=kstack`，脚本在大内存上也跑一遍。
 use crate::paging::{self, ALIAS, ALIAS_SPAN, DIRECT_MAX, KSTACK_SPAN, KSTACK_VA};
@@ -221,14 +221,14 @@ fn big(t: &mut Tally, regions: &[crate::pvh::Region]) {
         }),
         "",
     );
-    // 堆扩展只在 512 GiB 以下：一次要 33 MiB（比 32 MiB 的静态区大，一定是扩展出来的；比自检的 40 MiB 小，
+    // 堆扩展先在 512 GiB 以下：一次要 33 MiB（比 32 MiB 的静态区大，一定是扩展出来的；比自检的 40 MiB 小，
     // 自检那一项照样要扩展），地址在别名能覆盖的范围里
     const BIG: usize = 33 << 20;
     let grown = crate::heap::HEAP.grown();
     let v: Vec<u8> = alloc::vec![0x5a; BIG];
     let p = v.as_ptr() as u64;
     t.check(
-        "kernel heap growth stays below 512 GiB (heap objects can be given to the CPU by alias)",
+        "kernel heap growth prefers memory below 512 GiB (a stack that falls back to the heap is given to the CPU by alias)",
         p + BIG as u64 <= ALIAS_SPAN && v[BIG - 1] == 0x5a && crate::heap::HEAP.grown() > grown,
         &format!(
             "33 MiB at {p:#x}, heap {} MiB",

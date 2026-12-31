@@ -10,7 +10,7 @@
 //!   `[__kernel_start, __kernel_end)` 和启动信息所在的页重新标为占用；
 //! - 分配从高地址往低地址找（`hint` 记住上次停下的位置），这样低处的大块连续内存
 //!   （L2 沙箱的模板窗口 128–224 MiB）在开机初期总是空着，沙箱可以用 [`reserve`] 整段拿走；
-//!   物理连续的分配（堆扩展）只在 512 GiB 以下找：堆里的东西可能要按别名地址交给 CPU（见 paging.rs）；
+//!   物理连续的分配（堆扩展）先在 512 GiB 以下找：退回到堆上的内核栈要按别名地址交给 CPU（见 paging.rs）；
 //! - 锁是关中断的自旋锁（不可重入）。
 use crate::pvh::Region;
 use alloc::vec;
@@ -363,17 +363,33 @@ pub fn alloc_zeroed() -> Option<u64> {
     Some(pa)
 }
 
-/// 分配 `n` 页物理上连续的内存（从高往低找），返回起始地址。给堆扩展用：只在 512 GiB 以下找
-/// （堆上的东西可能要按别名地址交给 CPU，别名只覆盖低 512 GiB，见 paging.rs）。
+/// 分配 `n` 页物理上连续的内存（从高往低找），返回起始地址。给堆扩展用：先在 512 GiB 以下找
+/// （退回到堆上的内核栈要按别名地址交给 CPU，别名只覆盖低 512 GiB，见 paging.rs、kstack.rs），
+/// 那里没有了再找更高的。
 pub fn alloc_contig(n: u64) -> Option<u64> {
     if n == 0 {
         return None;
     }
     let _g = lock();
     let fr = frames();
+    let low = fr.frames.min(crate::paging::ALIAS_SPAN / PAGE);
+    let f = contig_in(fr, 0, low, n).or_else(|| contig_in(fr, low, fr.frames, n))?;
+    fr.set_range(f, f + n, true);
+    FREE.fetch_sub(n, Ordering::Relaxed);
+    Some(f * PAGE)
+}
+
+/// 在页帧 `[lo, hi)` 里从高往低找 `n` 个连续的空闲页帧，返回第一个的编号
+fn contig_in(fr: &Frames, lo: u64, hi: u64, n: u64) -> Option<u64> {
     let mut run = 0;
-    let mut f = fr.frames.min(crate::paging::ALIAS_SPAN / PAGE);
-    while f > 0 {
+    let mut f = hi;
+    while f > lo {
+        // 整个字都占满了就一次跳过这个字剩下的页
+        if f % 64 == 0 && f - 64 >= lo && fr.word(f / 64 - 1) == u64::MAX {
+            run = 0;
+            f -= 64;
+            continue;
+        }
         f -= 1;
         if fr.used(f) {
             run = 0;
@@ -381,11 +397,7 @@ pub fn alloc_contig(n: u64) -> Option<u64> {
         }
         run += 1;
         if run == n {
-            for g in f..f + n {
-                fr.set(g, true);
-            }
-            FREE.fetch_sub(n, Ordering::Relaxed);
-            return Some(f * PAGE);
+            return Some(f);
         }
     }
     None

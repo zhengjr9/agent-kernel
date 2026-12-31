@@ -13,7 +13,7 @@
 //! 这一项有自己的一张 PDPT，进程的页表也抄这一项，所以栈在内核和用户的 CR3 下是同一个地址：
 //! AP 的中转栈和 IST 栈交给 CPU 的地址（用户态陷入时 CPU 在进程的 CR3 下往上压帧）、
 //! 进用户态的那一小段汇编里用的线程栈地址都不用再换成别名（`paging::alias` 对它是原样返回）。
-//! 映射不了的时候（帧用完了、槽用完了）才退回到堆上（没有保护页；堆在 512 GiB 以下，别名照样能用）。
+//! 映射不了的时候（帧用完了、槽用完了）才退回到堆上（没有保护页；堆先在 512 GiB 以下扩展，别名照样能用）。
 //!
 //! 映射建好后不再拆：线程退出时槽和它的页一起放回空闲表，下一个线程原样复用，
 //! 所以不需要跨 CPU 的 TLB 击落；代价是这些页不还给帧分配器（和堆的扩展一样）。
@@ -102,7 +102,14 @@ pub fn alloc(bytes: usize) -> Stack {
         }
     }
     HEAP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-    Stack::Heap(alloc::vec![0u8; bytes].into_boxed_slice())
+    let b = alloc::vec![0u8; bytes].into_boxed_slice();
+    // 堆先在 512 GiB 以下扩展（mm::alloc_contig）；那里的内存也用完了时栈落在别名以外，
+    // 进用户态、陷入时 CPU 找不到它：宁可在这里停下
+    assert!(
+        b.as_ptr() as u64 + bytes as u64 <= crate::paging::ALIAS_SPAN,
+        "kernel stack fallback above 512 GiB (no guarded slot and no heap below the alias limit)"
+    );
+    Stack::Heap(b)
 }
 
 /// 永不释放的栈（AP 的中转栈和 IST 栈），返回栈顶。
