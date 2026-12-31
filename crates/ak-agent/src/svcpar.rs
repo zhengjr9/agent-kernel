@@ -823,9 +823,14 @@ mod tests {
             took >= Duration::from_millis(550) && took < Duration::from_millis(2500),
             "{took:?}"
         );
-        // 被叫停的请求真的停了（SERVED err，带取消的原因），名额还回来了：新请求马上跑完
+        // 被叫停的请求真的停了（SERVED err，带取消的原因），名额还回来了：新请求马上跑完。
+        // 排队的那个比前两个晚几毫秒到期：前两个停下、还了名额的时候它要是还没到期，就会开始跑、
+        // 再在跑着的时候到期被叫停（SERVED err），否则在队里到期（SERVED timeout）——两种都对
         link.wait("cancelled SERVED", 5, |l| {
-            l.out().matches("SERVED task=7 status=err").count() == 2
+            let out = l.out();
+            let err = out.matches("SERVED task=7 status=err").count();
+            let queued = out.matches("SERVED task=7 status=timeout").count();
+            err >= 2 && err + queued == 3
         });
         invoke(&link, 7, 9, "fast");
         link.wait("fast answer", 5, |l| l.invoked().iter().any(|x| x.0 == 9));
