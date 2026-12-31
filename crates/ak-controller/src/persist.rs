@@ -884,6 +884,15 @@ pub static FIELDS: &[Field] = &[
             Ok(())
         }
     ),
+    // 检查点的内容：底和增量各一个对象（见 checkpoint.rs），新来一个增量时只写这一块
+    keyed!(
+        "ckptparts",
+        ckpt_parts,
+        key_name,
+        parse_name,
+        crate::checkpoint::part_json,
+        crate::checkpoint::restore_part
+    ),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {

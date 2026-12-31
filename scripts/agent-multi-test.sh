@@ -428,6 +428,9 @@ tid=$(curl -s "http://$API/tasks" | python3 -c 'import json,sys; print(next(t["i
 ck=$(curl -s "http://$API/checkpoints/$tid")
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["seq"]==12, d' "$ck" \
   && pass "the control plane rebuilt the latest checkpoint (call 12) from the increments" || fail "checkpoint: $ck"
+# 控制面上也是增量地存：一份底（节点最近一次发的整份）加上其后的增量，持久化和复制只写新的那一块
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["base"]<d["seq"] and d["deltas"]==d["seq"]-d["base"]>=1, d' "$ck" \
+  && pass "the control plane stores it incrementally: base $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["base"])' "$ck") plus $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["deltas"])' "$ck") delta(s)" || fail "checkpoint storage: $ck"
 first=$($A -n inc get pod big -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec"]["nodeName"])')
 pid_var="PID_${first//-/_}"
 kill "${!pid_var}"
