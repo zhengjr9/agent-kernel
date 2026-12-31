@@ -3000,6 +3000,28 @@ mod tests {
                     ..Default::default()
                 });
             }
+            // 像样一点的 Pod：1 KiB 左右的程序、几个环境变量和标签（服务型 Pod 的状态一直在变）
+            for i in 0..200 {
+                let id = s.submit(crate::state::TaskSpec {
+                    src: format!(
+                        "\\ service {i}\n{}",
+                        ": handle \"REQUEST\" env@ \"ok \" swap cat emit ;\n".repeat(20)
+                    ),
+                    fuel: 100_000,
+                    env: (0..6)
+                        .map(|k| crate::state::EnvVar::Value {
+                            name: format!("VAR_{k}"),
+                            value: format!("value {k} for pod {i}"),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.meta.labels = vec![
+                    ("app".into(), "svc".into()),
+                    ("tier".into(), "backend".into()),
+                ];
+            }
         }
         assert!(replicate(&sts[l], true));
         let want = crate::persist::snapshot(&sts[l].lock().unwrap());
@@ -3025,7 +3047,7 @@ mod tests {
             {
                 let mut s = sts[l].lock().unwrap();
                 let id = ids[i % ids.len()];
-                s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+                *s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
             }
             assert!(replicate(&sts[l], true));
         }
@@ -3120,6 +3142,28 @@ mod tests {
                     ..Default::default()
                 });
             }
+            // 像样一点的 Pod：1 KiB 左右的程序、几个环境变量和标签（服务型 Pod 的状态一直在变）
+            for i in 0..200 {
+                let id = s.submit(crate::state::TaskSpec {
+                    src: format!(
+                        "\\ service {i}\n{}",
+                        ": handle \"REQUEST\" env@ \"ok \" swap cat emit ;\n".repeat(20)
+                    ),
+                    fuel: 100_000,
+                    env: (0..6)
+                        .map(|k| crate::state::EnvVar::Value {
+                            name: format!("VAR_{k}"),
+                            value: format!("value {k} for pod {i}"),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.meta.labels = vec![
+                    ("app".into(), "svc".into()),
+                    ("tier".into(), "backend".into()),
+                ];
+            }
             for i in 0..1000 {
                 let obj = Json::parse(&format!(
                     r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w-{i}","namespace":"default","labels":{{"app":"bench"}}}},"spec":{{"size":{i},"color":"red","note":"a custom object with a little text in it"}},"status":{{"phase":"Ready","observed":{i}}}}}"#
@@ -3184,7 +3228,25 @@ mod tests {
         };
         measure("one pod changed", &|s, i| {
             let id = ids[i % ids.len()];
-            s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+            *s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+        });
+        let big: Vec<u64> = {
+            let g = sts[l].lock().unwrap();
+            g.tasks
+                .iter()
+                .filter(|(_, t)| t.spec.fuel == 100_000)
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        measure("one pod's status changed (1 KiB program)", &|s, i| {
+            let id = big[i % big.len()];
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.served += 1;
+            t.phase = if i % 2 == 0 {
+                crate::state::Phase::Running
+            } else {
+                crate::state::Phase::Pending
+            };
         });
         measure("one custom object of 1000 changed", &|s, i| {
             let key = ("default".to_string(), format!("w-{}", (i * 37) % 1000));

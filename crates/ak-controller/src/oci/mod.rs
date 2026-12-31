@@ -1620,7 +1620,7 @@ pub fn after_exit(s: &mut State, id: u64) -> bool {
         (r.count, wait)
     };
     // 这一次的输出留给 `kubectl logs --previous`
-    PREVIOUS.lock().unwrap().insert(id, t.output.clone());
+    PREVIOUS.lock().unwrap().insert(id, (*t.output).clone());
     t.phase = Phase::Pending;
     t.node = None;
     t.finished = None;

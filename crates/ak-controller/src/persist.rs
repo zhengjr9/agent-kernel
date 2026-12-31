@@ -844,8 +844,8 @@ fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
         id,
         Task {
             id,
-            meta: meta_from(p.get("meta"))?,
-            spec: k8s::parse_pod_spec(p.get("spec").ok_or("pod spec")?)?,
+            meta: meta_from(p.get("meta"))?.into(),
+            spec: k8s::parse_pod_spec(p.get("spec").ok_or("pod spec")?)?.into(),
             phase: ph,
             node: if ph.finished() || ph == Phase::Running {
                 p.get("node").and_then(Json::str).map(String::from)
@@ -853,7 +853,7 @@ fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
                 None
             },
             attempts: u(p, "attempts") as u32,
-            output: p.get("output").and_then(Json::str).unwrap_or("").into(),
+            output: String::from(p.get("output").and_then(Json::str).unwrap_or("")).into(),
             fuel_used: u(p, "fuel_used"),
             exit_code: p.get("exit_code").and_then(Json::u64).map(|c| c as i32),
             reason: p.get("reason").and_then(Json::str).unwrap_or("").into(),

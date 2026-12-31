@@ -584,7 +584,7 @@ fn delegate(s: &mut State, st: &Shared, node: &str, task: u64, m: &Msg, tx: &mps
         if let Some(t) = tok {
             budgets.push(format!("pod/total/tokens={t}"));
         }
-        let mut spec = parent.spec.clone();
+        let mut spec = (*parent.spec).clone();
         spec.caps = caps;
         spec.src = match opts.get("program").and_then(Json::str) {
             Some(p) => p.to_string(),

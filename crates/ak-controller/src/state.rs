@@ -309,12 +309,14 @@ pub struct Meta {
 #[derive(Debug, Clone)]
 pub struct Task {
     pub id: u64,
-    pub meta: Meta,
-    pub spec: TaskSpec,
+    /// meta、spec、output 序列化起来贵，包一层记下“可能改了”（`fieldtrack.rs`）：读的时候就是 `Meta` /
+    /// `TaskSpec` / `String`，提交时没改的不重新序列化
+    pub meta: crate::fieldtrack::Tr<Meta>,
+    pub spec: crate::fieldtrack::Tr<TaskSpec>,
     pub phase: Phase,
     pub node: Option<String>,
     pub attempts: u32,
-    pub output: String,
+    pub output: crate::fieldtrack::Tr<String>,
     pub fuel_used: u64,
     /// 用户态程序（`binary`）的退出码（RESULT 的 `code=`）；AgentScript 任务按成功/失败给 0/1
     pub exit_code: Option<i32>,
@@ -890,12 +892,12 @@ impl State {
             id,
             Task {
                 id,
-                meta,
-                spec,
+                meta: meta.into(),
+                spec: spec.into(),
                 phase: Phase::Pending,
                 node: None,
                 attempts: 0,
-                output: String::new(),
+                output: String::new().into(),
                 fuel_used: 0,
                 exit_code: None,
                 reason: String::new(),
@@ -1105,7 +1107,7 @@ impl State {
         self.checkpoints.remove(&id);
         self.journal.remove(&id);
         let t = self.tasks.get_mut(&id).expect("checked above");
-        t.output = out;
+        t.output.set(out);
         t.fuel_used = fuel;
         t.finished = Some(unix_now());
         t.reason = if ok {

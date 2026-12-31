@@ -103,6 +103,8 @@ pub mod toolquota;
 pub mod toolwaves;
 pub mod topology;
 pub mod track;
+// 字段级的改动记录（Pod 的 meta / spec / output 等贵的字段，见 persist.rs 的成员序列化）
+pub mod fieldtrack;
 pub mod tz;
 pub mod uid;
 pub mod vap;
