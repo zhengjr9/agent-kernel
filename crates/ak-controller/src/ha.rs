@@ -10,7 +10,10 @@
 //!   提交时（`replicate`）只把记下的对象序列化（`persist::FIELDS` 里每个字段的 `take`），和上次提交
 //!   出去的内容（`Tip`：akv 里 `/ak/` 下各个键的文本）比较，变了的写成 Put、没了的写成 Delete，
 //!   加了或删了对象时再写一次顺序；计数器之类的小字段每次整段比较。不用每次把整个状态序列化一遍再
-//!   比较。刚接手和有事务没提交（重新同步）时整个比较一次。一次请求的改动放进一个事务（一条 Raft
+//!   比较。拆开存的大对象（见下面 `split`）和上次提交的各部分逐个比较：序列化出来的文本不解析，扫一遍
+//!   找顶层成员的边界（`split_fast`），上次的部分记在 `Tip` 里；一个 CRD 的自定义对象是两层都记着改动的
+//!   表，只序列化改了的那几个自定义对象、只写它们的元素（`persist::Partial`、`partial_ops`），跟随者也只放
+//!   那几个元素（`apply_item`）。刚接手和有事务没提交（重新同步）时整个比较一次。一次请求的改动放进一个事务（一条 Raft
 //!   日志），等它提交（多数副本写盘确认）才回复；2 秒内提交不了就回 503（这次写入可能生效也可能不
 //!   生效，和 etcd 超时一样）。调度器绑好的 Pod 等包含这次绑定的事务提交以后才把 RUN 发给节点
 //!   （`State::held_runs`）。控制器和调度器的其他改动每 200 ms 提交一次。每个事务都带着一个比较：
@@ -228,80 +231,220 @@ fn del_parts(f: &str) -> ReqOp {
     })
 }
 
-/// 主副本：一个对象从 `prev`（上次提交的文本，没有时是新对象）变成 `text` 要写的操作；返回操作和这个对象
-/// 以后是不是拆开存的。
-fn object_ops(
-    f: &str,
-    k: &str,
-    prev: Option<&str>,
-    was_split: bool,
-    text: &str,
-) -> (Vec<ReqOp>, bool) {
-    let whole = |out: &mut Vec<ReqOp>| out.push(put(format!("/ak/e/{f}/{k}"), text.to_string()));
+/// 对象 JSON 文本的顶层成员 → 拆开存的样子，不整个解析（只扫一遍找成员的边界，成员的值就是原文的那一段）。
+/// 和 [`split`] 一样的条件（成员名里没有 `/`、`[`，不以 `$` 开头）；有 `items` 数组（要按元素的身份拆）、
+/// 成员名有转义或者文本不是对象时返回 None，调用方退回到解析的路子（`split`）。
+fn split_fast(text: &str) -> Option<Split> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let ws = |i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') {
+            *i += 1;
+        }
+    };
+    // 跳过一个字符串（`i` 在开头的引号上），返回结尾引号之后的位置
+    fn skip_str(b: &[u8], mut i: usize) -> Option<usize> {
+        i += 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+    // 跳过一个值，返回它之后的位置
+    fn skip_val(b: &[u8], mut i: usize) -> Option<usize> {
+        match *b.get(i)? {
+            b'"' => skip_str(b, i),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    match b[i] {
+                        b'"' => {
+                            i = skip_str(b, i)?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => {
+                while i < b.len() && !matches!(b[i], b',' | b'}' | b']') {
+                    i += 1;
+                }
+                Some(i)
+            }
+        }
+    }
+    ws(&mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut members = Vec::new();
+    let mut parts = Vec::new();
+    loop {
+        ws(&mut i);
+        match b.get(i)? {
+            b'}' => break,
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let kend = skip_str(b, i)?;
+        let name = &text[i + 1..kend - 1];
+        if name.contains(['\\', '/', '[']) || name.starts_with('$') {
+            return None;
+        }
+        i = kend;
+        ws(&mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        ws(&mut i);
+        let vstart = i;
+        i = skip_val(b, i)?;
+        let val = text[vstart..i].trim_end();
+        if name == "items" && val.starts_with('[') {
+            return None;
+        }
+        members.push(Json::Str(name.to_string()));
+        parts.push((name.to_string(), val.to_string()));
+    }
+    ws(&mut i);
+    if i + 1 != b.len() {
+        return None;
+    }
+    Some(Split {
+        marker: Json::Obj(vec![("$members".to_string(), Json::Arr(members))]),
+        parts,
+    })
+}
+
+/// 对象文本 → 拆开存的样子（先不解析地扫，不行再解析）
+fn split_text(text: &str) -> Option<Split> {
+    split_fast(text).or_else(|| Json::parse(text).ok().as_ref().and_then(split))
+}
+
+/// 主副本：一个对象从 `prev`（上次提交的样子，没有时是新对象）变成 `text` 要写的操作；返回操作和这个对象
+/// 现在提交出去的样子。拆开存的对象和上次的各部分逐个比较（上次的部分记在 `Tip` 里，不用再拆一遍）。
+fn object_ops(f: &str, k: &str, prev: Option<&TObj>, text: &str) -> (Vec<ReqOp>, TObj) {
     let mut out = Vec::new();
+    let was_split = matches!(prev, Some(TObj::Split { .. }));
+    let whole = |out: &mut Vec<ReqOp>| {
+        if !matches!(prev, Some(TObj::Whole(t)) if t == text) {
+            out.push(put(format!("/ak/e/{f}/{k}"), text.to_string()));
+        }
+    };
     if !was_split && text.len() < SPLIT_MIN {
         whole(&mut out);
-        return (out, false);
+        return (out, TObj::Whole(text.to_string()));
     }
-    let Some(new) = Json::parse(text).ok().as_ref().and_then(split) else {
-        if was_split {
-            // 拆不开了（不是对象）：整个写，删掉原来的部分
-            for p in prev
-                .and_then(|p| Json::parse(p).ok())
-                .as_ref()
-                .and_then(split)
-                .map(|s| s.parts)
-                .unwrap_or_default()
-            {
-                out.push(del(format!("/ak/m/{f}/{k}/{}", p.0)));
+    let Some(new) = split_text(text) else {
+        // 拆不开了（不是对象）：整个写，删掉原来的部分
+        if let Some(TObj::Split { parts, .. }) = prev {
+            for name in parts.keys() {
+                out.push(del(format!("/ak/m/{f}/{k}/{name}")));
             }
         }
         whole(&mut out);
-        return (out, false);
+        return (out, TObj::Whole(text.to_string()));
     };
-    let old = if was_split {
-        prev.and_then(|p| Json::parse(p).ok())
-            .as_ref()
-            .and_then(split)
-    } else {
-        None
+    let (old_marker, old_parts) = match prev {
+        Some(TObj::Split { marker, parts }) => (Some(marker), Some(parts)),
+        _ => (None, None),
     };
-    let old_parts: HashMap<&str, &str> = old
-        .as_ref()
-        .map(|o| {
-            o.parts
-                .iter()
-                .map(|(a, b)| (a.as_str(), b.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
     let mut now = HashSet::new();
     for (name, v) in &new.parts {
         now.insert(name.as_str());
-        if old_parts.get(name.as_str()) != Some(&v.as_str()) {
+        if old_parts.and_then(|o| o.get(name)) != Some(v) {
             out.push(put(format!("/ak/m/{f}/{k}/{name}"), v.clone()));
         }
     }
-    for name in old_parts.keys().filter(|n| !now.contains(*n)) {
+    for name in old_parts
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter(|n| !now.contains(n.as_str()))
+    {
         out.push(del(format!("/ak/m/{f}/{k}/{name}")));
     }
-    if old.as_ref().map(|o| &o.marker) != Some(&new.marker) {
+    if old_marker != Some(&new.marker) {
         out.push(put(format!("/ak/e/{f}/{k}"), new.marker.to_string()));
     }
-    (out, true)
+    (
+        out,
+        TObj::Split {
+            marker: new.marker,
+            parts: new.parts.into_iter().collect(),
+        },
+    )
+}
+
+/// 主副本：拆开存的对象里只改了几个 `items` 的元素（`persist::Partial`）时要写的操作，并更新 `Tip` 里这个对象
+/// 的标记和部分。对象的元素没有分开存（标记里没有 `$arrays.items`）或者元素要删光（拆开存的布局要变）时
+/// None，调用方整个序列化。
+fn partial_ops(
+    f: &str,
+    k: &str,
+    marker: &mut Json,
+    parts: &mut HashMap<String, String>,
+    p: &crate::persist::Partial,
+) -> Option<Vec<ReqOp>> {
+    marker.at(&["$arrays", "items"])?.arr()?;
+    if p.ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+        return None;
+    }
+    #[cfg(test)]
+    tests::PARTIAL_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::new();
+    for (id, v) in &p.items {
+        let name = format!("items[{id}]");
+        match v {
+            Some(text) => {
+                if parts.get(&name) != Some(text) {
+                    out.push(put(format!("/ak/m/{f}/{k}/{name}"), text.clone()));
+                    parts.insert(name, text.clone());
+                }
+            }
+            None => {
+                if parts.remove(&name).is_some() {
+                    out.push(del(format!("/ak/m/{f}/{k}/{name}")));
+                }
+            }
+        }
+    }
+    if let Some(ids) = &p.ids {
+        let now = Json::Arr(ids.iter().cloned().map(Json::Str).collect());
+        if marker.at(&["$arrays", "items"]) != Some(&now) {
+            if let Some(a) = marker.get_mut("$arrays") {
+                a.set("items", now);
+            }
+            out.push(put(format!("/ak/e/{f}/{k}"), marker.to_string()));
+        }
+    }
+    Some(out)
 }
 
 /// 主副本：删掉一个对象要写的操作
-fn delete_ops(f: &str, k: &str, prev: Option<&str>, was_split: bool) -> Vec<ReqOp> {
+fn delete_ops(f: &str, k: &str, prev: Option<&TObj>) -> Vec<ReqOp> {
     let mut out = vec![del(format!("/ak/e/{f}/{k}"))];
-    if was_split {
-        for (name, _) in prev
-            .and_then(|p| Json::parse(p).ok())
-            .as_ref()
-            .and_then(split)
-            .map(|s| s.parts)
-            .unwrap_or_default()
-        {
+    if let Some(TObj::Split { parts, .. }) = prev {
+        for name in parts.keys() {
             out.push(del(format!("/ak/m/{f}/{k}/{name}")));
         }
     }
@@ -611,9 +754,19 @@ enum TDef {
     Plain(String),
     Keyed {
         order: Vec<String>,
-        elems: HashMap<String, String>,
-        /// 拆开存的对象（见 `split`）
-        split: HashSet<String>,
+        elems: HashMap<String, TObj>,
+    },
+}
+
+/// 一个对象上次提交出去的样子
+#[derive(Debug, Clone, PartialEq)]
+enum TObj {
+    /// 整个存（`/ak/e/<字段>/<对象>` 是对象的文本）
+    Whole(String),
+    /// 拆开存（见 `split`）：标记和各部分的文本
+    Split {
+        marker: Json,
+        parts: HashMap<String, String>,
     },
 }
 
@@ -628,19 +781,28 @@ impl Tip {
                 Def::Plain(j) => TDef::Plain(j.to_string()),
                 Def::Keyed(order) => {
                     let mut elems = HashMap::new();
-                    let mut split = HashSet::new();
                     for (k, v) in m.elems.get(f).into_iter().flatten() {
-                        if is_marker(v) {
-                            split.insert(k.clone());
-                        }
-                        if let Some(o) = m.object(f, k) {
-                            elems.insert(k.clone(), o.to_string());
-                        }
+                        let o = if is_marker(v) {
+                            let parts = m
+                                .parts
+                                .get(f)
+                                .and_then(|p| p.get(k))
+                                .map(|p| {
+                                    p.iter().map(|(a, b)| (a.clone(), b.to_string())).collect()
+                                })
+                                .unwrap_or_default();
+                            TObj::Split {
+                                marker: v.clone(),
+                                parts,
+                            }
+                        } else {
+                            TObj::Whole(v.to_string())
+                        };
+                        elems.insert(k.clone(), o);
                     }
                     TDef::Keyed {
                         order: order.clone(),
                         elems,
-                        split,
                     }
                 }
             };
@@ -666,7 +828,23 @@ impl Tip {
                         Some(keyed_flag().as_bytes()),
                     );
                     for (k, v) in elems {
-                        m.apply_kv(format!("/ak/e/{f}/{k}").as_bytes(), Some(v.as_bytes()));
+                        match v {
+                            TObj::Whole(t) => {
+                                m.apply_kv(format!("/ak/e/{f}/{k}").as_bytes(), Some(t.as_bytes()))
+                            }
+                            TObj::Split { marker, parts } => {
+                                m.apply_kv(
+                                    format!("/ak/e/{f}/{k}").as_bytes(),
+                                    Some(marker.to_string().as_bytes()),
+                                );
+                                for (p, t) in parts {
+                                    m.apply_kv(
+                                        format!("/ak/m/{f}/{k}/{p}").as_bytes(),
+                                        Some(t.as_bytes()),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -708,7 +886,7 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                     }
                 }
             }
-            Kind::Keyed { take, .. } => {
+            Kind::Keyed { take, one, .. } => {
                 let was_keyed = matches!(tip.defs.get(name), Some(TDef::Keyed { .. }));
                 let e = take(s, full || !was_keyed);
                 if !was_keyed {
@@ -717,37 +895,20 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         TDef::Keyed {
                             order: Vec::new(),
                             elems: HashMap::new(),
-                            split: HashSet::new(),
                         },
                     );
                 }
-                let Some(TDef::Keyed {
-                    order,
-                    elems,
-                    split,
-                }) = tip.defs.get_mut(name)
-                else {
+                let Some(TDef::Keyed { order, elems }) = tip.defs.get_mut(name) else {
                     continue;
                 };
                 let mut seen = HashSet::new();
                 for (k, v) in e.changed {
                     match v {
                         Some(text) => {
-                            if elems.get(&k) != Some(&text) {
-                                let (ops, is_split) = object_ops(
-                                    name,
-                                    &k,
-                                    elems.get(&k).map(String::as_str),
-                                    split.contains(&k),
-                                    &text,
-                                );
+                            if !matches!(elems.get(&k), Some(TObj::Whole(t)) if *t == text) {
+                                let (ops, now) = object_ops(name, &k, elems.get(&k), &text);
                                 out.extend(ops);
-                                if is_split {
-                                    split.insert(k.clone());
-                                } else {
-                                    split.remove(&k);
-                                }
-                                elems.insert(k.clone(), text);
+                                elems.insert(k.clone(), now);
                             }
                             if e.all {
                                 seen.insert(k);
@@ -755,7 +916,31 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         }
                         None => {
                             if let Some(prev) = elems.remove(&k) {
-                                out.extend(delete_ops(name, &k, Some(&prev), split.remove(&k)));
+                                out.extend(delete_ops(name, &k, Some(&prev)));
+                            }
+                        }
+                    }
+                }
+                // 只改了里面几个元素的对象：拆开存、元素各一个键时只写这几个元素（不序列化整个对象）；
+                // 不是这样存的（还没拆开、元素没有分开存）时整个序列化，和上面一样比较
+                for (k, p) in e.partial {
+                    if let Some(TObj::Split { marker, parts }) = elems.get_mut(&k) {
+                        if let Some(ops) = partial_ops(name, &k, marker, parts, &p) {
+                            out.extend(ops);
+                            continue;
+                        }
+                    }
+                    match one(s, &k) {
+                        Some(text) => {
+                            if !matches!(elems.get(&k), Some(TObj::Whole(t)) if *t == text) {
+                                let (ops, now) = object_ops(name, &k, elems.get(&k), &text);
+                                out.extend(ops);
+                                elems.insert(k.clone(), now);
+                            }
+                        }
+                        None => {
+                            if let Some(prev) = elems.remove(&k) {
+                                out.extend(delete_ops(name, &k, Some(&prev)));
                             }
                         }
                     }
@@ -768,7 +953,7 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         .collect();
                     for k in gone {
                         let prev = elems.remove(&k);
-                        out.extend(delete_ops(name, &k, prev.as_deref(), split.remove(&k)));
+                        out.extend(delete_ops(name, &k, prev.as_ref()));
                     }
                 }
                 // 对象的顺序不写（见 `keyed_flag`）：只在变成列表字段时写一次标记
@@ -794,6 +979,57 @@ fn split_target(key: &[u8], value: Option<&[u8]>) -> Option<(String, String)> {
     let (f, obj) = k.strip_prefix("/ak/e/")?.split_once('/')?;
     let v = Json::parse(&String::from_utf8_lossy(value?)).ok()?;
     is_marker(&v).then(|| (f.to_string(), obj.to_string()))
+}
+
+/// 跟随者：应用一个提交的键的改动，返回改了哪个字段。拆开存的对象只改了 `items` 的一个元素时只放这一个
+/// 元素（[`apply_item`]）；否则按已提交的状态（`object` 拼出来的，这一批的改动都已经在里面了）放整个对象，
+/// 一批里同一个对象只拼一次（`assembled`）。`Err` 是没法单独应用，要整个重建。
+fn apply_event(
+    s: &mut State,
+    key: &[u8],
+    v: Option<&[u8]>,
+    assembled: &mut HashSet<(String, String)>,
+    object: &dyn Fn(&State, &str, &str) -> Option<Json>,
+) -> Result<&'static str, ()> {
+    match split_target(key, v) {
+        Some(t) if assembled.contains(&t) => Ok(""),
+        Some((f, obj)) => match apply_item(s, key, v) {
+            Some(f) => Ok(f),
+            None => {
+                let j = object(s, &f, &obj);
+                let r = apply_assembled(s, &f, &obj, j);
+                assembled.insert((f, obj));
+                r
+            }
+        },
+        None => apply_state_kv(s, key, v),
+    }
+}
+
+/// 跟随者：提交的键是拆开存的对象的一个元素（`/ak/m/<字段>/<对象>/items[<身份>]`），而且这个字段能单独放
+/// 一个元素（`persist` 的 `put_item`）时只放这一个元素，返回字段名；不行时 None（调用方拼出整个对象）。
+fn apply_item(s: &mut State, key: &[u8], value: Option<&[u8]>) -> Option<&'static str> {
+    let k = std::str::from_utf8(key).ok()?;
+    let (f, obj, part) = part_key(k)?;
+    let id = part.strip_prefix("items[")?.strip_suffix(']')?;
+    let fd = crate::persist::field(f)?;
+    let crate::persist::Kind::Keyed {
+        put_item: Some(put_item),
+        ..
+    } = &fd.kind
+    else {
+        return None;
+    };
+    let item = match value {
+        Some(v) => Some(Json::parse(&String::from_utf8_lossy(v)).ok()?),
+        None => None,
+    };
+    let ok = put_item(s, obj, id, item.as_ref());
+    #[cfg(test)]
+    if ok {
+        tests::PUT_ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok.then_some(fd.name)
 }
 
 /// 跟随者：把拼好的拆开存的对象放进内存状态（拼不出来、已经删掉时删掉）
@@ -1312,17 +1548,16 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
     let mut full = rebuild || std::mem::take(&mut h.follower_fresh);
     let mut touched = BTreeSet::new();
     if !full {
+        // 这一批里已经整个拼过的拆开存的对象（已提交的状态里已经有这一批的改动，拼一次就够了）
+        let mut assembled: HashSet<(String, String)> = HashSet::new();
         'apply: for m in msgs.iter().filter(|m| m.rev > from && m.rev <= rev) {
             for e in &m.events {
                 let v = (e.kind == EventType::Put).then_some(&e.kv.value[..]);
-                // 拆开存的对象：按已提交的状态拼出整个对象（这一批改动都已经在里面了）
-                let r = match split_target(&e.kv.key, v) {
-                    Some((f, obj)) => {
-                        let j = s.ha.as_ref().and_then(|h| h.applied.object(&f, &obj));
-                        apply_assembled(&mut s, &f, &obj, j)
-                    }
-                    None => apply_state_kv(&mut s, &e.kv.key, v),
-                };
+                // 拆开存的对象：只改了 `items` 的一个元素时只放这一个元素（`put_item`）；否则按已提交的
+                // 状态拼出整个对象
+                let r = apply_event(&mut s, &e.kv.key, v, &mut assembled, &|s, f, o| {
+                    s.ha.as_ref().and_then(|h| h.applied.object(f, o))
+                });
                 match r {
                     Ok(f) => {
                         touched.insert(f);
@@ -1896,6 +2131,10 @@ pub fn parse_peers(s: &str) -> Result<Vec<Peer>, String> {
 mod tests {
     use super::*;
 
+    /// 只写了几个元素的拆开存的对象、跟随者只放了一个元素的次数（测试里看这两条路走到了没有）
+    pub static PARTIAL_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static PUT_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// 在一个模拟的键值表上执行操作（Put、单键和前缀 Delete）。
     fn run_ops(kv: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: &[ReqOp]) {
         for o in ops {
@@ -2075,13 +2314,12 @@ mod tests {
             applied.apply_kv(k, Some(v));
         }
         let mut f = follower.lock().unwrap();
+        let mut done = HashSet::new();
         for (k, v) in &events {
-            match split_target(k, v.as_deref()) {
-                Some((fd, obj)) => {
-                    apply_assembled(&mut f, &fd, &obj, applied.object(&fd, &obj)).unwrap()
-                }
-                None => apply_state_kv(&mut f, k, v.as_deref()).unwrap(),
-            };
+            apply_event(&mut f, k, v.as_deref(), &mut done, &|_, fd, o| {
+                applied.object(fd, o)
+            })
+            .unwrap();
         }
         assert_eq!(crate::persist::snapshot(&f), snap);
         // 删掉拆开存的对象：标记和各部分都删掉
@@ -2587,6 +2825,15 @@ mod tests {
                     s.remove_hook(id);
                 }
             }
+            18 => {
+                // 改一个已有的自定义对象（拆开存的对象里只改一个元素：主副本只写这个元素，跟随者只放这个元素）
+                call(
+                    st,
+                    "PATCH",
+                    &format!("/apis/example.com/v1/namespaces/default/widgets/w-{n}"),
+                    &format!(r#"{{"spec":{{"size":{}}}}}"#, r + 1),
+                );
+            }
             _ => crate::k8s::reconcile(&mut st.lock().unwrap()),
         }
     }
@@ -2669,13 +2916,11 @@ mod tests {
             for (k, v) in &kv_inc {
                 applied.apply_kv(k, Some(v));
             }
+            let mut done = HashSet::new();
             for (k, v) in &events {
-                let r = match split_target(k, v.as_deref()) {
-                    Some((fd, obj)) => {
-                        apply_assembled(&mut f, &fd, &obj, applied.object(&fd, &obj))
-                    }
-                    None => apply_state_kv(&mut f, k, v.as_deref()),
-                };
+                let r = apply_event(&mut f, k, v.as_deref(), &mut done, &|_, fd, o| {
+                    applied.object(fd, o)
+                });
                 assert!(r.is_ok(), "step {step}: {}", String::from_utf8_lossy(k));
                 touched.insert(r.unwrap());
             }
@@ -2696,6 +2941,13 @@ mod tests {
             s.deployments.len(),
             s.custom.values().map(|m| m.len()).sum::<usize>()
         );
+        // 自定义对象只写、只放改了的那个元素的路子走到了
+        let (po, pi) = (
+            PARTIAL_OPS.load(std::sync::atomic::Ordering::Relaxed),
+            PUT_ITEMS.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        eprintln!("partial objects: {po}, single items applied: {pi}");
+        assert!(po > 10 && pi > 10, "partial {po} / items {pi}");
         assert!(
             puts_inc > 600 && !s.tasks.is_empty(),
             "the run did something"
@@ -2824,5 +3076,125 @@ mod tests {
                 h.apply_nanos as f64 / h.apply_count.max(1) as f64 / 1000.0
             );
         }
+    }
+
+    /// 测量（字段级的改动）：1000 个 ConfigMap、200 个 Pod、一个 CRD 下 1000 个自定义对象时，
+    /// 改一个 Pod、改一个自定义对象、什么都没改时主副本生成事务的时间和跟随者应用一次的时间。
+    /// `cargo test -p ak-controller --release -- --ignored bench_replicate_fields --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_replicate_fields() {
+        let dir = std::env::temp_dir().join(format!("ak-ha-benchf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let peers: Vec<Peer> = (1..=3).map(peer).collect();
+        let sts: Vec<Shared> = (1..=3).map(|i| start(i, &peers, &dir, "t")).collect();
+        let leader = || sts.iter().position(|s| s.lock().unwrap().is_leader());
+        wait("a leader", 15, || leader().is_some());
+        let l = leader().unwrap();
+        for s in &sts {
+            s.lock().unwrap().ha.as_mut().unwrap().check = false;
+        }
+        let crd = "widgets.example.com".to_string();
+        {
+            let mut s = sts[l].lock().unwrap();
+            crate::storage::bootstrap(&mut s);
+            for i in 0..1000 {
+                let meta = crate::state::Meta {
+                    name: format!("cm-{i}"),
+                    namespace: "default".into(),
+                    ..Default::default()
+                };
+                s.configmaps.insert(
+                    ("default".into(), format!("cm-{i}")),
+                    crate::k8s::ConfigMap {
+                        meta,
+                        data: vec![("key".into(), format!("value number {i} with some text"))],
+                        created: 1,
+                    },
+                );
+            }
+            for i in 0..200 {
+                s.submit(crate::state::TaskSpec {
+                    src: format!("{i} ."),
+                    fuel: 1000,
+                    ..Default::default()
+                });
+            }
+            for i in 0..1000 {
+                let obj = Json::parse(&format!(
+                    r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w-{i}","namespace":"default","labels":{{"app":"bench"}}}},"spec":{{"size":{i},"color":"red","note":"a custom object with a little text in it"}},"status":{{"phase":"Ready","observed":{i}}}}}"#
+                ))
+                .unwrap();
+                s.custom.entry(crd.clone()).or_default().insert(
+                    ("default".into(), format!("w-{i}")),
+                    crate::crd::CustomObj {
+                        obj,
+                        created: 1,
+                        uid: format!("uid-{i}"),
+                        generation: 1,
+                        managed: Vec::new(),
+                    },
+                );
+            }
+        }
+        assert!(replicate(&sts[l], true));
+        let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+        for s in &sts {
+            wait("followers catch up", 30, || {
+                crate::persist::snapshot(&s.lock().unwrap()) == want
+            });
+        }
+        let ids: Vec<u64> = sts[l].lock().unwrap().tasks.keys().copied().collect();
+        let n = 50;
+        let measure = |what: &str, change: &dyn Fn(&mut State, usize)| {
+            for s in &sts {
+                let mut g = s.lock().unwrap();
+                let h = g.ha.as_mut().unwrap();
+                h.rep_nanos = 0;
+                h.rep_count = 0;
+                h.apply_nanos = 0;
+                h.apply_count = 0;
+            }
+            for i in 0..n {
+                change(&mut sts[l].lock().unwrap(), i);
+                assert!(replicate(&sts[l], true));
+            }
+            let want = crate::persist::snapshot(&sts[l].lock().unwrap());
+            for s in &sts {
+                wait("followers apply", 30, || {
+                    crate::persist::snapshot(&s.lock().unwrap()) == want
+                });
+            }
+            let g = sts[l].lock().unwrap();
+            let h = g.ha.as_ref().unwrap();
+            let lead = h.rep_nanos as f64 / h.rep_count.max(1) as f64 / 1000.0;
+            drop(g);
+            let mut fol = Vec::new();
+            for (i, s) in sts.iter().enumerate() {
+                if i != l {
+                    let g = s.lock().unwrap();
+                    let h = g.ha.as_ref().unwrap();
+                    fol.push(h.apply_nanos as f64 / h.apply_count.max(1) as f64 / 1000.0);
+                }
+            }
+            eprintln!(
+                "BENCHF {what}: leader {lead:.1} us per replicate, followers {:.1} / {:.1} us per apply",
+                fol[0], fol[1]
+            );
+        };
+        measure("one pod changed", &|s, i| {
+            let id = ids[i % ids.len()];
+            s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+        });
+        measure("one custom object of 1000 changed", &|s, i| {
+            let key = ("default".to_string(), format!("w-{}", (i * 37) % 1000));
+            let o = s.custom.get_mut(&crd).unwrap().get_mut(&key).unwrap();
+            o.obj.set(
+                "status",
+                Json::parse(&format!(r#"{{"phase":"Ready","observed":{i}}}"#)).unwrap(),
+            );
+        });
+        measure("nothing changed", &|_, _| {});
+        eprintln!("BENCHF state {} bytes", want.len());
     }
 }

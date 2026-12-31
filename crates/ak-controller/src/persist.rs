@@ -107,6 +107,16 @@ pub struct Elems {
     pub changed: Vec<(String, Option<String>)>,
     /// 有对象加进来或删掉时：现在对象的顺序
     pub order: Option<Vec<String>>,
+    /// 只改了里面几个元素的对象（`custom`：一个 CRD 的自定义对象里改了的那几个）：键 → 改了的部分
+    pub partial: Vec<(String, Partial)>,
+}
+
+/// 一个对象里改了的数组元素（对象拆开存时一个元素一个键 `…/items[<身份>]`，见 `ha::split`）
+pub struct Partial {
+    /// 身份 → 元素新的 JSON（None 是删掉了）
+    pub items: Vec<(String, Option<String>)>,
+    /// 有元素加进来或删掉时：现在所有元素的身份（按数组里的顺序）
+    pub ids: Option<Vec<String>>,
 }
 
 pub enum Kind {
@@ -120,6 +130,8 @@ pub enum Kind {
         full: fn(&State) -> String,
         /// 拿走记下的改动，序列化改过的对象；`all` 时比较整个字段
         take: fn(&mut State, bool) -> Elems,
+        /// 按键序列化一个对象（`Elems::partial` 用不上时整个写；没有这个对象时 None）
+        one: fn(&State, &str) -> Option<String>,
         /// 丢掉记下的改动
         clean: fn(&mut State),
         /// 记成全部改过
@@ -128,6 +140,10 @@ pub enum Kind {
         put: fn(&mut State, &Json) -> Result<(), String>,
         /// 按键删掉一个对象（键的写法不认识时返回 false）
         del: fn(&mut State, &str) -> bool,
+        /// 跟随者：拆开存的对象只改了 `items` 里的一个元素时只放（`Some`）或删（`None`）这一个元素：
+        /// (对象的键, 元素的身份, 元素)；不认识、状态里没有这个对象时返回 false（调用方拼出整个对象再放）。
+        /// 只有 `custom` 有（一个 CRD 的自定义对象）
+        put_item: Option<fn(&mut State, &str, &str, Option<&Json>) -> bool>,
         /// 现在的对象：键 → JSON（检查用）
         each: fn(&State) -> Vec<(String, String)>,
     },
@@ -150,6 +166,7 @@ fn take_elems<K: Ord + Clone, V>(
             all: true,
             changed: t.iter().map(|(k, v)| (key(k), Some(ser(k, v)))).collect(),
             order: Some(t.keys().map(key).collect()),
+            partial: Vec::new(),
         };
     }
     Elems {
@@ -160,6 +177,70 @@ fn take_elems<K: Ord + Clone, V>(
             .map(|k| (key(k), t.get(k).map(|v| ser(k, v))))
             .collect(),
         order: d.members.then(|| t.keys().map(key).collect()),
+        partial: Vec::new(),
+    }
+}
+
+/// 自定义对象在拆开存的对象里的身份：`<命名空间>|<名字>`（和 `ha::item_id` 一样）
+pub fn custom_item_id(k: &(String, String)) -> String {
+    format!("{}|{}", k.0, k.1).replace('/', "|")
+}
+
+/// `custom` 字段：外层记着哪些 CRD 的对象可能改了，里层记着是哪几个对象；只序列化里层记下的对象
+/// （一个 CRD 下有几千个自定义对象时，改一个只序列化这一个）。里层全部改过（新的表、恢复的）时整个序列化。
+fn take_custom(s: &mut State, all: bool) -> Elems {
+    let d = s.custom.take_dirt();
+    if all || d.all {
+        for m in s.custom.values_mut_unrecorded() {
+            m.take_dirt();
+        }
+        return Elems {
+            all: true,
+            changed: s
+                .custom
+                .iter()
+                .map(|(k, v)| (key_name(k), Some(crate::crd::custom_json(k, v))))
+                .collect(),
+            order: Some(s.custom.keys().map(key_name).collect()),
+            partial: Vec::new(),
+        };
+    }
+    let mut changed = Vec::new();
+    let mut partial = Vec::new();
+    for k in &d.keys {
+        let Some(m) = s.custom.get_mut_unrecorded(k) else {
+            changed.push((key_name(k), None));
+            continue;
+        };
+        let inner = m.take_dirt();
+        if inner.all {
+            changed.push((key_name(k), Some(crate::crd::custom_json(k, m))));
+        } else if !inner.is_clean() {
+            partial.push((
+                key_name(k),
+                Partial {
+                    items: inner
+                        .keys
+                        .iter()
+                        .map(|ik| {
+                            (
+                                custom_item_id(ik),
+                                m.get(ik).map(crate::crd::custom_item_json),
+                            )
+                        })
+                        .collect(),
+                    ids: inner
+                        .members
+                        .then(|| m.keys().map(custom_item_id).collect()),
+                },
+            ));
+        }
+    }
+    Elems {
+        all: false,
+        changed,
+        order: d.members.then(|| s.custom.keys().map(key_name).collect()),
+        partial,
     }
 }
 
@@ -207,6 +288,10 @@ macro_rules! keyed {
             kind: Kind::Keyed {
                 full: |s| json::arr(s.$f.iter().map(|(k, v)| ($ser)(k, v))),
                 take: |s, all| take_elems(&mut s.$f, all, $key, $ser),
+                one: |s, k| {
+                    let k = $parse(k)?;
+                    s.$f.get(&k).map(|v| ($ser)(&k, v))
+                },
                 clean: |s| {
                     s.$f.take_dirt();
                 },
@@ -220,6 +305,7 @@ macro_rules! keyed {
                     None => false,
                 },
                 each: |s| s.$f.iter().map(|(k, v)| ($key(k), ($ser)(k, v))).collect(),
+                put_item: None,
             },
         }
     };
@@ -359,16 +445,61 @@ pub static FIELDS: &[Field] = &[
         },
         crate::revision::restore_elem
     ),
-    keyed!(
-        "custom",
-        custom,
-        key_name,
-        parse_name,
-        |k: &String, m: &BTreeMap<(String, String), crate::crd::CustomObj>| {
-            crate::crd::custom_json(k, m)
+    // 两层都记着改动的表：取改动时只序列化改了的那几个自定义对象（`take_custom`）
+    Field {
+        name: "custom",
+        kind: Kind::Keyed {
+            full: |s| json::arr(s.custom.iter().map(|(k, v)| crate::crd::custom_json(k, v))),
+            take: take_custom,
+            one: |s, k| {
+                let k = parse_name(k)?;
+                s.custom.get(&k).map(|v| crate::crd::custom_json(&k, v))
+            },
+            clean: |s| {
+                s.custom.take_dirt();
+                for m in s.custom.values_mut_unrecorded() {
+                    m.take_dirt();
+                }
+            },
+            mark_all: |s| s.custom.mark_all(),
+            put: crate::crd::restore_custom,
+            del: |s, k| match parse_name(k) {
+                Some(k) => {
+                    s.custom.remove(&k);
+                    true
+                }
+                None => false,
+            },
+            each: |s| {
+                s.custom
+                    .iter()
+                    .map(|(k, v)| (key_name(k), crate::crd::custom_json(k, v)))
+                    .collect()
+            },
+            put_item: Some(|s, k, id, item| {
+                let Some(m) = parse_name(k).and_then(|crd| s.custom.get_mut(&crd)) else {
+                    return false;
+                };
+                match item {
+                    Some(j) => {
+                        let (key, o) = crate::crd::custom_item_from(j);
+                        if custom_item_id(&key) != id {
+                            return false;
+                        }
+                        m.insert(key, o);
+                        true
+                    }
+                    None => match id.split_once('|') {
+                        Some((ns, name)) => {
+                            m.remove(&(ns.to_string(), name.to_string()));
+                            true
+                        }
+                        None => false,
+                    },
+                }
+            }),
         },
-        crate::crd::restore_custom
-    ),
+    },
     plain!(
         "next_custom_uid",
         |s| s.next_custom_uid.to_string(),

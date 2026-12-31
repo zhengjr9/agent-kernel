@@ -562,7 +562,8 @@ pub struct State {
     pub ingresses: Tracked<(String, String), crate::ingress::Ingress>,
     /// CustomResourceDefinition（名字 `<plural>.<group>`）和它们的对象（CRD 名 → (命名空间, 名字) → 对象）
     pub crds: Tracked<String, crate::crd::Crd>,
-    pub custom: Tracked<String, BTreeMap<(String, String), crate::crd::CustomObj>>,
+    /// CRD 名 → 它的自定义对象（两层都记下改动：提交时只序列化改了的那几个对象，见 `persist::take_custom`）
+    pub custom: Tracked<String, Tracked<(String, String), crate::crd::CustomObj>>,
     pub next_custom_uid: u64,
     /// StatefulSet / DaemonSet 的模板历史（ControllerRevision）
     pub revisions: Tracked<(String, String, String), Vec<crate::revision::Revision>>,

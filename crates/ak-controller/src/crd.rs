@@ -3280,23 +3280,21 @@ pub fn crd_json(c: &Crd) -> String {
 
 /// 一个 CRD 的所有自定义对象在状态快照里的样子（一个 CRD 一项）
 pub fn custom_json(crd: &str, m: &BTreeMap<(String, String), CustomObj>) -> String {
-    {
-        Obj::new()
-            .s("name", crd)
-            .raw(
-                "items",
-                &json::arr(m.values().map(|o| {
-                    Obj::new()
-                        .raw("obj", &o.obj.to_string())
-                        .n("created", o.created)
-                        .s("uid", &o.uid)
-                        .n("generation", o.generation)
-                        .raw("managed", &crate::ssa::persist_json(&o.managed).to_string())
-                        .finish()
-                })),
-            )
-            .finish()
-    }
+    Obj::new()
+        .s("name", crd)
+        .raw("items", &json::arr(m.values().map(custom_item_json)))
+        .finish()
+}
+
+/// 快照里一个自定义对象（`custom_json` 的 `items` 的一项；高可用时拆开存的对象的一个元素）
+pub fn custom_item_json(o: &CustomObj) -> String {
+    Obj::new()
+        .raw("obj", &o.obj.to_string())
+        .n("created", o.created)
+        .s("uid", &o.uid)
+        .n("generation", o.generation)
+        .raw("managed", &crate::ssa::persist_json(&o.managed).to_string())
+        .finish()
 }
 
 pub fn restore(s: &mut State, j: &Json) -> Result<(), String> {
@@ -3340,35 +3338,41 @@ pub fn restore_crd(s: &mut State, x: &Json) -> Result<(), String> {
 
 /// 从快照里的一项恢复一个 CRD 的所有自定义对象（整个替换）
 pub fn restore_custom(s: &mut State, x: &Json) -> Result<(), String> {
-    {
-        let crd = x.get("name").and_then(Json::str).unwrap_or("").to_string();
-        let mut m = BTreeMap::new();
-        for o in x.get("items").and_then(Json::arr).unwrap_or_default() {
-            let obj = o.get("obj").cloned().unwrap_or(Json::Null);
-            let ns = obj
-                .at(&["metadata", "namespace"])
-                .and_then(Json::str)
-                .unwrap_or("")
-                .to_string();
-            let name = obj
-                .at(&["metadata", "name"])
-                .and_then(Json::str)
-                .unwrap_or("")
-                .to_string();
-            m.insert(
-                (ns, name),
-                CustomObj {
-                    obj,
-                    created: o.get("created").and_then(Json::u64).unwrap_or(0),
-                    uid: o.get("uid").and_then(Json::str).unwrap_or("").into(),
-                    generation: o.get("generation").and_then(Json::u64).unwrap_or(1),
-                    managed: crate::ssa::entries_from(o.get("managed")),
-                },
-            );
-        }
-        s.custom.insert(crd, m);
-    }
+    let crd = x.get("name").and_then(Json::str).unwrap_or("").to_string();
+    let m: BTreeMap<(String, String), CustomObj> = x
+        .get("items")
+        .and_then(Json::arr)
+        .unwrap_or_default()
+        .iter()
+        .map(custom_item_from)
+        .collect();
+    s.custom.insert(crd, m.into());
     Ok(())
+}
+
+/// 快照里的一个自定义对象（`custom_item_json` 的样子）→ ((命名空间, 名字), 对象)
+pub fn custom_item_from(o: &Json) -> ((String, String), CustomObj) {
+    let obj = o.get("obj").cloned().unwrap_or(Json::Null);
+    let ns = obj
+        .at(&["metadata", "namespace"])
+        .and_then(Json::str)
+        .unwrap_or("")
+        .to_string();
+    let name = obj
+        .at(&["metadata", "name"])
+        .and_then(Json::str)
+        .unwrap_or("")
+        .to_string();
+    (
+        (ns, name),
+        CustomObj {
+            obj,
+            created: o.get("created").and_then(Json::u64).unwrap_or(0),
+            uid: o.get("uid").and_then(Json::str).unwrap_or("").into(),
+            generation: o.get("generation").and_then(Json::u64).unwrap_or(1),
+            managed: crate::ssa::entries_from(o.get("managed")),
+        },
+    )
 }
 
 #[cfg(test)]
