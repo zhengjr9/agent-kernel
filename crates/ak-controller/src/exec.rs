@@ -266,7 +266,7 @@ pub(crate) fn start_env(
     let id = s.find_pod(ns, name).ok_or("pod is gone")?;
     let t = s.tasks.get(&id).ok_or("pod is gone")?;
     let node = t.node.clone().ok_or("pod has no node")?;
-    let mut spec = t.spec.clone();
+    let mut spec = (*t.spec).clone();
     spec.src = src.to_string();
     spec.ports.clear();
     spec.raw_ports.clear();

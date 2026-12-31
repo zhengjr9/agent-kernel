@@ -136,9 +136,9 @@ struct Mirror {
 const SPLIT_MIN: usize = 512;
 
 /// 拆开以后的样子：标记 + 部分（名字 → 文本）
-struct Split {
+pub(crate) struct Split {
     marker: Json,
-    parts: Vec<(String, String)>,
+    pub(crate) parts: Vec<(String, String)>,
 }
 
 /// 数组元素的身份：自定义对象按 `obj.metadata` 的命名空间和名字，模板历史按 `num`（`/` 换成 `|`）
@@ -234,7 +234,7 @@ fn del_parts(f: &str) -> ReqOp {
 /// 对象 JSON 文本的顶层成员 → 拆开存的样子，不整个解析（只扫一遍找成员的边界，成员的值就是原文的那一段）。
 /// 和 [`split`] 一样的条件（成员名里没有 `/`、`[`，不以 `$` 开头）；有 `items` 数组（要按元素的身份拆）、
 /// 成员名有转义或者文本不是对象时返回 None，调用方退回到解析的路子（`split`）。
-fn split_fast(text: &str) -> Option<Split> {
+pub(crate) fn split_fast(text: &str) -> Option<Split> {
     let b = text.as_bytes();
     let mut i = 0;
     let ws = |i: &mut usize| {
@@ -440,6 +440,65 @@ fn partial_ops(
     Some(out)
 }
 
+/// 主副本：一个按顶层成员给出来的对象（`persist::Elems::members`，Pod）要写的操作，并更新 `Tip`。
+/// 拆开存、成员和上次一样时只比较序列化了的成员（没序列化的成员没变），写变了的那几个；整个存的小对象
+/// 用上次的原文拼出整个文本再比较。上次的样子里缺了没序列化的成员（没有提交过、布局不一样）时 None，
+/// 调用方整个序列化。
+fn member_ops(
+    f: &str,
+    k: &str,
+    prev: Option<&mut TObj>,
+    m: &[(&'static str, Option<String>)],
+) -> Option<Vec<ReqOp>> {
+    let prev = prev?;
+    if let TObj::Whole(text) = &*prev {
+        let old = split_fast(text)?;
+        let old: HashMap<&str, &str> = old
+            .parts
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let full: Vec<(&str, Option<String>)> = m
+            .iter()
+            .map(|(n, v)| (*n, v.clone().or_else(|| old.get(n).map(|x| x.to_string()))))
+            .collect();
+        let new = crate::persist::join_members(&full)?;
+        if *text == new {
+            return Some(Vec::new());
+        }
+        let (ops, now) = object_ops(f, k, Some(&*prev), &new);
+        *prev = now;
+        return Some(ops);
+    }
+    let TObj::Split { marker, parts } = prev else {
+        return None;
+    };
+    let names = marker.get("$members")?.arr()?;
+    if marker.get("$arrays").is_some()
+        || names.len() != m.len()
+        || names.iter().zip(m).any(|(a, (b, _))| a.str() != Some(b))
+    {
+        return None;
+    }
+    if m.iter()
+        .any(|(n, v)| v.is_none() && !parts.contains_key(*n))
+    {
+        return None;
+    }
+    #[cfg(test)]
+    tests::MEMBER_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::new();
+    for (n, v) in m {
+        if let Some(v) = v {
+            if parts.get(*n) != Some(v) {
+                out.push(put(format!("/ak/m/{f}/{k}/{n}"), v.clone()));
+                parts.insert(n.to_string(), v.clone());
+            }
+        }
+    }
+    Some(out)
+}
+
 /// 主副本：删掉一个对象要写的操作
 fn delete_ops(f: &str, k: &str, prev: Option<&TObj>) -> Vec<ReqOp> {
     let mut out = vec![del(format!("/ak/e/{f}/{k}"))];
@@ -526,6 +585,11 @@ impl Mirror {
                 }
             }
         }
+    }
+
+    /// 拆开存的对象的一个部分现在的样子
+    fn part(&self, f: &str, k: &str, p: &str) -> Option<Json> {
+        self.parts.get(f)?.get(k)?.get(p).cloned()
     }
 
     /// 一个对象现在的样子（拆开存的拼起来）
@@ -888,7 +952,7 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
             }
             Kind::Keyed { take, one, .. } => {
                 let was_keyed = matches!(tip.defs.get(name), Some(TDef::Keyed { .. }));
-                let e = take(s, full || !was_keyed);
+                let e = take(s, full || !was_keyed, crate::persist::Ch::Ha);
                 if !was_keyed {
                     tip.defs.insert(
                         name.to_string(),
@@ -931,6 +995,31 @@ fn gen_ops(s: &mut State, tip: &mut Tip, full: bool) -> Vec<ReqOp> {
                         }
                     }
                     match one(s, &k) {
+                        Some(text) => {
+                            if !matches!(elems.get(&k), Some(TObj::Whole(t)) if *t == text) {
+                                let (ops, now) = object_ops(name, &k, elems.get(&k), &text);
+                                out.extend(ops);
+                                elems.insert(k.clone(), now);
+                            }
+                        }
+                        None => {
+                            if let Some(prev) = elems.remove(&k) {
+                                out.extend(delete_ops(name, &k, Some(&prev)));
+                            }
+                        }
+                    }
+                }
+                // 按顶层成员给出来的对象（Pod）：只比较、只写序列化了的成员；上次提交的样子用不上时整个序列化
+                for (k, m) in e.members {
+                    if let Some(ops) = member_ops(name, &k, elems.get_mut(&k), &m) {
+                        out.extend(ops);
+                        continue;
+                    }
+                    let text = match crate::persist::join_members(&m) {
+                        Some(t) => Some(t),
+                        None => one(s, &k),
+                    };
+                    match text {
                         Some(text) => {
                             if !matches!(elems.get(&k), Some(TObj::Whole(t)) if *t == text) {
                                 let (ops, now) = object_ops(name, &k, elems.get(&k), &text);
@@ -990,10 +1079,11 @@ fn apply_event(
     v: Option<&[u8]>,
     assembled: &mut HashSet<(String, String)>,
     object: &dyn Fn(&State, &str, &str) -> Option<Json>,
+    part: &dyn Fn(&State, &str, &str, &str) -> Option<Json>,
 ) -> Result<&'static str, ()> {
     match split_target(key, v) {
         Some(t) if assembled.contains(&t) => Ok(""),
-        Some((f, obj)) => match apply_item(s, key, v) {
+        Some((f, obj)) => match apply_item(s, key, v).or_else(|| apply_member(s, key, v, part)) {
             Some(f) => Ok(f),
             None => {
                 let j = object(s, &f, &obj);
@@ -1028,6 +1118,41 @@ fn apply_item(s: &mut State, key: &[u8], value: Option<&[u8]>) -> Option<&'stati
     #[cfg(test)]
     if ok {
         tests::PUT_ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok.then_some(fd.name)
+}
+
+/// 跟随者：提交的键是拆开存的对象的一个顶层成员（`/ak/m/<字段>/<对象>/<成员>`），而且这个字段能单独放
+/// 一个成员（`persist` 的 `put_member`，Pod）时只放这一个成员，返回字段名；不行时 None（调用方拼出整个对象）。
+/// `part` 取已提交的状态里同一个对象的别的成员（放这个成员要用到的，见 `PutMember::needs`）。
+fn apply_member(
+    s: &mut State,
+    key: &[u8],
+    value: Option<&[u8]>,
+    part: &dyn Fn(&State, &str, &str, &str) -> Option<Json>,
+) -> Option<&'static str> {
+    let k = std::str::from_utf8(key).ok()?;
+    let (f, obj, member) = part_key(k)?;
+    if member.contains('[') {
+        return None;
+    }
+    let fd = crate::persist::field(f)?;
+    let crate::persist::Kind::Keyed {
+        put_member: Some(pm),
+        ..
+    } = &fd.kind
+    else {
+        return None;
+    };
+    let v = Json::parse(&String::from_utf8_lossy(value?)).ok()?;
+    let extra: Vec<Option<Json>> = (pm.needs)(member)
+        .iter()
+        .map(|n| part(s, f, obj, n))
+        .collect();
+    let ok = (pm.put)(s, obj, member, &v, &extra);
+    #[cfg(test)]
+    if ok {
+        tests::PUT_MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     ok.then_some(fd.name)
 }
@@ -1555,9 +1680,14 @@ fn sync(st: &Shared, rx: &Receiver<WatchMsg>, wait: Duration) -> i64 {
                 let v = (e.kind == EventType::Put).then_some(&e.kv.value[..]);
                 // 拆开存的对象：只改了 `items` 的一个元素时只放这一个元素（`put_item`）；否则按已提交的
                 // 状态拼出整个对象
-                let r = apply_event(&mut s, &e.kv.key, v, &mut assembled, &|s, f, o| {
-                    s.ha.as_ref().and_then(|h| h.applied.object(f, o))
-                });
+                let r = apply_event(
+                    &mut s,
+                    &e.kv.key,
+                    v,
+                    &mut assembled,
+                    &|s, f, o| s.ha.as_ref().and_then(|h| h.applied.object(f, o)),
+                    &|s, f, o, p| s.ha.as_ref().and_then(|h| h.applied.part(f, o, p)),
+                );
                 match r {
                     Ok(f) => {
                         touched.insert(f);
@@ -2128,12 +2258,14 @@ pub fn parse_peers(s: &str) -> Result<Vec<Peer>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 只写了几个元素的拆开存的对象、跟随者只放了一个元素的次数（测试里看这两条路走到了没有）
     pub static PARTIAL_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static PUT_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static MEMBER_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static PUT_MEMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// 在一个模拟的键值表上执行操作（Put、单键和前缀 Delete）。
     fn run_ops(kv: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: &[ReqOp]) {
@@ -2316,9 +2448,14 @@ mod tests {
         let mut f = follower.lock().unwrap();
         let mut done = HashSet::new();
         for (k, v) in &events {
-            apply_event(&mut f, k, v.as_deref(), &mut done, &|_, fd, o| {
-                applied.object(fd, o)
-            })
+            apply_event(
+                &mut f,
+                k,
+                v.as_deref(),
+                &mut done,
+                &|_, fd, o| applied.object(fd, o),
+                &|_, fd, o, p| applied.part(fd, o, p),
+            )
             .unwrap();
         }
         assert_eq!(crate::persist::snapshot(&f), snap);
@@ -2655,7 +2792,7 @@ mod tests {
         ev
     }
 
-    fn call(st: &Shared, method: &str, path: &str, body: &str) -> u16 {
+    pub(crate) fn call(st: &Shared, method: &str, path: &str, body: &str) -> u16 {
         let ctype = if method == "PATCH" {
             "application/merge-patch+json"
         } else {
@@ -2676,7 +2813,7 @@ mod tests {
 
     /// 随机改一下状态：API 的增删改（ConfigMap、Secret、Deployment、命名空间、Service、带注解的对象、
     /// 自定义资源）、控制器、节点报告的结果、直接改 Pod、Hook。
-    fn mutate(st: &Shared, what: u64, r: u64) {
+    pub(crate) fn mutate(st: &Shared, what: u64, r: u64) {
         let n = r % 7;
         let ns = "/api/v1/namespaces/default";
         match what {
@@ -2701,7 +2838,12 @@ mod tests {
             }
             3 => {
                 st.lock().unwrap().submit(crate::state::TaskSpec {
-                    src: format!("{r} ."),
+                    // 一半的 Pod 带一段长一点的程序（拆开存，按成员复制）
+                    src: if r % 2 == 0 {
+                        format!("{r} .")
+                    } else {
+                        format!("\\ pod {r}\n{}", ": w \"x\" emit ;\n".repeat(40))
+                    },
                     fuel: 1000,
                     ..Default::default()
                 });
@@ -2834,6 +2976,24 @@ mod tests {
                     &format!(r#"{{"spec":{{"size":{}}}}}"#, r + 1),
                 );
             }
+            19 => {
+                // 只改 Pod 的状态（按顶层成员复制：主副本只序列化、只写这几个成员，跟随者只放这几个成员）
+                let mut s = st.lock().unwrap();
+                let ids: Vec<u64> = s.tasks.keys().copied().collect();
+                if let Some(&id) = ids.get(r as usize % ids.len().max(1)) {
+                    let t = s.tasks.get_mut(&id).unwrap();
+                    t.served += r;
+                    match r % 4 {
+                        0 => t.pod_ip = Some(format!("10.0.0.{}", r % 250)),
+                        1 => t.phase = crate::state::Phase::Pending,
+                        2 => {
+                            t.phase = crate::state::Phase::Running;
+                            t.node = Some(format!("n{}", r % 3));
+                        }
+                        _ => t.output.push_str("more"),
+                    }
+                }
+            }
             _ => crate::k8s::reconcile(&mut st.lock().unwrap()),
         }
     }
@@ -2881,7 +3041,7 @@ mod tests {
         for step in 0..600 {
             // 一次提交之间改几处
             for _ in 0..(rand() % 4) {
-                let what = rand() % 20;
+                let what = rand() % 21;
                 mutate(&st, what, rand() % 1000);
             }
             let mut s = st.lock().unwrap();
@@ -2918,9 +3078,14 @@ mod tests {
             }
             let mut done = HashSet::new();
             for (k, v) in &events {
-                let r = apply_event(&mut f, k, v.as_deref(), &mut done, &|_, fd, o| {
-                    applied.object(fd, o)
-                });
+                let r = apply_event(
+                    &mut f,
+                    k,
+                    v.as_deref(),
+                    &mut done,
+                    &|_, fd, o| applied.object(fd, o),
+                    &|_, fd, o, p| applied.part(fd, o, p),
+                );
                 assert!(r.is_ok(), "step {step}: {}", String::from_utf8_lossy(k));
                 touched.insert(r.unwrap());
             }
@@ -2948,6 +3113,13 @@ mod tests {
         );
         eprintln!("partial objects: {po}, single items applied: {pi}");
         assert!(po > 10 && pi > 10, "partial {po} / items {pi}");
+        // Pod 只序列化、只写改了的成员，跟随者只放这几个成员的路子也走到了
+        let (mo, pm) = (
+            MEMBER_OPS.load(std::sync::atomic::Ordering::Relaxed),
+            PUT_MEMBERS.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        eprintln!("pods by member: {mo}, single members applied: {pm}");
+        assert!(mo > 10 && pm > 10, "members {mo} / put {pm}");
         assert!(
             puts_inc > 600 && !s.tasks.is_empty(),
             "the run did something"
@@ -3000,6 +3172,28 @@ mod tests {
                     ..Default::default()
                 });
             }
+            // 像样一点的 Pod：1 KiB 左右的程序、几个环境变量和标签（服务型 Pod 的状态一直在变）
+            for i in 0..200 {
+                let id = s.submit(crate::state::TaskSpec {
+                    src: format!(
+                        "\\ service {i}\n{}",
+                        ": handle \"REQUEST\" env@ \"ok \" swap cat emit ;\n".repeat(20)
+                    ),
+                    fuel: 100_000,
+                    env: (0..6)
+                        .map(|k| crate::state::EnvVar::Value {
+                            name: format!("VAR_{k}"),
+                            value: format!("value {k} for pod {i}"),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.meta.labels = vec![
+                    ("app".into(), "svc".into()),
+                    ("tier".into(), "backend".into()),
+                ];
+            }
         }
         assert!(replicate(&sts[l], true));
         let want = crate::persist::snapshot(&sts[l].lock().unwrap());
@@ -3025,7 +3219,7 @@ mod tests {
             {
                 let mut s = sts[l].lock().unwrap();
                 let id = ids[i % ids.len()];
-                s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+                *s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
             }
             assert!(replicate(&sts[l], true));
         }
@@ -3120,6 +3314,28 @@ mod tests {
                     ..Default::default()
                 });
             }
+            // 像样一点的 Pod：1 KiB 左右的程序、几个环境变量和标签（服务型 Pod 的状态一直在变）
+            for i in 0..200 {
+                let id = s.submit(crate::state::TaskSpec {
+                    src: format!(
+                        "\\ service {i}\n{}",
+                        ": handle \"REQUEST\" env@ \"ok \" swap cat emit ;\n".repeat(20)
+                    ),
+                    fuel: 100_000,
+                    env: (0..6)
+                        .map(|k| crate::state::EnvVar::Value {
+                            name: format!("VAR_{k}"),
+                            value: format!("value {k} for pod {i}"),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let t = s.tasks.get_mut(&id).unwrap();
+                t.meta.labels = vec![
+                    ("app".into(), "svc".into()),
+                    ("tier".into(), "backend".into()),
+                ];
+            }
             for i in 0..1000 {
                 let obj = Json::parse(&format!(
                     r#"{{"apiVersion":"example.com/v1","kind":"Widget","metadata":{{"name":"w-{i}","namespace":"default","labels":{{"app":"bench"}}}},"spec":{{"size":{i},"color":"red","note":"a custom object with a little text in it"}},"status":{{"phase":"Ready","observed":{i}}}}}"#
@@ -3184,7 +3400,25 @@ mod tests {
         };
         measure("one pod changed", &|s, i| {
             let id = ids[i % ids.len()];
-            s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+            *s.tasks.get_mut(&id).unwrap().output = format!("output {i}");
+        });
+        let big: Vec<u64> = {
+            let g = sts[l].lock().unwrap();
+            g.tasks
+                .iter()
+                .filter(|(_, t)| t.spec.fuel == 100_000)
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        measure("one pod's status changed (1 KiB program)", &|s, i| {
+            let id = big[i % big.len()];
+            let t = s.tasks.get_mut(&id).unwrap();
+            t.served += 1;
+            t.phase = if i % 2 == 0 {
+                crate::state::Phase::Running
+            } else {
+                crate::state::Phase::Pending
+            };
         });
         measure("one custom object of 1000 changed", &|s, i| {
             let key = ("default".to_string(), format!("w-{}", (i * 37) % 1000));

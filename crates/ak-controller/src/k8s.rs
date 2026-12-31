@@ -1276,7 +1276,7 @@ fn pod_meta(t: &Task) -> std::borrow::Cow<'_, Meta> {
             let Some(h) = label(t, "pod-template-hash") else {
                 return std::borrow::Cow::Borrowed(&t.meta);
             };
-            let mut m = t.meta.clone();
+            let mut m = (*t.meta).clone();
             let rs = format!("{n}-{h}");
             m.owner_uid = crate::replicaset::derived_uid(&t.meta.owner_uid, &rs);
             m.owner = Some(("ReplicaSet".into(), rs));

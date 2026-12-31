@@ -56,16 +56,18 @@ pub(crate) struct Job {
 /// 起任务线程的办法（类型擦掉了的 `Node<L, P>` 地址和对应的函数）。
 #[derive(Clone, Copy)]
 pub(crate) struct Spawner {
-    addr: usize,
+    pub(crate) addr: usize,
     f: fn(usize, &'static dyn Runtime, Job) -> bool,
     /// 节点上的隔离运行时（用着的时候 `Agent::isolator` 是 None，任务要等）
     iso: Option<&'static str>,
+    /// 起服务型 Pod 的请求线程（svcpar.rs）
+    pub(crate) svc: fn(usize, &'static dyn Runtime, crate::svcpar::Work) -> bool,
 }
 
-struct Node<L, P> {
-    agent: Agent,
-    link: L,
-    plat: P,
+pub(crate) struct Node<L, P> {
+    pub(crate) agent: Agent,
+    pub(crate) link: L,
+    pub(crate) plat: P,
 }
 
 /// 并发模式的主循环：调用的线程成为分发线程，不返回。`agent.slots` 由调用方设好（默认 1）。
@@ -86,6 +88,7 @@ pub fn serve<L: Link + 'static, P: Platform + 'static>(
             addr: p as usize,
             f: spawn_worker::<L, P>,
             iso,
+            svc: crate::svcpar::spawn::<L, P>,
         });
     }
     loop {

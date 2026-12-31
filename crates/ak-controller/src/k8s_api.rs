@@ -2972,7 +2972,7 @@ fn update_inner(s: &mut State, kind: Kind, ns: &str, name: &str, j: &Json) -> Re
                     }
                     new.gates = t.spec.gates.clone();
                 }
-                if new != t.spec {
+                if new != *t.spec {
                     return Err(fail(
                         422,
                         "Invalid",
@@ -4588,7 +4588,7 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                     Some(l) if t.phase == crate::state::Phase::Running && t.spec.image.is_some() => {
                         Resp::text(l.to_string())
                     }
-                    _ => Resp::text(t.output.clone()),
+                    _ => Resp::text((*t.output).clone()),
                 }
             }
             None => not_found(t.kind, name),

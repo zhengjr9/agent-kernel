@@ -1625,10 +1625,10 @@ B2=$(uids)
   && [[ $(grep '^ConfigMap/keep=' <<<"$B1") != $(grep '^ConfigMap/keep=' <<<"$A1") ]] \
   && pass "an old state file without uids loads, gets uids once and keeps them" || fail "old state: $B1 / $B2"
 sleep 1.5
-SNAP=$(sha256sum "$UD/state.json")
+SNAP=$(sha256sum "$UD/state.json" "$UD/state.log")
 cmdry keep 9 | uk apply --dry-run=server -f - >/dev/null; uk delete namespace keep-ns --dry-run=server >/dev/null; uk create configmap dry-only --dry-run=server >/dev/null
 sleep 1.5
-[[ $(sha256sum "$UD/state.json") == "$SNAP" && $(uk get configmap keep -o jsonpath='{.data.a}') == 1 ]] && ! uk get configmap dry-only >/dev/null 2>&1 \
-  && pass "dry runs leave the state file untouched" || fail "dry state file"
+[[ $(sha256sum "$UD/state.json" "$UD/state.log") == "$SNAP" && $(uk get configmap keep -o jsonpath='{.data.a}') == 1 ]] && ! uk get configmap dry-only >/dev/null 2>&1 \
+  && pass "dry runs leave the state files untouched" || fail "dry state file"
 kill $UPID; wait $UPID 2>/dev/null || true
 echo "kubectl compatibility test passed"

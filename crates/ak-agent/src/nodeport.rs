@@ -423,9 +423,12 @@ impl Agent {
                     String::new()
                 },
             };
-            self.nodeports.trust_next = true;
-            let (code, out) = self.run_request(i, &one, link, plat);
-            plat.respond(req.conn, if raw && code != 403 { 200 } else { code }, &out);
+            // 并发模式下交给 svcpar（按 Pod 限并发、排队、超时），单线程模式下当场跑
+            let reply = crate::svcpar::Reply::Conn {
+                conn: req.conn,
+                raw,
+            };
+            self.dispatch_request(i, one, reply, true, link, plat);
             return;
         }
         if !self.np_reachable(&ep, async_ok) {

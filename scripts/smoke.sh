@@ -237,8 +237,8 @@ for _ in $(seq 1 100); do JRUN=$(jrun); [[ -n "$JRUN" ]] && break; sleep 0.2; do
 has '"used":"[1-9]' $A get pv -o json && pass "PV status reports the bytes in use" || fail "pv used"
 
 echo "== persistence: restart the control plane"
-# 等快照写盘：最后一个改动（暂停 CronJob）出现在 state.json 里，再多等一拍
-wait_for "state snapshot written to disk" 20 grep -q '"suspend":true' "$DATA/state.json"
+# 等改动落盘：最后一个改动（暂停 CronJob）出现在 state.json 或者追加写的 state.log 里，再多等一拍
+wait_for "state changes written to disk" 20 bash -c "cat '$DATA/state.json' '$DATA/state.log' 2>/dev/null | grep -qa '\"suspend\":true'"
 sleep 1.2
 kill $AKD; wait $AKD 2>/dev/null || true
 start_akd
