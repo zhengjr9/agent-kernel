@@ -179,6 +179,8 @@ static GUEST_IRQS: AtomicU64 = AtomicU64::new(0);
 static GUEST_TIMER_IRQS: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 static GUEST_NMIS: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 static GUEST_ERR_IRQS: AtomicU64 = AtomicU64::new(0);
+/// 每个 vCPU 收到的 IPI 和门铃中断（最低优先级投递的自检看是哪个 vCPU 收到的）
+static GUEST_VCPU_IRQS: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 
 // ------------------------------------------------------------------ 编码
 // 值的二进制编码在 ak-vm 里（整数、字符串、浮点、列表、映射），guest 和 L1 共用
@@ -240,7 +242,6 @@ static GZOMBIE: [AtomicUsize; MAX_VCPUS] = [const { AtomicUsize::new(IDLE) }; MA
 static GSLICE: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 static GARMED: [AtomicU64; MAX_VCPUS] = [const { AtomicU64::new(0) }; MAX_VCPUS];
 static GXAPIC: [AtomicBool; MAX_VCPUS] = [const { AtomicBool::new(false) }; MAX_VCPUS];
-static GSCHED: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 /// guest 里的统计（L1 的测试经 host_addr 读）：换线程的次数、其中时间片到了被抢占的次数、在 vCPU 0 以外跑的线数
 static G_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static G_PREEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -388,7 +389,9 @@ unsafe fn gt_rearm(me: usize) {
 
 /// guest 的调度：存下被打断的线程的栈，挑下一个（被抢占、让出、退出、被杀、空闲时有活来了），返回它的栈
 unsafe fn gt_schedule(me: usize, kind: u64, rsp: u64) -> u64 {
-    let _l = GSCHED.lock();
+    // 不用锁：一个 vCPU 的调度状态（GCUR、GIDLE、GZOMBIE、GSLICE、GARMED 和派给它的上下文）只有它自己在中断里
+    // （关着中断）碰；别的 vCPU 不碰它的。一把全局锁的话，拿着锁的 vCPU 的 L1 线程被换下去时（一个 CPU、优先级不同），
+    // 别的 vCPU 会在锁上一直转
     let now = crate::clock::rdtsc();
     let cur = GCUR[me].load(Ordering::Relaxed);
     if cur == IDLE {
@@ -902,6 +905,7 @@ extern "C" fn guest_isr(kind: u64, rsp: u64) -> u64 {
             4 => {}
             _ => {
                 GUEST_IRQS.fetch_add(1, Ordering::Relaxed);
+                GUEST_VCPU_IRQS[me].fetch_add(1, Ordering::Relaxed);
             }
         }
         if kind < 3 {
@@ -1114,29 +1118,67 @@ unsafe fn guest_timer_selftest(_id: usize) -> String {
     let esr = r(vcpu::X2_ESR_REG);
     let lvterr = GUEST_ERR_IRQS.load(Ordering::SeqCst) - e0;
     w(vcpu::X2_LVT_ERROR, LVT_MASKED as u64);
-    // 8. 数到一半改分频：单次 400000 个计数（÷1，4 ms），1 ms 以后改成 ÷4，剩下的约 300000 个计数按 ÷4 数（约 12 ms），
-    // 一共约 13 ms 才到期；改的时候当前值不跳
-    w(vcpu::X2_TIMER_DIV, 0xB);
-    w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
-    let t0 = ticks();
-    let s = rd();
-    w(vcpu::X2_TIMER_INIT, 400_000);
-    while rd() - s < tpm {
-        core::hint::spin_loop();
+    // 8. 数到一半改分频：单次 2000000 个计数（÷1，20 ms），1 ms 以后改成 ÷4，剩下的约 1900000 个计数按 ÷4 数
+    // （约 76 ms），一共七十多毫秒才到期（不改的话 20 ms）；改的时候当前值不跳。L1 的线程被别的线程拖住、改之前
+    // 就数了一半以上时这一次不算，再试（最多 3 次）
+    let mut divchg = false;
+    let mut el = 0;
+    for _ in 0..3 {
+        w(vcpu::X2_TIMER_DIV, 0xB);
+        w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
+        let t0 = ticks();
+        let s = rd();
+        w(vcpu::X2_TIMER_INIT, 2_000_000);
+        while rd() - s < tpm {
+            core::hint::spin_loop();
+        }
+        let before = r(vcpu::X2_TIMER_CUR);
+        w(vcpu::X2_TIMER_DIV, 0x1);
+        let after = r(vcpu::X2_TIMER_CUR);
+        while ticks() == t0 && rd() - s < 300 * tpm {
+            guest_idle();
+        }
+        el = (rd() - s) / tpm;
+        w(vcpu::X2_TIMER_INIT, 0);
+        w(vcpu::X2_TIMER_DIV, 0xB);
+        guest_spin_irq(tpm);
+        if before < 1_000_000 {
+            continue;
+        }
+        divchg = ticks() - t0 == 1 && el >= 40 && after <= before && before - after < 200_000;
+        break;
     }
-    let before = r(vcpu::X2_TIMER_CUR);
-    w(vcpu::X2_TIMER_DIV, 0x1);
-    let after = r(vcpu::X2_TIMER_CUR);
-    while ticks() == t0 && rd() - s < 100 * tpm {
-        guest_idle();
-    }
-    let el = (rd() - s) / tpm;
-    w(vcpu::X2_TIMER_INIT, 0);
-    w(vcpu::X2_TIMER_DIV, 0xB);
-    let divchg = ticks() - t0 == 1 && el >= 9 && after <= before && before - after < 100_000;
     w(vcpu::X2_LVT_TIMER, LVT_MASKED as u64);
+    // 9. 最低优先级投递（2 个以上 vCPU 时）：这个 vCPU 把 TPR 提到 0x20，给所有 vCPU（含自己）发一个最低优先级的 IPI，
+    // 处理器优先级最低的是空闲的 AP，只有它收到；TPR 放回 0 以后自己也没有挂着的
+    let n = (jrd(core::ptr::addr_of!(JOBS[0].vcpus)) as usize).clamp(1, MAX_VCPUS);
+    let lowprio = if n > 1 {
+        let others = || {
+            (0..n)
+                .filter(|&k| k != me)
+                .map(|k| GUEST_VCPU_IRQS[k].load(Ordering::SeqCst))
+                .sum::<u64>()
+        };
+        let (m0, o0) = (GUEST_VCPU_IRQS[me].load(Ordering::SeqCst), others());
+        w(vcpu::X2_TPR, 0x20);
+        w(vcpu::X2_ICR, 2 << 18 | 1 << 8 | VEC_IPI as u64);
+        let s = rd();
+        while others() == o0 && rd() - s < 2000 * tpm {
+            core::hint::spin_loop();
+        }
+        w(vcpu::X2_TPR, 0);
+        guest_spin_irq(2 * tpm);
+        let ok = others() == o0 + 1 && GUEST_VCPU_IRQS[me].load(Ordering::SeqCst) == m0;
+        if ok {
+            "ok"
+        } else {
+            "fail"
+        }
+    } else {
+        "skip"
+    };
     format!(
-        "l2timer: oneshot={} periodic={}({periodic}) deadline={} masked={} nmi={self_nmi} lint1={lint1} esr={esr:#x} lvterr={lvterr} divchg={}({el}ms)",
+        "l2timer: oneshot={} periodic={}({periodic}) deadline={} masked={} nmi={self_nmi} lint1={lint1} esr={esr:#x} lvterr={lvterr} divchg={}({el}ms) lowprio={lowprio}",
         ok(oneshot),
         ok(periodic_ok),
         ok(deadline),
@@ -2408,7 +2450,8 @@ fn vthread_main(cfg: Cfg, slot: usize, k: usize) {
             if g.stopping.load(Ordering::SeqCst) || g.poisoned.load(Ordering::SeqCst) {
                 break;
             }
-            if live_ctx(slot, k) == 0 {
+            // 没有上下文了：停下；停着的 AP 收到了能送的中断（别的 vCPU 发的 IPI）时运行一下，让它处理完再停回去
+            if live_ctx(slot, k) == 0 && !wants_run(v) {
                 break;
             }
             if c.runner
@@ -2438,6 +2481,28 @@ fn vthread_main(cfg: Cfg, slot: usize, k: usize) {
             continue;
         }
         break;
+    }
+}
+
+/// vCPU `v` 有能送进去的中断或者挂着的 NMI
+fn wants_run(v: usize) -> bool {
+    vcpu::pending(v).is_some() || vcpu::nmi_pending(v)
+}
+
+/// 刚发了 IPI：同一个 guest 里停在空闲循环、没人运行的 AP（没有上下文，bring-up 线程已经走了）有能送的中断时，
+/// 起一个 vCPU 线程运行它（不然要等下一个任务派过去才处理）
+fn wake_parked(cfg: Cfg, slot: usize) {
+    let n = GUESTS[slot].vcpus.load(Ordering::Relaxed);
+    for k in 1..n {
+        let v = vcpu::idx(slot, k);
+        let c = &vcpu::VCPUS[v];
+        if c.state.load(Ordering::SeqCst) == vcpu::ST_ONLINE
+            && !c.runner.load(Ordering::SeqCst)
+            && !VTHREAD[v].load(Ordering::SeqCst)
+            && wants_run(v)
+        {
+            ensure_vthread(cfg, slot, k);
+        }
     }
 }
 
@@ -3310,6 +3375,9 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                                 return fail(m);
                             }
                         }
+                        if write && ecx == vcpu::X2_ICR {
+                            wake_parked(cfg, slot);
+                        }
                         continue;
                     }
                     Err(()) => return fail(format!("guest accessed MSR {ecx:#x}")),
@@ -3345,6 +3413,7 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
                         return fail(m);
                     }
                 }
+                wake_parked(cfg, slot);
                 continue;
             }
             Exit::Fault(a) => {

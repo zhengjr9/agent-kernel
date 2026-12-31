@@ -109,6 +109,7 @@ fn timer_with(rt: &mut L2Runtime, flags: u64, tag: &str) -> (&'static str, Strin
     let guest_ok = line.starts_with("l2timer: oneshot=ok periodic=ok(")
         && line.contains(" deadline=ok masked=ok nmi=1 lint1=1 ")
         && line.contains(" lvterr=1 divchg=ok(")
+        && (line.ends_with(" lowprio=ok") || line.ends_with(" lowprio=skip"))
         && line
             .split(" esr=")
             .nth(1)

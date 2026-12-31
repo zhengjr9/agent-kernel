@@ -30,7 +30,7 @@ pub const ST_DEAD: u8 = 4;
 pub const MSR_APIC_BASE: u32 = 0x1B;
 const X2_ID: u32 = 0x802;
 const X2_VERSION: u32 = 0x803;
-const X2_TPR: u32 = 0x808;
+pub const X2_TPR: u32 = 0x808;
 const X2_PPR: u32 = 0x80A;
 const X2_EOI: u32 = 0x80B;
 const X2_LDR: u32 = 0x80D;
@@ -727,7 +727,7 @@ fn regs(
             c.tpr.store(val as u32 & 0xFF, Ordering::Relaxed);
             Ok(0)
         }
-        (X2_PPR, false) => Ok(highest(&c.isr).map(|x| x as u64 & 0xF0).unwrap_or(0)),
+        (X2_PPR, false) => Ok(ppr(v) as u64),
         (X2_EOI, true) => {
             eoi(v);
             Ok(0)
@@ -845,6 +845,18 @@ fn xapic_logical(t: usize, k: usize, dest: u8) -> bool {
     }
 }
 
+/// 处理器优先级（PPR，SDM 11.8.3.1）：TPR 的优先级类不低于正在处理的最高中断的类时是 TPR，否则是那个类
+fn ppr(v: usize) -> u32 {
+    let c = &VCPUS[v];
+    let tpr = c.tpr.load(Ordering::Relaxed) & 0xFF;
+    let isrv = highest(&c.isr).map(|x| x as u32).unwrap_or(0);
+    if tpr & 0xF0 >= isrv & 0xF0 {
+        tpr
+    } else {
+        isrv & 0xF0
+    }
+}
+
 fn write_icr(v: usize, base: usize, n: usize, val: u64, xapic: bool) -> Icr {
     let vec = val as u8;
     let mode = (val >> 8) & 7;
@@ -865,13 +877,14 @@ fn write_icr(v: usize, base: usize, n: usize, val: u64, xapic: bool) -> Icr {
         _ => dest == 0xFFFF_FFFF || dest as usize == k,
     });
     let mut out = Icr::Done;
-    // 最低优先级投递：交给目标里的第一个 vCPU（真的 APIC 按 TPR 挑，SDM 允许实现自己挑一个）
-    let mut lowest_done = false;
     // 固定和最低优先级投递的向量不能是 0..15：发送的一方记 ESR 的“发送了非法向量”，不送
     if (mode == 0 || mode == 1) && vec < 16 {
         apic_error(v, 1 << 5);
         return out;
     }
+    let targets: alloc::vec::Vec<usize> = targets.collect();
+    // 最低优先级投递：目标里处理器优先级（PPR）最低的那个（一样低时编号小的）
+    let lowest = targets.iter().copied().min_by_key(|&k| (ppr(base + k), k));
     for k in targets {
         let t = base + k;
         match mode {
@@ -880,8 +893,7 @@ fn write_icr(v: usize, base: usize, n: usize, val: u64, xapic: bool) -> Icr {
                 IPIS.fetch_add(1, Ordering::Relaxed);
                 deliver(t, vec);
             }
-            1 if !lowest_done => {
-                lowest_done = true;
+            1 if Some(k) == lowest => {
                 IPIS.fetch_add(1, Ordering::Relaxed);
                 deliver(t, vec);
             }
