@@ -242,9 +242,11 @@ impl Platform for KernelPlatform {
         )
     }
     fn crash_reported(&mut self) {
-        if let Some(r) = vfs::root() {
-            r.crash_reported();
-        }
+        vfs::with_root(|r| {
+            if let Some(r) = r {
+                r.crash_reported();
+            }
+        });
     }
     fn power(&mut self, action: &str) -> Result<(), String> {
         // 先让网络栈把“POWERED”那一行送出去

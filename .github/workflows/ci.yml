@@ -45,6 +45,8 @@ jobs:
         run: ./scripts/oci-test.sh
       - name: kernel features for Linux programs (copy-on-write fork, shared mappings, vDSO, job control, inotify, akfs links, CPU shares, egress NAT)
         run: ./scripts/linux-kernel-test.sh
+      - name: Linux pods off the node lock (two pods' syscalls and page faults in parallel on a 2-CPU node, futex, copy-on-write, disk I/O)
+        run: ./scripts/linux-par-test.sh
       - name: node memory for Linux programs (swap to a second disk, LRU reclaim, LimitedSwap, OOM killer by oom_score_adj, overcommit)
         run: ./scripts/swap-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
@@ -133,6 +135,7 @@ jobs:
             target/svcpar-test/
             target/oci-test/*.log
             target/linux-kernel-test/*.log
+            target/linux-par-test/*.log
             target/swap-test/*.log
 
   kernel:
@@ -294,6 +297,10 @@ jobs:
         run: |
           ./scripts/linux-kernel-test.sh
           grep -q "PCID (user TLB entries kept" target/linux-kernel-test/lk-node.log
+      - name: Linux pods in parallel under KVM (two pods on 2 vCPUs must give at least 1.4x one pod's throughput)
+        env:
+          AK_SMP_STRICT: "1"
+        run: ./scripts/linux-par-test.sh
       - name: upload logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -304,6 +311,7 @@ jobs:
             target/smp-nodes/
             target/kernel-edge-test/
             target/linux-kernel-test/*.log
+            target/linux-par-test/*.log
 
   images:
     name: image (${{ matrix.target }})

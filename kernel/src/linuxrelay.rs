@@ -50,7 +50,8 @@ fn call(lp: LProc, op: &str, conn: u64, data: &[u8], wait: u64) -> Result<Vec<u8
     for c in closing {
         let _ = host(lp.sh).egress("close", c, &[], 0);
     }
-    let r = host(lp.sh).egress(op, conn, data, wait);
+    // 要等控制面（recv 最多等 `wait` 毫秒）：等的时候放开 Pod 锁
+    let r = super::hcall(lp.sh, |h| h.egress(op, conn, data, wait));
     pod(lp.sh).io.host_busy -= 1;
     r
 }

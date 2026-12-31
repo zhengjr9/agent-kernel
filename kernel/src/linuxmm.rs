@@ -10,7 +10,7 @@
 //!   有人用 `read` / `write` 读写这个文件之前写回文件（只写到文件末尾、内容变了的页才写），
 //!   `write` / `truncate` 之后从文件重新读进缓存的页，所以文件的读写和映射看到的内容一致。
 //!   没人映射的缓存页写回后释放。缓存的页算在 Pod 的内存上限里（映射它的地址空间不再算）。
-use super::{host, pod, Br, LProc, Sh};
+use super::{pod, Br, LProc, Sh};
 use crate::paging::{MapErr, BORROW, COW};
 use ak_linux::fs::FileKey;
 use alloc::collections::BTreeMap;
@@ -131,7 +131,7 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64, write: bool) -> Result
                 let size =
                     p.fs.key_size(
                         &mut Br {
-                            host: host(sh),
+                            host: super::HostRef(sh),
                             io: &mut p.io,
                         },
                         &key,
@@ -147,7 +147,7 @@ pub fn fault(lp: LProc, v: &ak_linux::vm::Vma, page: u64, write: bool) -> Result
             let data =
                 p.fs.key_read(
                     &mut Br {
-                        host: host(sh),
+                        host: super::HostRef(sh),
                         io: &mut p.io,
                     },
                     &key,
@@ -195,7 +195,7 @@ pub fn writeback(sh: Sh, key: &FileKey) {
     for (idx, pa) in p.pcache.of(key) {
         let page = unsafe { core::slice::from_raw_parts(pa as *const u8, 4096) };
         let mut br = Br {
-            host: host(sh),
+            host: super::HostRef(sh),
             io: &mut p.io,
         };
         let cur =
@@ -215,7 +215,7 @@ pub fn refresh(sh: Sh, key: &FileKey) {
         let data =
             p.fs.key_read(
                 &mut Br {
-                    host: host(sh),
+                    host: super::HostRef(sh),
                     io: &mut p.io,
                 },
                 key,

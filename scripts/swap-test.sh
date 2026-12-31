@@ -7,7 +7,8 @@
 #   私有文件映射按需分页（映射时不占内存，碰到才从文件读，写一页是写时复制）；
 #   节点内存耗尽时 OOM killer 按 oom_score_adj 挑：BestEffort / Burstable 的大户被杀（OOMKilled），
 #   Guaranteed 的 Pod 照常跑；/proc/self/oom_score_adj 能调高、不能调到 Pod 的初始值以下；
-#   overcommit：默认的启发式拒绝比“内存 + 交换区”还大的映射，overcommit=2 按 CommitLimit 严格记账。
+#   overcommit：默认的启发式拒绝比“内存 + 交换区”还大的映射，overcommit=2 按 CommitLimit 严格记账；
+#   两个 Pod 同时把节点内存用完：全节点的回收替它们换出（写盘时不拿别的 Pod 的锁），每一页读回来都对。
 # 测试程序是 scripts/oci-progs/memswap.c（现场编译成静态 PIE），scripts/oci-registry.py 造镜像。
 #
 # 端口：仓库 15650，akd HTTPS 15643 / HTTP 15680，节点网关 15600，Pod 网络交换机 15660（节点那一头 15661、15662）。
@@ -155,6 +156,27 @@ U=$(grep '^unmapped:' <<<"$L")
 [[ $(val "$U" VmSwap) -lt 1024 && $(($(val "$U" SwapFree) + $(val "$U" VmSwap))) -eq $(val "$U" SwapTotal) ]] \
   && pass "munmap frees the swap slots: VmSwap $(val "$U" VmSwap) kB left (the program's other cold pages), SwapFree + VmSwap = SwapTotal" \
   || fail "after munmap: $U"
+
+echo "== two Pods at once run the node out of memory: node-wide reclaim swaps them out (disk writes outside the other Pods' locks)"
+# 两个 Burstable Pod 的上限都比节点内存大，加起来 2 × 180 MiB 超过节点空闲内存的低水位：换出是全节点的回收
+# （缺页的线程替别的 Pod 换出、kswapd），写盘的时候不拿着别的 Pod 的锁（swap.rs 的写回表：
+# 写完之前读那个槽从内存复制）。两边的每一页读回来都对
+for n in nsa nsb; do
+  run $n swap-node '[memswap, swap, "180"]' "    resources: {requests: {memory: 200Mi}, limits: {memory: 1000Mi}}"
+done
+for n in nsa nsb; do wait_done $n 1500 || fail "$n did not finish: $(kubectl logs $n 2>&1 | tail -2)"; done
+LA=$(kubectl logs nsa); LB=$(kubectl logs nsb)
+phase_is nsa Succeeded && phase_is nsb Succeeded && grep -q "^verify: 0 bad words" <<<"$LA" && grep -q "^verify: 0 bad words" <<<"$LB" \
+  && grep -q "^child verify: 0 bad words" <<<"$LA" && grep -q "^child verify: 0 bad words" <<<"$LB" \
+  && pass "two Pods wrote 180 MiB each at the same time (past the node free-memory watermark) and read every page back intact, parents and forked children" \
+  || fail "node-wide swap: nsa $(jp nsa '{.status.phase}') $(reason nsa): $(tail -3 <<<"$LA") / nsb $(jp nsb '{.status.phase}') $(reason nsb): $(tail -3 <<<"$LB")"
+SA=$(val "$(grep '^filled:' <<<"$LA")" VmSwap); SB=$(val "$(grep '^filled:' <<<"$LB")" VmSwap)
+(( SA + SB > 8192 )) && pass "far below their own limits (1000Mi) they were swapped out by node-wide reclaim: VmSwap $SA kB and $SB kB after filling" \
+  || fail "node-wide reclaim did not swap: VmSwap $SA / $SB ($(grep '^filled:' <<<"$LA") / $(grep '^filled:' <<<"$LB"))"
+WB=$(tr -d '\r' <"$OUT/swap-node.log" | grep -oE "node swap-outs written outside other pods' locks [0-9]+" | grep -oE '[0-9]+$' | sort -n | tail -1)
+(( ${WB:-0} > 0 )) && pass "node-wide reclaim wrote $WB swapped-out pages to disk with the other pods' locks released (node log)" \
+  || fail "no deferred swap writes: $(grep -oE "node swap-outs written[^)]*\)" "$OUT/swap-node.log" | tail -2)"
+kubectl delete pod nsa nsb --wait=false >/dev/null
 
 echo "== Guaranteed Pods do not swap (LimitedSwap): over the limit is OOMKilled"
 run noswap swap-node '[memswap, swap, "48"]' "    resources: {requests: {memory: 32Mi, cpu: \"1\"}, limits: {memory: 32Mi, cpu: \"1\"}}"

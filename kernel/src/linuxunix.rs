@@ -135,7 +135,7 @@ fn lookup(lp: LProc, a: &Addr) -> Result<EpRef<FileRef>, i32> {
         Addr::Path(path) => {
             let id = p.fs.sock_at(
                 &mut super::Br {
-                    host: super::host(lp.sh),
+                    host: super::HostRef(lp.sh),
                     io: &mut p.io,
                 },
                 &lp.g().files,
@@ -161,7 +161,7 @@ fn bind(lp: LProc, e: &EpRef<FileRef>, a: Addr) -> Result<(), i32> {
             let id = p.names().bind_path(e);
             p.fs.mksock(
                 &mut super::Br {
-                    host: super::host(lp.sh),
+                    host: super::HostRef(lp.sh),
                     io: &mut p.io,
                 },
                 &lp.g().files,

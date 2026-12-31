@@ -11,6 +11,11 @@
 //! - 槽记在换出它的 Pod 头上（和 Linux 的 memcg 一样按槽算，fork 以后多出来的引用不多算）：
 //!   Pod 的交换区份额（LimitedSwap）比的是 [`charged`]。
 //!
+//! - 写回中的槽（[`wb_begin`]）：换出的一方把页表项换成交换项、击落 TLB 以后，放开 Pod 锁再写盘；
+//!   写完之前槽的内容还在原来的物理页里（登记在 [`WB`]），这时缺页读这个槽直接从那一页复制，不读盘。
+//!   写回的一方自己拿着槽的一个引用，写完才放（槽不会在写的时候空出来、换给别的页）。写失败的槽一直
+//!   留在内存里（读它照样从那一页复制），最后一个引用放掉时那一页才还回去。
+//!
 //! `/proc/vmstat` 的 `pswpin` / `pswpout` 是这里的计数。
 use crate::sync::SpinLock;
 use crate::virtio_blk::VirtioBlk;
@@ -44,6 +49,12 @@ static SLOTS: SpinLock<Slots> = SpinLock::new(Slots {
     hint: 1,
 });
 static IO: crate::sched::Mutex = crate::sched::Mutex::new();
+/// 写回中（或者写失败了）的槽 → (还存着内容的物理页, 写失败了)
+static WB: SpinLock<alloc::collections::BTreeMap<u64, (u64, bool)>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+/// 登记成写回中（放开别的 Pod 的锁再写盘）的页数、读写回中的槽时直接从内存复制的次数（统计）
+pub static WB_PAGES: AtomicU64 = AtomicU64::new(0);
+pub static WB_HITS: AtomicU64 = AtomicU64::new(0);
 static mut DEV: Option<VirtioBlk> = None;
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 /// 换出、换入的页数（`/proc/vmstat` 的 pswpout / pswpin）
@@ -147,7 +158,7 @@ pub fn refs(slot: u64) -> u16 {
     SLOTS.lock().refs.get(slot as usize).copied().unwrap_or(0)
 }
 
-/// 放掉槽的一个引用，最后一个放掉时槽空出来
+/// 放掉槽的一个引用，最后一个放掉时槽空出来（写失败、内容还在内存里的那一页也还回去）
 pub fn put(slot: u64) {
     let mut s = SLOTS.lock();
     let i = slot as usize;
@@ -156,6 +167,8 @@ pub fn put(slot: u64) {
     }
     s.refs[i] -= 1;
     if s.refs[i] == 0 {
+        // 写回的一方拿着一个引用直到写完，所以这时还在表里的只能是写失败的（放开锁再还那一页）
+        let kept = WB.lock().remove(&slot);
         let o = core::mem::take(&mut s.owner[i]);
         if let Some(c) = s.charged.get_mut(&o) {
             *c -= 1;
@@ -166,6 +179,10 @@ pub fn put(slot: u64) {
         s.free += 1;
         if i < s.hint {
             s.hint = i;
+        }
+        drop(s);
+        if let Some((pa, _)) = kept {
+            crate::mm::free(pa);
         }
     }
 }
@@ -223,9 +240,45 @@ pub fn write_many(pages: &[(u64, u64)]) -> Result<(), ()> {
     Ok(())
 }
 
-/// 把槽的内容读进物理页 `pa`
+/// 开始写回：槽的内容在物理页 `pa` 里，写盘之前（调用方放开 Pod 锁写的时候）读这个槽从 `pa` 复制。
+/// 写回的一方多拿槽的一个引用（[`wb_end`] 之后由它放）；引用数满了返回 false（调用方当场写）。
+pub fn wb_begin(slot: u64, pa: u64) -> bool {
+    if !dup(slot) {
+        return false;
+    }
+    WB.lock().insert(slot, (pa, false));
+    WB_PAGES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 写回结束：写好了的槽从表里拿掉（返回 true，调用方放掉物理页）；写失败的留着（内容只在内存里，
+/// 返回 false，那一页的一个引用归表，槽空出来时还回去）。之后调用方放掉写回时拿的槽的引用。
+pub fn wb_end(slot: u64, ok: bool) -> bool {
+    let mut w = WB.lock();
+    if ok {
+        w.remove(&slot);
+        true
+    } else {
+        if let Some(e) = w.get_mut(&slot) {
+            e.1 = true;
+        }
+        false
+    }
+}
+
+/// 把槽的内容读进物理页 `pa`（写回中的槽直接从内存复制）
 pub fn read(slot: u64, pa: u64) -> Result<(), ()> {
     let page = unsafe { core::slice::from_raw_parts_mut(pa as *mut u8, PAGE) };
+    {
+        let w = WB.lock();
+        if let Some(&(src, _)) = w.get(&slot) {
+            page.copy_from_slice(unsafe { core::slice::from_raw_parts(src as *const u8, PAGE) });
+            drop(w);
+            IN.fetch_add(1, Ordering::Relaxed);
+            WB_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
     IO.lock();
     let r = dev().read(slot * SECTORS_PER_PAGE, page);
     IO.unlock();

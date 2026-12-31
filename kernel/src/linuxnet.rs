@@ -108,15 +108,33 @@ impl Drop for Sock {
         if s.owns_port {
             release_port(s.ns, s.tcp, s.lport);
         }
-        let Some(pn) = crate::podnet::get() else {
-            return;
-        };
+        // 最后一个引用可能在没拿大锁的时候没的（close、进程结束放掉描述符表）：协议栈的 socket
+        // 记进待关的队列，下一个拿到大锁的 Linux 线程（[`close_deferred`]）替它关（TCP 发 FIN）
+        let mut q = CLOSING.lock();
         for h in s.backlog.drain(..) {
-            pn.lx_close(s.ns, h, true, true);
+            q.push((s.ns, h, true, true));
         }
         if let Some(h) = s.h.take() {
-            pn.lx_close(s.ns, h, s.tcp, false);
+            q.push((s.ns, h, s.tcp, false));
         }
+    }
+}
+
+/// 待关的协议栈 socket：(命名空间, socket, TCP, 是监听)
+static CLOSING: crate::sync::SpinLock<Vec<(Ipv4Address, SocketHandle, bool, bool)>> =
+    crate::sync::SpinLock::new(Vec::new());
+
+/// 关掉放下的 socket（调用方拿着大锁）
+pub fn close_deferred() {
+    let q: Vec<_> = core::mem::take(&mut *CLOSING.lock());
+    if q.is_empty() {
+        return;
+    }
+    let Some(pn) = crate::podnet::get() else {
+        return;
+    };
+    for (ns, h, tcp, listen) in q {
+        pn.lx_close(ns, h, tcp, listen);
     }
 }
 
@@ -290,11 +308,11 @@ fn dns_vip(a: &IpAddress) -> Option<bool> {
 }
 
 /// 把一个查询交给集群 DNS（经节点的 agent 和控制面链路），返回回答；控制面答不了时回 SERVFAIL，
-/// 客户端马上知道失败，不用等超时
+/// 客户端马上知道失败，不用等超时。等回答的时候放开 Pod 锁（[`super::hcall`]）
 fn ask_dns(lp: LProc, q: &[u8], tcp: bool, upstream: bool) -> Option<Vec<u8>> {
     let p = super::pod(lp.sh);
     p.io.host_busy += 1;
-    let r = super::host(lp.sh).dns(q, tcp, upstream);
+    let r = super::hcall(lp.sh, |h| h.dns(q, tcp, upstream));
     super::pod(lp.sh).io.host_busy -= 1;
     match r {
         Ok(a) => Some(a),
@@ -353,7 +371,9 @@ fn resolve_service(lp: LProc, ep: IpEndpoint, udp: bool) -> Result<IpEndpoint, i
     }
     let p = super::pod(lp.sh);
     p.io.host_busy += 1;
-    let r = super::host(lp.sh).service_endpoint(&ip_text(&ep.addr), ep.port, udp);
+    let r = super::hcall(lp.sh, |h| {
+        h.service_endpoint(&ip_text(&ep.addr), ep.port, udp)
+    });
     super::pod(lp.sh).io.host_busy -= 1;
     let to = match r {
         Ok(t) => t,
@@ -396,6 +416,8 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
         if a == AF_UNIX as u64 {
             return ux::socket(lp, b as u32, d as u32);
         }
+        // AF_INET / AF_INET6 的 socket 在节点的 Pod 网络协议栈里：拿大锁（AF_UNIX 只碰 Pod 自己的状态）
+        super::node(lp.sh);
         return socket(lp, a as u16, b as u32);
     }
     if n == nr::SOCKETPAIR {
@@ -419,6 +441,7 @@ pub fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<i64, i32> {
     if ux::is_unix(&s) {
         return ux::sys(lp, n, x, &s);
     }
+    super::node(lp.sh);
     let nb = nonblock(lp, fd);
     match n {
         nr::BIND => {
@@ -1054,6 +1077,7 @@ pub fn send(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usiz
     if ux::is_unix(s) {
         return ux::write(lp, fd, s, data);
     }
+    super::node(lp.sh);
     send_on(lp, fd, s, data, 0, None)
 }
 
@@ -1188,6 +1212,7 @@ pub fn recv(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u
     if ux::is_unix(s) {
         return ux::read(lp, fd, s, len);
     }
+    super::node(lp.sh);
     recv_from(lp, fd, s, len, 0).map(|x| x.0)
 }
 
@@ -1341,6 +1366,7 @@ pub fn poll(lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
     if ux::is_unix(s) {
         return ux::poll(s);
     }
+    super::node(lp.sh);
     if st(s).borrow().relay.is_some() {
         let shut_wr = st(s).borrow().shut_wr;
         let mut r = st(s).borrow_mut().relay.take().unwrap();

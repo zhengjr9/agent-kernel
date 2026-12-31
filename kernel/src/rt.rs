@@ -3,7 +3,10 @@
 //! 消息分拣来推进。
 //!
 //! 内核共享数据的锁：
-//! - 节点 agent、网络栈（smoltcp、两块 virtio-net）、akfs 磁盘：这把大锁 [`AGENT`]（睡眠锁）；
+//! - 节点 agent、网络栈（smoltcp、两块 virtio-net）、NAT：这把大锁 [`AGENT`]（睡眠锁）；
+//! - akfs 磁盘和挂载表：VFS 自己的睡眠锁（`vfs.rs`），交换区的盘：`swap.rs` 的睡眠锁；等盘时睡在
+//!   每块盘自己的完成事件上（`virtio_blk.rs`），不拿着大锁；
+//! - Linux 程序的 Pod：每个 Pod 一把睡眠锁（`linux.rs` 的 `Pod::lk`），只在碰节点共享的状态时才拿大锁；
 //! - 堆、控制台、调度器：各自的关中断自旋锁（`sync.rs`）。
 use crate::sched;
 use alloc::boxed::Box;
@@ -57,5 +60,7 @@ impl ak_agent::Runtime for KernelRt {
 
 /// 设备中断处理函数：只推进事件计数（真正的收包在拿着大锁的线程里做）。
 pub fn device_irq(_v: u8) {
+    // 盘有自己的完成事件（virtio_blk.rs）
+    crate::virtio_blk::irq();
     EVENT.notify();
 }

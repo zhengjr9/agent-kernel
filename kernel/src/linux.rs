@@ -11,13 +11,16 @@
 //!    PIE 或链接在 0x400000 这种传统地址上的都行；有 `PT_INTERP` 时把镜像里的 ld.so 也装上，从它开始跑），
 //!    建 Linux 的初始栈（argc、argv、envp、auxv），然后“跑到陷入为止”。
 //!
-//! **进程和线程**：每个 Linux 线程（task）是调度器上的一个内核线程（`sched::spawn`），在节点 agent 的
-//! 大锁外跑用户代码、拿着大锁处理系统调用，所以一个 Pod 的几个线程、几个进程在几个 CPU 上真正并行。
+//! **进程和线程**：每个 Linux 线程（task）是调度器上的一个内核线程（`sched::spawn`），在锁外跑用户代码、
+//! 拿着这个 Pod 自己的锁（[`Pod::lk`]）处理系统调用和缺页，只在碰节点共享的状态（控制面的链路、Pod 网络的
+//! 协议栈、NAT）时才拿节点 agent 的大锁（[`node`]）：一个 Pod 的几个线程、几个进程的用户代码，和几个 Pod 的
+//! 系统调用、缺页在几个 CPU 上真正并行。磁盘（hostPath 卷、交换区）的读写只占着 VFS / 交换区自己的锁，
+//! 用户态缺页的换入读盘时连 Pod 锁也放开；要等控制面回答的调用（[`hcall`]）等的时候放开 Pod 锁。
 //! `clone` 带 CLONE_THREAD | CLONE_VM（pthread、Rust std）时新线程共用地址空间（[`Mm`]）、文件描述符表和
 //! 信号处理（[`Group`]，线程组），各有自己的寄存器、FS 基址（TLS）、x87/SSE 状态、信号屏蔽字；
 //! 不带 CLONE_THREAD 的是新进程：地址空间整个复制（没有写时复制；CLONE_VM | CLONE_VFORK 时共用，
 //! 父进程睡到子进程 execve 或者结束）。会等待的系统调用（`wait4`、空管道的 `read`、`futex` 的 WAIT、
-//! `nanosleep`、`poll` / `epoll_wait`、`accept`……）放开大锁睡（[`block`]），状态变了的一方（写管道、
+//! `nanosleep`、`poll` / `epoll_wait`、`accept`……）放开锁睡（[`block`]），状态变了的一方（写管道、
 //! 关描述符、进程结束、`futex` WAKE、信号、网络中断）叫醒它们。拆映射（munmap、mprotect）时
 //! 同一个地址空间在别的 CPU 的用户态上跑着的线程由 TLB 击落刷掉（`process::shootdown`）。
 //!
@@ -243,6 +246,8 @@ struct Task {
     oom_node: bool,
     /// 从什么时候开始等 OOM 的内存（毫秒，0 是没在等）
     oom_since: u64,
+    /// 正在处理用户态的缺页（不是系统调用里碰用户内存）：换入读盘时可以放开 Pod 锁
+    user_fault: bool,
 }
 
 /// 一个线程组（Linux 的进程）
@@ -295,8 +300,12 @@ struct PodIo<'a> {
     host_busy: u32,
 }
 
-/// 一个 Pod 的全部状态。所有字段都只在拿着大锁时访问（各个线程的内核线程经裸指针 [`Sh`] 共用它，
-/// 主线程（Pod 的任务线程）等到所有线程都结束才返回，所以指针一直有效）。
+/// 一个 Pod 的全部状态。所有字段都只在拿着这个 Pod 的锁（[`Pod::lk`]）时访问（各个线程的内核线程经裸指针
+/// [`Sh`] 共用它，主线程（Pod 的任务线程）等到所有线程都结束才返回，所以指针一直有效）。
+///
+/// 锁的层次（只能按这个顺序拿，反过来只能 try_lock）：Pod 锁 → 登记表（linuxswap.rs 的 `REG`）→ 节点 agent
+/// 的大锁 → 各自的小锁（VFS、交换区的盘、帧分配器、调度器……）。大锁只在碰节点共享的状态时才拿
+/// （宿主即控制面的链路、Pod 网络的协议栈、NAT），拿着 Pod 锁的线程放开 Pod 锁之前先放开大锁。
 struct Pod<'a> {
     spec: &'a ProcSpec<'a>,
     rt: &'static dyn Runtime,
@@ -346,6 +355,23 @@ struct Pod<'a> {
     oom_base: i32,
     /// 交换区里记在这个 Pod 头上的槽的主人号（swap.rs）
     swap_owner: u32,
+    /// Pod 自己的锁（[`plock`]）：这个 Pod 的进程、线程、地址空间、描述符表、信号、文件系统视图、futex 表
+    /// 都只在拿着它时访问。多容器 Pod 的几个容器共用一把（它们共用 AF_UNIX 的名字和网络命名空间）。
+    /// 内核线程各拿一份引用：最后一个线程放开锁以后 Pod 可能马上就没了，锁本身得活到那之后
+    lk: Arc<crate::sched::Mutex>,
+    /// 拿着 Pod 锁的线程现在也替这个 Pod 拿着节点 agent 的大锁（[`node`]，只在拿着 Pod 锁时读写）
+    node: bool,
+    /// 统计：大锁拿了几次、Pod 锁等过几次、有几个系统调用处理的时候别的 Pod 也正在内核里处理系统调用
+    node_taken: u64,
+    par_syscalls: u64,
+    /// 用户态的缺页（按需分页、写时复制、换入）处理了几次
+    faults: u64,
+    /// 上次送给宿主时输出有多长（没有新输出时不为了送输出去拿大锁）
+    flushed: usize,
+    /// 正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页）：回收不碰它（linuxswap.rs）
+    pin: Option<(usize, u64, u64)>,
+    /// 这个 Pod 上次算出来的承诺量（页；别的 Pod 算全节点的 Committed_AS 时这个 Pod 正忙就用它）
+    committed: core::sync::atomic::AtomicU64,
 }
 
 /// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
@@ -358,6 +384,8 @@ pub struct CtrOpts {
     pub unix: *mut unixsock::Names,
     /// 容器名（日志用；空的是单容器的 Pod）
     pub name: String,
+    /// 几个容器共用的 Pod 锁（多容器 Pod 由编排的一方给；None 时自己建一把）
+    pub lock: Option<Arc<crate::sched::Mutex>>,
 }
 
 impl Default for CtrOpts {
@@ -367,6 +395,7 @@ impl Default for CtrOpts {
             drain: true,
             unix: core::ptr::null_mut(),
             name: String::new(),
+            lock: None,
         }
     }
 }
@@ -376,7 +405,7 @@ type Sh = *mut Pod<'static>;
 /// 结束整个 Pod 的原因：说明和退出码
 type Fatal = (String, i32);
 
-/// 跨内核线程传 Pod 的指针（Pod 只在拿着大锁时访问）
+/// 跨内核线程传 Pod 的指针（Pod 只在拿着它的锁时访问）
 struct SendPtr(Sh);
 unsafe impl Send for SendPtr {}
 
@@ -384,8 +413,91 @@ fn pod<'a>(sh: Sh) -> &'a mut Pod<'static> {
     unsafe { &mut *sh }
 }
 
+/// 宿主（节点 agent、控制面的链路）：先拿节点 agent 的大锁（[`node`]）
 fn host<'a>(sh: Sh) -> &'a mut dyn Host {
+    node(sh);
     unsafe { &mut *pod(sh).host }
+}
+
+/// 拿着 Pod 锁的线程要碰节点共享的状态（宿主、Pod 网络的协议栈、NAT）：替这个 Pod 拿节点 agent 的大锁，
+/// 一直拿到放开 Pod 锁的时候（[`punlock`]）。只碰 Pod 自己的状态的系统调用和缺页不拿。
+fn node(sh: Sh) {
+    let p = pod(sh);
+    if !p.node {
+        p.rt.lock();
+        p.node = true;
+        p.node_taken += 1;
+        NODE_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // 放下的 socket 在 Drop 里不能碰协议栈（那时可能没拿大锁）：拿到大锁的人替它们关
+        net::close_deferred();
+    }
+}
+
+/// 节点 agent 的大锁替 Linux 程序拿了几次（所有 Pod 加起来）
+static NODE_TAKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 现在有几个 Linux 线程拿着各自 Pod 的锁（统计“别的 Pod 也在内核里”用）
+static IN_POD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 拿这个 Pod 的锁（不能拿着大锁时调：锁的顺序是 Pod 锁在前）
+fn plock(sh: Sh) {
+    let lk: *const crate::sched::Mutex = unsafe { &*(*sh).lk };
+    unsafe { (*lk).lock() };
+    IN_POD.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 放开这个 Pod 的锁（替它拿着大锁的话先放开大锁）。放开以后不再碰 Pod。
+fn punlock(sh: Sh) {
+    let p = pod(sh);
+    if p.node {
+        p.node = false;
+        p.rt.unlock();
+    }
+    let lk: *const crate::sched::Mutex = &*p.lk;
+    IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    unsafe { (*lk).unlock() };
+}
+
+/// 要等控制面回答的宿主调用（工具、标准输入、DNS、Service 的端点、经控制面转出去的连接）：
+/// 等的时候 Pod 锁放开，别的线程照常处理系统调用（宿主等回答时自己放开大锁再拿）。
+/// 调用方拿着 Pod 锁进来、拿着 Pod 锁和大锁返回（调用方多半接着碰网络）；中间 Pod 的状态可能被别的线程改了。
+fn hcall<R>(sh: Sh, f: impl FnOnce(&mut dyn Host) -> R) -> R {
+    let h = host(sh);
+    let p = pod(sh);
+    // 大锁交给这次调用：放开 Pod 锁时不放它
+    p.node = false;
+    let rt = p.rt;
+    let lk = p.lk.clone();
+    IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    lk.unlock();
+    let r = f(h);
+    // 按顺序重新拿：先放开大锁，再拿 Pod 锁，再拿大锁
+    rt.unlock();
+    lk.lock();
+    IN_POD.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    node(sh);
+    r
+}
+
+/// 有新输出时才送给宿主（送输出要拿大锁）
+fn flush_out(sh: Sh) {
+    let p = pod(sh);
+    if p.io.out.len() != p.flushed {
+        p.flushed = p.io.out.len();
+        host(sh).flush(&p.io.out);
+    }
+}
+
+/// 文件系统那一侧（`ak_linux::fs::Host`）用的宿主：只在真的要找控制面时才拿大锁
+#[derive(Clone, Copy)]
+struct HostRef(Sh);
+
+impl HostRef {
+    fn flush(&self, _out: &str) {
+        flush_out(self.0);
+    }
+    fn call(&self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
+        hcall(self.0, |h| h.call(t, args))
+    }
 }
 
 /// 一个线程连同它的线程组和地址空间（系统调用里用）
@@ -477,6 +589,7 @@ fn new_task(tid: u32, pid: u32, th: UThread, mm: *mut Mm, sigmask: u64) -> Box<T
         oom_wait: false,
         oom_node: false,
         oom_since: 0,
+        user_fault: false,
     })
 }
 
@@ -517,7 +630,7 @@ fn new_group(
 }
 
 struct Br<'a, 'b> {
-    host: &'a mut dyn Host,
+    host: HostRef,
     io: &'a mut PodIo<'b>,
 }
 
@@ -860,7 +973,7 @@ impl LProc {
         }
         let mut a = va & !4095;
         // 这一段在系统调用读写完之前不被回收（linuxswap.rs）
-        swp::pin(self.m, a, end);
+        swp::pin(self.sh, self.m, a, end);
         while a < end {
             match self.fault_in(a, write, false) {
                 Ok(true) => {}
@@ -999,7 +1112,7 @@ fn find_cmd(sh: Sh, files: &Files, cmd: &str, env: &[String]) -> String {
         .unwrap_or(DEFAULT_PATH)
         .to_string();
     let mut br = Br {
-        host: host(sh),
+        host: HostRef(sh),
         io: &mut p.io,
     };
     for dir in path.split(':').filter(|d| !d.is_empty()) {
@@ -1016,7 +1129,7 @@ fn find_cmd(sh: Sh, files: &Files, cmd: &str, env: &[String]) -> String {
 fn read_file(sh: Sh, files: &Files, path: &str) -> Result<(String, Vec<u8>), LoadErr> {
     let p = pod(sh);
     let mut br = Br {
-        host: host(sh),
+        host: HostRef(sh),
         io: &mut p.io,
     };
     p.fs.read_exec(&mut br, files, path).map_err(|e| {
@@ -1241,7 +1354,7 @@ fn proc_files(fs: &mut Fs, limit: u64) {
             crate::clock::tsc_per_ms() / 1000
         ));
     }
-    let meminfo = meminfo(limit, 0, 0, 0);
+    let meminfo = meminfo(None, limit, 0, 0, 0);
     let now = crate::rtc::unix_now();
     for (path, body) in [
         ("cpuinfo", cpuinfo),
@@ -1280,7 +1393,7 @@ fn proc_files(fs: &mut Fs, limit: u64) {
 /// `/proc/meminfo`：MemTotal 是 Pod 的内存上限（和 LXCFS 一样按容器看），MemFree 是上限里还剩的
 /// （不超过节点的空闲内存），SwapTotal / SwapFree 是 Pod 的交换区份额和还剩的；CommitLimit / Committed_AS
 /// 是整个节点的（overcommit，见 linuxswap.rs）。`resident` / `swapped` / `swap_limit` 是页数。
-fn meminfo(limit: u64, resident: u64, swapped: u64, swap_limit: u64) -> String {
+fn meminfo(sh: Option<Sh>, limit: u64, resident: u64, swapped: u64, swap_limit: u64) -> String {
     let kb = limit >> 10;
     let free = (crate::mm::free_bytes() >> 10)
         .min(kb)
@@ -1293,7 +1406,7 @@ fn meminfo(limit: u64, resident: u64, swapped: u64, swap_limit: u64) -> String {
         swap_limit * 4,
         swap_limit.saturating_sub(swapped) * 4,
         swp::commit_limit() * 4,
-        swp::committed() * 4,
+        sh.map(swp::committed).unwrap_or(0) * 4,
     )
 }
 
@@ -1302,7 +1415,13 @@ fn proc_global(sh: Sh, path: &str) {
     let p = pod(sh);
     let now = crate::rtc::unix_now();
     let body = match path {
-        "/proc/meminfo" => meminfo(p.limit, p.mem_pages(), swp::pod_swapped(sh), p.swap_limit),
+        "/proc/meminfo" => meminfo(
+            Some(sh),
+            p.limit,
+            p.mem_pages(),
+            swp::pod_swapped(sh),
+            p.swap_limit,
+        ),
         "/proc/vmstat" => {
             use core::sync::atomic::Ordering::Relaxed;
             format!(
@@ -1473,7 +1592,7 @@ pub fn run_ctr(
     };
     proc_files(&mut fs, limit);
     etc_files(&mut fs, spec, host.pod_ip());
-    // 没有大锁的单线程模式：用自己的锁，规矩一样（系统调用拿着锁处理）
+    // 没有大锁的单线程模式：用自己的锁当大锁，规矩一样
     let rt: &'static dyn Runtime = match spec.rt {
         Some(rt) => rt,
         None => {
@@ -1530,6 +1649,18 @@ pub fn run_ctr(
         swap_limit: swp::swap_limit(img),
         oom_base: swp::oom_base(img),
         swap_owner: crate::swap::new_owner(),
+        lk: opts
+            .lock
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::sched::Mutex::new())),
+        // 进来时拿着大锁（调用方的约定；单线程模式是上面拿的那把）
+        node: true,
+        node_taken: 0,
+        par_syscalls: 0,
+        faults: 0,
+        flushed: 0,
+        pin: None,
+        committed: core::sync::atomic::AtomicU64::new(0),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1542,7 +1673,14 @@ pub fn run_ctr(
     if let Some(ip) = pod_ip {
         crate::nat::set_policy(ip, self::host(sh).egress_policy());
     }
-    // 页回收和 OOM killer 看得到这个 Pod（并发运行时的 Pod：kswapd 拿的是同一把大锁）
+    // 换成 Pod 锁（锁的顺序：Pod 锁在大锁前面，所以先放开大锁）；要碰节点状态时再拿大锁
+    {
+        let p = self::pod(sh);
+        p.node = false;
+        p.rt.unlock();
+    }
+    plock(sh);
+    // 页回收和 OOM killer 看得到这个 Pod（并发运行时的 Pod）
     let registered = spec.rt.is_some();
     if registered {
         swp::register(sh);
@@ -1552,7 +1690,16 @@ pub fn run_ctr(
         swp::unregister(sh);
     }
     if let Some(ip) = pod_ip {
+        node(sh);
         crate::nat::set_policy(ip, None);
+    }
+    // 返回时拿着大锁（调用方的约定）、不拿 Pod 锁
+    node(sh);
+    {
+        let p = self::pod(sh);
+        p.node = false;
+        IN_POD.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        p.lk.unlock();
     }
     if spec.rt.is_none() {
         FALLBACK.unlock();
@@ -1567,7 +1714,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
     {
         let p = pod(sh);
         let mut br = Br {
-            host: host(sh),
+            host: HostRef(sh),
             io: &mut p.io,
         };
         let cwd = img.cwd.clone();
@@ -1624,11 +1771,14 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
             kill_all(sh);
         }
         tick(sh, false);
+        let p = pod(sh);
         let s = p.rt.seq();
         p.waiters += 1;
-        p.rt.unlock();
-        p.rt.wait(s, BLOCK_POLL_MS);
-        p.rt.lock();
+        let rt = p.rt;
+        punlock(sh);
+        rt.wait(s, BLOCK_POLL_MS);
+        plock(sh);
+        let p = pod(sh);
         p.waiters -= 1;
     }
     // 容器结束了：还没答完的、还没取走的请求都答“容器不在了”
@@ -1686,8 +1836,28 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         Some((w, _, _, _)) => format!(", cpu weight {w}"),
         None => String::new(),
     };
+    // 锁的统计：有几个系统调用处理的时候别的 Pod 也在内核里（大锁下是 0），替这个 Pod 拿了几次大锁，
+    // Pod 锁被抢过几次（同一个 Pod 的几个线程，或者 kswapd、OOM killer）
+    let locks = format!(
+        ", {} page faults, {} of the syscalls in parallel with another pod's, node lock taken {} times, pod lock contended {} times",
+        p.faults,
+        p.par_syscalls,
+        p.node_taken,
+        p.lk.contended.load(core::sync::atomic::Ordering::Relaxed)
+    );
+    // 节点累计：全节点回收放开别的 Pod 的锁以后写盘的页、写完之前从内存读回的页（swap.rs 的写回表）
+    let locks = if crate::swap::enabled() {
+        use core::sync::atomic::Ordering::Relaxed;
+        format!(
+            "{locks}, node swap-outs written outside other pods' locks {} ({} read back before written)",
+            crate::swap::WB_PAGES.load(Relaxed),
+            crate::swap::WB_HITS.load(Relaxed)
+        )
+    } else {
+        locks
+    };
     crate::println!(
-        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{share}{tlb}){}",
+        "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{locks}{share}{tlb}){}",
         p.image,
         cpu / 1000,
         pages * 4,
@@ -1841,7 +2011,7 @@ fn next_alarm(sh: Sh) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// 等 `cond` 成立：不成立就放开大锁睡一会儿（最多 [`BLOCK_POLL_MS`]，状态变了的一方会叫醒）再看。
+/// 等 `cond` 成立：不成立就放开 Pod 锁（和大锁）睡一会儿（最多 [`BLOCK_POLL_MS`]，状态变了的一方会叫醒）再看。
 /// 线程要结束时返回 Err(EINTR)；`intr` 时有要处理的信号也返回 Err(EINTR)；过了 `deadline`（毫秒时钟）
 /// 返回 Err(ETIMEDOUT)。
 fn block<R>(
@@ -1851,6 +2021,8 @@ fn block<R>(
     mut cond: impl FnMut(&mut Pod<'static>) -> Option<R>,
 ) -> Result<R, i32> {
     let sh = lp.sh;
+    // 进来时替这个 Pod 拿着大锁的（等的条件看网络协议栈），每次醒来都再拿
+    let had = pod(sh).node;
     loop {
         let p = pod(sh);
         if let Some(r) = cond(p) {
@@ -1872,17 +2044,22 @@ fn block<R>(
             ms = ms.min(d.saturating_sub(now).max(1));
         }
         ms = ms.min(next_alarm(sh).saturating_sub(now).max(1));
+        let p = pod(sh);
         let s = p.rt.seq();
         p.waiters += 1;
-        p.rt.unlock();
-        p.rt.wait(s, ms);
-        p.rt.lock();
+        let rt = p.rt;
+        punlock(sh);
+        rt.wait(s, ms);
+        plock(sh);
+        if had {
+            node(sh);
+        }
         let p = pod(sh);
         p.waiters -= 1;
     }
 }
 
-/// 一个线程的内核线程：跑到线程结束。调用时拿着大锁，返回时也拿着。
+/// 一个线程的内核线程：跑到线程结束。调用时拿着 Pod 锁，返回时也拿着。
 fn task_main(sh: Sh, tid: u32) {
     loop {
         let p = pod(sh);
@@ -1914,12 +2091,14 @@ fn task_main(sh: Sh, tid: u32) {
         }
         // 地址空间在这个线程跑的时候不会被释放（线程拿着它的一份引用）
         let asp: *const AddressSpace = &lp.m().asp;
-        p.rt.unlock();
-        let trap = lp.t().th.enter(unsafe { &*asp }, SLICE_MS);
+        let th: *mut UThread = &mut lp.t().th;
+        // 用户代码在 Pod 锁和大锁外跑：几个 Pod、一个 Pod 的几个线程在几个 CPU 上真正并行
+        punlock(sh);
+        let trap = unsafe { (*th).enter(&*asp, SLICE_MS) };
         if trap == Trap::Preempt {
             crate::sched::preempt_point();
         }
-        p.rt.lock();
+        plock(sh);
         let p = pod(sh);
         let used = p.cpu_us();
         if used > p.budget_us {
@@ -1935,11 +2114,12 @@ fn task_main(sh: Sh, tid: u32) {
             Trap::Preempt => {}
             Trap::Syscall => {
                 p.syscalls += 1;
-                if p.syscalls % 256 == 0 {
-                    tick(sh, true);
+                // 别的 Pod 的线程这时也拿着它们自己的 Pod 锁在内核里（大锁下这不会发生）
+                if IN_POD.load(core::sync::atomic::Ordering::SeqCst) > 1 {
+                    p.par_syscalls += 1;
                 }
                 syscall(lp);
-                swp::unpin();
+                swp::unpin(sh);
                 let p = pod(sh);
                 p.kick();
                 if p.io.overflow {
@@ -1952,9 +2132,12 @@ fn task_main(sh: Sh, tid: u32) {
                 cr2,
                 rip,
             } => {
-                swp::pin(lp.m, cr2 & !4095, (cr2 & !4095) + 4096);
+                p.faults += 1;
+                swp::pin(sh, lp.m, cr2 & !4095, (cr2 & !4095) + 4096);
+                lp.t().user_fault = true;
                 let r = lp.fault_in(cr2, error & 2 != 0, error & 16 != 0);
-                swp::unpin();
+                lp.t().user_fault = false;
+                swp::unpin(sh);
                 match r {
                     Ok(true) => lp.t().oom_since = 0,
                     Ok(false) if core::mem::take(&mut lp.t().bus) => {
@@ -1977,7 +2160,7 @@ fn task_main(sh: Sh, tid: u32) {
                         force_signal(lp, s as u32, code, cr2, format!("{what} at rip={rip:#x}"));
                     }
                     Err(()) if core::mem::take(&mut lp.t().oom_wait) => {
-                        // 节点内存不够、OOM killer 杀了别的进程：放开大锁等它的内存放出来，再试这条指令
+                        // 节点内存不够、OOM killer 杀了别的进程：放开锁等它的内存放出来，再试这条指令
                         let now = crate::clock::millis();
                         let t = lp.t();
                         if t.oom_since == 0 {
@@ -1990,9 +2173,9 @@ fn task_main(sh: Sh, tid: u32) {
                                 137,
                             );
                         } else {
-                            p.rt.unlock();
+                            punlock(sh);
                             crate::sched::sleep_ms(20);
-                            p.rt.lock();
+                            plock(sh);
                         }
                     }
                     Err(()) if core::mem::take(&mut lp.t().oom_node) => {
@@ -2036,25 +2219,27 @@ fn spawn_task(sh: Sh, tid: u32) {
     p.live += 1;
     let ptr = SendPtr(sh);
     let prio = crate::sched::current_prio();
+    // 新线程自己拿一份 Pod 锁的引用：它最后放开锁的时候 Pod 可能已经没了
+    let lk = p.lk.clone();
     crate::sched::spawn(&format!("lx-{tid}"), prio, None, move || {
         let ptr = ptr;
         let sh = ptr.0;
-        let rt = pod(sh).rt;
-        rt.lock();
+        let _keep = lk;
+        plock(sh);
         task_main(sh, tid);
         let p = pod(sh);
         p.live -= 1;
         p.kick();
         // 放开锁以后不再碰 Pod：主线程看到 live == 0 就会返回、释放它
-        let rt2 = p.rt;
-        rt2.notify();
-        rt2.unlock();
+        let rt = p.rt;
+        rt.notify();
+        punlock(sh);
     });
 }
 
 // ------------------------------------------------------------------ 线程和进程的结束
 
-/// 线程退出（拿着大锁）：清 clear_tid 并唤醒、离开线程组；线程组空了就是进程结束
+/// 线程退出（拿着 Pod 锁）：清 clear_tid 并唤醒、离开线程组；线程组空了就是进程结束
 fn exit_thread(sh: Sh, tid: u32) {
     let p = pod(sh);
     let Some(t) = p.tasks.remove(&tid) else {
@@ -3008,7 +3193,7 @@ fn read_blocking(lp: LProc, fd: i32, len: usize, at: Option<u64>) -> Result<Vec<
     let nb = nonblocking(lp, fd);
     let r = block(lp, None, true, |p| {
         let mut br = Br {
-            host: host(sh),
+            host: HostRef(sh),
             io: &mut p.io,
         };
         match p.fs.read(&mut br, &lp.g().files, fd, len, at) {
@@ -3034,7 +3219,7 @@ fn write_blocking(lp: LProc, fd: i32, data: &[u8], at: Option<u64>) -> Result<us
     loop {
         let r = block(lp, None, true, |p| {
             let mut br = Br {
-                host: host(sh),
+                host: HostRef(sh),
                 io: &mut p.io,
             };
             match p.fs.write(&mut br, &lp.g().files, fd, &data[done..], at) {
@@ -3385,13 +3570,13 @@ fn epoll_wait(lp: LProc, epfd: i32, evs: u64, max: i32, timeout: i32) -> Result<
 /// 系统调用：Ok(Ok(返回值))、Ok(Err(errno))，或者 Err(Act::NoRet)：不写返回值
 fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
     let pod = self::pod(lp.sh);
-    let host = self::host(lp.sh);
+    let host = HostRef(lp.sh);
     let [a, b, d, e, f, _g] = x;
     let fd = a as i32;
     macro_rules! br {
         () => {
             &mut Br {
-                host: &mut *host,
+                host,
                 io: &mut pod.io,
             }
         };
@@ -3588,7 +3773,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 // FIONREAD：socket 和管道里能读的字节数
                 0x541B => {
                     let k = match net::sock_of(&lp.g().files, fd) {
-                        Some(s) => net::pending(&s),
+                        Some(s) => {
+                            node(lp.sh);
+                            net::pending(&s)
+                        }
                         None => match inofy::of(&lp.g().files, fd) {
                             Some(x) => inofy::pending_bytes(&x),
                             None => tryr!(pod.fs.fstat(br!(), &lp.g().files, fd)).size as usize,
@@ -3862,7 +4050,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 {
                     return Ok(Ok(m.brk as i64));
                 }
-                if !swp::may_commit((new_top - old_top) / 4096) {
+                if !swp::may_commit(lp.sh, (new_top - old_top) / 4096) {
                     return Ok(Ok(m.brk as i64));
                 }
                 let start = m.brk_start.div_ceil(4096) * 4096;
@@ -3971,9 +4159,9 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             return Err(Act::NoRet);
         }
         nr::SCHED_YIELD => {
-            pod.rt.unlock();
+            punlock(lp.sh);
             crate::sched::yield_now();
-            pod.rt.lock();
+            plock(lp.sh);
             0
         }
         nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => {
@@ -4864,7 +5052,7 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
             if !readable {
                 return Err(EACCES);
             }
-            if prot & PROT_WRITE != 0 && !swp::may_commit(size / 4096) {
+            if prot & PROT_WRITE != 0 && !swp::may_commit(lp.sh, size / 4096) {
                 return Err(ENOMEM);
             }
             mmx::before_io(lp, fd as i32);
@@ -4879,14 +5067,14 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
         }
     }
     // 私有可写的映射、共享的匿名映射要算进承诺量（overcommit）
-    if (prot & PROT_WRITE != 0 || shared) && !swp::may_commit(size / 4096) {
+    if (prot & PROT_WRITE != 0 || shared) && !swp::may_commit(lp.sh, size / 4096) {
         return Err(ENOMEM);
     }
     let data = if flags & MAP_ANONYMOUS == 0 {
         let p = pod(sh);
         Some(p.fs.file_bytes(
             &mut Br {
-                host: host(sh),
+                host: HostRef(sh),
                 io: &mut p.io,
             },
             &lp.g().files,
