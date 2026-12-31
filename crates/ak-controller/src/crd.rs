@@ -409,6 +409,11 @@ fn find<'a>(s: &'a State, group: &str, plural: &str) -> Option<&'a Crd> {
     s.crds.get(&name).or_else(|| crate::extres::find(&name))
 }
 
+/// 按组和复数名找 CRD（k8s_api.rs 用）
+pub fn by_group_plural<'a>(s: &'a State, group: &str, plural: &str) -> Option<&'a Crd> {
+    find(s, group, plural)
+}
+
 /// 按名字找 CRD，包括内置的扩展资源（`extres.rs`）。
 pub fn by_name<'a>(s: &'a State, name: &str) -> Option<&'a Crd> {
     s.crds.get(name).or_else(|| crate::extres::find(name))
@@ -1967,6 +1972,8 @@ pub fn handle(req: &Req, st: &Shared) -> Option<Resp> {
     if crd.version(&t.version).is_none() {
         return None;
     }
+    // 自定义资源只有 JSON（还有 YAML、CBOR）：客户端要 protobuf 时 api.rs 回 406（pbx.rs）
+    crate::pbx::mark_unstructured();
     if crd.namespaced != t.ns.is_some()
         && !(crd.namespaced && t.ns.is_none() && t.name.is_none() && req.method == "GET")
     {
@@ -2823,6 +2830,20 @@ pub fn watch<W: Write>(stream: &mut W, req: &Req, st: &Shared) -> std::io::Resul
     };
     if crd.version(&t.version).is_none() {
         return bad(stream);
+    }
+    // 要 protobuf 的事件流：kube-apiserver 协商到 protobuf（自定义资源的序列化器里有它），回 200 和
+    // protobuf 的事件流，第一个事件编不了（unstructured 的对象）就把流结束掉。这里一开始就结束
+    // （APIService 这类有 protobuf 编码的内置扩展资源照常）
+    if crate::api::wants_protobuf()
+        && crate::pbx::meta_target().is_none()
+        && !crate::pbx::known(&format!("{}/{}", crd.group, t.version), &crd.kind)
+    {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {};stream=watch\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            crate::pbx::MEDIA
+        )?;
+        return stream.flush();
     }
     if let Err(r) = check_fields(req, crd.version(&t.version)) {
         return crate::api::write_resp(stream, &r);

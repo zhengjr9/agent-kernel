@@ -59,7 +59,11 @@ jobs:
         run: ./scripts/k8s-work-test.sh
       - name: Kubernetes API machinery (ValidatingAdmissionPolicy, CRD conversion webhook, aggregated APIs, API Priority and Fairness, strict nested validation, CBOR)
         run: ./scripts/k8s-api-test.sh
-      - name: Kubernetes API machinery 2 (protobuf, server-side tables, field selectors, watch cache across restart and HA failover)
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: scripts/k8s-pb-probe/go.sum
+      - name: Kubernetes API machinery 2 (protobuf with client-go, server-side tables, field selectors, watch cache across restart and HA failover)
         run: ./scripts/k8s-machinery-test.sh
       - name: download etcd 3.6.4 for etcdctl (sha256 checked)
         run: |

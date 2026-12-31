@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Kubernetes API 机制的测试（官方 kubectl + curl）：
 # - protobuf：kubectl 的 typed 客户端（describe、create、events -w）收发 application/vnd.kubernetes.protobuf，
-#   回答、列表、错误和 watch 事件流都是 protobuf；没有 protobuf 编码的类型（自定义资源）只收 protobuf 时 406；
-#   pb.rs 没有手写解码的类型（PriorityClass）的 protobuf 请求体也能建
+#   回答、列表、错误和 watch 事件流都是 protobuf；自定义资源和 kube-apiserver 一样只有 JSON（protobuf 在前时
+#   406，回答是 protobuf 的 Status）；pb.rs 没有手写解码的类型（PriorityClass）的 protobuf 请求体也能建；
+#   scripts/k8s-pb-probe（真正的 client-go）：CRD、APIService 的 protobuf，protobuf 的 Table 不能用，
+#   metadata 客户端的 PartialObjectMetadata
 # - 表格：kubectl get 的列和 kube-apiserver 一样，akd 自己的列在 -o wide 里
 # - 字段选择器：每种资源只认 Kubernetes 注册的字段，别的回 400；默认值（spec.restartPolicy=Always）照样匹配；
 #   自定义资源只认 CRD 的 selectableFields
@@ -98,7 +100,18 @@ sleep 1
 "${C[@]}" -D "$D/h" -o /dev/null -H 'Accept: application/vnd.kubernetes.protobuf' "http://$API/apis/ex.test/v1/namespaces/default/widgets"
 grep -qi "^HTTP/1.1 406" "$D/h" && pass "a custom resource accepted only as protobuf answers 406" || fail "406: $(cat "$D/h")"
 "${C[@]}" -D "$D/h" -o /dev/null -H 'Accept: application/vnd.kubernetes.protobuf, */*' "http://$API/apis/ex.test/v1/namespaces/default/widgets"
-grep -qi "content-type: application/json" "$D/h" && pass "with */* the custom resource falls back to JSON" || fail "cr json: $(cat "$D/h")"
+grep -qi "^HTTP/1.1 406" "$D/h" && grep -qi "content-type: application/vnd.kubernetes.protobuf" "$D/h" \
+  && pass "protobuf before */* is still 406 for a custom resource, as a protobuf Status (kube-apiserver negotiates protobuf first)" || fail "cr pb */*: $(cat "$D/h")"
+"${C[@]}" -D "$D/h" -o /dev/null -H 'Accept: application/json, application/vnd.kubernetes.protobuf' "http://$API/apis/ex.test/v1/namespaces/default/widgets"
+grep -qi "content-type: application/json" "$D/h" && pass "with JSON first the custom resource is JSON" || fail "cr json: $(cat "$D/h")"
+# 真正的 client-go（v0.35.0）：apiextensions / apiregistration 的 protobuf、自定义资源的 406 和 400、
+# protobuf 的 Table 不能用、metadata 客户端（PartialObjectMetadata）
+if command -v go >/dev/null; then
+  (cd scripts/k8s-pb-probe && go build -o "$D/k8s-pb-probe" .) || fail "build scripts/k8s-pb-probe"
+  "$D/k8s-pb-probe" "http://$API" || fail "client-go protobuf probe"
+else
+  echo "  SKIP client-go protobuf probe (no Go toolchain)"
+fi
 (kubectl -v=8 events -w --request-timeout=6s >"$D/ev.out" 2>"$D/ev.err" || true) &
 sleep 1.5
 kubectl scale deployment web --replicas=2 >/dev/null

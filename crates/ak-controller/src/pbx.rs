@@ -58,6 +58,12 @@ enum Sp {
     Raw,
     /// 只有一个 `repeated items` 字段的切片类型（meta.v1.Verbs、ExtraValue）：JSON 里是数组
     List,
+    /// apiextensions 的 JSONSchemaPropsOrArray：JSON 里是 schema（字段 1）或 schema 的数组（字段 2）
+    OrArray,
+    /// JSONSchemaPropsOrBool：JSON 里是布尔（字段 1 `allows`）或 schema（字段 2，`allows` 是 true）
+    OrBool,
+    /// JSONSchemaPropsOrStringArray：JSON 里是 schema（字段 1）或字符串数组（字段 2）
+    OrStrArr,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +135,9 @@ fn table() -> &'static Table {
                 Some("intorstr") => Sp::IntOrStr,
                 Some("raw") => Sp::Raw,
                 Some("list") => Sp::List,
+                Some("orarray") => Sp::OrArray,
+                Some("orbool") => Sp::OrBool,
+                Some("orstrarr") => Sp::OrStrArr,
                 _ => Sp::None,
             };
             let mut fields = Vec::new();
@@ -190,6 +199,8 @@ fn pkg_of_group(group: &str) -> Option<&'static str> {
         "resource.k8s.io" => "resource",
         "meta.k8s.io" => "meta",
         "apidiscovery.k8s.io" => "apidiscovery",
+        "apiextensions.k8s.io" => "apiextensions",
+        "apiregistration.k8s.io" => "apiregistration",
         _ => return None,
     })
 }
@@ -394,6 +405,32 @@ fn enc_msg(m: usize, j: &Json) -> Option<Vec<u8>> {
             }
             return Some(out);
         }
+        Sp::OrArray | Sp::OrStrArr => {
+            // 字段 1 是 schema（对象），字段 2 是数组的元素
+            let (one, many) = (msg.fields.first()?, msg.fields.get(1)?);
+            match j {
+                Json::Obj(_) => enc_value(&mut out, one.num, &one.ty, j),
+                Json::Arr(a) => {
+                    for x in a {
+                        enc_value(&mut out, many.num, &many.ty, x);
+                    }
+                }
+                _ => return None,
+            }
+            return Some(out);
+        }
+        Sp::OrBool => {
+            let (allows, schema) = (msg.fields.first()?, msg.fields.get(1)?);
+            match j {
+                Json::Bool(b) => enc_scalar(&mut out, allows.num, Sc::Bool, &Json::Bool(*b)),
+                Json::Obj(_) => {
+                    enc_scalar(&mut out, allows.num, Sc::Bool, &Json::Bool(true));
+                    enc_value(&mut out, schema.num, &schema.ty, j);
+                }
+                _ => return None,
+            }
+            return Some(out);
+        }
         Sp::None => {}
     }
     let Json::Obj(_) = j else { return None };
@@ -485,6 +522,214 @@ pub fn only(accept: &str) -> bool {
         && !a.contains("application/json")
         && !a.contains("*/*")
         && !a.contains("application/*")
+}
+
+/// 自定义资源在 kube-apiserver 里是 `*unstructured.Unstructured`，protobuf 的序列化器编不了它
+/// （apimachinery 的 errNotMarshalable）：回答 406 NotAcceptable，请求体 400
+pub fn not_marshalable(list: bool) -> String {
+    format!(
+        "object *unstructured.Unstructured{} does not implement the protobuf marshalling interface and cannot be encoded to a protobuf message",
+        if list { "List" } else { "" }
+    )
+}
+
+thread_local! {
+    /// 这次请求的回答是自定义资源（crd.rs 设，`write_resp` 取走）
+    static UNSTRUCTURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 这次请求由自定义资源的处理程序回答（回答里的对象是 unstructured 的）
+pub fn mark_unstructured() {
+    UNSTRUCTURED.with(|u| u.set(true));
+}
+
+/// 取走 [`mark_unstructured`] 的标记
+pub fn take_unstructured() -> bool {
+    UNSTRUCTURED.with(|u| u.replace(false))
+}
+
+/// kube-apiserver 编码自定义资源失败时的回答：protobuf 的 meta.v1.Status（406 NotAcceptable），
+/// 和 apiserver 的 `SerializeObject` 一样用同一个（protobuf）编码器写出错误
+pub fn not_marshalable_status(list: bool) -> Vec<u8> {
+    let st = crate::json::Obj::new()
+        .s("kind", "Status")
+        .s("apiVersion", "v1")
+        .raw("metadata", "{}")
+        .s("status", "Failure")
+        .s("message", &not_marshalable(list))
+        .s("reason", "NotAcceptable")
+        .n("code", 406)
+        .finish();
+    encode_text(&st).unwrap_or_default()
+}
+
+thread_local! {
+    /// 这次请求要的元数据转换（`as=PartialObjectMetadata[List]`）：(kind, 版本)
+    static META: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 按规整过的 Accept 记下这次请求要不要只回元数据（第一项是 `as=PartialObjectMetadata` /
+/// `as=PartialObjectMetadataList;g=meta.k8s.io`，metadata 客户端和垃圾回收器这样要）
+pub fn set_meta_target(accept: &str) {
+    let t = accept_clauses(accept)
+        .into_iter()
+        .next()
+        .and_then(|(_, p, _)| {
+            let get = |k: &str| p.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+            let kind = get("as")?;
+            (kind.starts_with("PartialObjectMetadata")
+                && get("g").as_deref() == Some("meta.k8s.io"))
+            .then(|| (kind, get("v").unwrap_or_else(|| "v1".into())))
+        });
+    META.with(|m| *m.borrow_mut() = t);
+}
+
+/// 这次请求要的元数据转换（没有时 None）
+pub fn meta_target() -> Option<(String, String)> {
+    META.with(|m| m.borrow().clone())
+}
+
+fn partial(meta: Option<&Json>, version: &str) -> Json {
+    Json::Obj(vec![
+        ("kind".into(), Json::Str("PartialObjectMetadata".into())),
+        (
+            "apiVersion".into(),
+            Json::Str(format!("meta.k8s.io/{version}")),
+        ),
+        (
+            "metadata".into(),
+            meta.cloned().unwrap_or(Json::Obj(vec![])),
+        ),
+    ])
+}
+
+/// 回答（JSON 的对象或列表）按 `as=PartialObjectMetadata[List]` 转成只有元数据的样子，和
+/// kube-apiserver 的 `asPartialObjectMetadata[List]` 一样；Status 不转。要了对象却是列表（或者反过来）
+/// 时 Err（406 的消息）。
+pub fn as_partial(body: &str, kind: &str, version: &str) -> Result<Option<String>, String> {
+    let Ok(j) = Json::parse(body) else {
+        return Ok(None);
+    };
+    if j.get("kind").and_then(Json::str) == Some("Status") {
+        return Ok(None);
+    }
+    let list = j.get("items").is_some_and(|i| matches!(i, Json::Arr(_)));
+    let tname = j.get("kind").and_then(Json::str).unwrap_or("object");
+    match (kind, list) {
+        ("PartialObjectMetadata", false) => Ok(Some(partial(j.get("metadata"), version).to_string())),
+        ("PartialObjectMetadataList", true) => {
+            let items: Vec<Json> = j
+                .get("items")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|x| partial(x.get("metadata"), version))
+                .collect();
+            Ok(Some(
+                Json::Obj(vec![
+                    ("kind".into(), Json::Str("PartialObjectMetadataList".into())),
+                    ("apiVersion".into(), Json::Str(format!("meta.k8s.io/{version}"))),
+                    (
+                        "metadata".into(),
+                        j.get("metadata").cloned().unwrap_or(Json::Obj(vec![])),
+                    ),
+                    ("items".into(), Json::Arr(items)),
+                ])
+                .to_string(),
+            ))
+        }
+        ("PartialObjectMetadata", true) => Err(format!(
+            "you requested PartialObjectMetadata, but the requested object is a list ({tname})"
+        )),
+        ("PartialObjectMetadataList", false) => Err(format!(
+            "you requested PartialObjectMetadataList, but the requested object is not a list ({tname})"
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// watch 事件里的对象：要元数据时转成 PartialObjectMetadata
+pub fn partial_event(obj: &str) -> Option<String> {
+    let (_, v) = meta_target()?;
+    as_partial(obj, "PartialObjectMetadata", &v).ok().flatten()
+}
+
+/// Accept 里的一项：(媒体类型, 参数, 原文)
+fn accept_clauses(accept: &str) -> Vec<(String, Vec<(String, String)>, String)> {
+    let mut out: Vec<(f64, usize, (String, Vec<(String, String)>, String))> = Vec::new();
+    for (i, c) in accept.split(',').enumerate() {
+        let c = c.trim();
+        if c.is_empty() {
+            continue;
+        }
+        let mut parts = c.split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0;
+        let mut params = Vec::new();
+        for p in parts {
+            let Some((k, v)) = p.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (
+                k.trim().to_ascii_lowercase(),
+                v.trim().trim_matches('"').to_string(),
+            );
+            if k == "q" {
+                q = v.parse().unwrap_or(1.0);
+            } else {
+                params.push((k, v));
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        out.push((q, i, (media, params, c.to_string())));
+    }
+    // 和 goautoneg 一样按 q 从大到小、同样的 q 时具体的类型在通配符前面（排序是稳定的）
+    let spec = |m: &str| -> u8 {
+        match m {
+            "*/*" => 0,
+            m if m.ends_with("/*") => 1,
+            _ => 2,
+        }
+    };
+    out.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(spec(&b.2 .0).cmp(&spec(&a.2 .0)))
+            .then(a.1.cmp(&b.1))
+    });
+    out.into_iter().map(|x| x.2).collect()
+}
+
+/// 资源路径上的 Accept 按 kube-apiserver 的协商规整一遍（`negotiation.NegotiateMediaTypeOptions`
+/// 和 `RequestScope.AllowsMediaTypeTransform`）：
+/// - 按 q 和具体程度排好；
+/// - `as=Table` 只能是 JSON / YAML：protobuf 的 Table（`application/vnd.kubernetes.protobuf;as=Table`）
+///   这一项去掉（Kubernetes 的 Table 没有 protobuf 编码，`meta.v1.Table` 不在 generated.proto 里）；
+/// - 协商只看第一个能用的项：它不要转换（没有 `as=`）时，后面要表格的项也去掉（回答是对象本身）。
+///
+/// 一项都不剩时返回 None（406）。没有 Accept 时原样返回。
+pub fn normalize_accept(accept: &str) -> Option<String> {
+    if accept.trim().is_empty() {
+        return Some(String::new());
+    }
+    let mut kept: Vec<(String, Vec<(String, String)>, String)> = accept_clauses(accept)
+        .into_iter()
+        .filter(|(m, p, _)| {
+            let table = p.iter().any(|(k, v)| k == "as" && v == "Table");
+            !(table && m == MEDIA)
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    if !kept[0].1.iter().any(|(k, _)| k == "as") {
+        let first = kept.remove(0);
+        kept.retain(|(_, p, _)| !p.iter().any(|(k, v)| k == "as" && v == "Table"));
+        kept.insert(0, first);
+    }
+    Some(kept.into_iter().map(|c| c.2).collect::<Vec<_>>().join(","))
 }
 
 // ------------------------------------------------------------------ 解码
@@ -684,6 +929,35 @@ fn dec_msg(m: usize, b: &[u8]) -> Result<Json, String> {
                 }
             }
             return Ok(Json::Arr(out));
+        }
+        Sp::OrArray | Sp::OrStrArr | Sp::OrBool => {
+            // 和 Go 的 MarshalJSON 一样：OrArray / OrStrArr 有数组元素时是数组，否则是 schema；
+            // OrBool 有 schema 时是 schema，否则是 `allows`
+            let (Some(a), Some(b)) = (msg.fields.first(), msg.fields.get(1)) else {
+                return Ok(Json::Null);
+            };
+            let (schema_f, other) = if msg.sp == Sp::OrBool { (b, a) } else { (a, b) };
+            let schema = match get_bytes(schema_f.num) {
+                Some(x) => Some(
+                    dec_value(&schema_f.ty, W::Bytes(x))?
+                        .pop()
+                        .unwrap_or(Json::Null),
+                ),
+                None => None,
+            };
+            if msg.sp == Sp::OrBool {
+                return Ok(schema.unwrap_or(Json::Bool(get_int(other.num) != 0)));
+            }
+            let mut items = Vec::new();
+            for (n, w) in &wf {
+                if *n == other.num {
+                    items.extend(dec_value(&other.ty, *w)?);
+                }
+            }
+            if !items.is_empty() {
+                return Ok(Json::Arr(items));
+            }
+            return Ok(schema.unwrap_or(Json::Null));
         }
         Sp::None => {}
     }
@@ -1139,5 +1413,96 @@ mod tests {
         ));
         assert!(only("application/vnd.kubernetes.protobuf"));
         assert!(!only("application/vnd.kubernetes.protobuf, */*"));
+    }
+
+    #[test]
+    fn apiextensions_and_apiregistration_round_trip() {
+        let crd = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"widgets.ex.test","uid":"u","resourceVersion":"7","creationTimestamp":"2024-01-01T00:00:00Z"},"spec":{"group":"ex.test","names":{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList","shortNames":["wd"]},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"properties":{"spec":{"type":"object","required":["color"],"properties":{"color":{"type":"string","enum":["red","blue"],"default":"red"},"size":{"type":"integer","minimum":1,"maximum":10.5},"tags":{"type":"array","items":{"type":"string"},"x-kubernetes-list-type":"set"},"pair":{"type":"array","items":[{"type":"string"},{"type":"integer"}]},"extra":{"type":"object","additionalProperties":{"type":"string"}},"free":{"type":"object","additionalProperties":false},"dep":{"type":"object","dependencies":{"a":["b","c"],"d":{"type":"object"}}}},"x-kubernetes-validations":[{"rule":"self.size > 0","message":"positive"}]}}}},"subresources":{"status":{},"scale":{"specReplicasPath":".spec.size","statusReplicasPath":".status.size"}},"additionalPrinterColumns":[{"name":"Color","type":"string","jsonPath":".spec.color"}]}],"conversion":{"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],"clientConfig":{"url":"https://x/convert","caBundle":"AAEC"}}}},"status":{"acceptedNames":{"plural":"widgets","kind":"Widget"},"storedVersions":["v1"],"conditions":[{"type":"Established","status":"True","lastTransitionTime":"2024-01-01T00:00:01Z","reason":"InitialNamesAccepted","message":"ok"}]}}"#;
+        let j = roundtrip(crd);
+        let want = Json::parse(crd).unwrap();
+        // 字段的顺序按消息表，比较时不管顺序
+        fn canon(j: &Json) -> Json {
+            match j {
+                Json::Obj(o) => {
+                    let mut v: Vec<(String, Json)> =
+                        o.iter().map(|(k, x)| (k.clone(), canon(x))).collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    Json::Obj(v)
+                }
+                Json::Arr(a) => Json::Arr(a.iter().map(canon).collect()),
+                x => x.clone(),
+            }
+        }
+        let path = |j: &Json, p: &[&str]| j.at(p).map(canon);
+        for p in [
+            &["spec", "versions"][..],
+            &["spec", "conversion"],
+            &["spec", "names"],
+            &["status"],
+        ] {
+            assert_eq!(path(&j, p), path(&want, p), "{p:?}");
+        }
+        assert_eq!(
+            j.at(&["metadata", "name"]).unwrap().str(),
+            Some("widgets.ex.test")
+        );
+        let svc = r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1.ext.test"},"spec":{"group":"ext.test","version":"v1","service":{"namespace":"default","name":"ext","port":443},"insecureSkipTLSVerify":true,"groupPriorityMinimum":1000,"versionPriority":15},"status":{"conditions":[{"type":"Available","status":"True","lastTransitionTime":"2024-01-01T00:00:00Z","reason":"Passed","message":"all checks passed"}]}}"#;
+        let j = roundtrip(svc);
+        let want = Json::parse(svc).unwrap();
+        assert_eq!(path(&j, &["spec"]), path(&want, &["spec"]));
+        assert_eq!(path(&j, &["status"]), path(&want, &["status"]));
+        assert!(known(
+            "apiextensions.k8s.io/v1",
+            "CustomResourceDefinitionList"
+        ));
+        assert!(known("apiregistration.k8s.io/v1", "APIServiceList"));
+        // Kubernetes 的 Table 没有 protobuf 编码
+        assert!(!known("meta.k8s.io/v1", "Table"));
+    }
+
+    #[test]
+    fn accept_negotiation_like_the_apiserver() {
+        // kubectl get 的表格请求原样
+        let k = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
+        assert_eq!(normalize_accept(k).unwrap(), k);
+        // protobuf 的表格不能用：跳到下一项，回答是对象本身
+        let a = normalize_accept(
+            "application/vnd.kubernetes.protobuf;as=Table;v=v1;g=meta.k8s.io, application/json",
+        )
+        .unwrap();
+        assert_eq!(a, "application/json");
+        assert!(normalize_accept(
+            "application/vnd.kubernetes.protobuf;as=Table;v=v1;g=meta.k8s.io"
+        )
+        .is_none());
+        // 第一项不要转换：后面的表格项不算
+        let a = normalize_accept(
+            "application/vnd.kubernetes.protobuf, application/json;as=Table;g=meta.k8s.io;v=v1",
+        )
+        .unwrap();
+        assert_eq!(a, "application/vnd.kubernetes.protobuf");
+        // q 值和通配符的顺序
+        let a = normalize_accept(
+            "*/*;q=0.5, application/json;q=0.8, application/vnd.kubernetes.protobuf",
+        )
+        .unwrap();
+        assert!(wanted(&a), "{a}");
+        let a = normalize_accept("application/vnd.kubernetes.protobuf;q=0.5, application/json")
+            .unwrap();
+        assert!(!wanted(&a), "{a}");
+        // PartialObjectMetadata 可以是 protobuf
+        let pm = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
+        assert_eq!(normalize_accept(pm).unwrap(), pm);
+        assert_eq!(normalize_accept("").unwrap(), "");
+        // 自定义资源编不了时的 406：protobuf 的 Status
+        let st = decode_object(&not_marshalable_status(true)).unwrap();
+        assert_eq!(st.get("code").unwrap().i64(), Some(406));
+        assert_eq!(st.get("reason").unwrap().str(), Some("NotAcceptable"));
+        assert!(st
+            .get("message")
+            .unwrap()
+            .str()
+            .unwrap()
+            .contains("*unstructured.UnstructuredList does not implement"));
     }
 }

@@ -1,4 +1,4 @@
-# 由 scripts/gen-pbschema.py 从 k8s.io/api 和 k8s.io/apimachinery v0.35.0 生成，不要手改
+# 由 scripts/gen-pbschema.py 从 k8s.io/api、k8s.io/apimachinery、k8s.io/apiextensions-apiserver 和 k8s.io/kube-aggregator v0.35.0 生成，不要手改
 admission/v1.AdmissionRequest uid=1:s kind=2:meta/v1.GroupVersionKind resource=3:meta/v1.GroupVersionResource ~subResource=4:s requestKind=13:meta/v1.GroupVersionKind requestResource=14:meta/v1.GroupVersionResource ~requestSubResource=15:s ~name=5:s ~namespace=6:s operation=7:s userInfo=8:authentication/v1.UserInfo object=9:runtime.RawExtension oldObject=10:runtime.RawExtension dryRun=11:b options=12:runtime.RawExtension
 admission/v1.AdmissionResponse uid=1:s allowed=2:b status=3:meta/v1.Status ~patch=4:y patchType=5:s auditAnnotations=6:{s} *warnings=7:s
 admission/v1.AdmissionReview request=1:admission/v1.AdmissionRequest response=2:admission/v1.AdmissionResponse
@@ -607,3 +607,36 @@ runtime.Unknown ^typeMeta=1:runtime.TypeMeta -=2:y contentEncoding=3:s contentTy
 intstr.IntOrString!intorstr type=1:i64 intVal=2:i32 strVal=3:s
 resource.Quantity!quantity string=1:s
 resource.QuantityValue string=1:s
+apiextensions/v1.ConversionRequest uid=1:s desiredAPIVersion=2:s *objects=3:runtime.RawExtension
+apiextensions/v1.ConversionResponse uid=1:s *convertedObjects=2:runtime.RawExtension result=3:meta/v1.Status
+apiextensions/v1.ConversionReview request=1:apiextensions/v1.ConversionRequest response=2:apiextensions/v1.ConversionResponse
+apiextensions/v1.CustomResourceColumnDefinition name=1:s type=2:s ~format=3:s ~description=4:s ~priority=5:i32 jsonPath=6:s
+apiextensions/v1.CustomResourceConversion strategy=1:s webhook=2:apiextensions/v1.WebhookConversion
+apiextensions/v1.CustomResourceDefinition metadata=1:meta/v1.ObjectMeta spec=2:apiextensions/v1.CustomResourceDefinitionSpec status=3:apiextensions/v1.CustomResourceDefinitionStatus
+apiextensions/v1.CustomResourceDefinitionCondition type=1:s status=2:s lastTransitionTime=3:meta/v1.Time ~reason=4:s ~message=5:s ~observedGeneration=6:i64
+apiextensions/v1.CustomResourceDefinitionList metadata=1:meta/v1.ListMeta *items=2:apiextensions/v1.CustomResourceDefinition
+apiextensions/v1.CustomResourceDefinitionNames plural=1:s ~singular=2:s *shortNames=3:s kind=4:s ~listKind=5:s *categories=6:s
+apiextensions/v1.CustomResourceDefinitionSpec group=1:s names=3:apiextensions/v1.CustomResourceDefinitionNames scope=4:s *versions=7:apiextensions/v1.CustomResourceDefinitionVersion conversion=9:apiextensions/v1.CustomResourceConversion ~preserveUnknownFields=10:b
+apiextensions/v1.CustomResourceDefinitionStatus *conditions=1:apiextensions/v1.CustomResourceDefinitionCondition acceptedNames=2:apiextensions/v1.CustomResourceDefinitionNames *storedVersions=3:s ~observedGeneration=4:i64
+apiextensions/v1.CustomResourceDefinitionVersion name=1:s served=2:b storage=3:b ~deprecated=7:b deprecationWarning=8:s schema=4:apiextensions/v1.CustomResourceValidation subresources=5:apiextensions/v1.CustomResourceSubresources *additionalPrinterColumns=6:apiextensions/v1.CustomResourceColumnDefinition *selectableFields=9:apiextensions/v1.SelectableField
+apiextensions/v1.CustomResourceSubresourceScale specReplicasPath=1:s statusReplicasPath=2:s labelSelectorPath=3:s
+apiextensions/v1.CustomResourceSubresourceStatus
+apiextensions/v1.CustomResourceSubresources status=1:apiextensions/v1.CustomResourceSubresourceStatus scale=2:apiextensions/v1.CustomResourceSubresourceScale
+apiextensions/v1.CustomResourceValidation openAPIV3Schema=1:apiextensions/v1.JSONSchemaProps
+apiextensions/v1.ExternalDocumentation ~description=1:s ~url=2:s
+apiextensions/v1.JSON!raw -=1:y
+apiextensions/v1.JSONSchemaProps ~id=1:s ~$schema=2:s $ref=3:s ~description=4:s ~type=5:s ~format=6:s ~title=7:s default=8:apiextensions/v1.JSON maximum=9:d ~exclusiveMaximum=10:b minimum=11:d ~exclusiveMinimum=12:b maxLength=13:i64 minLength=14:i64 ~pattern=15:s maxItems=16:i64 minItems=17:i64 ~uniqueItems=18:b multipleOf=19:d *enum=20:apiextensions/v1.JSON maxProperties=21:i64 minProperties=22:i64 *required=23:s items=24:apiextensions/v1.JSONSchemaPropsOrArray *allOf=25:apiextensions/v1.JSONSchemaProps *oneOf=26:apiextensions/v1.JSONSchemaProps *anyOf=27:apiextensions/v1.JSONSchemaProps not=28:apiextensions/v1.JSONSchemaProps properties=29:{apiextensions/v1.JSONSchemaProps} additionalProperties=30:apiextensions/v1.JSONSchemaPropsOrBool patternProperties=31:{apiextensions/v1.JSONSchemaProps} dependencies=32:{apiextensions/v1.JSONSchemaPropsOrStringArray} additionalItems=33:apiextensions/v1.JSONSchemaPropsOrBool definitions=34:{apiextensions/v1.JSONSchemaProps} externalDocs=35:apiextensions/v1.ExternalDocumentation example=36:apiextensions/v1.JSON ~nullable=37:b x-kubernetes-preserve-unknown-fields=38:b ~x-kubernetes-embedded-resource=39:b ~x-kubernetes-int-or-string=40:b *x-kubernetes-list-map-keys=41:s x-kubernetes-list-type=42:s x-kubernetes-map-type=43:s *x-kubernetes-validations=44:apiextensions/v1.ValidationRule
+apiextensions/v1.JSONSchemaPropsOrArray!orarray schema=1:apiextensions/v1.JSONSchemaProps *jSONSchemas=2:apiextensions/v1.JSONSchemaProps
+apiextensions/v1.JSONSchemaPropsOrBool!orbool allows=1:b schema=2:apiextensions/v1.JSONSchemaProps
+apiextensions/v1.JSONSchemaPropsOrStringArray!orstrarr schema=1:apiextensions/v1.JSONSchemaProps *property=2:s
+apiextensions/v1.SelectableField jsonPath=1:s
+apiextensions/v1.ServiceReference namespace=1:s name=2:s path=3:s port=4:i32
+apiextensions/v1.ValidationRule rule=1:s ~message=2:s ~messageExpression=3:s reason=4:s ~fieldPath=5:s optionalOldSelf=6:b
+apiextensions/v1.WebhookClientConfig url=3:s service=1:apiextensions/v1.ServiceReference ~caBundle=2:y
+apiextensions/v1.WebhookConversion clientConfig=2:apiextensions/v1.WebhookClientConfig *conversionReviewVersions=3:s
+apiregistration/v1.APIService metadata=1:meta/v1.ObjectMeta spec=2:apiregistration/v1.APIServiceSpec status=3:apiregistration/v1.APIServiceStatus
+apiregistration/v1.APIServiceCondition type=1:s status=2:s lastTransitionTime=3:meta/v1.Time ~reason=4:s ~message=5:s
+apiregistration/v1.APIServiceList metadata=1:meta/v1.ListMeta *items=2:apiregistration/v1.APIService
+apiregistration/v1.APIServiceSpec service=1:apiregistration/v1.ServiceReference ~group=2:s ~version=3:s ~insecureSkipTLSVerify=4:b ~caBundle=5:y groupPriorityMinimum=7:i32 versionPriority=8:i32
+apiregistration/v1.APIServiceStatus *conditions=1:apiregistration/v1.APIServiceCondition
+apiregistration/v1.ServiceReference ~namespace=1:s ~name=2:s port=3:i32

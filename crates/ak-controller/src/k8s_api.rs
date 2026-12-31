@@ -4337,6 +4337,20 @@ pub fn route(req: &Req, st: &Shared) -> Resp {
                 route(&r, st)
             }
             Some(Err(e)) => status_err(400, "BadRequest", &e),
+            // 自定义资源的 protobuf 请求体：kube-apiserver 解不成 unstructured 的对象，回 400
+            // （`transformDecodeError` 的写法）
+            None if custom_kind(req, st).is_some() => {
+                let kind = crate::pb::kind_of(&req.raw).unwrap_or_default();
+                let (version, crd_kind) = custom_kind(req, st).unwrap_or_default();
+                status_err(
+                    400,
+                    "BadRequest",
+                    &format!(
+                        "{kind} in version \"{version}\" cannot be handled as a {crd_kind}: {}",
+                        crate::pbx::not_marshalable(false)
+                    ),
+                )
+            }
             // 这里不认识的资源（ResourceQuota 这类）：交给下面的路由回 404
             None if parse_path(&req.path).is_none() => status_err(
                 404,
@@ -5423,7 +5437,7 @@ pub(crate) fn watch_loop<W: Write>(
     let ident = |v: &View| (v.ns.clone(), v.name.clone());
     // protobuf 的事件流（pbx.rs）：客户端要 protobuf、这类资源有 protobuf 编码、不是表格时
     let pb = crate::api::wants_protobuf()
-        && crate::pbx::known(api, kind_name)
+        && (crate::pbx::known(api, kind_name) || crate::pbx::meta_target().is_some())
         && !req.accept.contains("as=Table");
     WATCH_PB.with(|w| w.set(pb));
     let ctype = if pb {
@@ -5596,7 +5610,19 @@ thread_local! {
     static WATCH_PB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// 请求的路径是一个自定义资源：(版本, CRD 的 kind)
+fn custom_kind(req: &Req, st: &Shared) -> Option<(String, String)> {
+    let t = crate::crd::parse_path(&req.path)?;
+    let s = st.lock().unwrap();
+    let crd = crate::crd::by_group_plural(&s, &t.group, &t.plural)?;
+    crd.version(&t.version)?;
+    Some((t.version.clone(), crd.kind.clone()))
+}
+
 fn send_event<W: Write>(stream: &mut W, kind: &str, obj: &str) -> std::io::Result<()> {
+    // metadata 客户端的 watch（`as=PartialObjectMetadata`，pbx.rs）：事件里只有元数据（书签照样）
+    let partial = crate::pbx::partial_event(obj);
+    let obj = partial.as_deref().unwrap_or(obj);
     if WATCH_PB.with(|w| w.get()) {
         if let Some(f) = crate::pbx::watch_frame(kind, obj) {
             write!(stream, "{:x}\r\n", f.len())?;

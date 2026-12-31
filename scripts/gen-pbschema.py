@@ -2,8 +2,9 @@
 """从 k8s.io/api 和 k8s.io/apimachinery 的源码（generated.proto 和 Go 的结构体标签）生成
 crates/ak-controller/src/pbschema.txt：akd 的 protobuf 编解码（pbx.rs）用的消息表。
 
-用法：python3 -I scripts/gen-pbschema.py <解开 k8s.io/api 模块的目录> <解开 apimachinery 模块的目录> > crates/ak-controller/src/pbschema.txt
-模块的源码包可以从 Go 模块代理下（https://proxy.golang.org/k8s.io/api/@v/v0.35.0.zip）。
+用法：python3 -I scripts/gen-pbschema.py <k8s.io/api 的目录> <apimachinery 的目录> <apiextensions-apiserver 的目录> <kube-aggregator 的目录> > crates/ak-controller/src/pbschema.txt
+（都是解开的模块源码包，可以从 Go 模块代理下，比如 https://proxy.golang.org/k8s.io/api/@v/v0.35.0.zip；
+后两个给出 apiextensions.k8s.io/v1 和 apiregistration.k8s.io/v1 的消息，可以不给。）
 
 输出一行一个消息：`包.名字[!特殊] 字段 字段 …`，字段是 `json名=号:类型`，`*` 开头是 repeated，
 `^` 开头是 Go 的 `json:",inline"`（字段直接放在外层），`~` 开头是解码时零值省掉（omitempty 的非指针标量）；类型是 s（string）、i32、i64、u32、u64、b（bool）、
@@ -35,7 +36,15 @@ SPECIAL = {
     "resource.Quantity": "quantity",
     "intstr.IntOrString": "intorstr",
     "runtime.RawExtension": "raw",
+    # apiextensions 的 JSON（原样的 JSON 值）和 JSON schema 里“对象或数组 / 布尔”的写法
+    "apiextensions/v1.JSON": "raw",
+    "apiextensions/v1.JSONSchemaPropsOrArray": "orarray",
+    "apiextensions/v1.JSONSchemaPropsOrBool": "orbool",
+    "apiextensions/v1.JSONSchemaPropsOrStringArray": "orstrarr",
 }
+# 不在 k8s.io/api 里的组：模块里的目录 → 消息表里的包名
+EXT = {"pkg/apis/apiextensions/v1": "apiextensions/v1"}
+AGG = {"pkg/apis/apiregistration/v1": "apiregistration/v1"}
 SCALAR = {
     "string": "s", "int32": "i32", "int64": "i64", "uint32": "u32", "uint64": "u64",
     "bool": "b", "bytes": "y", "double": "d", "float": "f",
@@ -49,6 +58,10 @@ def pkg_of(proto_pkg):
     if p.startswith("k8s.io.apimachinery."):
         rest = p[len("k8s.io.apimachinery."):].replace(".", "/")
         return MACH.get(rest)
+    if p.startswith("k8s.io.apiextensions_apiserver."):
+        return EXT.get(p[len("k8s.io.apiextensions_apiserver."):].replace(".", "/"))
+    if p.startswith("k8s.io.kube_aggregator."):
+        return AGG.get(p[len("k8s.io.kube_aggregator."):].replace(".", "/"))
     return None
 
 
@@ -115,7 +128,10 @@ def main():
     api, mach = sys.argv[1], sys.argv[2]
     files = [(os.path.join(api, p), p) for p in PKGS]
     files += [(os.path.join(mach, d), q) for d, q in MACH.items()]
-    print("# 由 scripts/gen-pbschema.py 从 k8s.io/api 和 k8s.io/apimachinery v0.35.0 生成，不要手改")
+    if len(sys.argv) > 4:
+        files += [(os.path.join(sys.argv[3], d), q) for d, q in EXT.items()]
+        files += [(os.path.join(sys.argv[4], d), q) for d, q in AGG.items()]
+    print("# 由 scripts/gen-pbschema.py 从 k8s.io/api、k8s.io/apimachinery、k8s.io/apiextensions-apiserver 和 k8s.io/kube-aggregator v0.35.0 生成，不要手改")
     for d, short in files:
         proto = os.path.join(d, "generated.proto")
         if not os.path.exists(proto):
