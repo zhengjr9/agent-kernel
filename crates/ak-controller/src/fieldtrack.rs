@@ -8,23 +8,44 @@
 //! 和 `track.rs` 一样，记下的是“可能改了”（拿了 `&mut` 没改也算），多记只多序列化一个字段，漏记才会错，
 //! 而漏记在编译时就被挡住了（没有 `&mut T` 就改不了）。新建的、拷贝出来的都记成改过（不知道和谁比）。
 //! 提交以后由取走记录的一方清掉（[`Tr::take_dirty`]）。`==`、`Debug` 只看里面的值。
+//!
+//! 和 `Tracked` 一样记两份（[`Ch`]）：高可用的主副本和 `--data-dir` 的增量日志各取各的。
+use crate::track::Ch;
 use std::ops::{Deref, DerefMut};
+
+/// 两份记录都是“改过”
+const BOTH: u8 = 0b11;
 
 pub struct Tr<T> {
     v: T,
-    dirty: bool,
+    /// 第 0 位：高可用（`Ch::Ha`），第 1 位：增量日志（`Ch::Log`）
+    dirty: u8,
+}
+
+fn bit(ch: Ch) -> u8 {
+    match ch {
+        Ch::Ha => 1,
+        Ch::Log => 2,
+    }
 }
 
 impl<T> Tr<T> {
     pub fn new(v: T) -> Tr<T> {
-        Tr { v, dirty: true }
+        Tr { v, dirty: BOTH }
     }
-    /// 上次取走以后可能改过（取走以后清掉）
+    /// 上次取走以后可能改过（高可用的那一份；取走以后清掉）
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::replace(&mut self.dirty, false)
+        self.take_dirty_ch(Ch::Ha)
+    }
+    /// 上次取走以后可能改过（`ch` 的那一份；取走以后清掉）
+    pub fn take_dirty_ch(&mut self, ch: Ch) -> bool {
+        let b = bit(ch);
+        let was = self.dirty & b != 0;
+        self.dirty &= !b;
+        was
     }
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty & bit(Ch::Ha) != 0
     }
     /// 不记录地改（只用于不影响序列化结果的地方）
     pub fn get_mut_unrecorded(&mut self) -> &mut T {
@@ -36,7 +57,7 @@ impl<T> Tr<T> {
     /// 换成新的值
     pub fn set(&mut self, v: T) {
         self.v = v;
-        self.dirty = true;
+        self.dirty = BOTH;
     }
 }
 
@@ -49,7 +70,7 @@ impl<T> Deref for Tr<T> {
 
 impl<T> DerefMut for Tr<T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.dirty = true;
+        self.dirty = BOTH;
         &mut self.v
     }
 }
@@ -125,5 +146,10 @@ mod tests {
         );
         t.get_mut_unrecorded().push('d');
         assert!(!t.is_dirty());
+        // 增量日志的那一份另外记着
+        assert!(t.take_dirty_ch(Ch::Log));
+        assert!(!t.take_dirty_ch(Ch::Log));
+        t.push('e');
+        assert!(t.take_dirty_ch(Ch::Log) && t.is_dirty());
     }
 }

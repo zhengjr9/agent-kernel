@@ -13,6 +13,7 @@ use crate::hstore::{
 use crate::json::{self, Json, Obj};
 use crate::k8s::{self, ConfigMap, Deployment, Job, PodTemplate, Secret, Service};
 use crate::state::{HookReg, Meta, Phase, State, Task};
+pub use crate::track::Ch;
 use crate::track::Tracked;
 use crate::Shared;
 use std::collections::BTreeMap;
@@ -109,6 +110,27 @@ pub struct Elems {
     pub order: Option<Vec<String>>,
     /// 只改了里面几个元素的对象（`custom`：一个 CRD 的自定义对象里改了的那几个）：键 → 改了的部分
     pub partial: Vec<(String, Partial)>,
+    /// 按顶层成员序列化的对象（Pod，见 `fieldtrack.rs`）：键 → 所有顶层成员（按快照里的顺序）。
+    /// 成员是 None 时它在这一份记录（`Ch`）上次取走以后没改过，没有序列化：用上次取走时的原文
+    pub members: Vec<(String, Vec<(&'static str, Option<String>)>)>,
+}
+
+/// 按顶层成员拼出整个对象的文本（成员都在时；和 `Obj` 写出来的一样）
+pub fn join_members(m: &[(&str, Option<String>)]) -> Option<String> {
+    let mut o = Obj::new();
+    for (k, v) in m {
+        o = o.raw(k, v.as_deref()?);
+    }
+    Some(o.finish())
+}
+
+/// 跟随者：拆开存的对象只改了几个顶层成员时只放这几个成员（Pod）
+pub struct PutMember {
+    /// 放这个成员时还要用到的别的成员（取已提交的样子，按顺序交给 `put`）
+    pub needs: fn(&str) -> &'static [&'static str],
+    /// (对象的键, 成员名, 新的值, `needs` 的那几个成员)；不认识、状态里没有这个对象时返回 false
+    /// （调用方拼出整个对象再放）
+    pub put: fn(&mut State, &str, &str, &Json, &[Option<Json>]) -> bool,
 }
 
 /// 一个对象里改了的数组元素（对象拆开存时一个元素一个键 `…/items[<身份>]`，见 `ha::split`）
@@ -128,8 +150,8 @@ pub enum Kind {
     Keyed {
         /// 整个字段（数组）
         full: fn(&State) -> String,
-        /// 拿走记下的改动，序列化改过的对象；`all` 时比较整个字段
-        take: fn(&mut State, bool) -> Elems,
+        /// 拿走 `Ch` 那一份记下的改动，序列化改过的对象；`all` 时比较整个字段
+        take: fn(&mut State, bool, Ch) -> Elems,
         /// 按键序列化一个对象（`Elems::partial` 用不上时整个写；没有这个对象时 None）
         one: fn(&State, &str) -> Option<String>,
         /// 丢掉记下的改动
@@ -146,6 +168,8 @@ pub enum Kind {
         put_item: Option<fn(&mut State, &str, &str, Option<&Json>) -> bool>,
         /// 现在的对象：键 → JSON（检查用）
         each: fn(&State) -> Vec<(String, String)>,
+        /// 跟随者：只放改了的顶层成员（只有 `pods` 有）
+        put_member: Option<PutMember>,
     },
 }
 
@@ -157,16 +181,18 @@ pub struct Field {
 fn take_elems<K: Ord + Clone, V>(
     t: &mut Tracked<K, V>,
     all: bool,
+    ch: Ch,
     key: fn(&K) -> String,
     ser: fn(&K, &V) -> String,
 ) -> Elems {
-    let d = t.take_dirt();
+    let d = t.take_dirt_ch(ch);
     if all || d.all {
         return Elems {
             all: true,
             changed: t.iter().map(|(k, v)| (key(k), Some(ser(k, v)))).collect(),
             order: Some(t.keys().map(key).collect()),
             partial: Vec::new(),
+            members: Vec::new(),
         };
     }
     Elems {
@@ -178,6 +204,54 @@ fn take_elems<K: Ord + Clone, V>(
             .collect(),
         order: d.members.then(|| t.keys().map(key).collect()),
         partial: Vec::new(),
+        members: Vec::new(),
+    }
+}
+
+/// `pods` 字段：Pod 记着哪个对象可能改了（`Tracked`），对象里 meta / spec / output 还各自记着可能改了没有
+/// （`fieldtrack::Tr`）。改过的 Pod 按顶层成员给出来，这一份记录上没改的 meta / spec / output 不序列化
+/// （`Elems::members` 里是 None），所以只改了 Pod 的状态时不碰它的程序、环境变量、标签和输出。
+fn take_pods(s: &mut State, all: bool, ch: Ch) -> Elems {
+    let d = s.tasks.take_dirt_ch(ch);
+    if all || d.all {
+        for t in s.tasks.values_mut_unrecorded() {
+            t.meta.take_dirty_ch(ch);
+            t.spec.take_dirty_ch(ch);
+            t.output.take_dirty_ch(ch);
+        }
+        return Elems {
+            all: true,
+            changed: s
+                .tasks
+                .iter()
+                .map(|(k, v)| (key_id(k), Some(pod_json(k, v))))
+                .collect(),
+            order: Some(s.tasks.keys().map(key_id).collect()),
+            partial: Vec::new(),
+            members: Vec::new(),
+        };
+    }
+    let mut changed = Vec::new();
+    let mut members = Vec::new();
+    for k in &d.keys {
+        match s.tasks.get_mut_unrecorded(k) {
+            None => changed.push((key_id(k), None)),
+            Some(t) => {
+                let fresh = [
+                    t.meta.take_dirty_ch(ch),
+                    t.spec.take_dirty_ch(ch),
+                    t.output.take_dirty_ch(ch),
+                ];
+                members.push((key_id(k), pod_parts(t, fresh)));
+            }
+        }
+    }
+    Elems {
+        all: false,
+        changed,
+        order: d.members.then(|| s.tasks.keys().map(key_id).collect()),
+        partial: Vec::new(),
+        members,
     }
 }
 
@@ -188,11 +262,11 @@ pub fn custom_item_id(k: &(String, String)) -> String {
 
 /// `custom` 字段：外层记着哪些 CRD 的对象可能改了，里层记着是哪几个对象；只序列化里层记下的对象
 /// （一个 CRD 下有几千个自定义对象时，改一个只序列化这一个）。里层全部改过（新的表、恢复的）时整个序列化。
-fn take_custom(s: &mut State, all: bool) -> Elems {
-    let d = s.custom.take_dirt();
+fn take_custom(s: &mut State, all: bool, ch: Ch) -> Elems {
+    let d = s.custom.take_dirt_ch(ch);
     if all || d.all {
         for m in s.custom.values_mut_unrecorded() {
-            m.take_dirt();
+            m.take_dirt_ch(ch);
         }
         return Elems {
             all: true,
@@ -203,6 +277,7 @@ fn take_custom(s: &mut State, all: bool) -> Elems {
                 .collect(),
             order: Some(s.custom.keys().map(key_name).collect()),
             partial: Vec::new(),
+            members: Vec::new(),
         };
     }
     let mut changed = Vec::new();
@@ -212,7 +287,7 @@ fn take_custom(s: &mut State, all: bool) -> Elems {
             changed.push((key_name(k), None));
             continue;
         };
-        let inner = m.take_dirt();
+        let inner = m.take_dirt_ch(ch);
         if inner.all {
             changed.push((key_name(k), Some(crate::crd::custom_json(k, m))));
         } else if !inner.is_clean() {
@@ -241,6 +316,7 @@ fn take_custom(s: &mut State, all: bool) -> Elems {
         changed,
         order: d.members.then(|| s.custom.keys().map(key_name).collect()),
         partial,
+        members: Vec::new(),
     }
 }
 
@@ -283,11 +359,23 @@ fn parse_rev(k: &str) -> Option<(String, String, String)> {
 
 macro_rules! keyed {
     ($name:literal, $f:ident, $key:ident, $parse:ident, $ser:expr, $put:expr) => {
+        keyed!(
+            $name,
+            $f,
+            $key,
+            $parse,
+            $ser,
+            $put,
+            |s, all, ch| take_elems(&mut s.$f, all, ch, $key, $ser),
+            None
+        )
+    };
+    ($name:literal, $f:ident, $key:ident, $parse:ident, $ser:expr, $put:expr, $take:expr, $members:expr) => {
         Field {
             name: $name,
             kind: Kind::Keyed {
                 full: |s| json::arr(s.$f.iter().map(|(k, v)| ($ser)(k, v))),
-                take: |s, all| take_elems(&mut s.$f, all, $key, $ser),
+                take: $take,
                 one: |s, k| {
                     let k = $parse(k)?;
                     s.$f.get(&k).map(|v| ($ser)(&k, v))
@@ -306,6 +394,7 @@ macro_rules! keyed {
                 },
                 each: |s| s.$f.iter().map(|(k, v)| ($key(k), ($ser)(k, v))).collect(),
                 put_item: None,
+                put_member: $members,
             },
         }
     };
@@ -377,7 +466,19 @@ pub static FIELDS: &[Field] = &[
         s.next_hook = v.u64().unwrap_or(0).max(top);
         Ok(())
     }),
-    keyed!("pods", tasks, key_id, parse_id, pod_json, restore_pod),
+    keyed!(
+        "pods",
+        tasks,
+        key_id,
+        parse_id,
+        pod_json,
+        restore_pod,
+        take_pods,
+        Some(PutMember {
+            needs: |m| if m == "phase" { &["node"] } else { &[] },
+            put: pod_put_member,
+        })
+    ),
     keyed!("jobs", jobs, key_ns, parse_ns, job_json, restore_job),
     keyed!(
         "deployments",
@@ -498,6 +599,7 @@ pub static FIELDS: &[Field] = &[
                     },
                 }
             }),
+            put_member: None,
         },
     },
     plain!(
@@ -811,30 +913,103 @@ pub fn after_update(s: &State, fields: &std::collections::BTreeSet<&str>) {
 // ------------------------------------------------------------------ 每种对象
 
 fn pod_json(_: &u64, t: &Task) -> String {
-    Obj::new()
-        .n("id", t.id)
-        .raw("meta", &meta_obj(&t.meta))
-        .raw("spec", &k8s::spec_json(&t.spec))
-        .s("phase", t.phase.name())
-        .opt_s("node", t.node.as_deref())
-        .n("attempts", t.attempts)
-        .s("output", &t.output)
-        .n("fuel_used", t.fuel_used)
-        .raw(
+    join_members(&pod_parts(t, [true; 3])).unwrap_or_default()
+}
+
+fn opt_str(v: Option<&str>) -> String {
+    v.map(json::esc).unwrap_or_else(|| "null".into())
+}
+
+/// Pod 的顶层成员，按快照里的顺序。`fresh` 是 meta、spec、output 要不要序列化（false 时是 None：调用方
+/// 用上次的原文）；其余的成员都是几个标量，总是序列化。
+fn pod_parts(t: &Task, fresh: [bool; 3]) -> Vec<(&'static str, Option<String>)> {
+    let [meta, spec, output] = fresh;
+    vec![
+        ("id", Some(t.id.to_string())),
+        ("meta", meta.then(|| meta_obj(&t.meta))),
+        ("spec", spec.then(|| k8s::spec_json(&t.spec))),
+        ("phase", Some(json::esc(t.phase.name()))),
+        ("node", Some(opt_str(t.node.as_deref()))),
+        ("attempts", Some(t.attempts.to_string())),
+        ("output", output.then(|| json::esc(&t.output))),
+        ("fuel_used", Some(t.fuel_used.to_string())),
+        (
             "exit_code",
-            &t.exit_code.map(|c| c.to_string()).unwrap_or("null".into()),
-        )
-        .s("reason", &t.reason)
-        .n("created", t.created)
-        .raw("finished", &opt_num(t.finished))
-        .raw("started", &opt_num(t.started))
-        .opt_s("host_ip", t.host_ip.as_deref())
-        .opt_s("pod_ip", t.pod_ip.as_deref())
-        .n("served", t.served)
-        .n("serve_errors", t.serve_errors)
-        .n("denied", t.denied)
-        .raw("deleting", &crate::lifecycle::persist_json(t))
-        .finish()
+            Some(t.exit_code.map(|c| c.to_string()).unwrap_or("null".into())),
+        ),
+        ("reason", Some(json::esc(&t.reason))),
+        ("created", Some(t.created.to_string())),
+        ("finished", Some(opt_num(t.finished))),
+        ("started", Some(opt_num(t.started))),
+        ("host_ip", Some(opt_str(t.host_ip.as_deref()))),
+        ("pod_ip", Some(opt_str(t.pod_ip.as_deref()))),
+        ("served", Some(t.served.to_string())),
+        ("serve_errors", Some(t.serve_errors.to_string())),
+        ("denied", Some(t.denied.to_string())),
+        ("deleting", Some(crate::lifecycle::persist_json(t))),
+    ]
+}
+
+/// 跟随者：只放 Pod 的一个顶层成员（和 `restore_pod` 对这个成员做的一样）。`extra` 是 `needs` 要的成员：
+/// 放 `phase` 时要已提交的 `node`（只有 Running 和跑完的 Pod 记着节点）。
+fn pod_put_member(s: &mut State, k: &str, m: &str, v: &Json, extra: &[Option<Json>]) -> bool {
+    let Some(id) = parse_id(k) else {
+        return false;
+    };
+    let Some(t) = s.tasks.get_mut(&id) else {
+        return false;
+    };
+    let num = || v.u64().unwrap_or(0);
+    let s_opt = || v.str().map(String::from);
+    match m {
+        "id" => return v.u64() == Some(id),
+        "meta" => match meta_from(Some(v)) {
+            Ok(x) => t.meta.set(x),
+            Err(_) => return false,
+        },
+        "spec" => match k8s::parse_pod_spec(v) {
+            Ok(x) => t.spec.set(x),
+            Err(_) => return false,
+        },
+        "phase" => {
+            let ph = phase(v.str().unwrap_or(""));
+            t.phase = ph;
+            t.node = if ph.finished() || ph == Phase::Running {
+                extra
+                    .first()
+                    .and_then(|n| n.as_ref())
+                    .and_then(Json::str)
+                    .map(String::from)
+            } else {
+                None
+            };
+            t.adopt_by = (ph == Phase::Running)
+                .then(|| std::time::Instant::now() + crate::state::ADOPT_GRACE);
+        }
+        "node" => {
+            t.node = if t.phase.finished() || t.phase == Phase::Running {
+                s_opt()
+            } else {
+                None
+            }
+        }
+        "attempts" => t.attempts = num() as u32,
+        "output" => t.output.set(v.str().unwrap_or("").into()),
+        "fuel_used" => t.fuel_used = num(),
+        "exit_code" => t.exit_code = v.u64().map(|c| c as i32),
+        "reason" => t.reason = v.str().unwrap_or("").into(),
+        "created" => t.created = num(),
+        "finished" => t.finished = v.u64(),
+        "started" => t.started = v.u64(),
+        "host_ip" => t.host_ip = s_opt(),
+        "pod_ip" => t.pod_ip = s_opt(),
+        "served" => t.served = num(),
+        "serve_errors" => t.serve_errors = num(),
+        "denied" => t.denied = num(),
+        "deleting" => t.life = crate::lifecycle::restore(Some(v)),
+        _ => return false,
+    }
+    true
 }
 
 fn restore_pod(s: &mut State, p: &Json) -> Result<(), String> {
