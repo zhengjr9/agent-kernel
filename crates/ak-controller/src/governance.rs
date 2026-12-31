@@ -1309,6 +1309,20 @@ pub struct SchedVerdict {
 /// 打分的上下限（每个 Hook）
 pub const MAX_HOOK_SCORE: i64 = 1000;
 
+/// 候选节点的 Hook 分数归一化到 0..=[`MAX_HOOK_SCORE`]：最低的 0、最高的 MAX_HOOK_SCORE，中间按比例；
+/// 都一样时都是 0（不影响别的打分）
+pub fn normalize_scores(raw: &[i64]) -> Vec<i64> {
+    let (Some(lo), Some(hi)) = (raw.iter().min(), raw.iter().max()) else {
+        return Vec::new();
+    };
+    if lo == hi {
+        return vec![0; raw.len()];
+    }
+    raw.iter()
+        .map(|x| (x - lo) * MAX_HOOK_SCORE / (hi - lo))
+        .collect()
+}
+
 /// 有 `schedule` Hook 吗（调度器没有 Hook 时不必每个节点跑一遍）
 pub fn has_schedule_hooks(s: &State) -> bool {
     has_hooks(s, "schedule")
@@ -1585,6 +1599,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn schedule_scores_are_normalized() {
+        assert_eq!(normalize_scores(&[]), Vec::<i64>::new());
+        assert_eq!(normalize_scores(&[7, 7]), [0, 0]);
+        assert_eq!(normalize_scores(&[-5, 45, 2995]), [0, 16, 1000]);
+        // 几个 Hook 加起来很大也封顶，先后不变
+        assert_eq!(normalize_scores(&[3000, 0, 1500]), [1000, 0, 500]);
+    }
     #[test]
     fn schedule_hook_scores_nodes() {
         let mut s = State::default();
