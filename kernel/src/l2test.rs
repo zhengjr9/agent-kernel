@@ -467,3 +467,118 @@ pub fn par(rt: &mut L2Runtime) -> &'static str {
         "fail"
     }
 }
+
+/// 检查点（Pod 的 `spec.agent.checkpoint`）：guest 里的任务每次工具调用成功以后把虚拟机的状态交回 L1
+/// （和 L1 的任务同一个格式，大的分块经邮箱送），L1 从 guest 的检查点接着跑、guest 从 L1 的检查点接着跑，
+/// 坏的检查点让 guest 从头跑并告诉宿主
+pub fn ckpt(rt: &mut L2Runtime) -> &'static str {
+    use ak_vm::{Host, Limits, Tool, Value};
+    use alloc::vec::Vec;
+    #[derive(Default)]
+    struct CkHost {
+        calls: u32,
+        want: bool,
+        states: Vec<String>,
+        resume: Option<String>,
+        discarded: Option<String>,
+    }
+    impl Host for CkHost {
+        fn call(&mut self, t: Tool, _a: Vec<Value>) -> Result<Option<Value>, String> {
+            self.calls += 1;
+            Ok((t != Tool::Sleep).then(|| Value::Str("ck".into())))
+        }
+        fn wants_checkpoint(&self) -> bool {
+            self.want
+        }
+        fn checkpoint(&mut self, state: String) {
+            self.states.push(state);
+        }
+        fn take_resume(&mut self) -> Option<String> {
+            self.resume.take()
+        }
+        fn resume_failed(&mut self, why: &str) {
+            self.discarded = Some(why.to_string());
+        }
+    }
+    // 先把一个 256 KiB 的字符串放进命名值（检查点比一个邮箱大，要分块），再调 6 次工具：做检查点的任务的
+    // sleep 照 L1 的样子经 L1（占调用编号），所以两边的编号一样
+    let prog = r#""x" 18 0 do dup cat loop -> big 0 -> n 3 0 do n 1 + -> n node drop 1 sleep loop "n=" emit n . big len ."#;
+    let lim = Limits {
+        fuel: 50_000_000,
+        max_str: 1 << 20,
+        ..Limits::default()
+    };
+    let want_out = "n=3 262144 ";
+    let (c0, r0, d0) = (
+        crate::sandbox::L2_CKPTS.load(Ordering::Relaxed),
+        crate::sandbox::L2_RESUMES.load(Ordering::Relaxed),
+        crate::sandbox::L2_DISCARDS.load(Ordering::Relaxed),
+    );
+    let run_l2 = |rt: &mut L2Runtime, h: &mut CkHost| -> Option<String> {
+        match rt.run(prog, &[], &lim, h) {
+            Ok(e) if e.result.is_ok() => Some(e.out),
+            r => {
+                println!("[l2ckpt] task: {:?}", r.map(|e| (e.out, e.result)));
+                None
+            }
+        }
+    };
+    // 1. guest 里做检查点
+    let mut a = CkHost {
+        want: true,
+        ..Default::default()
+    };
+    let out1 = run_l2(rt, &mut a);
+    let big = a.states.first().map_or(0, String::len);
+    let ok1 = out1.as_deref() == Some(want_out) && a.states.len() == 6 && big > 256 * 1024;
+    // 2. L1 从 guest 的第 1 个检查点接着跑：只剩 5 次工具调用
+    let p = ak_vm::compile(prog, &[]).ok();
+    let mut b = CkHost::default();
+    let out2 = match (&p, a.states.first()) {
+        (Some(p), Some(st)) => ak_vm::resume(p, st, &lim, &mut b).ok().map(|e| e.out),
+        _ => None,
+    };
+    let ok2 = out2.as_deref() == Some(want_out) && b.calls == 5;
+    // 3. guest 从 L1 的第 2 个检查点接着跑：只剩 4 次
+    let mut l1 = CkHost {
+        want: true,
+        ..Default::default()
+    };
+    if let Some(p) = &p {
+        ak_vm::run(p, Vec::new(), &lim, &mut l1);
+    }
+    let mut c = CkHost {
+        want: true,
+        resume: l1.states.get(1).cloned(),
+        ..Default::default()
+    };
+    let out3 = run_l2(rt, &mut c);
+    let ok3 = out3.as_deref() == Some(want_out) && c.calls == 4 && c.states.len() == 4;
+    // 4. 坏的检查点：guest 从头跑，告诉宿主
+    let mut d = CkHost {
+        want: true,
+        resume: Some("{\"pc\":1}".into()),
+        ..Default::default()
+    };
+    let out4 = run_l2(rt, &mut d);
+    let ok4 = out4.as_deref() == Some(want_out) && d.calls == 6 && d.discarded.is_some();
+    let (ck, rs, ds) = (
+        crate::sandbox::L2_CKPTS.load(Ordering::Relaxed) - c0,
+        crate::sandbox::L2_RESUMES.load(Ordering::Relaxed) - r0,
+        crate::sandbox::L2_DISCARDS.load(Ordering::Relaxed) - d0,
+    );
+    let ok = ok1 && ok2 && ok3 && ok4 && rs == 2 && ds == 1;
+    println!(
+        "[l2ckpt] guest checkpoints: {} of {big} bytes (in chunks through the mailbox) -> {ok1}; L1 resumed a guest checkpoint: {} tool call(s) left -> {ok2}; the guest resumed an L1 checkpoint: {} call(s) left -> {ok3}; a bad checkpoint restarted the guest task: {} -> {ok4}; {ck} checkpoint(s) from guests, {rs} resume(s), {ds} discarded -> {}",
+        a.states.len(),
+        b.calls,
+        c.calls,
+        d.discarded.as_deref().unwrap_or("-"),
+        if ok { "pass" } else { "fail" }
+    );
+    if ok {
+        "pass"
+    } else {
+        "fail"
+    }
+}

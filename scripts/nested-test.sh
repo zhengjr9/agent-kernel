@@ -127,6 +127,10 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
       fi
     fi
   fi
+  # guest 里的任务做检查点（和 L1 同一个格式，比邮箱大的分块送），L1 和 guest 互相从对方的检查点接着跑
+  grep -qE "\[l2ckpt\] guest checkpoints: 6 of [0-9]+ bytes \(in chunks through the mailbox\) -> true; L1 resumed a guest checkpoint: 5 tool call\(s\) left -> true; the guest resumed an L1 checkpoint: 4 call\(s\) left -> true; a bad checkpoint restarted the guest task: .* -> true; .* -> pass" "$LOG" \
+    && echo "PASS: tasks in the L2 guest checkpoint in the L1 format (a $(grep -oE 'guest checkpoints: 6 of [0-9]+' "$LOG" | grep -oE '[0-9]+$')-byte state in chunks), L1 resumes a guest checkpoint and the guest an L1 one, a bad checkpoint restarts the guest task" \
+    || { echo "FAIL: L2 checkpoints: $(grep '\[l2ckpt\]' "$LOG")"; exit 1; }
   grep -q "\[sched-test\] PASS" "$LOG" \
     && echo "PASS: scheduler self-test on $(grep -oE '[0-9]+ cpu\(s\) online' "$LOG") ($(grep -oE 'apic=[a-z0-9]+' "$LOG" | head -1)) next to the L2 sandbox"
   exit 0

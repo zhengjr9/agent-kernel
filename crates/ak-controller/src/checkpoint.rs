@@ -230,7 +230,10 @@ pub fn on_done(s: &mut State, node: &str, m: &Msg) {
 pub fn run_fields(s: &State, t: &crate::state::Task, mut line: Line) -> Line {
     // 跨 Pod、按时间窗的工具配额（toolquota.rs）：节点要先问控制面的工具
     line = crate::toolquota::run_fields(s, t, line);
-    if !t.spec.agent.checkpoint || t.spec.runtime.is_some() || !t.spec.ports.is_empty() {
+    // L2 沙箱（`runtimeClassName: l2`）里的任务也做：guest 里的虚拟机自己序列化成同样的检查点；
+    // 别的运行时和服务型 Pod 不做
+    let other_runtime = t.spec.runtime.as_deref().is_some_and(|r| r != "l2");
+    if !t.spec.agent.checkpoint || other_runtime || !t.spec.ports.is_empty() {
         return line;
     }
     line = line.kv("ckpt", "1");

@@ -735,11 +735,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             }
             // 同一个 vCPU 上两个任务（guest 的线程、按 guest 的定时器抢占）、xAPIC 的 MMIO、忙着时定时器的精度、
             // `par` 的线在别的 vCPU 上
-            let more: [(fn(&mut sandbox::L2Runtime) -> &'static str, &str); 4] = [
+            let more: [(fn(&mut sandbox::L2Runtime) -> &'static str, &str); 5] = [
                 (l2test::threads, "two tasks on one guest vCPU"),
                 (l2test::xapic, "the guest's local APIC in xAPIC mode (MMIO)"),
                 (l2test::tprec, "the guest's timer while it is busy"),
                 (l2test::par, "par lanes on the guest's other vCPUs"),
+                (l2test::ckpt, "checkpoints of tasks in the L2 guest"),
             ];
             for (f, what) in more {
                 if l2 == "pass" {

@@ -59,6 +59,15 @@ const K_DONE: u64 = 3;
 /// `par`：要几个线上下文（回复给了哪几个）、线跑完了还回去
 const K_PAR: u64 = 4;
 const K_PAR_END: u64 = 5;
+/// 检查点（Pod 的 `spec.agent.checkpoint`）：guest 里的虚拟机在每次工具调用成功以后把自己的状态序列化成
+/// 和 L1 一样的检查点（`ak_vm` 的快照），一块一块经邮箱交给 L1（`K_CKPT`：总长、偏移、这一块），
+/// L1 拼好后交给任务的 TaskHost 发给控制面（和 L1 的任务一样增量地发）。开始时 guest 一块一块要
+/// 接着跑的检查点（`K_RESUME`：偏移 → 总长、这一块；总长 0 是从头跑），用不了时告诉 L1（`K_DISCARD`）
+const K_CKPT: u64 = 6;
+const K_RESUME: u64 = 7;
+const K_DISCARD: u64 = 8;
+/// 检查点在 guest 里最多多大（再大的不往 L1 送；L1 的 TaskHost 另外只存 384 KiB 以内的）
+const CKPT_MAX: usize = 1 << 20;
 const MAIL_BYTES: usize = 256 * 1024;
 const SRC_BYTES: usize = 64 * 1024;
 const STACK_BYTES: usize = 512 * 1024;
@@ -114,6 +123,8 @@ pub const F_TIMER_TEST: u64 = 1;
 pub const F_XAPIC: u64 = 2;
 /// 标志 bit 2：在跑程序之前量 guest 忙着的时候定时器中断晚到多少（结果放在输出的第一行）
 pub const F_TPREC: u64 = 4;
+/// 标志 bit 3：这个任务做检查点（每次工具调用成功以后 K_CKPT），开始时先问 L1 有没有要接着跑的检查点
+pub const F_CKPT: u64 = 8;
 const J_TASK: u64 = 0;
 const J_LANE: u64 = 1;
 
@@ -543,7 +554,9 @@ impl Host for GuestHost {
     fn call(&mut self, tool: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         // sleep 在 guest 里用自己的 APIC 定时器睡（TSC-deadline），不经 hypercall：这个 vCPU 这时跑别的线程，
         // 没有别的线程时 HLT，L1 那边运行这个 vCPU 的线程睡到定时器到期（照样发心跳、看取消）
-        if tool == Tool::Sleep {
+        // 做检查点的任务的 sleep 照 L1 的样子经 L1（占一个调用编号、过 tool.call Hook 和预算），这样调用编号和在
+        // L1 里跑时一样，检查点在两边都能接着跑
+        if tool == Tool::Sleep && !ckpt_mode(self.ctx) {
             let ms = match args.first() {
                 Some(Value::Int(n)) => (*n).clamp(0, 86_400_000) as u64,
                 _ => return Err("sleep needs a number of milliseconds".into()),
@@ -571,6 +584,13 @@ impl Host for GuestHost {
             mail_send(self.ctx, K_TICK, &[]);
         }
     }
+    /// 检查点：只在任务的线程上（`par` 的线里不做，`par` 做完以后在任务上做）
+    fn wants_checkpoint(&self) -> bool {
+        !self.lane && ckpt_mode(self.ctx)
+    }
+    fn checkpoint(&mut self, state: String) {
+        unsafe { guest_send_ckpt(self.ctx, state.as_bytes()) }
+    }
     /// `par` 的线放到 guest 的别的 vCPU 上同时跑（见 [`guest_par`]）；guest 只有一个 vCPU 时按顺序跑
     fn par(
         &mut self,
@@ -578,7 +598,9 @@ impl Host for GuestHost {
         lanes: &[ak_vm::Lane],
         lim: &Limits,
     ) -> Option<Vec<ak_vm::LaneOut>> {
-        if self.lane {
+        // 做检查点的任务的 `par` 在 guest 里按顺序跑：线的工具调用都交给任务的宿主，同时跑时编号按到达的先后，
+        // 恢复后重跑的 `par` 认不出做过的调用；按顺序时编号是确定的
+        if self.lane || ckpt_mode(self.ctx) {
             return None;
         }
         unsafe { guest_par(self, p, lanes, lim) }
@@ -700,6 +722,59 @@ unsafe fn lane_worker(l: usize) {
     );
 }
 
+/// guest 里：这个上下文的任务做检查点（任务区的 F_CKPT）
+fn ckpt_mode(ctx: usize) -> bool {
+    unsafe { jrd(core::ptr::addr_of!(JOBS[ctx].flags)) & F_CKPT != 0 }
+}
+
+/// guest 里：把检查点一块一块交给 L1（每块前面是总长和偏移）
+unsafe fn guest_send_ckpt(id: usize, st: &[u8]) {
+    if st.len() > CKPT_MAX {
+        // 只告诉 L1 有多大（L1 记一行日志），不送内容
+        let mut o = Vec::new();
+        put_u32(&mut o, st.len() as u32);
+        put_u32(&mut o, u32::MAX);
+        mail_send(id, K_CKPT, &o);
+        return;
+    }
+    let chunk = MAIL_BYTES - 16;
+    let mut off = 0;
+    loop {
+        let n = (st.len() - off).min(chunk);
+        let mut o = Vec::with_capacity(n + 8);
+        put_u32(&mut o, st.len() as u32);
+        put_u32(&mut o, off as u32);
+        o.extend_from_slice(&st[off..off + n]);
+        mail_send(id, K_CKPT, &o);
+        off += n;
+        if off >= st.len() {
+            return;
+        }
+    }
+}
+
+/// guest 里：向 L1 要接着跑的检查点（没有时 None）
+unsafe fn guest_fetch_resume(id: usize) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let reply = mail_send(id, K_RESUME, &(buf.len() as u32).to_le_bytes());
+        let mut r = Rd(&reply);
+        let total = r.u32()? as usize;
+        if total == 0 {
+            return None;
+        }
+        let part = reply.get(4..)?;
+        if part.is_empty() || total > CKPT_MAX {
+            return None;
+        }
+        buf.extend_from_slice(part);
+        if buf.len() >= total {
+            buf.truncate(total);
+            return String::from_utf8(buf).ok();
+        }
+    }
+}
+
 /// 编译并执行上下文 `id` 的任务区里的程序，结果经 DONE hypercall 交回
 fn guest_run_job(id: usize) {
     let job = unsafe { &*core::ptr::addr_of!(JOBS[id]) };
@@ -728,16 +803,37 @@ fn guest_run_job(id: usize) {
             pre = if pre.is_empty() { x } else { x + "\n" + &pre };
         }
     }
-    let mut e = ak_vm::eval(
-        src,
-        &caps,
-        Vec::new(),
-        &lim,
-        &mut GuestHost {
-            ctx: id,
-            lane: false,
+    let mut h = GuestHost {
+        ctx: id,
+        lane: false,
+    };
+    // 做检查点的任务先问 L1 有没有要接着跑的检查点（节点掉线以后重新调度到这里的 Pod）：有就编译以后从那里
+    // 接着跑（和 L1 的任务用同一份虚拟机代码、同一个格式），用不了时告诉 L1、从头跑
+    let resume = if job.flags & F_CKPT != 0 {
+        unsafe { guest_fetch_resume(id) }
+    } else {
+        None
+    };
+    let mut e = match resume {
+        None => ak_vm::eval(src, &caps, Vec::new(), &lim, &mut h),
+        Some(st) => match ak_vm::compile(src, &caps) {
+            Err(c) => Exec {
+                result: Err(format!("compile: {c}")),
+                out: String::new(),
+                fuel_used: 0,
+                stack: Vec::new(),
+            },
+            Ok(p) => match ak_vm::resume(&p, &st, &lim, &mut h) {
+                Ok(e) => e,
+                Err(why) => {
+                    let mut o = Vec::new();
+                    put_str(&mut o, &why);
+                    unsafe { mail_send(id, K_DISCARD, &o) };
+                    ak_vm::run(&p, Vec::new(), &lim, &mut h)
+                }
+            },
         },
-    );
+    };
     if !pre.is_empty() {
         e.out = pre + "\n" + &e.out;
     }
@@ -2121,6 +2217,13 @@ pub static L2_THREAD_JOINS: AtomicU64 = AtomicU64::new(0);
 pub static L2_LANES: AtomicU64 = AtomicU64::new(0);
 /// `par` 的线（在线上下文里，不是发起任务的线程）发来、交给任务的宿主处理的工具调用数
 pub static L2_LANE_CALLS: AtomicU64 = AtomicU64::new(0);
+/// 检查点：guest 交回的检查点数、从检查点接着跑的任务数、接着跑不了（从头跑）的任务数
+pub static L2_CKPTS: AtomicU64 = AtomicU64::new(0);
+pub static L2_RESUMES: AtomicU64 = AtomicU64::new(0);
+pub static L2_DISCARDS: AtomicU64 = AtomicU64::new(0);
+/// L1 里每个任务上下文拼检查点、送检查点用的缓冲（只有这个上下文的主人线程碰）
+static CKBUF: [[crate::sync::SpinLock<Vec<u8>>; MAX_CTX]; MAX_SLOTS] =
+    [const { [const { crate::sync::SpinLock::new(Vec::new()) }; MAX_CTX] }; MAX_SLOTS];
 
 /// vCPU `k` 上有几个活着的上下文（任务和线）
 fn live_ctx(slot: usize, k: usize) -> usize {
@@ -2340,6 +2443,74 @@ fn serve(cfg: Cfg, slot: usize, t: usize, me: usize, host: &mut dyn Host) -> Ser
                 }
                 Err(m) => Served::Fail(m),
             }
+        }
+        // 检查点的一块：拼齐了交给任务的宿主（它按 L1 的规矩增量地发给控制面）
+        K_CKPT if t == me => {
+            let (Some(total), Some(off)) = (r.u32(), r.u32()) else {
+                return Served::Fail("bad checkpoint from guest".into());
+            };
+            let mut b = CKBUF[slot][t].lock();
+            if off == u32::MAX {
+                b.clear();
+                crate::println!(
+                    "[l2] guest slot {slot}: checkpoint of {total} bytes is too large; not saved"
+                );
+                return Served::Reply(Vec::new());
+            }
+            if off == 0 {
+                b.clear();
+            }
+            let part = req.get(8..).unwrap_or(&[]);
+            if off as usize != b.len() || b.len() + part.len() > total as usize {
+                // 漏了一块：这个检查点不要（下一个照常）
+                b.clear();
+                return Served::Reply(Vec::new());
+            }
+            b.extend_from_slice(part);
+            if b.len() == total as usize {
+                let st = core::mem::take(&mut *b);
+                drop(b);
+                L2_CKPTS.fetch_add(1, Ordering::Relaxed);
+                match String::from_utf8(st) {
+                    Ok(st) => host.checkpoint(st),
+                    Err(_) => return Served::Fail("checkpoint from guest is not UTF-8".into()),
+                }
+            }
+            Served::Reply(Vec::new())
+        }
+        // 接着跑的检查点：偏移 0 时从宿主拿（只给一次），之后按偏移一块一块给
+        K_RESUME if t == me => {
+            let off = r.u32().unwrap_or(0) as usize;
+            let mut b = CKBUF[slot][t].lock();
+            if off == 0 {
+                *b = host
+                    .take_resume()
+                    .map(String::into_bytes)
+                    .unwrap_or_default();
+                if !b.is_empty() {
+                    L2_RESUMES.fetch_add(1, Ordering::Relaxed);
+                    crate::println!(
+                        "[l2] guest slot {slot}: the task resumes from a checkpoint of {} bytes",
+                        b.len()
+                    );
+                }
+            }
+            let mut o = Vec::new();
+            put_u32(&mut o, b.len() as u32);
+            let end = (off + MAIL_BYTES - 16).min(b.len());
+            if off < end {
+                o.extend_from_slice(&b[off..end]);
+            }
+            if end >= b.len() {
+                b.clear();
+            }
+            Served::Reply(o)
+        }
+        K_DISCARD if t == me => {
+            let why = r.str().unwrap_or_default();
+            L2_DISCARDS.fetch_add(1, Ordering::Relaxed);
+            host.resume_failed(&why);
+            Served::Reply(Vec::new())
         }
         K_PAR_END if t == me => {
             let n = r.u32().unwrap_or(0);
@@ -2626,6 +2797,8 @@ pub struct L2Runtime {
     /// 一个 vCPU 上最多几个任务（`l2threads=N`，默认 2）：没有空着的 vCPU 时，同组的任务在已经有任务的 vCPU 上
     /// 当第二个 guest 线程（guest 按自己的 APIC 定时器抢占着轮流跑）；1 是不这样做
     pub threads: usize,
+    /// 这个任务的检查点标志（F_CKPT：宿主要检查点时，`run` 开始时按 `wants_checkpoint` 定）
+    ck: u64,
 }
 
 impl Drop for L2Runtime {
@@ -2748,6 +2921,7 @@ impl L2Runtime {
             flags: 0,
             last_vcpus: 0,
             threads: 2,
+            ck: 0,
         })
     }
 
@@ -2824,6 +2998,7 @@ impl L2Runtime {
             flags: self.flags,
             last_vcpus: 0,
             threads: self.threads,
+            ck: self.ck,
         }
     }
 
@@ -3019,7 +3194,7 @@ impl L2Runtime {
         let job = &mut *(host_addr(slot, core::ptr::addr_of!(JOBS[0]) as u64) as *mut Job);
         write_job(job, self.backend, src, caps, lim);
         job.vcpus = n as u64;
-        job.flags = self.flags;
+        job.flags = self.flags | self.ck;
         job.seq = 0;
         job.vcpu = 0;
         job.kind = J_TASK;
@@ -3151,11 +3326,11 @@ impl L2Runtime {
                     "[l2] guest slot {slot}: a task joins vCPU {k} as guest thread {t} next to {others} other task(s) (same namespace; the guest's APIC timer preempts them)"
                 );
             }
-            let backend = self.backend;
+            let (backend, ck) = (self.backend, self.ck);
             unsafe {
                 start_ctx(slot, t, k, J_TASK, t, |job| {
                     write_job(job, backend, src, caps, lim);
-                    job.flags = 0;
+                    job.flags = ck;
                 })?;
             }
             // 这个 vCPU 上已经有别的任务：它的 L1 线程交给 vCPU 线程，工具调用各回各的主人
@@ -3634,6 +3809,11 @@ impl Isolator for L2Runtime {
         any_cpu_backend(self.backend)
     }
 
+    /// guest 里的任务做检查点、从检查点接着跑（K_CKPT / K_RESUME / K_DISCARD）
+    fn checkpoints(&self) -> bool {
+        true
+    }
+
     fn run(
         &mut self,
         src: &str,
@@ -3652,6 +3832,8 @@ impl Isolator for L2Runtime {
             }
         }
         let _running = Running;
+        // 检查点：guest 里的虚拟机自己序列化（见 K_CKPT）
+        self.ck = if host.wants_checkpoint() { F_CKPT } else { 0 };
         match self.what {
             Use::Root => match self.acquire_slot(host)? {
                 Use::Slot(s) => {
