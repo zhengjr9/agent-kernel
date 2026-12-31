@@ -334,8 +334,23 @@ unsafe fn setup_vmcs(revision: u32, mode: Mode) -> Result<(), u64> {
         1
     } else {
         0
-    } | if ptimer { 1 << 6 } else { 0 };
-    w(PIN_CTLS, adjust(nmi_exit, pin_msr) as u64);
+    } | if ptimer { 1 << 6 } else { 0 }
+        // 虚拟 NMI（bit 5，要求 NMI 退出也开着）：L1 往 guest 里注入的 NMI 由处理器记着 guest 的 NMI 屏蔽
+        // （guest 状态的 interruptibility bit 3，guest 执行 IRET 时清掉），也才能开 NMI 窗口退出
+        | if sandbox && allowed1(pin_msr, 3) && allowed1(pin_msr, 5) {
+            1 << 5
+        } else {
+            0
+        };
+    let pin = adjust(nmi_exit, pin_msr);
+    if sandbox {
+        VNMI.store(
+            pin & (1 << 5) != 0 && pin & (1 << 3) != 0,
+            Ordering::Relaxed,
+        );
+        NMI_WIN.store(allowed1(proc_msr, 22), Ordering::Relaxed);
+    }
+    w(PIN_CTLS, pin as u64);
     // HLT 退出（7）、所有端口 I/O 都退出（24）、二级控制（31）；不开 MSR 位图 → 所有 MSR 访问都退出
     w(
         PROC_CTLS,
@@ -636,6 +651,15 @@ static MULTI: AtomicBool = AtomicBool::new(false);
 static VPID_ON: AtomicBool = AtomicBool::new(false);
 /// 抢占定时器的初值（0 是不用）
 static PTIMER: AtomicU32 = AtomicU32::new(0);
+/// 抢占定时器每 2^X 个 TSC 周期减一（IA32_VMX_MISC 的低 5 位）
+static PT_SHIFT: AtomicU32 = AtomicU32::new(0);
+/// 开了虚拟 NMI（能往 guest 里注入 NMI）、能开 NMI 窗口退出
+static VNMI: AtomicBool = AtomicBool::new(false);
+static NMI_WIN: AtomicBool = AtomicBool::new(false);
+const REASON_NMI_WINDOW: u64 = 8;
+/// guest interruptibility：STI 阻断、MOV SS 阻断、NMI 阻断（虚拟 NMI 时是 guest 的 NMI 屏蔽）
+const BLOCK_STI_MOVSS: u64 = 3;
+const BLOCK_NMI: u64 = 1 << 3;
 
 fn vmcs_pa(v: usize) -> u64 {
     unsafe { core::ptr::addr_of!(SB_VMCS[v]) as u64 }
@@ -712,6 +736,7 @@ pub fn smp_ready(single: bool, ptimer: bool) -> alloc::string::String {
         if ptimer && allowed1(pin, 6) {
             // 大约 10 ms：TSC 每 2^X 个周期减一（X 是 IA32_VMX_MISC 的低 5 位）
             let shift = rdmsr(IA32_VMX_MISC) & 0x1F;
+            PT_SHIFT.store(shift as u32, Ordering::SeqCst);
             let ticks = crate::clock::tsc_per_ms().max(1_000_000) * 10;
             PTIMER.store(
                 (ticks >> shift).clamp(1000, u32::MAX as u64) as u32,
@@ -988,10 +1013,52 @@ unsafe fn window(on: bool) {
     }
 }
 
+/// NMI 窗口退出（基于处理器的控制 bit 22）开关
+unsafe fn nmi_window(on: bool) {
+    if !NMI_WIN.load(Ordering::Relaxed) {
+        return;
+    }
+    let p = vmread(PROC_CTLS);
+    let n = if on { p | (1 << 22) } else { p & !(1 << 22) };
+    if n != p {
+        vmwrite(PROC_CTLS, n);
+    }
+}
+
+/// 进入前：有 NMI 等着、guest 没有 NMI 阻断（也没有 STI / MOV SS 的阻断：SDM 26.3.1.5 不许这时注入 NMI）
+/// 就注入 NMI（类型 2、向量 2，优先于外部中断），接不了就开 NMI 窗口退出。注入了返回 true。
+/// 没有虚拟 NMI 的处理器上 NMI 一直挂着（不注入）
+unsafe fn inject_nmi(v: usize) -> bool {
+    if !crate::vcpu::nmi_pending(v) || !VNMI.load(Ordering::Relaxed) {
+        nmi_window(false);
+        return false;
+    }
+    let block = vmread(GUEST_INTERRUPTIBILITY);
+    if block & (2 | BLOCK_NMI) != 0 {
+        nmi_window(true);
+        return false;
+    }
+    // 只有 STI 的阻断：它只管下一条指令（多半是 `sti; hlt` 的 HLT，HLT 退出跳过时清掉），下次进入再送；
+    // 不开 NMI 窗口（有的处理器在 STI 阻断时也报 NMI 窗口，会一直退出）
+    if block & BLOCK_STI_MOVSS != 0 {
+        nmi_window(false);
+        return false;
+    }
+    nmi_window(false);
+    if !crate::vcpu::take_nmi(v) {
+        return false;
+    }
+    vmwrite(ENTRY_INTR_INFO, 2 | 2 << 8 | INTR_VALID);
+    true
+}
+
 /// 进入前：有待送的中断而 guest 能接（IF=1、没有 STI / MOV SS 的阻断）就注入；接不了就开中断窗口退出
 unsafe fn inject(v: usize) {
     if vmread(ENTRY_INTR_INFO) & INTR_VALID != 0 {
         return; // 退出时没送完的事件已经放回去了
+    }
+    if inject_nmi(v) {
+        return;
     }
     let Some(vec) = crate::vcpu::pending(v) else {
         window(false);
@@ -1030,10 +1097,16 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
             if (fresh || moved) && VPID_ON.load(Ordering::Relaxed) {
                 invvpid(vpid_of(v));
             }
+            // guest 的 APIC 定时器到期了就记进 IRR
+            crate::vcpu::poll_timer(v);
             inject(v);
             let pt = PTIMER.load(Ordering::Relaxed);
             if pt != 0 {
-                vmwrite(PREEMPTION_TIMER_VALUE, pt as u64);
+                // guest 的定时器比抢占定时器先到期时，让抢占定时器在那时退出（定时器准到抢占定时器的精度）
+                let left = crate::vcpu::timer_left_tsc(v)
+                    .map(|t| (t >> PT_SHIFT.load(Ordering::Relaxed)).max(1))
+                    .unwrap_or(u64::MAX);
+                vmwrite(PREEMPTION_TIMER_VALUE, (pt as u64).min(left));
             }
             // 线程的 FS 基址可能变了（宿主退出时装回这个值）
             vmwrite(HOST_FS_BASE, rdmsr(IA32_FS_BASE));
@@ -1046,6 +1119,11 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
             // 注入的中断（或 guest 自己的异常）送到一半退出了（比如压栈时碰到只读的模板页）：下次进入时重送
             let idt = vmread(IDT_VECTORING_INFO);
             if idt & INTR_VALID != 0 {
+                // 送到一半的是 NMI：重送之前清掉 NMI 阻断（不然进入检查不过，SDM 26.3.1.5）
+                if (idt >> 8) & 7 == 2 && VNMI.load(Ordering::Relaxed) {
+                    let s = vmread(GUEST_INTERRUPTIBILITY);
+                    vmwrite(GUEST_INTERRUPTIBILITY, s & !BLOCK_NMI);
+                }
                 vmwrite(ENTRY_INTR_INFO, idt & (INTR_VALID | 0xFFF));
                 if idt & (1 << 11) != 0 {
                     vmwrite(ENTRY_EXCEPTION_ERROR, vmread(IDT_VECTORING_ERROR));
@@ -1063,6 +1141,11 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
                     asm!("int 2", options(nostack));
                     continue;
                 }
+            }
+            // NMI 窗口开了（guest 的 IRET 解除了 NMI 阻断）：回到循环开头注入
+            if reason == REASON_NMI_WINDOW {
+                nmi_window(false);
+                continue;
             }
             // 中断窗口开了：回到循环开头注入
             if reason == REASON_INTERRUPT_WINDOW {
@@ -1094,7 +1177,18 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
                 REASON_HLT => Exit::Hlt,
                 REASON_RDMSR => Exit::Msr(false),
                 REASON_WRMSR => Exit::Msr(true),
-                REASON_EPT_VIOLATION => Exit::Fault(vmread(GUEST_PHYS_ADDR)),
+                REASON_EPT_VIOLATION => {
+                    // IRET 执行到一半碰到 EPT violation（“IRET 解除了 NMI 阻断”，退出限定的 bit 12）：IRET 会重新执行，
+                    // NMI 阻断要放回去（SDM 27.2.3）
+                    if VNMI.load(Ordering::Relaxed)
+                        && vmread(EXIT_QUALIFICATION) & (1 << 12) != 0
+                        && idt & INTR_VALID == 0
+                    {
+                        let s = vmread(GUEST_INTERRUPTIBILITY);
+                        vmwrite(GUEST_INTERRUPTIBILITY, s | BLOCK_NMI);
+                    }
+                    Exit::Fault(vmread(GUEST_PHYS_ADDR))
+                }
                 REASON_TRIPLE_FAULT => Exit::Shutdown,
                 r => Exit::Other(r),
             };

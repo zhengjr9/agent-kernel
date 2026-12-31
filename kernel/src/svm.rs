@@ -306,6 +306,18 @@ const C_INT_SHADOW: usize = 0x068;
 const C_EXITINTINFO: usize = 0x088;
 const C_EVENTINJ: usize = 0x0A8;
 const EVENT_VALID: u64 = 1 << 31;
+/// 注入 NMI：类型 2（bit 8..10），向量 2
+const EVENT_NMI: u64 = 2 | 2 << 8 | EVENT_VALID;
+/// 拦截 IRET（第 3 个拦截字的 bit 20）和它的退出码：送进 guest 的 NMI 要等 guest 的 IRET 才算处理完
+/// （没有 vNMI 时 VMCB 不记 guest 的 NMI 屏蔽状态，由 L1 记：注入以后屏蔽，IRET 拦截到以后、RIP 变了才解除）
+const I_IRET: u32 = 1 << 20;
+const EXIT_IRET: u64 = 0x74;
+
+/// 每个 vCPU：送进去的 NMI 还没处理完（guest 还没 IRET）、拦截到 IRET 时的 RIP（0 是还没拦截到）
+static NMI_MASKED: [core::sync::atomic::AtomicBool; crate::vcpu::NV] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::vcpu::NV];
+static IRET_RIP: [core::sync::atomic::AtomicU64; crate::vcpu::NV] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::vcpu::NV];
 
 /// 每个 vCPU 一个 VMCB（sandbox.rs 的槽 × vcpu.rs 的 MAX_VCPUS）：几个 L2 guest、一个 guest 的几个 vCPU 同时跑，
 /// 各在自己的 CPU 上；VMCB 不绑 CPU，线程换了 CPU 照样 VMRUN（宿主状态存在那个 CPU 自己的 HSAVE 里，
@@ -413,13 +425,44 @@ pub unsafe fn sandbox_setup(v: usize, slot: usize, e: &crate::sandbox::Entry) ->
     vm.w64(S_RSP, e.rsp);
     vm.w64(S_RAX, 0);
     vm.w64(S_GPAT, 0x0007_0406_0007_0406);
+    NMI_MASKED[v].store(false, core::sync::atomic::Ordering::Relaxed);
+    IRET_RIP[v].store(0, core::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// 进入前：有 NMI 等着、guest 没在处理上一个 NMI、不在中断影子里就注入 NMI（优先于外部中断）。注入了返回 true
+unsafe fn inject_nmi(v: usize, vm: V) -> bool {
+    use core::sync::atomic::Ordering;
+    if !crate::vcpu::nmi_pending(v) {
+        return false;
+    }
+    if NMI_MASKED[v].load(Ordering::Relaxed) {
+        // 拦截到了 guest 的 IRET、这之后 guest 又往前走了（RIP 变了）：IRET 执行完了，NMI 不再屏蔽
+        let r = IRET_RIP[v].load(Ordering::Relaxed);
+        if r != 0 && vm.r64(S_RIP) != r {
+            NMI_MASKED[v].store(false, Ordering::Relaxed);
+            IRET_RIP[v].store(0, Ordering::Relaxed);
+        } else {
+            return false;
+        }
+    }
+    if vm.r64(C_INT_SHADOW) & 1 != 0 || !crate::vcpu::take_nmi(v) {
+        return false;
+    }
+    vm.w64(C_EVENTINJ, EVENT_NMI);
+    NMI_MASKED[v].store(true, Ordering::Relaxed);
+    IRET_RIP[v].store(0, Ordering::Relaxed);
+    vm.w32(C_INTERCEPT_MISC1, vm.r32(C_INTERCEPT_MISC1) | I_IRET);
+    true
 }
 
 /// 进入前：有待送的中断而 guest 能接（IF=1、不在中断影子里）就注入；接不了就请求中断窗口
 unsafe fn inject(v: usize, vm: V) {
     if vm.r64(C_EVENTINJ) & EVENT_VALID != 0 {
         return; // 上次没送完的还在
+    }
+    if inject_nmi(v, vm) {
+        return;
     }
     let Some(vec) = crate::vcpu::pending(v) else {
         return;
@@ -511,6 +554,8 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
         let irq_on = crate::sync::irq_save();
         loop {
             crate::vcpu::enter(v);
+            // guest 的 APIC 定时器到期了就记进 IRR（模拟的定时器只在进入前、HLT 里等的时候看）
+            crate::vcpu::poll_timer(v);
             inject(v, vm);
             let code = vmrun_regs(v, irq_on);
             crate::vcpu::exit(v);
@@ -521,6 +566,12 @@ pub fn sandbox_run(v: usize) -> crate::sandbox::Exit {
             // 处理完接着跑 guest
             if code == EXIT_NMI {
                 crate::sandbox::L2_NMI_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // guest 要执行 IRET（多半是 NMI 处理函数的结尾）：记下 RIP、不再拦截，下次进入前 RIP 变了就解除 NMI 屏蔽
+            if code == EXIT_IRET {
+                IRET_RIP[v].store(vm.r64(S_RIP).max(1), core::sync::atomic::Ordering::Relaxed);
+                vm.w32(C_INTERCEPT_MISC1, vm.r32(C_INTERCEPT_MISC1) & !I_IRET);
                 continue;
             }
             // 中断窗口开了：关掉请求，回到循环开头注入
