@@ -404,6 +404,30 @@ fn write_timer_init(v: usize, val: u32) {
         .store(crate::clock::rdtsc().saturating_add(t), Ordering::SeqCst);
 }
 
+/// guest 写分频寄存器：定时器在数的时候（单次 / 周期模式）剩下的计数从现在起按新的分频数（和真的 APIC 一样，
+/// 当前值不跳），周期模式以后每个周期按新的分频算
+fn write_timer_div(v: usize, div: u32) {
+    let c = &VCPUS[v];
+    let mode = timer_mode(v);
+    let counting =
+        c.deadline.load(Ordering::SeqCst) != 0 && mode != TIMER_DEADLINE && mode != 3 << 17;
+    let left = if counting { timer_current(v) } else { 0 };
+    c.timer_div.store(div, Ordering::Relaxed);
+    if counting {
+        let d = divisor(div);
+        if mode == TIMER_PERIODIC {
+            c.period.store(
+                ticks_to_tsc(c.timer_init.load(Ordering::Relaxed) as u64, d),
+                Ordering::Relaxed,
+            );
+        }
+        c.deadline.store(
+            crate::clock::rdtsc().saturating_add(ticks_to_tsc(left.max(1), d)),
+            Ordering::SeqCst,
+        );
+    }
+}
+
 /// 当前值：单次 / 周期模式下离到期还剩的计数，没开或者 TSC-deadline 模式下是 0
 fn timer_current(v: usize) -> u64 {
     let c = &VCPUS[v];
@@ -788,7 +812,7 @@ fn regs(
         (X2_TIMER_INIT, false) => Ok(c.timer_init.load(Ordering::Relaxed) as u64),
         (X2_TIMER_CUR, false) => Ok(timer_current(v)),
         (X2_TIMER_DIV, true) => {
-            c.timer_div.store(val as u32 & 0xB, Ordering::Relaxed);
+            write_timer_div(v, val as u32 & 0xB);
             Ok(0)
         }
         (X2_TIMER_DIV, false) => Ok(c.timer_div.load(Ordering::Relaxed) as u64),

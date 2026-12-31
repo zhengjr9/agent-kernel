@@ -1114,13 +1114,34 @@ unsafe fn guest_timer_selftest(_id: usize) -> String {
     let esr = r(vcpu::X2_ESR_REG);
     let lvterr = GUEST_ERR_IRQS.load(Ordering::SeqCst) - e0;
     w(vcpu::X2_LVT_ERROR, LVT_MASKED as u64);
+    // 8. 数到一半改分频：单次 400000 个计数（÷1，4 ms），1 ms 以后改成 ÷4，剩下的约 300000 个计数按 ÷4 数（约 12 ms），
+    // 一共约 13 ms 才到期；改的时候当前值不跳
+    w(vcpu::X2_TIMER_DIV, 0xB);
+    w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
+    let t0 = ticks();
+    let s = rd();
+    w(vcpu::X2_TIMER_INIT, 400_000);
+    while rd() - s < tpm {
+        core::hint::spin_loop();
+    }
+    let before = r(vcpu::X2_TIMER_CUR);
+    w(vcpu::X2_TIMER_DIV, 0x1);
+    let after = r(vcpu::X2_TIMER_CUR);
+    while ticks() == t0 && rd() - s < 100 * tpm {
+        guest_idle();
+    }
+    let el = (rd() - s) / tpm;
+    w(vcpu::X2_TIMER_INIT, 0);
+    w(vcpu::X2_TIMER_DIV, 0xB);
+    let divchg = ticks() - t0 == 1 && el >= 9 && after <= before && before - after < 100_000;
     w(vcpu::X2_LVT_TIMER, LVT_MASKED as u64);
     format!(
-        "l2timer: oneshot={} periodic={}({periodic}) deadline={} masked={} nmi={self_nmi} lint1={lint1} esr={esr:#x} lvterr={lvterr}",
+        "l2timer: oneshot={} periodic={}({periodic}) deadline={} masked={} nmi={self_nmi} lint1={lint1} esr={esr:#x} lvterr={lvterr} divchg={}({el}ms)",
         ok(oneshot),
         ok(periodic_ok),
         ok(deadline),
         ok(masked),
+        ok(divchg),
     )
 }
 

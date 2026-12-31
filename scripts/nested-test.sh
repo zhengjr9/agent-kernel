@@ -68,8 +68,8 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   fi
   # guest 自己的本地 APIC 定时器（单次、周期、TSC-deadline、屏蔽）、ICR 和 LINT1 送的 NMI、ESR / LVT 错误中断；
   # guest 里的 sleep 用自己的定时器，不回到 L1
-  grep -qE "\[l2timer\] guest APIC timer: l2timer: oneshot=ok periodic=ok\([0-9]+\) deadline=ok masked=ok nmi=1 lint1=1 esr=0x[0-9a-f]+ lvterr=1; sleep 30 in the guest: slept [0-9]+ ms, 0 sleep call\(s\) to L1, .* -> pass" "$LOG" \
-    && echo "PASS: the L2 guest kernel runs its own APIC timer (one-shot, periodic, TSC-deadline, masked), gets NMIs (ICR, LINT1) and LVT error interrupts, and sleeps on its timer ($(grep -oE '[0-9]+ timer expiries \([0-9]+ interrupt\(s\) injected\), [0-9]+ NMI\(s\) injected' "$LOG"))" \
+  grep -qE "\[l2timer\] guest APIC timer: l2timer: oneshot=ok periodic=ok\([0-9]+\) deadline=ok masked=ok nmi=1 lint1=1 esr=0x[0-9a-f]+ lvterr=1 divchg=ok\([0-9]+ms\); sleep 30 in the guest: slept [0-9]+ ms, 0 sleep call\(s\) to L1, .* -> pass" "$LOG" \
+    && echo "PASS: the L2 guest kernel runs its own APIC timer (one-shot, periodic, TSC-deadline, masked, divide changed while counting), gets NMIs (ICR, LINT1) and LVT error interrupts, and sleeps on its timer ($(grep -oE '[0-9]+ timer expiries \([0-9]+ interrupt\(s\) injected\), [0-9]+ NMI\(s\) injected' "$LOG"))" \
     || { echo "FAIL: L2 guest timer / NMI: $(grep '\[l2timer\]' "$LOG")"; exit 1; }
   # Pod 的 CPU 定 guest 的 vCPU 数（2 个 CPU 时 2 → 2 个，1 个 CPU 时截到 1）
   grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $L2VCPUS .* -> pass" "$LOG" \
