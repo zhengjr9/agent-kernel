@@ -6,9 +6,12 @@
 //! Pod 网络上节点的地址上，模拟节点开在 `--node-ip` 上（没有自己的地址的模拟节点不开，免得和 akd 自己的
 //! `--node-ports 127.0.0.1` 抢同一个地址）。老的节点不认这条消息，什么也不做。
 //!
-//! 连上来的请求节点交给 akd（`NPFWD conn= port= udp= peer=<客户端地址> method= path= body=`，按行的连接
-//! 每一行一条，`lconn=` 是节点上的连接号），akd 在这里选端点、查 NetworkPolicy、经端点所在节点的链路交给 Pod，
-//! 结果用 `NPDONE conn= code= body=` 回给收到请求的节点，节点写回给客户端：
+//! 同一条消息带着端点表（`eps=`，见 [`endpoint_table`]）：节点自己查 NetworkPolicy、选端点、转发，akd 不在
+//! 数据通路上，akd 停了或者换主副本时节点端口照样通（ak-agent 的 nodeport.rs）。节点自己到不了的端点（别的
+//! Pod 网络上的）和 HTTP 端口没有服务型 Pod 时，节点把请求交给 akd（`NPFWD conn= port= udp= peer=<客户端地址>
+//! method= path= body= [ep=<节点选好的 Pod>]`，按行的连接每一行一条，`lconn=` 是节点上的连接号），akd 在这里
+//! （没带 `ep=` 时选端点、）查 NetworkPolicy、经端点所在节点的链路交给 Pod，结果用 `NPDONE conn= code= body=`
+//! 回给收到请求的节点，节点写回给客户端。老的节点不认 `eps=`，所有请求都这样交给 akd：
 //!
 //! - `externalTrafficPolicy: Local`：只用**收到请求的那个节点**上的端点（kube-proxy 的语义），没有就拒绝
 //!   （HTTP 回 503）；客户端地址保留下来（Pod 的 `REQUEST_PEER`），NetworkPolicy 的 `ipBlock` 按它判断；
@@ -16,8 +19,6 @@
 //!   HTTP 端口没有服务型 Pod 时和 `services/proxy` 一样按请求起 Pod；
 //! - `sessionAffinity: ClientIP`：同一个客户端地址在超时之内选同一个端点（不管从哪个节点进来）；
 //! - 按行的连接整条用同一个端点；UDP 每个数据报交给一个端点，回答作为一个数据报回给发送方。
-//!
-//! 数据经过 akd（节点 → akd → 端点所在的节点），控制面不在时节点端口不通（kube-proxy 不靠 apiserver 转发）。
 use crate::state::State;
 use crate::Shared;
 use ak_proto::{Line, Msg};
