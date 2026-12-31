@@ -226,6 +226,8 @@ pub fn timer_per_ms() -> u64 {
 /// 周期模式：每 `us` 微秒一次 [`VEC_TIMER`]。
 pub fn timer_periodic(us: u64) {
     let n = (timer_per_ms() * us / 1000).clamp(1, u32::MAX as u64) as u32;
+    PERIOD_US.store(us, Ordering::Relaxed);
+    kick_reset();
     write(TIMER_DIV, 0x3);
     write(LVT_TIMER, VEC_TIMER as u32 | PERIODIC);
     write(TIMER_INIT, n);
@@ -234,9 +236,115 @@ pub fn timer_periodic(us: u64) {
 /// 单次模式：`us` 微秒后来一次 [`VEC_TIMER`]。
 pub fn timer_oneshot(us: u64) {
     let n = (timer_per_ms() * us / 1000).clamp(1, u32::MAX as u64) as u32;
+    kick_reset();
     write(TIMER_DIV, 0x3);
     write(LVT_TIMER, VEC_TIMER as u32);
     write(TIMER_INIT, n);
+}
+
+// ------------------------------------------------------------------ 临时的单次中断（AMD 上按时把 L2 guest 踢出来）
+//
+// SVM 没有 VMX 那样的抢占定时器：guest 一直在跑时，L1 只在自己的时钟中断（10 ms）时退出、看 guest 的定时器。
+// 进 guest 之前 guest 的定时器比这个 CPU 下一次时钟中断先到期时，[`kick_at`] 把周期模式的 APIC 定时器临时改成
+// 那时的单次中断（同一个向量）：它让 guest 退出，L1 在进入前把 guest 的定时器中断注入。这次中断不当时钟中断算
+// （[`kick_fired`]），定时器再改成到原来那次时钟中断时的单次，那次来了再回到周期模式，所以 L1 的时钟中断照旧按时来。
+
+/// 每个 CPU：0 没有改，1 等踢 guest 的那次中断，2 等原来那次时钟中断（之后回到周期模式）
+static KICK_PHASE: [AtomicU8; crate::sched::MAX_CPUS] =
+    [const { AtomicU8::new(0) }; crate::sched::MAX_CPUS];
+/// 原来那次时钟中断的 TSC、踢 guest 的那次的 TSC
+static KICK_TICK_AT: [AtomicU64; crate::sched::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::sched::MAX_CPUS];
+static KICK_AT: [AtomicU64; crate::sched::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::sched::MAX_CPUS];
+/// 周期模式的周期（微秒），回到周期模式时用
+static PERIOD_US: AtomicU64 = AtomicU64::new(0);
+/// 离原来那次时钟中断不到这么多 TSC 周期时不再改（直接等它）：100 µs
+fn kick_margin() -> u64 {
+    crate::clock::tsc_per_ms().max(1) / 10
+}
+
+fn kick_reset() {
+    let c = crate::sched::this_cpu();
+    if c < crate::sched::MAX_CPUS {
+        KICK_PHASE[c].store(0, Ordering::Relaxed);
+    }
+}
+
+/// TSC 周期数 → APIC 定时器的计数（16 分频）
+fn tsc_to_count(t: u64) -> u32 {
+    let tpm = crate::clock::tsc_per_ms().max(1);
+    ((t as u128 * timer_per_ms() as u128 / tpm as u128) as u64).clamp(1, u32::MAX as u64) as u32
+}
+
+/// 在 TSC 到 `deadline` 时让这个 CPU 来一次中断（调用方关着中断，马上进 guest）。只在定时器是周期模式、
+/// `deadline` 比下一次时钟中断早的时候改；改了返回 true
+pub fn kick_at(deadline: u64) -> bool {
+    let c = crate::sched::this_cpu();
+    if c >= crate::sched::MAX_CPUS || timer_per_ms() == 0 || PERIOD_US.load(Ordering::Relaxed) == 0
+    {
+        return false;
+    }
+    let now = crate::clock::rdtsc();
+    if deadline <= now {
+        return false;
+    }
+    let phase = KICK_PHASE[c].load(Ordering::Relaxed);
+    let tick_at = if phase == 0 {
+        let lvt = read(LVT_TIMER);
+        if lvt & (MASKED | PERIODIC) != PERIODIC || lvt & 0xFF != VEC_TIMER as u32 {
+            return false;
+        }
+        let cur = read(TIMER_CUR) as u64;
+        if cur == 0 {
+            return false;
+        }
+        let tpm = crate::clock::tsc_per_ms().max(1);
+        now + (cur as u128 * tpm as u128 / timer_per_ms().max(1) as u128) as u64
+    } else {
+        KICK_TICK_AT[c].load(Ordering::Relaxed)
+    };
+    if deadline + kick_margin() >= tick_at {
+        return false;
+    }
+    if phase == 1 && KICK_AT[c].load(Ordering::Relaxed) <= deadline {
+        return true;
+    }
+    write(LVT_TIMER, VEC_TIMER as u32);
+    write(TIMER_INIT, tsc_to_count(deadline - now));
+    KICK_TICK_AT[c].store(tick_at, Ordering::Relaxed);
+    KICK_AT[c].store(deadline, Ordering::Relaxed);
+    KICK_PHASE[c].store(1, Ordering::Relaxed);
+    true
+}
+
+/// 这个 CPU 来了 [`VEC_TIMER`]：是 [`kick_at`] 设的那次（不当时钟中断算）时返回 true，并把定时器设到原来那次
+/// 时钟中断；是原来那次时钟中断时回到周期模式、返回 false
+pub fn kick_fired() -> bool {
+    let c = crate::sched::this_cpu();
+    if c >= crate::sched::MAX_CPUS {
+        return false;
+    }
+    match KICK_PHASE[c].load(Ordering::Relaxed) {
+        1 => {
+            let now = crate::clock::rdtsc();
+            let at = KICK_TICK_AT[c].load(Ordering::Relaxed);
+            if at > now + kick_margin() {
+                write(LVT_TIMER, VEC_TIMER as u32);
+                write(TIMER_INIT, tsc_to_count(at - now));
+                KICK_PHASE[c].store(2, Ordering::Relaxed);
+                true
+            } else {
+                timer_periodic(PERIOD_US.load(Ordering::Relaxed));
+                false
+            }
+        }
+        2 => {
+            timer_periodic(PERIOD_US.load(Ordering::Relaxed));
+            false
+        }
+        _ => false,
+    }
 }
 
 // ------------------------------------------------------------------ IPI
@@ -312,6 +420,7 @@ pub fn send_nmi_others() {
 /// 停掉这个 CPU 的 APIC 定时器（edgetest 的机器检查测试要用户程序一直待在用户态；
 /// 之后用 [`timer_periodic`] 重新打开）。
 pub fn timer_stop() {
+    kick_reset();
     write(LVT_TIMER, MASKED);
     write(TIMER_INIT, 0);
 }

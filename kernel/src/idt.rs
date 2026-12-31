@@ -401,7 +401,10 @@ fn dispatch(v: u8) {
         VEC_UTIMER => crate::utimer::eoi(),
         crate::apic::VEC_TIMER => {
             crate::apic::eoi();
-            crate::sched::timer_tick();
+            // AMD 上踢 L2 guest 的临时中断（见 apic::kick_at）不当时钟中断算
+            if !crate::apic::kick_fired() {
+                crate::sched::timer_tick();
+            }
         }
         crate::apic::VEC_RESCHED => {
             crate::apic::eoi();

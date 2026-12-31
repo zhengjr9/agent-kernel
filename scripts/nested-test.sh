@@ -75,6 +75,31 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $L2VCPUS .* -> pass" "$LOG" \
     && echo "PASS: a pod's cpu sets its guest's vCPUs ($(grep -oE 'pod cpu 2 -> [0-9]-vCPU guest' "$LOG"), cpu 1 -> 1, none -> node default $L2VCPUS)" \
     || { echo "FAIL: guest vCPUs from the pod's cpu: $(grep '\[l2vcpus\]' "$LOG")"; exit 1; }
+  # 同一个 vCPU 上两个 Pod 的任务：guest 的两个线程按 guest 自己的 APIC 定时器抢占着轮流跑，工具调用各回各的宿主
+  grep -qE "\[l2threads\] two tasks on one vCPU of a 1-vCPU guest: .* both progressing: true, [0-9]+ guest thread switch\(es\), [1-9][0-9]* by the guest's APIC timer \(time slice\), [2-9][0-9]* tool call\(s\) routed to their own task's L1 thread, slot reusable: true -> pass" "$LOG" \
+    && echo "PASS: two pods' tasks share one guest vCPU: the guest kernel preempts them on its own APIC timer, each task's tool calls go to its own host ($(grep -oE '[0-9]+ by the guest.s APIC timer' "$LOG"))" \
+    || { echo "FAIL: two tasks on one guest vCPU: $(grep '\[l2threads\]' "$LOG")"; exit 1; }
+  # xAPIC 的 MMIO：guest 把 vCPU 0 切到 xAPIC 模式，定时器 / NMI 自检和 INIT / SIPI 都经 MMIO（L1 解码 mov、模拟）
+  grep -qE "\[l2xapic\] guest switched vCPU 0 to xAPIC mode: l2xapic: base=0xfee00900 x2apic=false .*; [1-9][0-9]* MMIO access\(es\) emulated .* -> pass" "$LOG" \
+    && grep -qE "\[l2xapic\] guest APIC timer: l2timer: oneshot=ok periodic=ok\([0-9]+\) deadline=ok masked=ok nmi=1 lint1=1 .* -> pass" "$LOG" \
+    && echo "PASS: the guest's local APIC in xAPIC mode: timer, LVT, NMI, ESR and the ICR through emulated MMIO ($(grep -oE '[0-9]+ MMIO access\(es\)' "$LOG"), $(grep -oE '[0-9]+ SIPI\(s\) sent through the MMIO ICR' "$LOG"))" \
+    || { echo "FAIL: xAPIC MMIO: $(grep '\[l2xapic\]' "$LOG")"; exit 1; }
+  # guest 忙着时它的定时器：AMD 上 L1 临时改自己的 APIC 定时器把 guest 踢出来，Intel 上是 VMX 抢占定时器
+  if grep -qE "\[l2tprec\] .* -> skip" "$LOG"; then
+    echo "SKIP: busy guest timer precision ($(grep -o '\[l2tprec\].*' "$LOG"))"
+  else
+    grep -qE "\[l2tprec\] busy guest's TSC-deadline timer: l2tprec: late_us=[0-9,]+ max=[0-9]+ under_3ms=10/10; .* -> pass" "$LOG" \
+      && echo "PASS: a busy guest's TSC-deadline timer fires within 3 ms ($(grep -oE 'max=[0-9]+' "$LOG" | head -1) us late at most, $(grep -oE '[0-9]+ L1 timer kick\(s\)' "$LOG"))" \
+      || { echo "FAIL: busy guest timer precision: $(grep '\[l2tprec\]' "$LOG")"; exit 1; }
+  fi
+  # par 的线在 guest 的另一个 vCPU 上
+  if grep -q "\[l2par\] skipped" "$LOG"; then
+    echo "SKIP: par lanes on the guest's other vCPUs ($(grep -o '\[l2par\] skipped.*' "$LOG"))"
+  else
+    grep -qE "\[l2par\] par in a 2-vCPU guest: [1-9] lane context\(s\) on another vCPU, [1-9][0-9]* tool call\(s\) from there, 3 tool call\(s\) from the lanes to the task's host -> pass" "$LOG" \
+      && echo "PASS: par lanes ran on the guest's other vCPU, their tool calls went to the task's host" \
+      || { echo "FAIL: par lanes in the guest: $(grep '\[l2par\]' "$LOG")"; exit 1; }
+  fi
   # AMD：guest 的 AP 先试 16 位实模式的蹦床（Intel 上和 l2tramp=0 时走半虚拟化的启动记录）。
   # 上面的多 vCPU 检查已经要求 AP 上线；这里报告 AP 是怎么上线的：实模式蹦床，还是蹦床不行时退回的启动记录。
   # 两条路都不通时上面那项就失败了。蹦床还没在真实的 AMD 上跑过，所以 KVM 上退回启动记录只是警告（GitHub 的
