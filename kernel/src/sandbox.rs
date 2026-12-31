@@ -1038,20 +1038,28 @@ unsafe fn guest_timer_selftest(_id: usize) -> String {
     let ticks = || GUEST_TIMER_IRQS[me].load(Ordering::SeqCst);
     let nmis = || GUEST_NMIS[me].load(Ordering::SeqCst);
     let ok = |b: bool| if b { "ok" } else { "fail" };
-    // 1. 单次：2 ms（÷1 分频，100 MHz 的输入时钟），刚开始时当前值在 (0, 初值] 里，到期后是 0，只来一次
-    w(vcpu::X2_TIMER_DIV, 0xB);
-    w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
-    let t0 = ticks();
-    let s = rd();
-    w(vcpu::X2_TIMER_INIT, 200_000);
-    let cur = r(vcpu::X2_TIMER_CUR);
-    while ticks() == t0 && rd() - s < 5000 * tpm {
-        guest_idle();
+    // 1. 单次：2 ms（÷1 分频，100 MHz 的输入时钟），刚开始时当前值在 (0, 初值] 里，到期后是 0，只来一次。
+    // 写初值和读当前值之间 L1 的线程被换下去超过 2 ms 时（节点忙）当前值已经是 0：这一次不算，再试（最多 3 次）
+    let mut oneshot = false;
+    for _ in 0..3 {
+        w(vcpu::X2_TIMER_DIV, 0xB);
+        w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64);
+        let t0 = ticks();
+        let s = rd();
+        w(vcpu::X2_TIMER_INIT, 200_000);
+        let cur = r(vcpu::X2_TIMER_CUR);
+        while ticks() == t0 && rd() - s < 5000 * tpm {
+            guest_idle();
+        }
+        let el = (rd() - s) / tpm;
+        let after = r(vcpu::X2_TIMER_CUR);
+        guest_spin_irq(10 * tpm);
+        if cur == 0 {
+            continue;
+        }
+        oneshot = ticks() - t0 == 1 && cur <= 200_000 && after == 0 && el >= 2;
+        break;
     }
-    let el = (rd() - s) / tpm;
-    let after = r(vcpu::X2_TIMER_CUR);
-    guest_spin_irq(10 * tpm);
-    let oneshot = ticks() - t0 == 1 && cur > 0 && cur <= 200_000 && after == 0 && el >= 2;
     // 2. 周期：5 ms（÷2 分频，250000 个计数），60 ms 里来好几次；初值写 0 停下以后不再来。
     w(vcpu::X2_TIMER_DIV, 0x0);
     w(vcpu::X2_LVT_TIMER, VEC_TIMER as u64 | TIMER_PERIODIC as u64);
