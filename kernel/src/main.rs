@@ -578,6 +578,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 if let Some(m) = boot.arg("l2maxvcpus").and_then(|n| n.parse::<usize>().ok()) {
                     r.set_max_vcpus(m);
                 }
+                // AMD 上 guest 的 AP 从实模式蹦床启动（`l2tramp=0` 退回半虚拟化的启动记录）
+                sandbox::set_realmode_ap(boot.arg("l2tramp") != Some("0"));
                 runtime = Some(r);
             }
             Err(e) => {

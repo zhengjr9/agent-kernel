@@ -430,6 +430,39 @@ pub unsafe fn sandbox_setup(v: usize, slot: usize, e: &crate::sandbox::Entry) ->
     Ok(())
 }
 
+/// 准备一个从 16 位实模式开始的 AP（SIPI 的真正语义）：CS = 向量 × 256（基址向量 × 4096），IP = 0，
+/// 不分页、不开保护模式，EFER 只有 SVME（VMRUN 要求）。拦截、第二层页表和 sandbox_setup 一样
+pub unsafe fn sandbox_setup_real(
+    v: usize,
+    slot: usize,
+    vec: u8,
+    e: &crate::sandbox::Entry,
+) -> Result<(), u64> {
+    sandbox_setup(v, slot, e)?;
+    let vm = V::of(v);
+    let base = (vec as u64) << 12;
+    vm.seg(S_CS, (vec as u16) << 8, 0x009B, 0xFFFF, base);
+    for off in [S_DS, S_ES, S_SS, S_FS, S_GS] {
+        vm.seg(off, 0, 0x0093, 0xFFFF, 0);
+    }
+    vm.seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    vm.seg(S_IDTR, 0, 0, 0xFFFF, 0);
+    vm.seg(S_TR, 0, 0x008B, 0xFFFF, 0);
+    vm.w64(S_EFER, EFER_SVME);
+    vm.w64(S_CR0, 0x10);
+    vm.w64(S_CR3, 0);
+    vm.w64(S_CR4, 0);
+    vm.w64(S_RFLAGS, 0x2);
+    vm.w64(S_RIP, 0);
+    vm.w64(S_RSP, 0);
+    Ok(())
+}
+
+/// guest 写 EFER（实模式蹦床开 LME）：LMA 由处理器在开分页时置上，SVME 一直开着（VMRUN 要求）
+pub fn sandbox_set_efer(v: usize, val: u64) {
+    unsafe { V::of(v).w64(S_EFER, (val & !(1 << 10)) | EFER_SVME) }
+}
+
 /// 进入前：有 NMI 等着、guest 没在处理上一个 NMI、不在中断影子里就注入 NMI（优先于外部中断）。注入了返回 true
 unsafe fn inject_nmi(v: usize, vm: V) -> bool {
     use core::sync::atomic::Ordering;
@@ -634,4 +667,17 @@ pub fn sandbox_rax(v: usize) -> u64 {
 
 pub fn sandbox_set_rax(v: usize, x: u64) {
     unsafe { V::of(v).w64(S_RAX, x) }
+}
+
+/// vCPU 还在实模式里（CR0.PE = 0）
+pub fn sandbox_real_mode(v: usize) -> bool {
+    unsafe { V::of(v).r64(S_CR0) & 1 == 0 }
+}
+
+/// vCPU 还没开分页，或者在低 1 MiB 里取指（实模式蹦床里）
+pub fn sandbox_low(v: usize) -> bool {
+    unsafe {
+        let vm = V::of(v);
+        vm.r64(S_CR0) & (1 << 31) == 0 || vm.r64(S_CS + 8) + vm.r64(S_RIP) < 0x10_0000
+    }
 }

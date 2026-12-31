@@ -144,13 +144,14 @@ pub fn vcpus(rt: &mut L2Runtime) -> &'static str {
     let two = 2usize.min(rt.max_vcpus).min(sched::ncpus().max(1));
     ok &= got == [two, 1, rt.vcpus];
     println!(
-        "[l2vcpus] pod cpu 2 -> {}-vCPU guest (expected {two}: {} cpu(s), l2maxvcpus={}), cpu 1 -> {}, no cpu -> {} (node l2vcpus={}) -> {}",
+        "[l2vcpus] pod cpu 2 -> {}-vCPU guest (expected {two}: {} cpu(s), l2maxvcpus={}), cpu 1 -> {}, no cpu -> {} (node l2vcpus={}); APs started from the real-mode trampoline so far: {} -> {}",
         got[0],
         sched::ncpus(),
         rt.max_vcpus,
         got[1],
         got[2],
         rt.vcpus,
+        crate::sandbox::L2_REALMODE_APS.load(Ordering::Relaxed),
         if ok { "pass" } else { "fail" }
     );
     if ok {

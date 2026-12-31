@@ -75,6 +75,17 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
   grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $L2VCPUS .* -> pass" "$LOG" \
     && echo "PASS: a pod's cpu sets its guest's vCPUs ($(grep -oE 'pod cpu 2 -> [0-9]-vCPU guest' "$LOG"), cpu 1 -> 1, none -> node default $L2VCPUS)" \
     || { echo "FAIL: guest vCPUs from the pod's cpu: $(grep '\[l2vcpus\]' "$LOG")"; exit 1; }
+  # AMD：guest 的 AP 从 16 位实模式的蹦床启动（Intel 上和 l2tramp=0 时走半虚拟化的启动记录）
+  if grep -q "virt=svm" "$LOG" && [[ $L2VCPUS -ge 2 && " ${AK_KARGS:-} " != *" l2tramp=0 "* ]]; then
+    # QEMU TCG（至少 8.2）在 guest 不分页时不走嵌套页表：AP 执行到 L1 的“金丝雀”HLT 页，内核退回半虚拟化的启动记录
+    if grep -qE "\[l2vcpus\] .*APs started from the real-mode trampoline so far: [1-9]" "$LOG"; then
+      echo "PASS: the guest's APs started in 16-bit real mode from its trampoline ($(grep -oE 'real-mode trampoline so far: [0-9]+' "$LOG"))"
+    elif [[ $MODE == tcg ]] && grep -q "an AP started in real mode: it ran outside nested paging" "$LOG"; then
+      echo "SKIP: real-mode AP trampoline (QEMU TCG does not apply nested paging to an unpaged guest; the kernel fell back to the paravirtual boot record)"
+    else
+      echo "FAIL: no AP started from the real-mode trampoline: $(grep -E '\[l2vcpus\]|an AP started in real mode' "$LOG")"; exit 1
+    fi
+  fi
   grep -q "\[sched-test\] PASS" "$LOG" \
     && echo "PASS: scheduler self-test on $(grep -oE '[0-9]+ cpu\(s\) online' "$LOG") ($(grep -oE 'apic=[a-z0-9]+' "$LOG" | head -1)) next to the L2 sandbox"
   exit 0
