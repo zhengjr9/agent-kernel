@@ -77,13 +77,15 @@ struct Def {
     img: ImageRun,
 }
 
-/// 所有容器共用的（只在拿着大锁时访问）
+/// 所有容器共用的（只在拿着大锁时访问；`unix` 在拿着共用的 Pod 锁时访问）
 struct Shared {
     real: *mut dyn Host,
     rt: &'static dyn Runtime,
     /// 正在等控制面回答的容器数（0 或 1）
     busy: u32,
     unix: unixsock::Names,
+    /// 几个容器共用的 Pod 锁（它们共用 [`Shared::unix`]，见 linux.rs 的 `Pod::lk`）
+    lock: alloc::sync::Arc<crate::sched::Mutex>,
 }
 
 /// 一个容器的宿主：转给 Pod 的任务宿主，另外
@@ -306,6 +308,7 @@ fn start(sh: *mut Shared, c: &mut Ctr, caps: &[String], fuel: u64, max_out: usiz
             drain: false,
             unix: unsafe { &mut (*sh).unix },
             name: c.def.name.clone(),
+            lock: Some(unsafe { (*sh).lock.clone() }),
         };
         let img = c.def.img.clone();
         let r = run_ctr(&spec, &img, &mut c.host, &opts).unwrap_or_else(|e| Exec {
@@ -365,6 +368,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         rt,
         busy: 0,
         unix: Default::default(),
+        lock: alloc::sync::Arc::new(crate::sched::Mutex::new()),
     });
     let sh: *mut Shared = &mut *shared;
     let policy = match img.restart.as_str() {

@@ -60,6 +60,32 @@ static mut HDR: [Hdr; MAX_DEVS] = [const {
 }; MAX_DEVS];
 static mut STAT: [[u8; 16]; MAX_DEVS] = [[0xff; 16]; MAX_DEVS];
 
+/// 每块盘自己的完成事件（等待队列）：等请求完成的线程睡在这里，只有这块盘的 used 环动了才被叫醒
+/// （设备中断共用一个向量，[`irq`] 看各块盘的 used 环）。不和节点 agent 的事件计数混在一起：
+/// 网络中断、任务消息叫不醒等盘的线程，盘的中断也不叫醒等网络的线程。
+static DONE: [crate::sched::Event; MAX_DEVS] = [const { crate::sched::Event::new() }; MAX_DEVS];
+/// 每块盘的 used 环的 idx 字段的地址（0 是没有这块盘或者没有中断）和中断里上次看到的值
+static USED_AT: [core::sync::atomic::AtomicUsize; MAX_DEVS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_DEVS];
+static USED_SEEN: [core::sync::atomic::AtomicU16; MAX_DEVS] =
+    [const { core::sync::atomic::AtomicU16::new(0) }; MAX_DEVS];
+/// 等盘时睡下的次数（统计）
+pub static SLEEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 设备中断（共用的向量）：used 环动了的盘叫醒等它的线程
+pub fn irq() {
+    for i in 0..MAX_DEVS {
+        let a = USED_AT[i].load(Ordering::Acquire);
+        if a == 0 {
+            continue;
+        }
+        let used = unsafe { read_volatile(a as *const u16) };
+        if USED_SEEN[i].swap(used, Ordering::AcqRel) != used {
+            DONE[i].notify();
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Desc {
@@ -123,6 +149,12 @@ impl VirtioBlk {
                 inw(io + MSIX_QUEUE) != 0xffff
             });
             out8(io + STATUS, 1 | 2 | 4);
+            if irq {
+                USED_AT[idx].store(
+                    mem.add(used_off + 2) as usize,
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
             Some(VirtioBlk {
                 idx,
                 io,
@@ -203,8 +235,8 @@ impl VirtioBlk {
             let sleep = self.irq && crate::sched::started();
             let deadline = crate::clock::millis() + 30_000;
             loop {
-                // 先记下事件计数再看 used 环：看完到睡下之间来的中断不会丢
-                let seen = crate::rt::EVENT.seq();
+                // 先记下这块盘的完成事件的计数再看 used 环：看完到睡下之间来的中断不会丢
+                let seen = DONE[i].seq();
                 fence(Ordering::SeqCst);
                 let used = read_volatile(mem.add(self.used_off + 2) as *const u16);
                 if used != self.last_used {
@@ -215,7 +247,8 @@ impl VirtioBlk {
                     if crate::clock::millis() > deadline {
                         return Err("virtio-blk request timed out".into());
                     }
-                    crate::rt::EVENT.wait(seen, 10);
+                    SLEEPS.fetch_add(1, Ordering::Relaxed);
+                    DONE[i].wait(seen, 10);
                     continue;
                 }
                 spins += 1;

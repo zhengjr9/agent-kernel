@@ -103,7 +103,7 @@ pub fn add_watch(lp: LProc, fd: i32, path: &str, mask: u32) -> Result<i64, i32> 
     if mask & ino::IN_ONLYDIR != 0 {
         let st = p.fs.stat_loc(
             &mut super::Br {
-                host: super::host(lp.sh),
+                host: super::HostRef(lp.sh),
                 io: &mut p.io,
             },
             &loc,
@@ -179,7 +179,7 @@ fn abs_at(lp: LProc, dirfd: i32, path: &str) -> Option<(String, bool, bool)> {
         // 卷上的位置解析时不查在不在：问一下卷
         Some(l) => match p.fs.stat_loc(
             &mut super::Br {
-                host: super::host(lp.sh),
+                host: super::HostRef(lp.sh),
                 io: &mut p.io,
             },
             l,

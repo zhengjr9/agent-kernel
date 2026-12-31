@@ -29,7 +29,9 @@
 //!   2 严格记账：所有 Pod 的承诺量（私有可写映射、共享匿名映射、brk、栈）加上这次的不能超过
 //!   `交换区 + 内存 × ratio / 100`（`/proc/meminfo` 的 CommitLimit / Committed_AS）。
 //!
-//! 所有的 Pod 状态只在拿着节点 agent 的大锁时碰（kswapd 也拿大锁）；登记表里只有用并发运行时的 Pod。
+//! Pod 的状态只在拿着它的 Pod 锁时碰：缺页的线程拿着自己 Pod 的锁回收自己的页；全节点的回收、OOM killer、
+//! 承诺量统计和 kswapd 拿着登记表的锁（[`REG`]），别的 Pod 的锁只 try_lock，锁不上（正忙）的那一轮跳过
+//! （OOM killer 看不全时等一会儿再挑）；都不拿大锁。登记表里只有用并发运行时的 Pod。
 use super::{fatal, group_exit, pod, LProc, Mm, Pod, Sh};
 use crate::paging::Candidate;
 use crate::swap;
@@ -39,30 +41,113 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-/// 登记的 Pod（`Sh` 的地址）；只在拿着大锁时改和读
+/// 登记表的锁：拿着它才能看登记表、碰别的 Pod（别的 Pod 的锁只能 try_lock，见 [`others`]）；
+/// Pod 登记、注销（结束）也拿它，所以拿着它时看到的 Pod 都还活着。锁的顺序：自己的 Pod 锁 → 它 → 大锁。
+static REG: crate::sched::Mutex = crate::sched::Mutex::new();
+/// 登记的 Pod（`Sh` 的地址）；只在拿着 [`REG`] 时改和读
 static mut PODS: Vec<usize> = Vec::new();
-/// 正在因为 OOM 结束的进程：(Pod, pid, 开始的时刻)
+/// 正在因为 OOM 结束的进程：(Pod, pid, 开始的时刻)；只在拿着 [`REG`] 时改和读
 static mut DYING: Option<(usize, u32, u64)> = None;
 /// OOM killer 杀了几次（`/proc/vmstat` 的 oom_kill）
 pub static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
 /// 回收换出的页、丢掉的文件页（`/proc/vmstat` 的 pgsteal_anon / pgsteal_file）
 pub static STEAL_ANON: AtomicU64 = AtomicU64::new(0);
 pub static STEAL_FILE: AtomicU64 = AtomicU64::new(0);
-/// 正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页）：回收不碰它
-/// （地址空间, 起, 止）；只在拿着大锁时改
-static mut PIN: Option<(usize, u64, u64)> = None;
+/// 跨 Pod 的回收、OOM 时别的 Pod 正忙（锁被占着）跳过了几次（统计）
+pub static BUSY_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// 钉住 `[s, e)`（换上新的，旧的不再钉）
-pub fn pin(m: *mut Mm, s: u64, e: u64) {
-    unsafe { *core::ptr::addr_of_mut!(PIN) = Some((m as usize, s, e)) };
+/// 钉住 `[s, e)`（换上新的，旧的不再钉）：正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页），
+/// 回收不碰它。记在 Pod 上（拿着 Pod 锁改；回收这个 Pod 的页的人也拿着它的锁）
+pub fn pin(sh: Sh, m: *mut Mm, s: u64, e: u64) {
+    pod(sh).pin = Some((m as usize, s, e));
 }
 
-pub fn unpin() {
-    unsafe { *core::ptr::addr_of_mut!(PIN) = None };
+pub fn unpin(sh: Sh) {
+    pod(sh).pin = None;
 }
 
-fn pinned(m: *mut Mm, va: u64) -> bool {
-    matches!(unsafe { *core::ptr::addr_of!(PIN) }, Some((a, s, e)) if a == m as usize && va >= s && va < e)
+/// 几个 Pod 钉住的用户内存（回收一批的时候一起看）
+type Pins = Vec<(usize, u64, u64)>;
+
+fn pinned(pins: &Pins, m: *mut Mm, va: u64) -> bool {
+    pins.iter()
+        .any(|&(a, s, e)| a == m as usize && va >= s && va < e)
+}
+
+/// 拿着登记表的锁、锁上（或者本来就拿着）的 Pod：跨 Pod 的回收、OOM、承诺量统计用。
+/// `me` 是调用方自己拿着锁的 Pod（kswapd 没有）。别的 Pod 的锁只 try_lock：它的线程可能拿着自己的锁
+/// 在等登记表或者大锁，等它会死锁；锁不上的跳过（`skipped`）。多容器 Pod 的几个容器共用一把锁。
+struct Others {
+    pods: Vec<Sh>,
+    /// 这次锁上的（放的时候放开）
+    taken: Vec<*const crate::sched::Mutex>,
+    skipped: bool,
+}
+
+fn lock_of(sh: Sh) -> *const crate::sched::Mutex {
+    unsafe { &*(*sh).lk }
+}
+
+fn others(me: Option<Sh>) -> Others {
+    REG.lock();
+    let mine = me.map(lock_of);
+    let mut o = Others {
+        pods: Vec::new(),
+        taken: Vec::new(),
+        skipped: false,
+    };
+    let all: Vec<Sh> = unsafe {
+        (*core::ptr::addr_of!(PODS))
+            .iter()
+            .map(|&a| a as Sh)
+            .collect()
+    };
+    for sh in all {
+        let l = lock_of(sh);
+        if Some(l) == mine || o.taken.contains(&l) || unsafe { (*l).try_lock() } {
+            if Some(l) != mine && !o.taken.contains(&l) {
+                o.taken.push(l);
+            }
+            o.pods.push(sh);
+        } else {
+            o.skipped = true;
+            BUSY_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    o
+}
+
+impl Drop for Others {
+    fn drop(&mut self) {
+        for &l in self.taken.iter().rev() {
+            unsafe { (*l).unlock() };
+        }
+        REG.unlock();
+    }
+}
+
+/// 等 OOM 的内存最多多久（毫秒），过了就把自己杀掉
+const OOM_WAIT_MS: u64 = 10_000;
+/// 一次回收多少页
+const BATCH: u64 = 64;
+
+/// Pod 开始跑（拿着它的 Pod 锁、不拿大锁）
+pub fn register(sh: Sh) {
+    REG.lock();
+    unsafe { (*core::ptr::addr_of_mut!(PODS)).push(sh as usize) };
+    REG.unlock();
+}
+
+/// Pod 结束（拿着它的 Pod 锁、不拿大锁）：之后谁也看不到它
+pub fn unregister(sh: Sh) {
+    REG.lock();
+    unsafe {
+        (*core::ptr::addr_of_mut!(PODS)).retain(|&a| a != sh as usize);
+        if matches!(*core::ptr::addr_of!(DYING), Some((a, _, _)) if a == sh as usize) {
+            *core::ptr::addr_of_mut!(DYING) = None;
+        }
+    }
+    REG.unlock();
 }
 
 /// 命令行的设置：`swapbehavior=`（0 LimitedSwap，1 NoSwap）、`overcommit=`、`overcommit_ratio=`
@@ -71,33 +156,6 @@ pub static OVERCOMMIT: AtomicU8 = AtomicU8::new(0);
 pub static OVERCOMMIT_RATIO: AtomicU64 = AtomicU64::new(50);
 
 /// 等 OOM 的内存最多多久（毫秒），过了就把自己杀掉
-const OOM_WAIT_MS: u64 = 10_000;
-/// 一次回收多少页
-const BATCH: u64 = 64;
-
-fn pods() -> Vec<Sh> {
-    unsafe {
-        (*core::ptr::addr_of!(PODS))
-            .iter()
-            .map(|&a| a as Sh)
-            .collect()
-    }
-}
-
-/// Pod 开始跑（拿着大锁）
-pub fn register(sh: Sh) {
-    unsafe { (*core::ptr::addr_of_mut!(PODS)).push(sh as usize) };
-}
-
-/// Pod 结束（拿着大锁）
-pub fn unregister(sh: Sh) {
-    unsafe {
-        (*core::ptr::addr_of_mut!(PODS)).retain(|&a| a != sh as usize);
-        if matches!(*core::ptr::addr_of!(DYING), Some((a, _, _)) if a == sh as usize) {
-            *core::ptr::addr_of_mut!(DYING) = None;
-        }
-    }
-}
 
 /// 内核命令行：`swapbehavior=NoSwap|LimitedSwap`、`overcommit=0|1|2`、`overcommit_ratio=N`
 pub fn configure(swapbehavior: Option<&str>, overcommit: Option<&str>, ratio: Option<&str>) {
@@ -183,11 +241,12 @@ type Victim = (*mut Mm, u64);
 /// 共用的页（fork 以后）→ 指着它的所有页表项
 type Sharers = BTreeMap<u64, Vec<Victim>>;
 
-/// 地址空间 → Pod 的交换区主人号
-fn owners_of(p: &Pod, out: &mut BTreeMap<usize, u32>) {
+/// 地址空间 → Pod 的交换区主人号；Pod 钉住的内存
+fn owners_of(p: &Pod, out: &mut BTreeMap<usize, u32>, pins: &mut Pins) {
     for &m in &p.mms {
         out.insert(m as usize, p.swap_owner);
     }
+    pins.extend(p.pin);
 }
 
 /// 候选页排序：这一轮没访问过的在前，年龄大的在前
@@ -213,7 +272,13 @@ fn collect(p: &Pod, out: &mut Vec<(Candidate, *mut Mm)>, sharers: &mut Sharers) 
 /// 换出一批页：返回放出来的物理页数。fork 以后共用的页只有找齐了所有引用（都在 `sharers` 里，
 /// 没有页缓存之类别的引用）时才换出：所有页表项指着同一个槽，槽的引用数和页表项一样多。
 /// 最多换出 `limit` 页（共用的页一页占好几个候选，候选可以比 `limit` 多给）。
-fn evict(victims: &[Victim], sharers: &Sharers, owners: &BTreeMap<usize, u32>, limit: u64) -> u64 {
+fn evict(
+    victims: &[Victim],
+    sharers: &Sharers,
+    owners: &BTreeMap<usize, u32>,
+    pins: &Pins,
+    limit: u64,
+) -> u64 {
     // 1. 页表项换成交换项：(槽, 物理页, [(地址空间, 地址, 原来的表项)], 交换区里已经是这份内容)
     let mut done: Vec<(u64, u64, Vec<(*mut Mm, u64, u64)>, bool)> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -221,7 +286,7 @@ fn evict(victims: &[Victim], sharers: &Sharers, owners: &BTreeMap<usize, u32>, l
         if done.len() as u64 >= limit {
             break;
         }
-        if pinned(m, va) {
+        if pinned(pins, m, va) {
             continue;
         }
         // PROT_NONE 的页没有 U 位（translate 不认），从表项里取地址
@@ -236,7 +301,9 @@ fn evict(victims: &[Victim], sharers: &Sharers, owners: &BTreeMap<usize, u32>, l
             alloc::vec![(m, va)]
         } else {
             match sharers.get(&pa) {
-                Some(g) if g.len() as u32 == r && !g.iter().any(|&(m2, v2)| pinned(m2, v2)) => {
+                Some(g)
+                    if g.len() as u32 == r && !g.iter().any(|&(m2, v2)| pinned(pins, m2, v2)) =>
+                {
                     g.clone()
                 }
                 _ => continue,
@@ -337,8 +404,9 @@ pub fn reclaim_pod(sh: Sh, want: u64) -> u64 {
         .map(|(x, m)| (*m, x.1))
         .collect();
     let mut owners = BTreeMap::new();
-    owners_of(p, &mut owners);
-    freed += evict(&victims, &sh_map, &owners, n);
+    let mut pins = Pins::new();
+    owners_of(p, &mut owners, &mut pins);
+    freed += evict(&victims, &sh_map, &owners, &pins, n);
     freed
 }
 
@@ -351,13 +419,14 @@ pub fn reclaim_file(sh: Sh, want: u64) -> u64 {
         return 0;
     }
     let mut dropped = 0u64;
+    let pins: Pins = p.pin.into_iter().collect();
     for &m in &p.mms {
         let mm = unsafe { &mut *m };
         let mut hit = Vec::new();
         for v in mm.vmas.iter().filter(|v| !v.shared && v.obj != 0) {
             let mut a = v.start;
             while a < v.end && (hit.len() as u64) < want {
-                if let Some(e) = mm.asp.entry_flags(a).filter(|_| !pinned(m, a)) {
+                if let Some(e) = mm.asp.entry_flags(a).filter(|_| !pinned(&pins, m, a)) {
                     if e & crate::paging::BORROW != 0 && e & crate::paging::ACCESSED == 0 {
                         if let Some((pa, _)) = mm.asp.translate(a) {
                             if files.contains(&pa) {
@@ -394,19 +463,22 @@ pub fn reclaim_file(sh: Sh, want: u64) -> u64 {
 }
 
 /// 全节点回收：从所有能换出的 Pod 里换出最冷的 `want` 页（每个 Pod 不超过它的交换区份额），
-/// 再丢私有文件映射的干净页。返回放出来的页数。
-pub fn reclaim_node(want: u64) -> u64 {
+/// 再丢私有文件映射的干净页。返回放出来的页数。`me` 是调用方拿着锁的 Pod（缺页的线程；kswapd 是 None），
+/// 别的 Pod 锁不上（正忙）的这一轮跳过。
+pub fn reclaim_node(me: Option<Sh>, want: u64) -> u64 {
+    let o = others(me);
     let mut freed = 0;
     let mut c: Vec<(Candidate, *mut Mm)> = Vec::new();
     let mut sh_map = Sharers::new();
     // 每个能换出的 Pod 还剩多少份额（几个地址空间共用 Pod 的份额）
     let mut quota: Vec<(Sh, u64)> = Vec::new();
     let mut owners = BTreeMap::new();
-    for sh in pods() {
+    let mut pins = Pins::new();
+    for &sh in &o.pods {
         let p = pod(sh);
         let r = room(p);
         if r > 0 {
-            owners_of(p, &mut owners);
+            owners_of(p, &mut owners, &mut pins);
             collect(p, &mut c, &mut sh_map);
             quota.push((sh, r));
         }
@@ -428,10 +500,10 @@ pub fn reclaim_node(want: u64) -> u64 {
             q.1 -= 1;
             victims.push((*m, x.1));
         }
-        freed += evict(&victims, &sh_map, &owners, want);
+        freed += evict(&victims, &sh_map, &owners, &pins, want);
     }
     if freed < want {
-        for sh in pods() {
+        for &sh in &o.pods {
             freed += reclaim_file(sh, want - freed);
             if freed >= want {
                 break;
@@ -471,7 +543,7 @@ pub fn node_page(lp: LProc) -> Result<u64, ()> {
         if let Some(pa) = crate::mm::alloc_user_zeroed() {
             return Ok(pa);
         }
-        if reclaim_node(BATCH) == 0 {
+        if reclaim_node(Some(lp.sh), BATCH) == 0 {
             break;
         }
     }
@@ -552,23 +624,31 @@ pub fn oom_score(sh: Sh, pid: u32) -> i64 {
 /// 节点内存不够：挑一个进程杀掉。`me` 是要内存的线程（判断杀的是不是它自己）。
 pub fn oom_kill(me: Option<LProc>) -> Oom {
     let now = crate::clock::millis();
-    let all = pods();
+    let o = others(me.map(|lp| lp.sh));
+    let all = &o.pods;
     unsafe {
         if let Some((a, pid, since)) = *core::ptr::addr_of!(DYING) {
-            let alive = all.iter().any(|&sh| {
-                sh as usize == a && {
-                    let p = pod(sh);
-                    p.groups.contains_key(&pid) && !(pid == 1 && p.live == 0)
-                }
-            });
+            // 锁不上的 Pod 正忙：当它还在结束
+            let busy = !all.iter().any(|&sh| sh as usize == a) && o.skipped;
+            let alive = busy
+                || all.iter().any(|&sh| {
+                    sh as usize == a && {
+                        let p = pod(sh);
+                        p.groups.contains_key(&pid) && !(pid == 1 && p.live == 0)
+                    }
+                });
             if alive && now - since < OOM_WAIT_MS {
                 return Oom::Waiting;
             }
             *core::ptr::addr_of_mut!(DYING) = None;
         }
     }
+    // 有 Pod 正忙（锁不上）就看不全：等一会儿再挑（调用方放开自己的锁等 20 ms 再试）
+    if o.skipped {
+        return Oom::Waiting;
+    }
     let mut best: Option<(i64, Sh, u32, u64, i32)> = None;
-    for &sh in &all {
+    for &sh in all {
         let pids: Vec<u32> = pod(sh).groups.keys().copied().collect();
         for pid in pids {
             sync_adj(sh, pid);
@@ -633,9 +713,28 @@ pub fn swap_in(lp: LProc, va: u64, v: &ak_linux::vm::Vma) -> Result<bool, ()> {
         crate::mm::free(pa);
         return Ok(true);
     }
-    if swap::read(slot, pa).is_err() {
+    // 用户态的缺页（不是系统调用中间）：读盘的时候放开 Pod 锁，别的线程照常跑。槽多拿一个引用，
+    // 读的时候它不会被放掉、换给别的页；读完重新拿锁，表项不再是这个槽（别的线程读回来了、拆了映射）
+    // 就放掉这一页，回去再执行一次那条指令（再缺页就再看）
+    let unlock = lp.t().user_fault && swap::dup(slot);
+    let r = if unlock {
+        let sh = lp.sh;
+        super::punlock(sh);
+        let r = swap::read(slot, pa);
+        super::plock(sh);
+        swap::put(slot);
+        r
+    } else {
+        swap::read(slot, pa)
+    };
+    if r.is_err() {
         crate::mm::free(pa);
         return Err(());
+    }
+    let m = lp.m();
+    if unlock && m.asp.swap_entry(va) != Some(slot) {
+        crate::mm::free(pa);
+        return Ok(true);
     }
     // 槽还有别的引用（fork 以后父子共用）：页进交换缓存，没写过的话下次换出时指回这个槽
     if swap::refs(slot) > 1 {
@@ -687,13 +786,29 @@ fn committed_mm(p: &Pod, m: &Mm) -> u64 {
         .sum()
 }
 
-/// 所有登记的 Pod 的承诺量（页，`/proc/meminfo` 的 Committed_AS）
-pub fn committed() -> u64 {
+/// 所有登记的 Pod 的承诺量（页，`/proc/meminfo` 的 Committed_AS）。`me` 是调用方拿着锁的 Pod；
+/// 正忙（锁不上）的 Pod 用它上次算出来的值（和 Linux 按 CPU 攒着的计数一样不是精确的）
+pub fn committed(me: Sh) -> u64 {
+    let o = others(Some(me));
     let mut n = 0;
-    for sh in pods() {
+    for &sh in &o.pods {
         let p = pod(sh);
+        let mut k = 0;
         for m in &p.mms {
-            n += committed_mm(p, unsafe { &**m });
+            k += committed_mm(p, unsafe { &**m });
+        }
+        p.committed.store(k, Ordering::Relaxed);
+        n += k;
+    }
+    if o.skipped {
+        let all: Vec<usize> = unsafe { (*core::ptr::addr_of!(PODS)).clone() };
+        for a in all {
+            if !o.pods.contains(&(a as Sh)) {
+                // 只读一个原子量（Pod 在登记表里就还活着，拿着登记表的锁）
+                n += unsafe {
+                    (*core::ptr::addr_of!((*(a as Sh)).committed)).load(Ordering::Relaxed)
+                };
+            }
         }
     }
     n
@@ -705,10 +820,10 @@ pub fn commit_limit() -> u64 {
 }
 
 /// 要新承诺 `pages` 页（mmap 私有可写、brk 长大）：按 overcommit 的模式答应还是 ENOMEM
-pub fn may_commit(pages: u64) -> bool {
+pub fn may_commit(sh: Sh, pages: u64) -> bool {
     match OVERCOMMIT.load(Ordering::Relaxed) {
         1 => true,
-        2 => committed() + pages <= commit_limit(),
+        2 => committed(sh) + pages <= commit_limit(),
         // 启发式：一次比“内存 + 交换区”还大的不给
         _ => pages <= crate::mm::total_pages() + swap::total_pages(),
     }
@@ -723,27 +838,32 @@ fn watermarks() -> (u64, u64) {
     (r + total / 32, r + total / 16)
 }
 
-/// kswapd：每 500 ms 老化一遍登记的 Pod；空闲页低于低水位时换出最冷的页，直到高水位
+/// kswapd：每 500 ms 老化一遍登记的 Pod；空闲页低于低水位时换出最冷的页，直到高水位。
+/// 不拿大锁：拿着登记表的锁，一个一个 try_lock 各个 Pod（正忙的这一轮跳过）。
 pub fn start_kswapd() {
     crate::sched::spawn("kswapd", 1, None, || loop {
         crate::sched::sleep_ms(500);
-        crate::rt::AGENT.lock();
-        let all = pods();
-        if swap::enabled() || all.iter().any(|&sh| pod(sh).pcache.pages() > 0) {
-            for &sh in &all {
-                age_pod(pod(sh));
+        let active = {
+            let o = others(None);
+            let active = swap::enabled() || o.pods.iter().any(|&sh| pod(sh).pcache.pages() > 0);
+            if active {
+                for &sh in &o.pods {
+                    age_pod(pod(sh));
+                }
             }
+            active
+        };
+        if active {
             let (low, high) = watermarks();
             if crate::mm::free_pages() < low {
                 let mut rounds = 0;
                 while crate::mm::free_pages() < high && rounds < 64 {
-                    if reclaim_node(BATCH) == 0 {
+                    if reclaim_node(None, BATCH) == 0 {
                         break;
                     }
                     rounds += 1;
                 }
             }
         }
-        crate::rt::AGENT.unlock();
     });
 }

@@ -178,6 +178,24 @@ struct Mount {
 }
 
 static mut MOUNTS: Vec<Mount> = Vec::new();
+/// VFS 自己的锁（睡眠锁）：挂载表和各个文件系统（akfs 不是并发的）只在拿着它时访问。
+/// 节点 agent（file 工具、`binary` 的用户程序）拿着大锁调，Linux 程序（linux.rs）不拿大锁直接调：
+/// 等盘的时候只占着这把锁，Pod 之间、节点 agent 别的活不用等它。锁的顺序在大锁和 Pod 锁后面，
+/// 拿着它时不再拿别的睡眠锁（盘的请求在 virtio_blk.rs 里等自己的完成事件）。
+static LOCK: crate::sched::Mutex = crate::sched::Mutex::new();
+
+/// 拿着 VFS 的锁做 `f`
+fn locked<T>(f: impl FnOnce() -> T) -> T {
+    LOCK.lock();
+    let r = f();
+    LOCK.unlock();
+    r
+}
+
+/// 拿着 VFS 的锁用根文件系统（节点磁盘；没有时 `f` 拿到 None）
+pub fn with_root<T>(f: impl FnOnce(Option<&mut dyn FileSystem>) -> T) -> T {
+    locked(|| f(root()))
+}
 /// 节点磁盘的块设备（崩溃时直接写崩溃记录块）
 static mut CRASH_DEV: Option<*mut crate::virtio_blk::VirtioBlk> = None;
 
@@ -239,43 +257,61 @@ fn resolve(path: &str) -> R<(&'static mut dyn FileSystem, String)> {
 }
 
 pub fn stat(p: &str, c: Cred) -> R<Stat> {
-    let (fs, i) = resolve(p)?;
-    fs.stat(&i, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.stat(&i, c)
+    })
 }
 pub fn read_at(p: &str, off: u64, len: usize, c: Cred) -> R<Vec<u8>> {
-    let (fs, i) = resolve(p)?;
-    fs.read_at(&i, off, len, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.read_at(&i, off, len, c)
+    })
 }
 pub fn read_file(p: &str, c: Cred) -> R<Vec<u8>> {
     read_at(p, 0, usize::MAX >> 1, c)
 }
 pub fn write_at(p: &str, off: u64, d: &[u8], flags: u32, mode: u32, c: Cred) -> R<usize> {
-    let (fs, i) = resolve(p)?;
-    fs.write_at(&i, off, d, flags, mode, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.write_at(&i, off, d, flags, mode, c)
+    })
 }
 pub fn write_file(p: &str, d: &[u8], c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.write_file(&i, d, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.write_file(&i, d, c)
+    })
 }
 pub fn mkdir(p: &str, mode: u32, c: Cred, parents: bool) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.mkdir(&i, mode, c, parents)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.mkdir(&i, mode, c, parents)
+    })
 }
 pub fn remove(p: &str, c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.remove(&i, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.remove(&i, c)
+    })
 }
 pub fn readdir(p: &str, c: Cred) -> R<Vec<DirEntry>> {
-    let (fs, i) = resolve(p)?;
-    fs.readdir(&i, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.readdir(&i, c)
+    })
 }
 pub fn chmod(p: &str, mode: u32, c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.chmod(&i, mode, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.chmod(&i, mode, c)
+    })
 }
 pub fn chown(p: &str, uid: u32, gid: u32, c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.chown(&i, uid, gid, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.chown(&i, uid, gid, c)
+    })
 }
 
 /// 两个路径要在同一个文件系统里（硬链接、改名），否则 EXDEV
@@ -289,36 +325,52 @@ fn same_fs(a: &str, b: &str) -> R<(&'static mut dyn FileSystem, String, String)>
     Ok((fb, ia, ib))
 }
 pub fn link(old: &str, new: &str, c: Cred) -> R<()> {
-    let (fs, a, b) = same_fs(old, new)?;
-    fs.link(&a, &b, c)
+    locked(|| {
+        let (fs, a, b) = same_fs(old, new)?;
+        fs.link(&a, &b, c)
+    })
 }
 pub fn symlink(target: &str, p: &str, c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.symlink(target, &i, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.symlink(target, &i, c)
+    })
 }
 pub fn readlink(p: &str, c: Cred) -> R<String> {
-    let (fs, i) = resolve(p)?;
-    fs.readlink(&i, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.readlink(&i, c)
+    })
 }
 pub fn mknod(p: &str, mode: u32, c: Cred) -> R<()> {
-    let (fs, i) = resolve(p)?;
-    fs.mknod(&i, mode, c)
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.mknod(&i, mode, c)
+    })
 }
 pub fn rename(old: &str, new: &str, c: Cred) -> R<()> {
-    let (fs, a, b) = same_fs(old, new)?;
-    fs.rename(&a, &b, c)
+    locked(|| {
+        let (fs, a, b) = same_fs(old, new)?;
+        fs.rename(&a, &b, c)
+    })
 }
 
 /// 所有文件系统的页缓存加起来：(命中, 没命中, 缓存的块数)
 pub fn page_cache() -> (u64, u64, usize) {
-    mounts().iter().fold((0, 0, 0), |a, m| {
-        let (h, mi, n) = m.fs.page_cache();
-        (a.0 + h, a.1 + mi, a.2 + n)
+    locked(|| {
+        mounts().iter().fold((0, 0, 0), |a, m| {
+            let (h, mi, n) = m.fs.page_cache();
+            (a.0 + h, a.1 + mi, a.2 + n)
+        })
     })
 }
 
 /// 递归列出目录下的文件（返回完整路径）。
 pub fn walk_files(dir: &str) -> R<Vec<(String, u64)>> {
+    locked(|| walk_locked(dir))
+}
+
+fn walk_locked(dir: &str) -> R<Vec<(String, u64)>> {
     let (fs, i) = resolve(dir)?;
     let base = dir.trim_end_matches('/');
     let ib = i.trim_end_matches('/').len();
@@ -329,7 +381,7 @@ pub fn walk_files(dir: &str) -> R<Vec<(String, u64)>> {
         .collect())
 }
 
-/// 根文件系统（节点磁盘）
+/// 根文件系统（节点磁盘）。不拿锁：开机时、自检用；别的时候用 [`with_root`]
 pub fn root() -> Option<&'static mut dyn FileSystem> {
     mounts()
         .iter_mut()
