@@ -123,13 +123,13 @@ exitline() { tr -d '\r' <"$OUT/lp-node.log" | grep -E "\[proc\] pid 1 of $REG/lp
 stats() { # stats <镜像名> → "系统调用 缺页 同时 大锁"
   exitline "$1" | sed -nE 's/.* ([0-9]+) syscalls, ([0-9]+) page faults, ([0-9]+) of the syscalls in parallel with another pod.s, node lock taken ([0-9]+) times.*/\1 \2 \3 \4/p'
 }
-field() { kubectl logs "$1" | grep -oE "$2" | grep -oE '[0-9]+' | head -1; }
+field() { kubectl logs "$1" | grep -oE "$2" | grep -oE '[0-9]+' | sed -n 1p; }
 
 echo "== one pod alone (baseline)"
 pod solo solo '[partest, run, "3000", /bar/solo, solo, "1"]' | kubectl apply -f - >/dev/null
 wait_done solo
 ok solo
-kubectl logs solo | head -1 | sed 's/^/    /'
+kubectl logs solo | sed -n 1p | sed 's/^/    /'
 read -r SS SF SP SK <<<"$(stats solo)"
 [[ -n ${SK:-} ]] || fail "solo exit line: $(exitline solo)"
 SI=$(field solo '[0-9]+ iterations')
@@ -146,7 +146,7 @@ wait_done par-b
 ok par-a
 ok par-b
 pass "both pods ran 3 s of the CPU- and syscall-heavy loop and succeeded"
-for p in par-a par-b; do kubectl logs $p | head -1 | sed 's/^/    /'; done
+for p in par-a par-b; do kubectl logs $p | sed -n 1p | sed 's/^/    /'; done
 SA=$(field par-a 'start [0-9]+'); EA=$(field par-a 'end [0-9]+')
 SB=$(field par-b 'start [0-9]+'); EB=$(field par-b 'end [0-9]+')
 LO=$(( SA > SB ? SA : SB )); HI=$(( EA < EB ? EA : EB ))
@@ -188,10 +188,10 @@ wait_done par-c
 wait_done par-d
 ok par-c
 ok par-d
-kubectl logs par-c | head -1 | sed 's/^/    /'
+kubectl logs par-c | sed -n 1p | sed 's/^/    /'
 CC=$(field par-c 'counter [0-9]+')
 (( CC > 0 )) && pass "3 threads: the mutex-protected counter is right ($CC increments, condition-variable hand-offs between cpus)" \
-  || fail "counter: $(kubectl logs par-c | head -1)"
+  || fail "counter: $(kubectl logs par-c | sed -n 1p)"
 read -r CS CF CP CK <<<"$(stats c)"
 read -r DS DF DP DK <<<"$(stats d)"
 (( CP > 0 && DP > 0 )) && pass "a threaded pod and a forking pod: $CP and $DP syscalls handled in parallel, all results correct" \
@@ -224,7 +224,7 @@ echo "    e: $ES syscalls in $EMS ms, node lock $EK; f: $FS syscalls in $FMS ms,
   && pass "file syscalls and disk waits do not take the node lock: $EK and $FK times in $EMS and $FMS ms (once per 10 ms time slice at most) for $ES and $FS syscalls" \
   || fail "io node lock: e $EK ($ES syscalls, $EMS ms) f $FK ($FS syscalls, $FMS ms)"
 # 第三个 Pod 同时跑 CPU 和系统调用的循环：盘的请求在等的时候它照常处理系统调用（大锁下等盘的 Pod 挡住所有 Pod）
-kubectl logs par-g | head -1 | sed 's/^/    /'
+kubectl logs par-g | sed -n 1p | sed 's/^/    /'
 read -r GS GF GP GK <<<"$(stats g)"
 GI=$(field par-g '[0-9]+ iterations')
 (( GP * 100 >= GS && GI * 4 >= SI )) \
