@@ -278,6 +278,7 @@ fn evict(
     owners: &BTreeMap<usize, u32>,
     pins: &Pins,
     limit: u64,
+    later: Option<&mut Later>,
 ) -> u64 {
     // 1. 页表项换成交换项：(槽, 物理页, [(地址空间, 地址, 原来的表项)], 交换区里已经是这份内容)
     let mut done: Vec<(u64, u64, Vec<(*mut Mm, u64, u64)>, bool)> = Vec::new();
@@ -359,7 +360,20 @@ fn evict(
     for c in cr3s {
         crate::process::shootdown(c);
     }
-    // 3. 写盘（击落之后页不会再被改），4. 放掉物理页（每个页表项一个引用）
+    // 3. 写盘（击落之后页不会再被改），4. 放掉物理页（每个页表项一个引用）。`later` 时写盘留给调用方
+    //    放开别的 Pod 的锁以后做（[`finish`]）：先登记成写回中（读这个槽从内存复制）
+    let n = done.len() as u64;
+    if let Some(later) = later {
+        let mut rest = Vec::new();
+        for d in done {
+            if !d.3 && swap::wb_begin(d.0, d.1) {
+                later.push((d.0, d.1, d.2.len()));
+            } else {
+                rest.push(d);
+            }
+        }
+        done = rest;
+    }
     let pages: Vec<(u64, u64)> = done.iter().filter(|d| !d.3).map(|d| (d.0, d.1)).collect();
     if swap::write_many(&pages).is_err() {
         // 写不进去：页表项改回去，内容还在物理页里（指回交换缓存的槽的那些不用写，照样换出）
@@ -377,8 +391,31 @@ fn evict(
             crate::mm::free(*pa);
         }
     }
-    STEAL_ANON.fetch_add(done.len() as u64, Ordering::Relaxed);
-    done.len() as u64
+    // 写盘失败改回去的那些不算（留给调用方写的照样算：调用方返回之前写完、放掉）
+    let n = n - (pages.len() as u64 - done.iter().filter(|d| !d.3).count() as u64);
+    STEAL_ANON.fetch_add(n, Ordering::Relaxed);
+    n
+}
+
+/// 换出时留到放开别的 Pod 的锁以后再写盘的页：(槽, 物理页, 指着它的页表项数)
+type Later = Vec<(u64, u64, usize)>;
+
+/// 写 [`evict`] 留下的页（调用方不拿别的 Pod 的锁，也不拿大锁）：写好的放掉物理页；写失败的内容
+/// 留在内存里（swap.rs 的写回表，读这个槽照样从那一页复制），不算丢页。最后放掉写回时拿的槽的引用。
+fn finish(later: Later) {
+    if later.is_empty() {
+        return;
+    }
+    let pages: Vec<(u64, u64)> = later.iter().map(|&(s, p, _)| (s, p)).collect();
+    let ok = swap::write_many(&pages).is_ok();
+    for (slot, pa, refs) in later {
+        // 写失败时那一页的一个引用归写回表
+        let keep = usize::from(!swap::wb_end(slot, ok));
+        for _ in keep..refs {
+            crate::mm::free(pa);
+        }
+        swap::put(slot);
+    }
 }
 
 /// 从一个 Pod 里换出最多 `want` 页（最冷的先），也丢掉私有文件映射的干净页。返回放出来的页数。
@@ -406,7 +443,7 @@ pub fn reclaim_pod(sh: Sh, want: u64) -> u64 {
     let mut owners = BTreeMap::new();
     let mut pins = Pins::new();
     owners_of(p, &mut owners, &mut pins);
-    freed += evict(&victims, &sh_map, &owners, &pins, n);
+    freed += evict(&victims, &sh_map, &owners, &pins, n, None);
     freed
 }
 
@@ -467,6 +504,7 @@ pub fn reclaim_file(sh: Sh, want: u64) -> u64 {
 /// 别的 Pod 锁不上（正忙）的这一轮跳过。
 pub fn reclaim_node(me: Option<Sh>, want: u64) -> u64 {
     let o = others(me);
+    let mut later = Later::new();
     let mut freed = 0;
     let mut c: Vec<(Candidate, *mut Mm)> = Vec::new();
     let mut sh_map = Sharers::new();
@@ -500,7 +538,7 @@ pub fn reclaim_node(me: Option<Sh>, want: u64) -> u64 {
             q.1 -= 1;
             victims.push((*m, x.1));
         }
-        freed += evict(&victims, &sh_map, &owners, &pins, want);
+        freed += evict(&victims, &sh_map, &owners, &pins, want, Some(&mut later));
     }
     if freed < want {
         for &sh in &o.pods {
@@ -510,6 +548,9 @@ pub fn reclaim_node(me: Option<Sh>, want: u64) -> u64 {
             }
         }
     }
+    // 写盘的时候别的 Pod 不等：先放开登记表和别的 Pod 的锁（调用方自己的 Pod 锁还拿着）
+    drop(o);
+    finish(later);
     freed
 }
 

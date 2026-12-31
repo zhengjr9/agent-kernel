@@ -1845,6 +1845,17 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         p.node_taken,
         p.lk.contended.load(core::sync::atomic::Ordering::Relaxed)
     );
+    // 节点累计：全节点回收放开别的 Pod 的锁以后写盘的页、写完之前从内存读回的页（swap.rs 的写回表）
+    let locks = if crate::swap::enabled() {
+        use core::sync::atomic::Ordering::Relaxed;
+        format!(
+            "{locks}, node swap-outs written outside other pods' locks {} ({} read back before written)",
+            crate::swap::WB_PAGES.load(Relaxed),
+            crate::swap::WB_HITS.load(Relaxed)
+        )
+    } else {
+        locks
+    };
     crate::println!(
         "[proc] pid 1 of {} exited with code {code} ({} ms cpu, {} KiB at exit, {} syscalls{locks}{share}{tlb}){}",
         p.image,
