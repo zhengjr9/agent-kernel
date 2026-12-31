@@ -249,7 +249,7 @@ jobs:
           echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it)
+      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it; AMD starts its AP from a real-mode trampoline), the guest's own APIC timer and NMIs, guest vCPUs from the pod's cpu
         env:
           AK_NESTED_REQUIRE_KVM: "1"
         run: ./scripts/nested-test.sh
