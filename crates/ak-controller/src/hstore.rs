@@ -2,7 +2,7 @@
 //! 进行中的 ask / chat / agent 请求（Agent 循环每一步的状态）。
 //!
 //! 这些都是 `State` 里的 `Tracked` 表，在 `persist::FIELDS` 里各有一项，所以和别的状态走同一条路：
-//! `--data-dir` 时写进 `state.json`，高可用时一个对象一个键地写进 akv（Raft 复制），跟随者应用提交的
+//! `--data-dir` 时写进 `state.json` / `state.log`（`plog.rs`），高可用时一个对象一个键地写进 akv（Raft 复制），跟随者应用提交的
 //! 改动，切换主副本以后新的主副本手里就有。
 //!
 //! | 表 | 键 | 内容 | 上限 |
@@ -17,7 +17,7 @@
 //!
 //! **改动的顺序和提交**：harness 的线程只在本副本还是同一任期的主副本时改这些表（[`writable`]），
 //! 退位的旧主副本上还在跑的线程不会把跟随者的状态改乱。要“先落盘再动作”的地方调 [`durable`]：
-//! 高可用时等这次改动被多数副本提交（`ha::replicate`），单副本 `--data-dir` 时马上写一次 `state.json`。
+//! 高可用时等这次改动被多数副本提交（`ha::replicate`），单副本 `--data-dir` 时马上往 `state.log` 追加一条（fsync）。
 use crate::json::{self, Json, Obj};
 use crate::model::{Block, Message, Role};
 use crate::state::{unix_now, State};
@@ -97,8 +97,8 @@ pub fn writable(s: &State, epoch: u64) -> bool {
     s.is_leader() && self::epoch(s) == epoch
 }
 
-/// 让到现在为止的改动落下来：高可用时等多数副本提交（最多 2 秒），单副本 `--data-dir` 时马上写一次
-/// `state.json`，什么都没开时直接返回。返回 false 表示没能落下来（不再是主副本、写盘失败）。
+/// 让到现在为止的改动落下来：高可用时等多数副本提交（最多 2 秒），单副本 `--data-dir` 时马上往
+/// `state.log` 追加一条（fsync），什么都没开时直接返回。返回 false 表示没能落下来（不再是主副本、写盘失败）。
 pub fn durable(st: &Shared) -> bool {
     let ha = st.lock().unwrap().ha.is_some();
     if ha {

@@ -14,7 +14,7 @@ const HELP: &str = "akd [选项]
   --client-ca-key FILE  上面那个 CA 的私钥（PKCS#8 PEM，EC P-256 或 RSA）：批准的
                       CertificateSigningRequest（kubernetes.io/kube-apiserver-client）由它签发
   --cluster-ca FILE   签发 HTTPS 证书的 CA（PEM）：Pod 在 /var/run/secrets/kubernetes.io/serviceaccount/ca.crt 读到它
-  --data-dir DIR      持久化目录：状态写入 DIR/state.json，启动时读回
+  --data-dir DIR      持久化目录：状态是 DIR/state.json 加追加写的改动日志 DIR/state.log，启动时读回
   --token-file FILE   开启认证：每行 `令牌,用户名,组1|组2`；system:masters 组是管理员
   --node-token TOKEN  节点加入集群需要的引导令牌（也可用环境变量 AK_NODE_TOKEN）
   --hook-keys FILE    校验 Hook 签名的密钥：一行一个 `名字 hmac-sha256 十六进制密钥` 或
