@@ -33,6 +33,10 @@ jobs:
         run: cd kernel && cargo build --release --locked
       - name: nested virtualization (QEMU TCG, emulated AMD-V, 2 cpus)
         run: ./scripts/nested-test.sh
+      - name: nested virtualization, an AP stuck in the real-mode trampoline is restarted from the paravirtual boot record (QEMU TCG, l2tramp=spin)
+        env:
+          AK_KARGS: l2tramp=spin
+        run: ./scripts/nested-test.sh
       - name: multi-core kernel nodes, preemption, priorities, interrupts (QEMU TCG, 1/2/4 cpus)
         run: ./scripts/smp-test.sh
       - name: kubectl compatibility (official kubectl against akd)
@@ -258,7 +262,7 @@ jobs:
           echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it; AMD starts its AP from a real-mode trampoline), the guest's own APIC timer and NMIs, guest vCPUs from the pod's cpu
+      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it; AMD tries a real-mode trampoline for its AP and reports whether it or the paravirtual boot record started it), the guest's own APIC timer and NMIs, guest vCPUs from the pod's cpu
         env:
           AK_NESTED_REQUIRE_KVM: "1"
         run: ./scripts/nested-test.sh

@@ -75,6 +75,8 @@ const REC_OFF: u64 = 0x800;
 const TRAMP_REGS: u64 = 0xC00;
 const TRAMP_MAGIC_OFF: u64 = 0xFF8;
 const TRAMP_MAGIC: u64 = 0x4b41_4d41_5254_3631; // "16TRAMAK"
+/// AP 在实模式蹦床里最多待多久（毫秒），超过了退回半虚拟化的启动记录（见 `run_vcpu` 的看门狗）
+const TRAMP_TIMEOUT_MS: u64 = 2000;
 
 #[repr(C)]
 struct Job {
@@ -788,6 +790,21 @@ pub fn set_realmode_ap(on: bool) {
         }
     }
     REALMODE_AP.store(ok, Ordering::SeqCst);
+}
+
+/// 命令行 `l2tramp=spin`（测试用）：金丝雀那页换成 `jmp $`（EB FE）。在 guest 不分页时不走第二层页表的模拟器上，
+/// 从实模式开始的 AP 就在那里打转、不会自己退出，测的是蹦床的看门狗（`TRAMP_TIMEOUT_MS` 后退回半虚拟化的启动记录）；
+/// 走第二层页表的机器（真实的 KVM）上 AP 看不到这一页，照常跑 guest 自己的蹦床
+pub fn realmode_canary_spin() {
+    if REALMODE_AP.load(Ordering::SeqCst) {
+        unsafe {
+            let p = BOOT_PAGE as *mut u16;
+            for i in 0..2048 {
+                p.add(i).write_volatile(u16::from_le_bytes([0xEB, 0xFE]));
+            }
+        }
+        crate::println!("[l2]   real-mode AP trampoline canary: jmp $ (l2tramp=spin)");
+    }
 }
 
 /// 第二层页表退出的统一表示
@@ -1803,6 +1820,9 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
         }
     }
     let _running = Running(g, task, cfg, v);
+    // 实模式蹦床的看门狗：从实模式开始的 AP 过了这么久还在蹦床里（低 1 MiB、没开分页），就当蹦床失败
+    // （比如在实模式里出了异常、跳进全 0 的中断向量表里打转，不会自己退出），退回半虚拟化的启动记录
+    let t0 = crate::clock::millis();
     let mail =
         unsafe { &mut *(host_addr(slot, core::ptr::addr_of!(MAILS[k]) as u64) as *mut Mail) };
     let fail = |m: String| -> Result<Stop, String> {
@@ -1830,6 +1850,11 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
             // 外部中断：上面开中断时已经处理了（可能在这里被抢占、换了 CPU），接着跑
             Exit::Interrupt => {
                 L2_INTR_EXITS.fetch_add(1, Ordering::Relaxed);
+                if crate::clock::millis() > t0 + TRAMP_TIMEOUT_MS && in_trampoline(cfg, v, task) {
+                    return Ok(Stop::RealModeFailed(format!(
+                        "still in the trampoline after {TRAMP_TIMEOUT_MS} ms"
+                    )));
+                }
                 continue;
             }
             Exit::Io(port) => {
