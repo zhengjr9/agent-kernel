@@ -2373,10 +2373,9 @@ fn par_start(cfg: Cfg, slot: usize, me: usize, want: usize) -> Result<Vec<usize>
             if got.len() >= want {
                 break;
             }
-            let st = vcpu::VCPUS[vcpu::idx(slot, k)].state.load(Ordering::SeqCst);
             // 正在上线的 AP 也行（guest 里的 AP 已经报了上线，L1 要等它第一次 HLT 才记成上线）：上下文派过去，
             // 它进空闲循环时就接
-            let up = st == vcpu::ST_ONLINE || st == vcpu::ST_STARTING;
+            let up = vcpu_up(vcpu::idx(slot, k));
             if k == mine || !up || live_ctx(slot, k) > 0 {
                 continue;
             }
@@ -2559,7 +2558,9 @@ fn task_loop(cfg: Cfg, slot: usize, me: usize, host: &mut dyn Host) -> Result<Ex
                 }
                 Served::Done(e) => return Ok(e),
                 Served::Fail(m) => {
-                    g.poisoned.store(true, Ordering::SeqCst);
+                    if !g.poisoned.swap(true, Ordering::SeqCst) {
+                        crate::println!("[l2] guest slot {slot}: context {t} failed, the guest is torn down: {m}");
+                    }
                     return Err(m);
                 }
             }
@@ -3126,7 +3127,7 @@ impl L2Runtime {
                 if g.poisoned.load(Ordering::SeqCst) || st == vcpu::ST_DEAD {
                     return Err("the shared L2 guest failed".into());
                 }
-                if st == vcpu::ST_STARTING || st == vcpu::ST_ONLINE {
+                if vcpu_up(v) {
                     break;
                 }
                 if let Some(why) = host.cancelled() {
@@ -3210,10 +3211,14 @@ fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
     } else {
         Some(0)
     };
+    // bring-up 线程拿着这个 vCPU（起线程之前就占上：一个 CPU 时它还没跑，加入的任务的线程不能先去运行一个
+    // 还没设好 VMCB / VMCS 的 vCPU）
+    vcpu::VCPUS[vcpu::idx(slot, k)]
+        .runner
+        .store(true, Ordering::SeqCst);
     let ok = crate::sched::spawn("l2-vcpu", crate::sched::current_prio(), pin, move || {
         let v = vcpu::idx(slot, k);
         let c = &vcpu::VCPUS[v];
-        c.runner.store(true, Ordering::SeqCst);
         let r = unsafe {
             (*regs_ptr(v)).0 = [0; 16];
             let setup = if real {
@@ -3261,10 +3266,24 @@ fn start_ap(cfg: Cfg, slot: usize, k: usize, vec: u8) -> Result<(), String> {
         GUESTS[slot].threads.fetch_sub(1, Ordering::SeqCst);
     }) != 0;
     if !ok {
+        vcpu::VCPUS[vcpu::idx(slot, k)]
+            .runner
+            .store(false, Ordering::SeqCst);
         g.threads.fetch_sub(1, Ordering::SeqCst);
         return Err("cannot start a vCPU thread".into());
     }
     Ok(())
+}
+
+/// vCPU 已经能运行了：上线了，或者正在上线、bring-up 线程已经拿着它（SIPI 记下 STARTING 和起 bring-up 线程之间
+/// 还没设好 VMCB / VMCS，别的线程不能去运行它）
+fn vcpu_up(v: usize) -> bool {
+    let c = &vcpu::VCPUS[v];
+    match c.state.load(Ordering::SeqCst) {
+        vcpu::ST_ONLINE => true,
+        vcpu::ST_STARTING => c.runner.load(Ordering::SeqCst),
+        _ => false,
+    }
 }
 
 fn any_cpu_backend(b: Backend) -> bool {
@@ -3306,7 +3325,9 @@ fn run_vcpu(cfg: Cfg, slot: usize, k: usize, mut role: Role) -> Result<Stop, Str
     let t0 = crate::clock::millis();
     let fail = |m: String| -> Result<Stop, String> {
         // guest 自己出了问题（不是被取消）：同一个 guest 上的别的任务也不能再信它
-        g.poisoned.store(true, Ordering::SeqCst);
+        if !g.poisoned.swap(true, Ordering::SeqCst) {
+            crate::println!("[l2] guest slot {slot}: vCPU {k} failed, the guest is torn down: {m}");
+        }
         for j in 0..n {
             vcpu::VCPUS[vcpu::idx(slot, j)].ev.notify();
         }
