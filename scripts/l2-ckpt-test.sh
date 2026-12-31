@@ -78,7 +78,7 @@ spec:
     "finished progress=" emit "progress" kv@ emit
 EOF
 $A apply -f $LOGS/ckpt.yaml >/dev/null
-nodeof() { $A get pod l2-long -o json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("spec",{}).get("nodeName",""))'; }
+nodeof() { $A get pod l2-long -o json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("spec",{}).get("nodeName") or "")'; }
 bound() { [[ -n $(nodeof) ]]; }
 wait_for "l2-long is bound to a node" 60 bound
 FIRST=$(nodeof)
