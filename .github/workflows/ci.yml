@@ -39,6 +39,8 @@ jobs:
         run: ./scripts/nested-test.sh
       - name: multi-core kernel nodes, preemption, priorities, interrupts (QEMU TCG, 1/2/4 cpus)
         run: ./scripts/smp-test.sh
+      - name: two L2 pods of one namespace share one vCPU of a 1-vCPU guest (guest threads preempted on the guest's APIC timer, tool calls to their own hosts)
+        run: ./scripts/l2-share-test.sh
       - name: kubectl compatibility (official kubectl against akd)
         run: ./scripts/kubectl-test.sh
       - name: OCI container images (test registry, static PIE programs, Linux syscall ABI on a QEMU kernel node)
@@ -131,6 +133,7 @@ jobs:
             target/oci-test/*.log
             target/linux-kernel-test/*.log
             target/swap-test/*.log
+            target/l2-share-test/*.log
 
   kernel:
     # 内核本身：内存管理、ring 3 进程和系统调用、设备（virtio-rng / ACPI / vsock）、akfs v2 断电测试、崩溃记录
@@ -262,7 +265,7 @@ jobs:
           echo "kvm_amd nested: $(cat /sys/module/kvm_amd/parameters/nested 2>/dev/null || echo n/a)"
       - name: build kernel
         run: cd kernel && cargo build --release --locked
-      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it; AMD tries a real-mode trampoline for its AP and reports whether it or the paravirtual boot record started it), the guest's own APIC timer and NMIs, guest vCPUs from the pod's cpu
+      - name: boot under KVM, run L2 guests with VMRUN / VMLAUNCH + nested paging on any cpu, a 2-vCPU guest (2 vCPUs, x2APIC when the host has it; AMD tries a real-mode trampoline for its AP and reports whether it or the paravirtual boot record started it), the guest's own APIC timer and NMIs, guest vCPUs from the pod's cpu, two tasks on one guest vCPU, xAPIC MMIO, a busy guest's timer within 3 ms, par lanes on the other vCPU
         env:
           AK_NESTED_REQUIRE_KVM: "1"
         run: ./scripts/nested-test.sh
@@ -287,6 +290,8 @@ jobs:
         env:
           AK_SMP_STRICT: "1"
         run: ./scripts/smp-test.sh
+      - name: two L2 pods sharing one guest vCPU under KVM
+        run: ./scripts/l2-share-test.sh
       - name: Linux programs under KVM (PCID keeps user TLB entries; TCG has no PCID)
         run: |
           ./scripts/linux-kernel-test.sh
