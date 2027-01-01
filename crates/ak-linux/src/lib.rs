@@ -9,6 +9,7 @@
 //! - [`futex`]：futex 的等待队列；
 //! - [`unix`]：AF_UNIX socket（流、数据报、seqpacket，SCM_RIGHTS / SCM_CREDENTIALS，抽象名字）；
 //! - [`evfd`]：eventfd 的计数器和 timerfd 的到期计算；
+//! - [`flock`]：文件锁（POSIX 记录锁、OFD 锁、flock）的锁表；
 //! - [`errno`] 和 [`nr`]：Linux x86_64 的错误码和系统调用号。
 //!
 //! 进程、地址空间和系统调用的分发在内核（`kernel/src/linux.rs`）里。
@@ -19,6 +20,7 @@ extern crate std;
 
 pub mod archive;
 pub mod evfd;
+pub mod flock;
 pub mod fs;
 pub mod futex;
 pub mod inotify;
@@ -58,10 +60,13 @@ pub mod errno {
     pub const EROFS: i32 = 30;
     pub const EPIPE: i32 = 32;
     pub const ERANGE: i32 = 34;
+    pub const EDEADLK: i32 = 35;
+    pub const ENOLCK: i32 = 37;
     pub const ENAMETOOLONG: i32 = 36;
     pub const ENOSYS: i32 = 38;
     pub const ENOTEMPTY: i32 = 39;
     pub const ELOOP: i32 = 40;
+    pub const EOVERFLOW: i32 = 75;
     pub const ENOTSOCK: i32 = 88;
     pub const EDESTADDRREQ: i32 = 89;
     pub const EMSGSIZE: i32 = 90;

@@ -1,0 +1,334 @@
+/* akfs-test.sh 用的文件系统测试（glibc）：gcc -O2 -pthread -static-pie fstest.c
+ *   fstest locks DIR
+ *       一个 Pod 里的文件锁：DIR 是节点磁盘上的卷（hostPath），另外在 /tmp（容器的内存文件系统）上各做一遍：
+ *       POSIX 记录锁（F_SETLK 冲突 EAGAIN、F_GETLK 报主人的 pid 和范围、范围拆分、读锁共享、F_SETLKW 等到
+ *       对方放锁、关掉同一个文件的另一个描述符放掉进程的锁、子进程不继承、两个进程互等 EDEADLK、线程共用进程的锁）、
+ *       OFD 锁（同一个进程的两个打开的文件互相冲突、dup 和 fork 共用、最后一个描述符关掉才放）、
+ *       flock（LOCK_SH 共享、LOCK_EX | LOCK_NB 是 EWOULDBLOCK、和记录锁互不相干、LOCK_UN）、
+ *       卷上硬链接的两个名字是同一个文件，/proc/locks 列出锁。最后打：locks: N checks ok
+ *   fstest counter FILE KIND PROCS ITERS
+ *       fork PROCS 个进程，每个做 ITERS 次：加写锁（KIND 是 fcntl / ofd / flock，阻塞地等）、读出文件里的
+ *       十进制数、sched_yield 几次、写回加 1 的数、fsync、放锁。几个 Pod 一起跑同一个文件时最后的数要对上。
+ *       打：counter: KIND PROCS x ITERS done
+ *   fstest hold FILE MARK MS     加写锁（F_SETLK）、建 MARK、拿着 MS 毫秒再退出（退出放锁）
+ *   fstest probe FILE MARK       等 MARK 出现，F_SETLK 要 EAGAIN、F_GETLK 要报别的 Pod（l_pid 0）的写锁，
+ *                                再 F_SETLKW 等到拿到：probe: blocked ok, waited W ms
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int checks;
+#define CHECK(c, ...)                                             \
+  do {                                                            \
+    if (!(c)) {                                                   \
+      printf("FAIL line %d: ", __LINE__);                         \
+      printf(__VA_ARGS__);                                        \
+      printf(" (errno %d)\n", errno);                             \
+      fflush(stdout);                                             \
+      exit(1);                                                    \
+    }                                                             \
+    checks++;                                                     \
+  } while (0)
+
+static long now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static void sleep_ms(long ms) {
+  struct timespec t = {ms / 1000, (ms % 1000) * 1000000};
+  nanosleep(&t, 0);
+}
+
+static int lk(int fd, int cmd, short type, off_t start, off_t len) {
+  struct flock l = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
+  return fcntl(fd, cmd, &l);
+}
+static struct flock getlk(int fd, int cmd, short type, off_t start, off_t len) {
+  struct flock l = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
+  if (fcntl(fd, cmd, &l) != 0) l.l_type = -1;
+  return l;
+}
+
+/* 管道上的一个字节：父子进程对步子 */
+static void put(int fd) { char c = 1; CHECK(write(fd, &c, 1) == 1, "pipe write"); }
+static void get(int fd) { char c; CHECK(read(fd, &c, 1) == 1, "pipe read"); }
+
+static int child_status(pid_t p) {
+  int st = 0;
+  CHECK(waitpid(p, &st, 0) == p, "waitpid");
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static void *thread_lock(void *arg) {
+  int fd = *(int *)arg;
+  /* 同一个进程的另一个线程：POSIX 锁属于进程，不冲突 */
+  return (void *)(long)lk(fd, F_SETLK, F_WRLCK, 0, 10);
+}
+
+static void posix_locks(const char *path) {
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "open %s", path);
+  CHECK(write(fd, "0123456789abcdefghij", 20) == 20, "write");
+  CHECK(lk(fd, F_SETLK, F_WRLCK, 0, 10) == 0, "F_SETLK wr [0,10)");
+  CHECK(lk(fd, F_SETLK, F_RDLCK, 20, 0) == 0, "F_SETLK rd [20,EOF)");
+  /* 线程共用进程的锁 */
+  pthread_t th;
+  void *tr;
+  CHECK(pthread_create(&th, 0, thread_lock, &fd) == 0, "pthread_create");
+  pthread_join(th, &tr);
+  CHECK(tr == 0, "thread F_SETLK on the process's own lock");
+  int p2c[2], c2p[2];
+  CHECK(pipe(p2c) == 0 && pipe(c2p) == 0, "pipe");
+  pid_t me = getpid();
+  pid_t c = fork();
+  if (c == 0) {
+    /* 子进程不继承 POSIX 锁：父进程的锁挡住它 */
+    errno = 0;
+    CHECK(lk(fd, F_SETLK, F_WRLCK, 5, 1) == -1 && (errno == EAGAIN || errno == EACCES), "child conflicts");
+    struct flock g = getlk(fd, F_GETLK, F_WRLCK, 0, 0);
+    CHECK(g.l_type == F_WRLCK && g.l_pid == me && g.l_start == 0 && g.l_len == 10,
+          "F_GETLK: type %d pid %d (parent %d) start %ld len %ld", g.l_type, g.l_pid, me, (long)g.l_start,
+          (long)g.l_len);
+    /* 读锁和父进程的读锁共享；不冲突的范围随便加 */
+    CHECK(lk(fd, F_SETLK, F_RDLCK, 25, 5) == 0, "child rd lock shares");
+    CHECK(lk(fd, F_SETLK, F_WRLCK, 10, 10) == 0, "child wr [10,20)");
+    g = getlk(fd, F_GETLK, F_WRLCK, 10, 10);
+    CHECK(g.l_type == F_UNLCK, "F_GETLK on own lock reports unlocked (got %d)", g.l_type);
+    put(c2p[1]);
+    /* 等父进程在 [0,10) 上放开一段：F_SETLKW 睡到那时 */
+    long t0 = now_ms();
+    CHECK(lk(fd, F_SETLKW, F_WRLCK, 3, 2) == 0, "child F_SETLKW");
+    CHECK(now_ms() - t0 >= 150, "child F_SETLKW returned after %ld ms", now_ms() - t0);
+    put(c2p[1]);
+    get(p2c[0]);
+    /* 父进程拿着 [20,EOF) 的读锁、在等 [10,20)（子进程的）：子进程再等父进程的 [0,3) 就是死锁 */
+    sleep_ms(100);
+    errno = 0;
+    CHECK(lk(fd, F_SETLKW, F_WRLCK, 0, 3) == -1 && errno == EDEADLK, "EDEADLK");
+    /* 放掉 [10,20)：父进程拿到 */
+    CHECK(lk(fd, F_SETLK, F_UNLCK, 10, 10) == 0, "child unlock");
+    get(p2c[0]);
+    printf("  child checks %d\n", checks);
+    fflush(stdout);
+    _exit(0);
+  }
+  get(c2p[0]);
+  sleep_ms(200);
+  /* 放开 [3,5)：[0,10) 拆成 [0,3) 和 [5,10) */
+  CHECK(lk(fd, F_SETLK, F_UNLCK, 3, 2) == 0, "unlock the middle");
+  get(c2p[0]);
+  put(p2c[1]);
+  CHECK(lk(fd, F_SETLKW, F_WRLCK, 10, 5) == 0, "parent F_SETLKW after the child's EDEADLK");
+  put(p2c[1]);
+  CHECK(child_status(c) == 0, "child failed");
+  /* 关掉同一个文件的另一个描述符：进程在这个文件上的锁都放掉 */
+  int fd2 = open(path, O_RDONLY);
+  CHECK(fd2 >= 0, "reopen");
+  close(fd2);
+  c = fork();
+  if (c == 0) {
+    CHECK(lk(fd, F_SETLK, F_WRLCK, 0, 0) == 0, "locks released by closing another fd");
+    _exit(0);
+  }
+  CHECK(child_status(c) == 0, "child after close");
+  /* 读锁要读打开，写锁要写打开 */
+  int ro = open(path, O_RDONLY);
+  errno = 0;
+  CHECK(lk(ro, F_SETLK, F_WRLCK, 0, 1) == -1 && errno == EBADF, "wr lock on O_RDONLY is EBADF");
+  close(ro);
+  close(fd);
+  close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+}
+
+static void ofd_locks(const char *path) {
+  int a = open(path, O_RDWR | O_CREAT, 0644);
+  int b = open(path, O_RDWR);
+  CHECK(a >= 0 && b >= 0, "open");
+  CHECK(lk(a, F_OFD_SETLK, F_WRLCK, 0, 100) == 0, "OFD wr lock");
+  errno = 0;
+  CHECK(lk(b, F_OFD_SETLK, F_WRLCK, 50, 1) == -1 && errno == EAGAIN, "second OFD of the same process conflicts");
+  struct flock g = getlk(b, F_OFD_GETLK, F_RDLCK, 0, 0);
+  CHECK(g.l_type == F_WRLCK && g.l_pid == -1 && g.l_len == 100, "F_OFD_GETLK: type %d pid %d len %ld", g.l_type,
+        g.l_pid, (long)g.l_len);
+  /* 同一个进程的 POSIX 锁也被 OFD 锁挡住（不同的主人） */
+  errno = 0;
+  CHECK(lk(b, F_SETLK, F_RDLCK, 0, 1) == -1 && errno == EAGAIN, "posix vs ofd");
+  /* l_pid 不是 0：EINVAL */
+  struct flock bad = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_pid = 1};
+  errno = 0;
+  CHECK(fcntl(b, F_OFD_SETLK, &bad) == -1 && errno == EINVAL, "OFD with l_pid EINVAL");
+  /* dup 共用：关掉原来的描述符锁还在 */
+  int d = dup(a);
+  close(a);
+  errno = 0;
+  CHECK(lk(b, F_OFD_SETLK, F_RDLCK, 0, 1) == -1 && errno == EAGAIN, "lock stays while a dup is open");
+  /* fork 共用：子进程用同一个打开的文件再加锁不冲突 */
+  pid_t c = fork();
+  if (c == 0) {
+    CHECK(lk(d, F_OFD_SETLK, F_WRLCK, 0, 200) == 0, "child shares the OFD lock");
+    _exit(0);
+  }
+  CHECK(child_status(c) == 0, "ofd child");
+  close(d);
+  /* 最后一个描述符关掉（子进程的那份也退出了）：锁放掉 */
+  CHECK(lk(b, F_OFD_SETLKW, F_WRLCK, 0, 0) == 0, "lock released with the last fd");
+  close(b);
+}
+
+static void flocks(const char *path) {
+  int a = open(path, O_RDONLY | O_CREAT, 0644);
+  int b = open(path, O_RDONLY);
+  CHECK(a >= 0 && b >= 0, "open");
+  CHECK(flock(a, LOCK_SH) == 0, "LOCK_SH");
+  CHECK(flock(b, LOCK_SH | LOCK_NB) == 0, "two LOCK_SH share");
+  errno = 0;
+  CHECK(flock(b, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK, "LOCK_EX|LOCK_NB vs LOCK_SH");
+  /* flock 和记录锁互不相干（O_RDONLY 也能 flock） */
+  CHECK(lk(b, F_SETLK, F_RDLCK, 0, 0) == 0, "record lock ignores flock");
+  CHECK(flock(a, LOCK_UN) == 0, "LOCK_UN");
+  CHECK(flock(b, LOCK_EX | LOCK_NB) == 0, "LOCK_EX after the other unlocked");
+  int p[2];
+  CHECK(pipe(p) == 0, "pipe");
+  pid_t c = fork();
+  if (c == 0) {
+    /* 继承来的 a、b 是父进程的打开的文件（flock 的主人）：关掉自己这份，不然父进程关了也放不掉 */
+    close(a);
+    close(b);
+    int x = open(path, O_RDONLY);
+    long t0 = now_ms();
+    put(p[1]);
+    CHECK(flock(x, LOCK_EX) == 0, "blocking LOCK_EX");
+    CHECK(now_ms() - t0 >= 150, "blocking flock returned after %ld ms", now_ms() - t0);
+    _exit(0);
+  }
+  get(p[0]);
+  sleep_ms(250);
+  close(b); /* 最后一个描述符：flock 放掉，子进程拿到 */
+  CHECK(child_status(c) == 0, "flock child");
+  close(a);
+  close(p[0]);
+  close(p[1]);
+  errno = 0;
+  CHECK(flock(12345, LOCK_EX) == -1 && errno == EBADF, "flock EBADF");
+}
+
+static void all(const char *dir) {
+  char f[512];
+  snprintf(f, sizeof f, "%s/posix.lk", dir);
+  posix_locks(f);
+  snprintf(f, sizeof f, "%s/ofd.lk", dir);
+  ofd_locks(f);
+  snprintf(f, sizeof f, "%s/flock.lk", dir);
+  flocks(f);
+}
+
+static int lock_kind(int fd, const char *kind, int on) {
+  if (strcmp(kind, "flock") == 0) return flock(fd, on ? LOCK_EX : LOCK_UN);
+  int cmd = strcmp(kind, "ofd") == 0 ? F_OFD_SETLKW : F_SETLKW;
+  return lk(fd, cmd, on ? F_WRLCK : F_UNLCK, 0, 0);
+}
+
+static int counter(const char *file, const char *kind, int procs, int iters) {
+  int fd0 = open(file, O_RDWR | O_CREAT, 0666);
+  CHECK(fd0 >= 0, "open %s", file);
+  close(fd0);
+  for (int k = 0; k < procs; k++) {
+    if (fork() == 0) {
+      /* 每个进程自己打开：ofd、flock 的主人各是各的 */
+      int fd = open(file, O_RDWR);
+      CHECK(fd >= 0, "open");
+      for (int i = 0; i < iters; i++) {
+        CHECK(lock_kind(fd, kind, 1) == 0, "lock %s", kind);
+        char buf[32] = {0};
+        CHECK(pread(fd, buf, sizeof buf - 1, 0) >= 0, "pread");
+        long v = atol(buf);
+        for (int y = 0; y < 3; y++) sched_yield();
+        int n = snprintf(buf, sizeof buf, "%ld\n", v + 1);
+        CHECK(ftruncate(fd, 0) == 0 && pwrite(fd, buf, n, 0) == n, "pwrite");
+        fsync(fd);
+        CHECK(lock_kind(fd, kind, 0) == 0, "unlock %s", kind);
+      }
+      _exit(0);
+    }
+  }
+  int bad = 0;
+  for (int k = 0; k < procs; k++) {
+    int st;
+    wait(&st);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+  }
+  CHECK(bad == 0, "%d workers failed", bad);
+  printf("counter: %s %d x %d done\n", kind, procs, iters);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IOLBF, 0);
+  if (argc >= 3 && strcmp(argv[1], "locks") == 0) {
+    all(argv[2]);
+    all("/tmp");
+    /* 卷上同一个文件的两个名字（硬链接）：锁是同一把 */
+    char a[512], b[512];
+    snprintf(a, sizeof a, "%s/hl-a", argv[2]);
+    snprintf(b, sizeof b, "%s/hl-b", argv[2]);
+    unlink(a);
+    unlink(b);
+    int fa = open(a, O_RDWR | O_CREAT, 0644);
+    CHECK(fa >= 0 && link(a, b) == 0, "link");
+    int fb = open(b, O_RDWR);
+    CHECK(lk(fa, F_OFD_SETLK, F_WRLCK, 0, 0) == 0, "lock through name a");
+    errno = 0;
+    CHECK(lk(fb, F_OFD_SETLK, F_WRLCK, 0, 0) == -1 && errno == EAGAIN, "conflict through hard link b");
+    /* /proc/locks 看得到这把 OFD 锁 */
+    char buf[4096] = {0};
+    int pl = open("/proc/locks", O_RDONLY);
+    CHECK(pl >= 0, "open /proc/locks");
+    int n = read(pl, buf, sizeof buf - 1);
+    CHECK(n > 0 && strstr(buf, "OFDLCK ADVISORY  WRITE -1"), "/proc/locks: %s", buf);
+    close(pl);
+    close(fa);
+    close(fb);
+    printf("locks: %d checks ok\n", checks);
+    return 0;
+  }
+  if (argc >= 6 && strcmp(argv[1], "counter") == 0)
+    return counter(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
+  if (argc >= 5 && strcmp(argv[1], "hold") == 0) {
+    int fd = open(argv[2], O_RDWR | O_CREAT, 0666);
+    CHECK(fd >= 0 && lk(fd, F_SETLK, F_WRLCK, 0, 0) == 0, "hold lock");
+    int m = open(argv[3], O_WRONLY | O_CREAT, 0666);
+    CHECK(m >= 0, "mark");
+    close(m);
+    sleep_ms(atol(argv[4]));
+    printf("hold: released\n");
+    return 0;
+  }
+  if (argc >= 4 && strcmp(argv[1], "probe") == 0) {
+    while (access(argv[3], F_OK) != 0) sleep_ms(20);
+    int fd = open(argv[2], O_RDWR);
+    CHECK(fd >= 0, "open");
+    errno = 0;
+    CHECK(lk(fd, F_SETLK, F_RDLCK, 0, 0) == -1 && errno == EAGAIN, "other pod's lock blocks F_SETLK");
+    struct flock g = getlk(fd, F_GETLK, F_RDLCK, 0, 0);
+    CHECK(g.l_type == F_WRLCK && g.l_pid == 0, "F_GETLK across pods: type %d pid %d", g.l_type, g.l_pid);
+    long t0 = now_ms();
+    CHECK(lk(fd, F_SETLKW, F_WRLCK, 0, 0) == 0, "F_SETLKW across pods");
+    printf("probe: blocked ok, waited %ld ms\n", now_ms() - t0);
+    return 0;
+  }
+  printf("usage: fstest locks DIR | counter FILE KIND PROCS ITERS | hold FILE MARK MS | probe FILE MARK\n");
+  return 2;
+}

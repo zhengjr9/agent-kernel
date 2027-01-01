@@ -355,6 +355,16 @@ pub fn rename(old: &str, new: &str, c: Cred) -> R<()> {
     })
 }
 
+/// 路径所在的文件系统的编号（同一个文件系统上的文件编号相同；和 inode 号一起认“是不是同一个文件”，
+/// 文件锁用）
+pub fn fs_id(p: &str) -> Option<usize> {
+    locked(|| {
+        resolve(p)
+            .ok()
+            .map(|(fs, _)| fs as *const dyn FileSystem as *const u8 as usize)
+    })
+}
+
 /// 所有文件系统的页缓存加起来：(命中, 没命中, 缓存的块数)
 pub fn page_cache() -> (u64, u64, usize) {
     locked(|| {

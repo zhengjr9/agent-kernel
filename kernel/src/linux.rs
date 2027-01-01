@@ -1495,6 +1495,7 @@ fn proc_global(sh: Sh, path: &str) {
                 swp::OOM_KILLS.load(Relaxed),
             )
         }
+        "/proc/locks" => locks::proc_locks(sh),
         "/proc/swaps" => {
             let mut t = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
             if crate::swap::enabled() {
@@ -1945,6 +1946,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         drop(unsafe { Box::from_raw(m) });
     }
     mmx::drop_all(sh);
+    locks::pod_gone(sh);
     host(sh).flush(&p.io.out);
     Ok(done(core::mem::take(&mut p.io.out), result, cpu / 10, code))
 }
@@ -3112,7 +3114,8 @@ fn group_dead(sh: Sh, pid: u32, last: i32) {
             );
         }
     }
-    // 文件在这里关掉（管道的写端没了，读的一方读到结束）
+    // 文件在这里关掉（管道的写端没了，读的一方读到结束）；进程的 POSIX 文件锁放掉
+    locks::process_gone(sh, pid);
     drop(g);
     pod(sh).kick();
 }
@@ -3751,6 +3754,7 @@ fn execve(lp: LProc, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result
     t.robust = 0;
     t.altstack = (0, 0, sig::SS_DISABLE);
     release_mm(sh, old);
+    locks::exec_closing(lp);
     let g = lp.g();
     g.exe = l.exe;
     g.argv = l.argv;
@@ -3866,7 +3870,10 @@ fn syscall(lp: LProc) {
 
 /// /proc/self/… 换成 /proc/<pid>/…，按需生成会变的文件（maps、status、cmdline、stat）
 fn proc_path(lp: LProc, path: &str) -> String {
-    if matches!(path, "/proc/meminfo" | "/proc/vmstat" | "/proc/swaps") {
+    if matches!(
+        path,
+        "/proc/meminfo" | "/proc/vmstat" | "/proc/swaps" | "/proc/locks"
+    ) {
         proc_global(lp.sh, path);
         return path.to_string();
     }
@@ -4498,6 +4505,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 .openat(br!(), &mut lp.g().files, dirfd, &path, flags, mode)) as i64
         }
         nr::CLOSE => {
+            locks::closing(lp, fd);
             tryr!(lp.g().files.close(fd));
             0
         }
@@ -4611,8 +4619,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                     fl.flags = keep | (d as u32 & (lfs::O_APPEND | lfs::O_NONBLOCK));
                     0
                 }
-                // F_GETLK / F_SETLK / F_SETLKW：一个 Pod 里同时只有一个进程在跑，锁总能拿到
-                5..=7 | 36..=38 => 0,
+                // F_GETLK / F_SETLK / F_SETLKW、F_OFD_GETLK / F_OFD_SETLK / F_OFD_SETLKW（linuxlock.rs）
+                5..=7 | 36..=38 => tryr!(locks::fcntl(lp, fd, b, d)),
                 // F_GETPIPE_SZ
                 1032 => 65536,
                 _ => return Ok(Err(EINVAL)),
@@ -4630,6 +4638,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.g().files.get(fd));
                 return Ok(Ok(b as i64));
             }
+            tryr!(lp.g().files.get(fd));
+            locks::closing(lp, b as i32);
             tryr!(lp
                 .g()
                 .files
@@ -5352,7 +5362,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             tryr!(r);
             0
         }
-        nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::FLOCK => 0,
+        nr::FLOCK => tryr!(locks::flock(lp, fd, b as u32)),
+        nr::FSYNC | nr::FDATASYNC | nr::SYNC => 0,
         nr::STATFS | nr::FSTATFS => {
             let mut buf = [0u8; 120];
             buf[..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC
@@ -5914,6 +5925,8 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
 mod inofy;
 #[path = "linuxfd.rs"]
 mod lfd;
+#[path = "linuxlock.rs"]
+mod locks;
 #[path = "linuxmm.rs"]
 mod mmx;
 #[path = "linuxnet.rs"]

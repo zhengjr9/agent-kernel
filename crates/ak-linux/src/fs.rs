@@ -254,6 +254,20 @@ pub struct OpenFile {
     pub path: String,
     /// 目录读到一半时的快照（getdents64 分几次读）
     dir: Option<Vec<(u64, u8, String)>>,
+    /// 文件锁（OFD 锁、flock）的主人编号：第一次用这个打开的文件加锁时由内核分配（0 是还没有）；
+    /// 打开的文件没了（最后一个描述符关掉）时调 `on_drop` 放掉它的锁（见 [`crate::flock`]）
+    pub lock_id: u64,
+    pub on_drop: Option<fn(u64)>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if self.lock_id != 0 {
+            if let Some(f) = self.on_drop {
+                f(self.lock_id);
+            }
+        }
+    }
 }
 
 impl OpenFile {
@@ -264,6 +278,8 @@ impl OpenFile {
             flags,
             path,
             dir: None,
+            lock_id: 0,
+            on_drop: None,
         }
     }
 }
