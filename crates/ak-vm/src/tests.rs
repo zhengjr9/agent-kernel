@@ -937,3 +937,36 @@ fn par_host_runs_lanes() {
     assert_eq!(e.out, "[\"got a\",\"got b\"]");
     assert_eq!(h.0, vec!["b".to_string(), "a".to_string()]);
 }
+
+#[test]
+fn memory_use_is_reported_before_tool_calls_and_at_ticks() {
+    // 每次工具调用前报一次：一个 64 KiB 的字符串放在命名值里以后，报的数至少这么大
+    struct Rec(Vec<u64>);
+    impl Host for Rec {
+        fn call(&mut self, _: Tool, _: Vec<Value>) -> Result<Option<Value>, String> {
+            Ok(Some(Value::Str("n1".into())))
+        }
+        fn mem_usage(&mut self, u: MemUsage) {
+            self.0.push(u.used);
+        }
+    }
+    let mut h = Rec(Vec::new());
+    let e = eval(
+        "node drop \"x\" 16 0 do dup cat loop -> big node drop",
+        &[],
+        vec![],
+        &Limits {
+            max_mem: 1 << 20,
+            ..Limits::default()
+        },
+        &mut h,
+    );
+    assert!(e.result.is_ok(), "{:?}", e.result);
+    assert_eq!(h.0.len(), 2, "{:?}", h.0);
+    assert!(h.0[0] < 65536 && h.0[1] >= 65536, "{:?}", h.0);
+    // 纯计算的循环：每 4096 条指令一次
+    let mut h = Rec(Vec::new());
+    let e = eval("20000 0 do loop", &[], vec![], &Limits::default(), &mut h);
+    assert!(e.result.is_ok());
+    assert!(h.0.len() >= 4, "{:?}", h.0);
+}

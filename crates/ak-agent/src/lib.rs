@@ -37,6 +37,8 @@ mod lanes;
 pub use lanes::{lane_key, LANE_BLOCK, TOOL_LANE_SEQ};
 // 节点自己的地址上的 NodePort
 mod nodeport;
+// 按 Pod 的内存压力（memory.pressure Hook 的 Pod 级触发）
+mod podmem;
 // 服务型 Pod 的请求并发处理（每个请求一个线程，按 Pod 限并发、排队、超时和取消）
 mod svcpar;
 pub use svcpar::{SVC_DEFAULT_CONC, SVC_DEFAULT_QUEUE, SVC_DEFAULT_TIMEOUT_MS, SVC_NODE_MAX};
@@ -855,6 +857,8 @@ struct Io {
     seen: u64,
     /// 正在跑的 Linux 镜像容器（任务号）：发给它们的 INVOKE 也进它们的信箱（交给容器自己监听的端口）
     images: alloc::collections::BTreeSet<u64>,
+    /// 在跑的 Pod 的内存（任务号 → 用量、上限……，见 podmem.rs）
+    pods: BTreeMap<u64, podmem::PodMem>,
 }
 
 impl Io {
@@ -945,6 +949,7 @@ impl Agent {
                 rt: None,
                 seen: 0,
                 images: Default::default(),
+                pods: BTreeMap::new(),
             },
             kv: BTreeMap::new(),
             hooks: Vec::new(),
@@ -1127,6 +1132,7 @@ impl Agent {
                 self.tasks_done,
                 self.hooks.len() as u64,
                 pressure,
+                &podmem::podmem_field(&self.io.pods),
             ));
             self.fire(
                 HookPoint::Heartbeat,
@@ -1137,15 +1143,22 @@ impl Agent {
             // 节点内存紧张（空闲不到四分之一，或者平台自己报告了压力，即 HB 的 `pressure=1`）：
             // 触发 memory.pressure，压力持续时每分钟一次
             let total = self.info.mem_mb;
+            // 按 Pod：离自己的 limits.memory 不到四分之一、或者在被回收的 Pod 各触发一次（podmem.rs）
+            let pods = self.pod_mem_check(now, free, total, link, plat);
             if (total > 0 && free * 4 < total) || pressure {
                 if self.pressure_at.is_none_or(|t| now >= t + 60) {
                     self.pressure_at = Some(now);
-                    self.fire(
-                        HookPoint::MemoryPressure,
-                        vec![Value::Int(free as i64), Value::Int(total as i64)],
-                        link,
-                        plat,
+                    let ctx = vec![Value::Int(free as i64), Value::Int(total as i64)];
+                    let ev = with(
+                        event_of(HookPoint::MemoryPressure, &self.info.name, None, &ctx),
+                        &[
+                            ("scope", Value::str("node")),
+                            ("free", Value::Int(free as i64)),
+                            ("total", Value::Int(total as i64)),
+                            ("pods", pods),
+                        ],
                     );
+                    self.fire_in(HookPoint::MemoryPressure, ctx, ev, None, link, plat);
                 }
             } else {
                 self.pressure_at = None;
@@ -1969,6 +1982,7 @@ impl Agent {
         ));
         let mem = core::mem::take(&mut self.task_mem);
         let binary = self.task_bin.is_some();
+        self.io.pod_mem_begin(id, env, mem as u64);
         // Pod 的网络命名空间：跑的时候在，跑完就拆
         let ns = self.task_ip4.clone();
         if let Some(ip) = &ns {
@@ -2181,6 +2195,7 @@ impl Agent {
         plat: &mut dyn Platform,
     ) {
         self.tasks_done += 1;
+        self.io.pods.remove(&id);
         let (status, out) = match &exec.result {
             Ok(()) => ("ok", exec.out.clone()),
             Err(e) => ("err", format!("{}error: {e}\n", exec.out)),
@@ -3278,6 +3293,12 @@ impl TaskHost<'_> {
 }
 
 impl Host for TaskHost<'_> {
+    fn mem_usage(&mut self, u: ak_vm::MemUsage) {
+        // `par` 的线各有自己的虚拟机：只记主线的（线用的是 par 开始时剩下的额度）
+        if self.lanes.lane == 0 {
+            self.io.pod_mem_usage(self.task, u);
+        }
+    }
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         // 挂起了就停在这个工具调用之前（大部分时间花在等工具的程序，Ctrl-Z 马上生效）
         self.pause();
@@ -3587,15 +3608,21 @@ fn heartbeat_line(
     done: u64,
     hooks: u64,
     pressure: bool,
+    podmem: &str,
 ) -> String {
-    Line::new("HB")
+    let l = Line::new("HB")
         .kv("node", node)
         .num("busy", busy)
         .num("free_mb", free_mb)
         .num("done", done)
         .num("hooks", hooks)
-        .num("pressure", pressure as u64)
-        .finish()
+        .num("pressure", pressure as u64);
+    // 在跑的 Pod 的内存（`任务:用量:上限:交换:回收`，字节；控制面的 PodMetrics 用，见 podmem.rs）
+    if podmem.is_empty() {
+        l.finish()
+    } else {
+        l.kv("podmem", podmem).finish()
+    }
 }
 
 impl TaskHost<'_> {
@@ -4686,6 +4713,7 @@ impl TaskHost<'_> {
             *self.last_hb = now;
             let free = self.plat.free_mem_mb();
             let pressure = self.plat.mem_pressure();
+            let pm = podmem::podmem_field(&self.io.pods);
             self.link.write_str(&heartbeat_line(
                 self.node,
                 1,
@@ -4693,6 +4721,7 @@ impl TaskHost<'_> {
                 self.done,
                 self.nhooks,
                 pressure,
+                &pm,
             ));
         }
     }
@@ -6755,6 +6784,132 @@ mod tests {
         a.poll(&mut p, &mut c);
         assert!(!p.take().contains("EVENT"));
     }
+    #[test]
+    fn memory_pressure_per_pod_near_its_limit_or_reclaimed() {
+        struct Plenty(u64);
+        impl Platform for Plenty {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        // 节点级的 Hook：每次都报是哪一种、哪个 Pod、离上限多远
+        a.add_hook(
+            1,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"drop drop event "scope" get emit " " emit event "pod" get emit " " emit
+               event "percent" get . event "reason" get emit"#,
+        )
+        .unwrap();
+        // team-a 的 Hook 只看 team-a 的 Pod
+        a.add_hook_scoped(
+            2,
+            "memory.pressure",
+            "a",
+            "alice",
+            Some("team-a"),
+            &[],
+            r#""team-a sees " emit event "pod" get emit"#,
+        )
+        .unwrap();
+        let env = |ns: &str, pod: &str| {
+            let mut e = BTreeMap::new();
+            e.insert("POD_NAMESPACE".to_string(), ns.to_string());
+            e.insert("POD_NAME".to_string(), pod.to_string());
+            e
+        };
+        a.io.pod_mem_begin(7, &env("team-a", "big"), 1000);
+        a.io.pod_mem_begin(8, &env("default", "small"), 1000);
+        a.io.pod_mem_begin(9, &env("default", "linux"), 0);
+        a.io.pod_mem_usage(
+            7,
+            ak_vm::MemUsage {
+                used: 900,
+                ..Default::default()
+            },
+        );
+        a.io.pod_mem_usage(
+            8,
+            ak_vm::MemUsage {
+                used: 100,
+                ..Default::default()
+            },
+        );
+        a.poll(&mut p, &mut Plenty(10));
+        let tx = p.take();
+        let events: Vec<String> = lines_of(&tx, "EVENT")
+            .iter()
+            .filter(|m| m.get("point") == Some("memory.pressure"))
+            .filter_map(|m| m.get_text("text"))
+            .collect();
+        assert_eq!(
+            events,
+            ["pod big 90 limit", "team-a sees big"],
+            "only the pod near its limit, and the namespaced hook sees its own pod: {tx}"
+        );
+        // 心跳里带着每个 Pod 的用量（控制面的 PodMetrics 用）
+        let hb = lines_of(&tx, "HB");
+        assert_eq!(
+            hb[0].get("podmem"),
+            Some("7:900:1000:0:0,8:100:1000:0:0,9:0:0:0:0")
+        );
+        // 压力还在：一分钟里不再触发
+        a.poll(&mut p, &mut Plenty(20));
+        assert!(!p.take().contains("memory.pressure"));
+        // 没有上限的 Linux 程序的 Pod 被回收了（换出去 4 页）：按 reclaim 触发
+        a.io.pod_mem_usage(
+            9,
+            ak_vm::MemUsage {
+                used: 50,
+                swap: 16384,
+                reclaimed: 16384,
+            },
+        );
+        a.poll(&mut p, &mut Plenty(30));
+        let tx = p.take();
+        assert!(
+            tx.contains(&Line::new("x").text("t", "pod linux 0 reclaim").finish()[2..]),
+            "{tx}"
+        );
+        // 节点自己内存紧张时：节点级的那次带着所有 Pod 的列表
+        struct Low(u64);
+        impl Platform for Low {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                10
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        a.hooks.clear();
+        a.add_hook(
+            3,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"drop drop event "scope" get "node" = if
+                 event "pods" get len . event "pods" get 0 get "pod" get emit then"#,
+        )
+        .unwrap();
+        a.poll(&mut p, &mut Low(40));
+        let tx = p.take();
+        assert!(
+            tx.contains(&Line::new("x").text("t", "3 big").finish()[2..]),
+            "{tx}"
+        );
+        // 任务结束：不再记它
+        a.finish_task(7, failed("x".into()), None, &mut p, &mut Low(41));
+        assert!(!a.io.pods.contains_key(&7));
+    }
+
     #[test]
     fn answer_arriving_during_a_nested_wait_is_not_lost() {
         // 外层任务 1 等 call 的回答；这时本节点服务型 Pod 7 的请求进来，它的程序要 kv（等控制面回答）。

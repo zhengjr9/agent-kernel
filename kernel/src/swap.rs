@@ -108,6 +108,21 @@ pub fn new_owner() -> u32 {
     NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// 每个主人（Pod）开始以来换出去的页数（累计，不随换入减少）：节点按 Pod 报告回收的多少
+/// （`memory.pressure` Hook，见 ak-agent 的 podmem.rs）
+static OUTS: SpinLock<alloc::collections::BTreeMap<u32, u64>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// `owner` 开始以来换出去的页数
+pub fn outs(owner: u32) -> u64 {
+    OUTS.lock().get(&owner).copied().unwrap_or(0)
+}
+
+/// 主人（Pod）结束：不再记它换出的页数
+pub fn forget(owner: u32) {
+    OUTS.lock().remove(&owner);
+}
+
 /// 记在 `owner` 头上的槽数
 pub fn charged(owner: u32) -> u64 {
     if !enabled() {
@@ -135,6 +150,8 @@ pub fn alloc(owner: u32) -> Option<u64> {
             *s.charged.entry(owner).or_insert(0) += 1;
             s.free -= 1;
             s.hint = i + 1;
+            drop(s);
+            *OUTS.lock().entry(owner).or_insert(0) += 1;
             return Some(i as u64);
         }
     }

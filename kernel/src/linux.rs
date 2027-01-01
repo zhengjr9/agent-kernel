@@ -2030,6 +2030,12 @@ fn tick(sh: Sh, force: bool) {
     let h = host(sh);
     if p.io.host_busy == 0 {
         h.flush(&p.io.out);
+        // 这个 Pod 的内存（节点按 Pod 记下，memory.pressure Hook 看它离 limits.memory 多远）
+        h.mem_usage(ak_vm::MemUsage {
+            used: p.mem_pages() * 4096,
+            swap: swp::pod_swapped(sh) * 4096,
+            reclaimed: swp::reclaimed(sh) * 4096,
+        });
         h.tick();
         forward(sh);
     }

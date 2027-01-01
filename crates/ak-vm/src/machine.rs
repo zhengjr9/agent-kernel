@@ -317,6 +317,10 @@ impl<'a> M<'a> {
             }
             if self.fuel_used % TICK_EVERY == 0 {
                 host.flush(&self.out);
+                host.mem_usage(crate::MemUsage {
+                    used: (self.mem + self.out.len()) as u64,
+                    ..Default::default()
+                });
                 host.tick();
                 if let Some(why) = host.cancelled() {
                     return Err(Fault::Fatal(why));
@@ -713,6 +717,11 @@ impl<'a> M<'a> {
         }
         // 工具可能要等（stdin、网络、模型）：先把已有的输出交给宿主
         host.flush(&self.out);
+        // 工具调用可能要等很久（sleep、网络）：先报一下现在用了多少内存
+        host.mem_usage(crate::MemUsage {
+            used: (self.mem + self.out.len()) as u64,
+            ..Default::default()
+        });
         self.calls += 1;
         match host.call(t, args) {
             Ok(Some(v)) => self.push(v)?,

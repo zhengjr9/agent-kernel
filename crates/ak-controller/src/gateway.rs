@@ -464,6 +464,10 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 n.done = m.get_u64("done").unwrap_or(n.done);
                 n.hooks = m.get_u64("hooks").unwrap_or(n.hooks);
             }
+            // 每个在跑的 Pod 的内存（PodMetrics 用）
+            if let Some(pm) = m.get("podmem") {
+                crate::metrics::record_pod_mem(pm);
+            }
         }
         "RESULT" => {
             let Some(id) = m.get_u64("task") else { return };
