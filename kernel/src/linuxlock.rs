@@ -110,6 +110,11 @@ fn remember_rt(sh: Sh) {
     }
 }
 
+/// 这个进程现在拿着 POSIX 锁吗（快路径关描述符之前看：拿着时走慢路径放锁）
+pub fn holds(sh: Sh, pid: u32) -> bool {
+    LOCKS.lock().holds(Owner::Posix(ns(sh), pid))
+}
+
 /// 进程（线程组 `pid`）关掉描述符 `fd` 之前：它在这个文件上的 POSIX 锁都放掉
 pub fn closing(lp: LProc, fd: i32) {
     closing_pid(lp.sh, lp.pid(), lp, fd);

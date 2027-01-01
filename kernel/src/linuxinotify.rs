@@ -39,6 +39,10 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// 还有活着的 inotify 实例吗（只读：快路径在共享锁下看）
+    pub fn active(&self) -> bool {
+        self.live.iter().any(|w| w.strong_count() > 0)
+    }
     fn each(&mut self, mut f: impl FnMut(&mut Inotify)) {
         self.live.retain(|w| w.strong_count() > 0);
         for w in &self.live {

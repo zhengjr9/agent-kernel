@@ -256,6 +256,80 @@ pub struct Pipe {
     readers: Weak<()>,
 }
 
+impl Pipe {
+    /// 读走最多 `len` 字节：空的、写端还在时 EAGAIN（阻塞的描述符由调用方睡下再试），写端都关了读到 0 字节
+    pub fn read_some(&mut self, len: usize) -> Result<Vec<u8>, i32> {
+        let k = self.data.len().min(len);
+        if k == 0 && len > 0 && self.writers.strong_count() > 0 {
+            return Err(EAGAIN);
+        }
+        Ok(self.data.drain(..k).collect())
+    }
+    /// 写进去放得下的部分（和 Linux 一样，大于 PIPE_BUF 的写可能只写进去一部分）：满了 EAGAIN，读端都关了 EPIPE
+    pub fn write_some(&mut self, data: &[u8]) -> Result<usize, i32> {
+        if self.readers.strong_count() == 0 {
+            return Err(EPIPE);
+        }
+        let room = PIPE_CAP.saturating_sub(self.data.len());
+        if room == 0 && !data.is_empty() {
+            return Err(EAGAIN);
+        }
+        let k = room.min(data.len());
+        self.data.extend(data[..k].iter().copied());
+        Ok(k)
+    }
+    /// 读端的就绪状态
+    pub fn poll_read(&self) -> u16 {
+        if self.writers.strong_count() == 0 {
+            POLLIN | POLLHUP
+        } else if !self.data.is_empty() {
+            POLLIN
+        } else {
+            0
+        }
+    }
+    /// 写端的就绪状态
+    pub fn poll_write(&self) -> u16 {
+        if self.readers.strong_count() == 0 {
+            POLLOUT | POLLERR
+        } else if self.data.len() < PIPE_CAP {
+            POLLOUT
+        } else {
+            0
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+/// 新建一个管道：(读端, 写端) 两个打开的文件（`flags` 里只看 O_NONBLOCK）
+pub fn new_pipe(flags: u32) -> (FileRef, FileRef) {
+    let w = Arc::new(());
+    let rr = Arc::new(());
+    let p = Arc::new(Lk::new(Pipe {
+        data: VecDeque::new(),
+        writers: Arc::downgrade(&w),
+        readers: Arc::downgrade(&rr),
+    }));
+    let fl = flags & O_NONBLOCK;
+    (
+        Arc::new(Lk::new(OpenFile::new(
+            Obj::PipeR(p.clone(), rr),
+            O_RDONLY | fl,
+            "pipe:".into(),
+        ))),
+        Arc::new(Lk::new(OpenFile::new(
+            Obj::PipeW(p, w),
+            O_WRONLY | fl,
+            "pipe:".into(),
+        ))),
+    )
+}
+
 /// 内核实现的文件对象（socket、epoll 实例）：描述符表只拿着它的引用
 pub trait ExtFile: core::any::Any {
     /// `fstat` 的文件类型（`S_IFSOCK` 之类）
@@ -317,6 +391,13 @@ impl OpenFile {
             lock_id: 0,
             on_drop: None,
         }
+    }
+    /// lseek：设偏移；`rewind` 时（SEEK_SET 到 0，rewinddir）扔掉目录读到一半的快照
+    pub fn seek(&mut self, off: u64, rewind: bool) {
+        if rewind {
+            self.dir = None;
+        }
+        self.off = off;
     }
 }
 
@@ -676,6 +757,53 @@ impl Fs {
         }
     }
 
+    /// 容器的内存文件系统里一个 inode 的属性
+    pub fn stat_mem(&self, ino: u32) -> Result<Stat, i32> {
+        struct NoHost;
+        impl Host for NoHost {
+            fn vstat(&mut self, _: usize, _: &str) -> Result<VStat, i32> {
+                Err(EIO)
+            }
+            fn vread(&mut self, _: usize, _: &str, _: u64, _: usize) -> Result<Vec<u8>, i32> {
+                Err(EIO)
+            }
+            fn vwrite(
+                &mut self,
+                _: usize,
+                _: &str,
+                _: u64,
+                _: &[u8],
+                _: u32,
+                _: u32,
+            ) -> Result<usize, i32> {
+                Err(EIO)
+            }
+            fn vlist(&mut self, _: usize, _: &str) -> Result<Vec<(String, bool)>, i32> {
+                Err(EIO)
+            }
+            fn vmkdir(&mut self, _: usize, _: &str, _: u32) -> Result<(), i32> {
+                Err(EIO)
+            }
+            fn vremove(&mut self, _: usize, _: &str) -> Result<(), i32> {
+                Err(EIO)
+            }
+            fn vchmod(&mut self, _: usize, _: &str, _: u32) -> Result<(), i32> {
+                Err(EIO)
+            }
+            fn out(&mut self, _: u8, _: &[u8]) -> Result<usize, i32> {
+                Err(EIO)
+            }
+            fn stdin(&mut self, _: usize) -> Result<Vec<u8>, i32> {
+                Err(EIO)
+            }
+            fn random(&mut self, _: &mut [u8]) {}
+            fn now(&self) -> u64 {
+                0
+            }
+        }
+        self.stat_loc(&mut NoHost, &Loc::Mem(ino))
+    }
+
     pub fn stat_loc(&self, h: &mut dyn Host, l: &Loc) -> Result<Stat, i32> {
         match l {
             Loc::Mem(ino) => {
@@ -889,33 +1017,18 @@ impl Fs {
     }
 
     pub fn pipe(&mut self, files: &mut Files, flags: u32) -> Result<(i32, i32), i32> {
-        let w = Arc::new(());
-        let rr = Arc::new(());
-        let p = Arc::new(Lk::new(Pipe {
-            data: VecDeque::new(),
-            writers: Arc::downgrade(&w),
-            readers: Arc::downgrade(&rr),
-        }));
-        let fl = flags & O_NONBLOCK;
+        files.install_pipe(flags)
+    }
+}
+
+impl Files {
+    /// 新建一个管道，两头放进描述符表（最小的两个空号）
+    pub fn install_pipe(&mut self, flags: u32) -> Result<(i32, i32), i32> {
+        let (rf, wf) = new_pipe(flags);
         let cloexec = flags & O_CLOEXEC != 0;
-        let r = files.install(
-            Arc::new(Lk::new(OpenFile::new(
-                Obj::PipeR(p.clone(), rr),
-                O_RDONLY | fl,
-                "pipe:".into(),
-            ))),
-            cloexec,
-            0,
-        )?;
-        match files.install(
-            Arc::new(Lk::new(OpenFile::new(
-                Obj::PipeW(p, w),
-                O_WRONLY | fl,
-                "pipe:".into(),
-            ))),
-            cloexec,
-            0,
-        ) {
+        let r = self.install(rf, cloexec, 0)?;
+        let files = self;
+        match files.install(wf, cloexec, 0) {
             Ok(wfd) => Ok((r, wfd)),
             Err(e) => {
                 let _ = files.close(r);
@@ -923,7 +1036,9 @@ impl Fs {
             }
         }
     }
+}
 
+impl Fs {
     /// `read` / `pread64`（`at` 是 pread 的偏移，不动文件偏移）
     pub fn read(
         &mut self,
@@ -981,15 +1096,7 @@ impl Fs {
                 // 读终端（标准输出、错误）：没有输入
                 Dev::Stdout | Dev::Stderr => Vec::new(),
             },
-            Obj::PipeR(p, _) => {
-                let mut p = p.borrow_mut();
-                let k = p.data.len().min(len);
-                // 空的、写端还在：EAGAIN（阻塞的描述符由调用方睡下再试）
-                if k == 0 && len > 0 && p.writers.strong_count() > 0 {
-                    return Err(EAGAIN);
-                }
-                return Ok(p.data.drain(..k).collect());
-            }
+            Obj::PipeR(p, _) => return p.borrow_mut().read_some(len),
             Obj::PipeW(..) => return Err(EBADF),
             Obj::Ext(_) => return Err(EINVAL),
         };
@@ -1067,20 +1174,7 @@ impl Fs {
                 Dev::Stdout | Dev::Stdin => h.out(1, data)?,
                 Dev::Stderr => h.out(2, data)?,
             },
-            Obj::PipeW(p, _) => {
-                let mut p = p.borrow_mut();
-                if p.readers.strong_count() == 0 {
-                    return Err(EPIPE);
-                }
-                let room = PIPE_CAP.saturating_sub(p.data.len());
-                if room == 0 && !data.is_empty() {
-                    return Err(EAGAIN);
-                }
-                // 放得下多少写多少（和 Linux 一样，大于 PIPE_BUF 的写可能只写进去一部分）
-                let k = room.min(data.len());
-                p.data.extend(data[..k].iter().copied());
-                k
-            }
+            Obj::PipeW(p, _) => p.borrow_mut().write_some(data)?,
             Obj::PipeR(..) => return Err(EBADF),
             Obj::Ext(_) => return Err(EINVAL),
         };
@@ -1150,7 +1244,7 @@ impl Fs {
                 ino: Arc::as_ptr(p) as u64,
                 mode: S_IFIFO | 0o600,
                 nlink: 1,
-                size: p.borrow().data.len() as u64,
+                size: p.borrow().len() as u64,
                 ..Stat::default()
             }),
             Obj::Ext(x) => Ok(Stat {
@@ -1170,26 +1264,8 @@ impl Fs {
         let f = files.get(fd)?;
         let f = f.borrow();
         Ok(match &f.obj {
-            Obj::PipeR(p, _) => {
-                let p = p.borrow();
-                if p.writers.strong_count() == 0 {
-                    POLLIN | POLLHUP
-                } else if !p.data.is_empty() {
-                    POLLIN
-                } else {
-                    0
-                }
-            }
-            Obj::PipeW(p, _) => {
-                let p = p.borrow();
-                if p.readers.strong_count() == 0 {
-                    POLLOUT | POLLERR
-                } else if p.data.len() < PIPE_CAP {
-                    POLLOUT
-                } else {
-                    0
-                }
-            }
+            Obj::PipeR(p, _) => p.borrow().poll_read(),
+            Obj::PipeW(p, _) => p.borrow().poll_write(),
             Obj::Ext(_) => 0,
             _ => POLLIN | POLLOUT,
         })

@@ -290,6 +290,9 @@ struct Group {
     cont_report: bool,
     /// `/proc/<pid>/oom_score_adj`（-1000..1000）：开始时是 Pod 按 QoS 算的值，子进程继承
     oom_adj: i32,
+    /// 描述符表的锁：快路径（共享锁下的 read / write / close / dup / pipe……，linuxfio.rs）碰 `files` 时拿；
+    /// 独占锁下不用拿（没有快路径在跑）
+    files_lk: ak_linux::sync::Lk<()>,
 }
 
 /// Pod 的输入输出和卷（`ak_linux::fs::Host` 的状态）
@@ -392,6 +395,10 @@ struct Pod<'a> {
     pin: Option<(usize, u64, u64)>,
     /// 这个 Pod 上次算出来的承诺量（页；别的 Pod 算全节点的 Committed_AS 时这个 Pod 正忙就用它）
     committed: core::sync::atomic::AtomicU64,
+    /// 快路径读写容器的内存文件系统（`fs.mem`）时拿（睡眠锁；独占锁下不用拿）
+    fs_lk: crate::sched::Mutex,
+    /// 快路径往 Pod 的输出（`io.out`）里写时拿
+    out_lk: SpinLock<()>,
 }
 
 /// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
@@ -688,6 +695,7 @@ fn new_group(
         stop_report: None,
         cont_report: false,
         oom_adj: 0,
+        files_lk: ak_linux::sync::Lk::new(()),
     })
 }
 
@@ -1768,6 +1776,8 @@ pub fn run_ctr(
         flushed: 0,
         pin: None,
         committed: core::sync::atomic::AtomicU64::new(0),
+        fs_lk: crate::sched::Mutex::new(),
+        out_lk: SpinLock::new(()),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -2316,7 +2326,7 @@ fn task_main(sh: Sh, tid: u32) {
             }
             Trap::Syscall => {
                 let n = unsafe { (*th).ctx.rax };
-                if FAST_NRS.contains(&n) {
+                if FAST_NRS.contains(&n) || fio::NRS.contains(&n) {
                     plock_shared(sh);
                     mode = Mode::Shared;
                     count_syscall(sh);
@@ -2702,6 +2712,10 @@ fn fast_syscall(lp: LProc, n: u64, mode: &mut Mode) -> bool {
             None => return false,
         },
         nr::MUNMAP => match fast_munmap(lp, a, b) {
+            Some(r) => r,
+            None => return false,
+        },
+        n if fio::NRS.contains(&n) => match fio::fast(lp, n, x, mode) {
             Some(r) => r,
             None => return false,
         },
@@ -6031,6 +6045,8 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     Ok(start as i64)
 }
 
+#[path = "linuxfio.rs"]
+mod fio;
 #[path = "linuxinotify.rs"]
 mod inofy;
 #[path = "linuxfd.rs"]

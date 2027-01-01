@@ -18,7 +18,13 @@
  *       私有 futex WAKE），每 4 轮碰一页还没碰过的匿名内存（按需分页的缺页；16 MiB 用完了 munmap 再 mmap 一块）。
  *       每个 worker 每 100 毫秒记一次进度，最后各打一行：
  *       intra: worker K ITERS iterations, FAULTS faults (start S end E) samples: t:count ...
- *       （S、E 是 CLOCK_REALTIME 的毫秒）。线程那种另外用一把互斥锁加一个共享计数（每 256 轮），最后对一下数。 */
+ *       （S、E 是 CLOCK_REALTIME 的毫秒）。线程那种另外用一把互斥锁加一个共享计数（每 256 轮），最后对一下数。
+ *   partest fileio MS WORKERS threads|procs
+ *       和 intra 一样几个线程或者几个 fork 出来的进程同时跑 MS 毫秒，每一轮做一串文件和管道的系统调用：
+ *       往自己的管道写 64 字节再读回来比较、在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、
+ *       fstat、dup 再 close、fcntl(F_GETFL)、每 8 轮 writev / readv 一次、每 64 轮建一对新管道再关掉；
+ *       两个 worker 时每 64 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -29,6 +35,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -300,8 +307,133 @@ static int intra_main(long ms, int workers, int procs) {
   return 0;
 }
 
+/* fileio：每个 worker 的管道、文件，和相邻 worker 之间的交换管道（ring[k] 是 k 写给 k+1 的） */
+static int ring[8][2];
+static int nfio = 1;
+
+static void fileio_loop(struct iarg *a) {
+  long st[NSAMP], sc[NSAMP];
+  int ns = 0;
+  long next = 0;
+  int p[2];
+  CHECK(pipe(p) == 0, "pipe");
+  char path[64];
+  snprintf(path, sizeof path, "/tmp/fileio-%d-%d", a->id, (int)getpid());
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "open %s", path);
+  char buf[512], back[512];
+  long t_stop = a->t0 + a->ms;
+  long i, xch = 0, expect = 0;
+  int me = a->id, peer_in = (me + nfio - 1) % nfio;
+  const long STOP = 1L << 62;
+  for (i = 0;; i++) {
+    if ((i & 63) == 0) {
+      long t = now_ms(CLOCK_MONOTONIC);
+      int done = t >= t_stop;
+      if (nfio > 1 && i > 0) {
+        /* 把计数传给另一个 worker，从它那里收一个（阻塞地读：对方还没写时睡下）；谁的时间到了就带上停的标记，
+           两边在同一次交换以后一起停，不会有一边等不到 */
+        long v = xch | (done ? STOP : 0);
+        CHECK(write(ring[me][1], &v, sizeof v) == sizeof v, "ring write");
+        long got;
+        CHECK(read(ring[peer_in][0], &got, sizeof got) == sizeof got, "ring read");
+        CHECK((got & ~STOP) == expect, "worker %d got %ld from the ring, expected %ld", me, got & ~STOP, expect);
+        expect++;
+        xch++;
+        done |= (got & STOP) != 0;
+      }
+      if (done) break;
+      if (t - a->t0 >= next && ns < NSAMP) {
+        st[ns] = t - a->t0;
+        sc[ns++] = i;
+        next += 100;
+      }
+    }
+    memset(buf, 'a' + (i % 26), 64);
+    memcpy(buf, &i, sizeof i);
+    CHECK(write(p[1], buf, 64) == 64, "pipe write");
+    CHECK(read(p[0], back, 64) == 64 && memcmp(buf, back, 64) == 0, "pipe read");
+    off_t off = (i % 16) * 512;
+    CHECK(pwrite(fd, buf, 512, off) == 512, "pwrite");
+    CHECK(pread(fd, back, 512, off) == 512 && memcmp(buf, back, 512) == 0, "pread");
+    CHECK(lseek(fd, 0, SEEK_END) == 16 * 512 || i < 15, "lseek");
+    struct stat sb;
+    CHECK(fstat(fd, &sb) == 0 && sb.st_size >= 512, "fstat");
+    int d = dup(fd);
+    CHECK(d >= 0 && close(d) == 0, "dup/close");
+    CHECK((fcntl(p[0], F_GETFL) & O_ACCMODE) == O_RDONLY, "fcntl");
+    if ((i & 7) == 0) {
+      struct iovec iw[2] = {{buf, 32}, {buf + 32, 32}}, ir[2] = {{back, 40}, {back + 40, 24}};
+      CHECK(writev(p[1], iw, 2) == 64, "writev");
+      CHECK(readv(p[0], ir, 2) == 64 && memcmp(buf, back, 64) == 0, "readv");
+    }
+    if ((i & 63) == 0) {
+      int q[2];
+      CHECK(pipe2(q, O_CLOEXEC) == 0 && close(q[0]) == 0 && close(q[1]) == 0, "pipe2");
+    }
+  }
+  a->iters = i;
+  close(fd);
+  unlink(path);
+  close(p[0]);
+  close(p[1]);
+  long t1 = now_ms(CLOCK_MONOTONIC);
+  char line[NSAMP * 16 + 256];
+  int n = snprintf(line, sizeof line, "fileio: worker %d %ld iterations, %ld exchanges (start %ld end %ld) samples:", a->id,
+                   i, xch, a->rt0, a->rt0 + (t1 - a->t0));
+  for (int k = 0; k < ns && n < (int)sizeof line - 32; k++) n += snprintf(line + n, sizeof line - n, " %ld:%ld", st[k], sc[k]);
+  printf("%s\n", line);
+}
+
+static void *fileio_thr(void *p) {
+  fileio_loop(p);
+  return 0;
+}
+
+static int fileio_main(long ms, int workers, int procs) {
+  if (workers < 1 || workers > 2) workers = 1;
+  nfio = workers;
+  for (int k = 0; k < workers; k++) CHECK(pipe(ring[k]) == 0, "ring pipe");
+  long rt0 = now_ms(CLOCK_REALTIME);
+  long t0 = now_ms(CLOCK_MONOTONIC);
+  struct iarg as[8];
+  memset(as, 0, sizeof as);
+  for (int k = 0; k < workers; k++) {
+    as[k].id = k;
+    as[k].t0 = t0;
+    as[k].rt0 = rt0;
+    as[k].ms = ms;
+  }
+  if (procs) {
+    pid_t pids[8];
+    for (int k = 0; k < workers; k++) {
+      pids[k] = fork();
+      CHECK(pids[k] >= 0, "fork");
+      if (pids[k] == 0) {
+        fileio_loop(&as[k]);
+        fflush(stdout);
+        _exit(0);
+      }
+    }
+    for (int k = 0; k < workers; k++) {
+      int st;
+      CHECK(waitpid(pids[k], &st, 0) == pids[k] && WIFEXITED(st) && WEXITSTATUS(st) == 0, "worker %d status %d", k, st);
+    }
+    printf("fileio: %d processes done\n", workers);
+    return 0;
+  }
+  pthread_t th[8];
+  for (int k = 1; k < workers; k++) CHECK(pthread_create(&th[k], 0, fileio_thr, &as[k]) == 0, "pthread_create");
+  fileio_loop(&as[0]);
+  for (int k = 1; k < workers; k++) CHECK(pthread_join(th[k], 0) == 0, "pthread_join");
+  printf("fileio: %d threads done\n", workers);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
+  if (argc >= 5 && strcmp(argv[1], "fileio") == 0)
+    return fileio_main(atol(argv[2]), atoi(argv[3]), strcmp(argv[4], "procs") == 0);
   if (argc >= 5 && strcmp(argv[1], "intra") == 0)
     return intra_main(atol(argv[2]), atoi(argv[3]), strcmp(argv[4], "procs") == 0);
   int io = argc >= 6 && strcmp(argv[1], "io") == 0;
