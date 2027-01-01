@@ -20,7 +20,6 @@ use ak_linux::nr;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// 锁在哪个文件上
@@ -61,7 +60,7 @@ fn ofd_dropped(id: u64) {
     wake(changed);
 }
 
-fn ofd_owner(f: &RefCell<OpenFile>) -> Owner {
+fn ofd_owner(f: &ak_linux::sync::Lk<OpenFile>) -> Owner {
     let mut f = f.borrow_mut();
     if f.lock_id == 0 {
         f.lock_id = NEXT_OFD.fetch_add(1, Ordering::Relaxed);
@@ -94,12 +93,12 @@ fn key_of(sh: Sh, f: &OpenFile) -> Key {
         }
         Obj::Dev(d) => Key::Pod(n, (2 << 32) | *d as u64, String::new()),
         Obj::PipeR(x, _) | Obj::PipeW(x, _) => {
-            Key::Pod(n, 3 << 32, format!("{:p}", alloc::rc::Rc::as_ptr(x)))
+            Key::Pod(n, 3 << 32, format!("{:p}", alloc::sync::Arc::as_ptr(x)))
         }
         Obj::Ext(x) => Key::Pod(
             n,
             4 << 32,
-            format!("{:p}", alloc::rc::Rc::as_ptr(x) as *const u8),
+            format!("{:p}", alloc::sync::Arc::as_ptr(x) as *const u8),
         ),
     }
 }

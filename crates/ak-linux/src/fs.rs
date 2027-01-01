@@ -11,11 +11,11 @@
 //! 最后一个引用没了时内核对象自己的 `Drop` 收尾（关掉 socket）。
 use crate::errno::*;
 use crate::memfs::{Dev, MemFs, Node, ROOT};
+use crate::sync::Lk;
 use alloc::collections::VecDeque;
-use alloc::rc::{Rc, Weak};
 use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -268,9 +268,9 @@ pub enum Obj {
     Mem(u32),
     Vol(usize, String),
     Dev(Dev),
-    PipeR(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
-    PipeW(Rc<RefCell<Pipe>>, #[allow(dead_code)] Rc<()>),
-    Ext(Rc<dyn ExtFile>),
+    PipeR(Arc<Lk<Pipe>>, #[allow(dead_code)] Arc<()>),
+    PipeW(Arc<Lk<Pipe>>, #[allow(dead_code)] Arc<()>),
+    Ext(Arc<dyn ExtFile>),
 }
 
 /// poll 的就绪位（和 Linux 的 POLLIN / POLLOUT / POLLERR / POLLHUP 一样）
@@ -281,6 +281,7 @@ pub const POLLHUP: u16 = 0x10;
 pub const POLLNVAL: u16 = 0x20;
 
 /// 打开的文件（open file description）：几个描述符可以共用一个（dup、fork）。
+/// 用 `Arc<Lk<..>>` 共享（[`FileRef`]）：同一个 Pod 的几个线程、进程在几个 CPU 上同时读写它（偏移、标志）。
 pub struct OpenFile {
     pub obj: Obj,
     pub off: u64,
@@ -319,9 +320,21 @@ impl OpenFile {
     }
 }
 
+/// 一个打开的文件的引用（描述符表里的、SCM_RIGHTS 传在路上的）
+pub type FileRef = Arc<Lk<OpenFile>>;
+
+/// 卷上的打开的文件：(挂载编号, 卷里的路径)。读写卷时先把它拿出来、放开打开的文件的锁再找宿主
+/// （控制面的卷要等控制面回答，那时 Pod 锁是放开的，别的线程可能要用这个打开的文件）
+fn vol_of(f: &FileRef) -> Option<(usize, String)> {
+    match &f.borrow().obj {
+        Obj::Vol(m, r) => Some((*m, r.clone())),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct Fd {
-    pub file: Rc<RefCell<OpenFile>>,
+    pub file: Arc<Lk<OpenFile>>,
     pub cloexec: bool,
 }
 
@@ -338,7 +351,7 @@ impl Files {
     pub fn stdio() -> Files {
         let f = |d: Dev, flags, p: &str| {
             Some(Fd {
-                file: Rc::new(RefCell::new(OpenFile::new(Obj::Dev(d), flags, p.into()))),
+                file: Arc::new(Lk::new(OpenFile::new(Obj::Dev(d), flags, p.into()))),
                 cloexec: false,
             })
         };
@@ -353,7 +366,7 @@ impl Files {
         }
     }
 
-    pub fn get(&self, fd: i32) -> Result<Rc<RefCell<OpenFile>>, i32> {
+    pub fn get(&self, fd: i32) -> Result<Arc<Lk<OpenFile>>, i32> {
         if fd < 0 {
             return Err(EBADF);
         }
@@ -367,7 +380,7 @@ impl Files {
     /// 放到不小于 `min` 的最小空号上
     pub fn install(
         &mut self,
-        file: Rc<RefCell<OpenFile>>,
+        file: Arc<Lk<OpenFile>>,
         cloexec: bool,
         min: usize,
     ) -> Result<i32, i32> {
@@ -872,21 +885,21 @@ impl Fs {
             flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
             r.abs,
         );
-        files.install(Rc::new(RefCell::new(f)), flags & O_CLOEXEC != 0, 0)
+        files.install(Arc::new(Lk::new(f)), flags & O_CLOEXEC != 0, 0)
     }
 
     pub fn pipe(&mut self, files: &mut Files, flags: u32) -> Result<(i32, i32), i32> {
-        let w = Rc::new(());
-        let rr = Rc::new(());
-        let p = Rc::new(RefCell::new(Pipe {
+        let w = Arc::new(());
+        let rr = Arc::new(());
+        let p = Arc::new(Lk::new(Pipe {
             data: VecDeque::new(),
-            writers: Rc::downgrade(&w),
-            readers: Rc::downgrade(&rr),
+            writers: Arc::downgrade(&w),
+            readers: Arc::downgrade(&rr),
         }));
         let fl = flags & O_NONBLOCK;
         let cloexec = flags & O_CLOEXEC != 0;
         let r = files.install(
-            Rc::new(RefCell::new(OpenFile::new(
+            Arc::new(Lk::new(OpenFile::new(
                 Obj::PipeR(p.clone(), rr),
                 O_RDONLY | fl,
                 "pipe:".into(),
@@ -895,7 +908,7 @@ impl Fs {
             0,
         )?;
         match files.install(
-            Rc::new(RefCell::new(OpenFile::new(
+            Arc::new(Lk::new(OpenFile::new(
                 Obj::PipeW(p, w),
                 O_WRONLY | fl,
                 "pipe:".into(),
@@ -920,12 +933,31 @@ impl Fs {
         len: usize,
         at: Option<u64>,
     ) -> Result<Vec<u8>, i32> {
-        let f = files.get(fd)?;
-        let mut f = f.borrow_mut();
-        if f.flags & O_ACCMODE == O_WRONLY {
-            return Err(EBADF);
-        }
+        let fr = files.get(fd)?;
         let len = len.min(16 << 20);
+        {
+            let f = fr.borrow();
+            if f.flags & O_ACCMODE == O_WRONLY {
+                return Err(EBADF);
+            }
+            if matches!(f.obj, Obj::Dev(Dev::Stdin)) {
+                drop(f);
+                return h.stdin(len);
+            }
+        }
+        if let Some((m, rel)) = vol_of(&fr) {
+            let off = at.unwrap_or(fr.borrow().off);
+            let st = h.vstat(self.mounts[m].id, &rel)?;
+            if st.dir {
+                return Err(EISDIR);
+            }
+            let data = h.vread(self.mounts[m].id, &rel, off, len)?;
+            if at.is_none() {
+                fr.borrow_mut().off = off + data.len() as u64;
+            }
+            return Ok(data);
+        }
+        let mut f = fr.borrow_mut();
         let off = at.unwrap_or(f.off);
         let data = match &f.obj {
             Obj::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
@@ -936,13 +968,7 @@ impl Fs {
                 Node::Dir(_) => return Err(EISDIR),
                 _ => return Err(EINVAL),
             },
-            Obj::Vol(m, rel) => {
-                let st = h.vstat(self.mounts[*m].id, rel)?;
-                if st.dir {
-                    return Err(EISDIR);
-                }
-                h.vread(self.mounts[*m].id, rel, off, len)?
-            }
+            Obj::Vol(..) => return Err(EAGAIN),
             Obj::Dev(d) => match d {
                 Dev::Null => Vec::new(),
                 Dev::Zero | Dev::Full => alloc::vec![0; len.min(1 << 20)],
@@ -951,7 +977,7 @@ impl Fs {
                     h.random(&mut b);
                     b
                 }
-                Dev::Stdin => return h.stdin(len),
+                Dev::Stdin => Vec::new(),
                 // 读终端（标准输出、错误）：没有输入
                 Dev::Stdout | Dev::Stderr => Vec::new(),
             },
@@ -982,12 +1008,42 @@ impl Fs {
         data: &[u8],
         at: Option<u64>,
     ) -> Result<usize, i32> {
-        let f = files.get(fd)?;
-        let mut f = f.borrow_mut();
-        if f.flags & O_ACCMODE == O_RDONLY && !matches!(f.obj, Obj::Dev(Dev::Stdout | Dev::Stderr))
+        let fr = files.get(fd)?;
         {
-            return Err(EBADF);
+            let f = fr.borrow();
+            if f.flags & O_ACCMODE == O_RDONLY
+                && !matches!(f.obj, Obj::Dev(Dev::Stdout | Dev::Stderr))
+            {
+                return Err(EBADF);
+            }
         }
+        if let Some((m, rel)) = vol_of(&fr) {
+            if self.mounts[m].ro {
+                return Err(EROFS);
+            }
+            let (foff, append) = {
+                let f = fr.borrow();
+                (f.off, f.flags & O_APPEND != 0)
+            };
+            let (off, flags) = match at {
+                Some(o) => (o, 0),
+                None if append => (0, V_APPEND),
+                None => (foff, 0),
+            };
+            let n = h.vwrite(self.mounts[m].id, &rel, off, data, flags, 0o644)?;
+            if at.is_none() {
+                let new = if append {
+                    h.vstat(self.mounts[m].id, &rel)
+                        .map(|s| s.size)
+                        .unwrap_or(0)
+                } else {
+                    off + n as u64
+                };
+                fr.borrow_mut().off = new;
+            }
+            return Ok(n);
+        }
+        let mut f = fr.borrow_mut();
         let now = h.now();
         let append = f.flags & O_APPEND != 0;
         let n = match &f.obj {
@@ -1004,27 +1060,7 @@ impl Fs {
                 }
                 return Ok(n);
             }
-            Obj::Vol(m, rel) => {
-                if self.mounts[*m].ro {
-                    return Err(EROFS);
-                }
-                let (off, flags) = match at {
-                    Some(o) => (o, 0),
-                    None if append => (0, V_APPEND),
-                    None => (f.off, 0),
-                };
-                let n = h.vwrite(self.mounts[*m].id, rel, off, data, flags, 0o644)?;
-                if at.is_none() {
-                    f.off = if append {
-                        h.vstat(self.mounts[*m].id, rel)
-                            .map(|s| s.size)
-                            .unwrap_or(0)
-                    } else {
-                        off + n as u64
-                    };
-                }
-                return Ok(n);
-            }
+            Obj::Vol(..) => return Err(EAGAIN),
             Obj::Dev(d) => match d {
                 Dev::Null | Dev::Zero | Dev::Random => data.len(),
                 Dev::Full => return Err(ENOSPC),
@@ -1059,11 +1095,15 @@ impl Fs {
         off: i64,
         whence: u32,
     ) -> Result<u64, i32> {
-        let f = files.get(fd)?;
-        let mut f = f.borrow_mut();
+        let fr = files.get(fd)?;
+        let vsize = match vol_of(&fr) {
+            Some((m, rel)) => Some(h.vstat(self.mounts[m].id, &rel)?.size),
+            None => None,
+        };
+        let mut f = fr.borrow_mut();
         let size = match &f.obj {
             Obj::Mem(ino) => self.mem.get(*ino).map(|i| i.size()).unwrap_or(0),
-            Obj::Vol(m, rel) => h.vstat(self.mounts[*m].id, rel)?.size,
+            Obj::Vol(..) => vsize.unwrap_or(0),
             Obj::Dev(_) => 0,
             _ => return Err(ESPIPE),
         };
@@ -1085,11 +1125,14 @@ impl Fs {
     }
 
     pub fn fstat(&self, h: &mut dyn Host, files: &Files, fd: i32) -> Result<Stat, i32> {
-        let f = files.get(fd)?;
-        let f = f.borrow();
+        let fr = files.get(fd)?;
+        if let Some((m, rel)) = vol_of(&fr) {
+            return self.stat_loc(h, &Loc::Vol(m, rel));
+        }
+        let f = fr.borrow();
         match &f.obj {
             Obj::Mem(ino) => self.stat_loc(h, &Loc::Mem(*ino)),
-            Obj::Vol(m, rel) => self.stat_loc(h, &Loc::Vol(*m, rel.clone())),
+            Obj::Vol(..) => Err(EBADF),
             Obj::Dev(d) => Ok(Stat {
                 dev: 3,
                 ino: 100 + *d as u64,
@@ -1104,7 +1147,7 @@ impl Fs {
             }),
             Obj::PipeR(p, _) | Obj::PipeW(p, _) => Ok(Stat {
                 dev: 4,
-                ino: Rc::as_ptr(p) as u64,
+                ino: Arc::as_ptr(p) as u64,
                 mode: S_IFIFO | 0o600,
                 nlink: 1,
                 size: p.borrow().data.len() as u64,
@@ -1112,7 +1155,7 @@ impl Fs {
             }),
             Obj::Ext(x) => Ok(Stat {
                 dev: 5,
-                ino: Rc::as_ptr(x) as *const u8 as u64,
+                ino: Arc::as_ptr(x) as *const u8 as u64,
                 mode: x.mode() | 0o777,
                 nlink: 1,
                 ..Stat::default()
@@ -1156,12 +1199,12 @@ impl Fs {
     pub fn install_ext(
         &self,
         files: &mut Files,
-        x: Rc<dyn ExtFile>,
+        x: Arc<dyn ExtFile>,
         flags: u32,
         cloexec: bool,
     ) -> Result<i32, i32> {
         let f = OpenFile::new(Obj::Ext(x), flags, "ext:".into());
-        files.install(Rc::new(RefCell::new(f)), cloexec, 0)
+        files.install(Arc::new(Lk::new(f)), cloexec, 0)
     }
 
     /// `newfstatat` / `statx`：`AT_EMPTY_PATH` 时是 fd 本身
@@ -1216,8 +1259,24 @@ impl Fs {
         fd: i32,
         cap: usize,
     ) -> Result<Vec<u8>, i32> {
-        let f = files.get(fd)?;
-        let mut f = f.borrow_mut();
+        let fr = files.get(fd)?;
+        // 卷上的目录：先放开打开的文件的锁列目录（可能要等控制面）
+        let mut vents = None;
+        if fr.borrow().dir.is_none() {
+            if let Some((m, rel)) = vol_of(&fr) {
+                let st = h.vstat(self.mounts[m].id, &rel)?;
+                if !st.dir {
+                    return Err(ENOTDIR);
+                }
+                let mut ents: Vec<(u64, u8, String)> =
+                    alloc::vec![(1, DT_DIR, ".".into()), (1, DT_DIR, "..".into())];
+                for (i, (name, dir)) in h.vlist(self.mounts[m].id, &rel)?.into_iter().enumerate() {
+                    ents.push((i as u64 + 2, if dir { DT_DIR } else { DT_REG }, name));
+                }
+                vents = Some(ents);
+            }
+        }
+        let mut f = fr.borrow_mut();
         if f.dir.is_none() {
             let mut ents: Vec<(u64, u8, String)> = Vec::new();
             match &f.obj {
@@ -1239,19 +1298,7 @@ impl Fs {
                     }
                     // 挂载点在根文件系统里有目录（Fs::new 补的），不用另外列
                 }
-                Obj::Vol(m, rel) => {
-                    let st = h.vstat(self.mounts[*m].id, rel)?;
-                    if !st.dir {
-                        return Err(ENOTDIR);
-                    }
-                    ents.push((1, DT_DIR, ".".into()));
-                    ents.push((1, DT_DIR, "..".into()));
-                    for (i, (name, dir)) in
-                        h.vlist(self.mounts[*m].id, rel)?.into_iter().enumerate()
-                    {
-                        ents.push((i as u64 + 2, if dir { DT_DIR } else { DT_REG }, name));
-                    }
-                }
+                Obj::Vol(..) => ents = vents.take().ok_or(ENOTDIR)?,
                 _ => return Err(ENOTDIR),
             }
             f.dir = Some(ents);
@@ -1733,33 +1780,34 @@ impl Fs {
         fd: i32,
         len: u64,
     ) -> Result<(), i32> {
-        let f = files.get(fd)?;
-        let f = f.borrow();
+        let fr = files.get(fd)?;
+        if let Some((m, rel)) = vol_of(&fr) {
+            if fr.borrow().flags & O_ACCMODE == O_RDONLY {
+                return Err(EINVAL);
+            }
+            if self.mounts[m].ro {
+                return Err(EROFS);
+            }
+            return if len == 0 {
+                h.vwrite(self.mounts[m].id, &rel, 0, &[], V_TRUNC, 0o644)
+                    .map(|_| ())
+            } else {
+                h.vtruncate(self.mounts[m].id, &rel, len)
+            };
+        }
+        let f = fr.borrow();
         match &f.obj {
             Obj::Mem(ino) => self.mem.truncate(*ino, len, h.now()),
-            Obj::Vol(m, rel) if len == 0 => h
-                .vwrite(self.mounts[*m].id, rel, 0, &[], V_TRUNC, 0o644)
-                .map(|_| ()),
-            Obj::Vol(m, rel) => {
-                if f.flags & O_ACCMODE == O_RDONLY {
-                    return Err(EINVAL);
-                }
-                if self.mounts[*m].ro {
-                    return Err(EROFS);
-                }
-                h.vtruncate(self.mounts[*m].id, rel, len)
-            }
             _ => Err(EINVAL),
         }
     }
 
     /// fsync / fdatasync：描述符指着卷上的文件时让卷写回（节点磁盘的回写缓存）；别的什么也不做
     pub fn fsync_fd(&self, h: &mut dyn Host, files: &Files, fd: i32) -> Result<(), i32> {
-        let f = files.get(fd)?;
-        let f = f.borrow();
-        match &f.obj {
-            Obj::Vol(m, rel) => h.vsync(self.mounts[*m].id, rel),
-            _ => Ok(()),
+        let fr = files.get(fd)?;
+        match vol_of(&fr) {
+            Some((m, rel)) => h.vsync(self.mounts[m].id, &rel),
+            None => Ok(()),
         }
     }
 
@@ -1930,8 +1978,11 @@ impl Fs {
         off: u64,
         len: usize,
     ) -> Result<Vec<u8>, i32> {
-        let f = files.get(fd)?;
-        let f = f.borrow();
+        let fr = files.get(fd)?;
+        if let Some((m, rel)) = vol_of(&fr) {
+            return h.vread(self.mounts[m].id, &rel, off, len);
+        }
+        let f = fr.borrow();
         match &f.obj {
             Obj::Mem(ino) => match &self.mem.get(*ino).ok_or(EBADF)?.node {
                 Node::File(d) => {
@@ -1940,7 +1991,6 @@ impl Fs {
                 }
                 _ => Err(EACCES),
             },
-            Obj::Vol(m, rel) => h.vread(self.mounts[*m].id, rel, off, len),
             Obj::Dev(Dev::Zero) => Ok(Vec::new()),
             _ => Err(EACCES),
         }

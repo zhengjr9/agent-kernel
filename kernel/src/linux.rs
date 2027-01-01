@@ -141,6 +141,8 @@ pub fn overcommit_mode() -> u8 {
 /// 起 kswapd（老化、节点内存低时换出）
 pub fn start_reclaim() {
     swp::start_kswapd();
+    // 打开的文件、管道的锁等久了让出 CPU（拿着锁的线程可能正被抢占）
+    ak_linux::sync::set_relax(crate::sched::yield_now);
 }
 
 /// 校验过的根文件系统归档：(摘要, 内容)，最近用的在后面
@@ -4271,7 +4273,7 @@ const EPOLLRDHUP: u32 = 0x2000;
 const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
 
-fn epoll_of(files: &Files, fd: i32) -> Option<alloc::rc::Rc<dyn lfs::ExtFile>> {
+fn epoll_of(files: &Files, fd: i32) -> Option<alloc::sync::Arc<dyn lfs::ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
@@ -4281,7 +4283,7 @@ fn epoll_of(files: &Files, fd: i32) -> Option<alloc::rc::Rc<dyn lfs::ExtFile>> {
 }
 
 fn epoll_create(lp: LProc, flags: u32) -> Result<i64, i32> {
-    let ep: alloc::rc::Rc<dyn lfs::ExtFile> = alloc::rc::Rc::new(Epoll {
+    let ep: alloc::sync::Arc<dyn lfs::ExtFile> = alloc::sync::Arc::new(Epoll {
         list: core::cell::RefCell::new(Vec::new()),
     });
     let p = pod(lp.sh);
@@ -4325,7 +4327,11 @@ fn epoll_ctl(lp: LProc, epfd: i32, op: u32, fd: i32, ev: u64) -> Result<i64, i32
 }
 
 /// 现在就绪的项：(事件, 数据)。`consume` 时记下这次报过的状态（EPOLLET / EPOLLONESHOT 用）
-fn epoll_scan(lp: LProc, ep: &alloc::rc::Rc<dyn lfs::ExtFile>, consume: bool) -> Vec<(u32, u64)> {
+fn epoll_scan(
+    lp: LProc,
+    ep: &alloc::sync::Arc<dyn lfs::ExtFile>,
+    consume: bool,
+) -> Vec<(u32, u64)> {
     let e = ep.as_any().downcast_ref::<Epoll>().unwrap();
     let mut out = Vec::new();
     let mut l = e.list.borrow_mut();

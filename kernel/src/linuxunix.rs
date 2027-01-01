@@ -5,20 +5,19 @@
 //! - 名字表在 Pod 里一份（`Pod::unix`）：同一个 Pod 的线程和进程（fork 出来的、exec 过的）都能互连，
 //!   别的 Pod 看不到（Linux 的抽象名字也是按网络命名空间分的）。一个 Pod 只有一个容器，所以没有
 //!   “同一个 Pod 的几个容器之间”的情况。
-//! - 传过去的描述符是打开的文件本身（`Rc<RefCell<OpenFile>>`），收方装进自己的描述符表，和 Linux 一样共享
+//! - 传过去的描述符是打开的文件本身（`Arc<Lk<OpenFile>>`），收方装进自己的描述符表，和 Linux 一样共享
 //!   偏移和状态。传在路上、还没收的描述符在对方的接收队列里拿着引用。
 //! - 阻塞的 accept / connect（backlog 满了）/ send（对方队列满了）/ recv 放开大锁睡（linux.rs 的 `block`），
 //!   对方的系统调用做完后叫醒。
 use super::{block, pod, LProc};
 use ak_linux::errno::*;
-use ak_linux::fs::{ExtFile, OpenFile, O_NONBLOCK, O_RDWR};
+use ak_linux::fs::{ExtFile, O_NONBLOCK, O_RDWR};
 use ak_linux::nr;
 use ak_linux::unix::{self as ux, Addr, Cred, EpRef, Kind};
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-pub type FileRef = Rc<RefCell<OpenFile>>;
+pub type FileRef = ak_linux::fs::FileRef;
 pub type Names = ux::Names<FileRef>;
 
 const SOCK_NONBLOCK: u32 = 0o4000;
@@ -50,11 +49,11 @@ impl Drop for USock {
     }
 }
 
-pub fn is_unix(x: &Rc<dyn ExtFile>) -> bool {
+pub fn is_unix(x: &Arc<dyn ExtFile>) -> bool {
     x.as_any().is::<USock>()
 }
 
-fn ep(x: &Rc<dyn ExtFile>) -> &EpRef<FileRef> {
+fn ep(x: &Arc<dyn ExtFile>) -> &EpRef<FileRef> {
     &x.as_any().downcast_ref::<USock>().unwrap().ep
 }
 
@@ -75,7 +74,7 @@ fn nonblock(lp: LProc, fd: i32) -> bool {
 }
 
 fn install(lp: LProc, e: EpRef<FileRef>, flags: u32) -> Result<i32, i32> {
-    let x: Rc<dyn ExtFile> = Rc::new(USock { ep: e });
+    let x: Arc<dyn ExtFile> = Arc::new(USock { ep: e });
     let fl = O_RDWR
         | if flags & SOCK_NONBLOCK != 0 {
             O_NONBLOCK
@@ -352,20 +351,20 @@ fn recv(
 }
 
 /// read / readv 从 AF_UNIX socket（传过来的描述符丢掉，和 Linux 一样）
-pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+pub fn read(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
     recv(lp, fd, ep(x), len, 0).map(|r| r.data)
 }
 
 /// write / writev 到 AF_UNIX socket
-pub fn write(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
+pub fn write(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
     send(lp, fd, ep(x), data, Vec::new(), None, None, 0)
 }
 
-pub fn poll(x: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(x: &Arc<dyn ExtFile>) -> u16 {
     ux::poll(ep(x))
 }
 
-pub fn pending(x: &Rc<dyn ExtFile>) -> usize {
+pub fn pending(x: &Arc<dyn ExtFile>) -> usize {
     ep(x).borrow().pending()
 }
 
@@ -492,7 +491,7 @@ fn msg(
 }
 
 /// AF_UNIX socket 上的 socket 系统调用（socket / socketpair 之外）
-pub fn sys(lp: LProc, n: u64, x: [u64; 6], s: &Rc<dyn ExtFile>) -> Result<i64, i32> {
+pub fn sys(lp: LProc, n: u64, x: [u64; 6], s: &Arc<dyn ExtFile>) -> Result<i64, i32> {
     let [a, b, d, e, f, g] = x;
     let fd = a as i32;
     let nb = nonblock(lp, fd);

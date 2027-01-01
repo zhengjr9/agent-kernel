@@ -7,6 +7,7 @@
 //! - [`vm`]：进程的虚拟内存区域（mmap / brk 的记账）；
 //! - [`signal`]：信号的默认动作、处理函数的信号帧（和 Linux 的 `rt_sigframe` 一样）、等待状态；
 //! - [`futex`]：futex 的等待队列；
+//! - [`sync`]：几个 CPU 上的线程同时碰的对象（打开的文件、管道）用的读写自旋锁；
 //! - [`unix`]：AF_UNIX socket（流、数据报、seqpacket，SCM_RIGHTS / SCM_CREDENTIALS，抽象名字）；
 //! - [`evfd`]：eventfd 的计数器和 timerfd 的到期计算；
 //! - [`flock`]：文件锁（POSIX 记录锁、OFD 锁、flock）的锁表；
@@ -27,6 +28,7 @@ pub mod inotify;
 pub mod memfs;
 pub mod sha256;
 pub mod signal;
+pub mod sync;
 pub mod unix;
 pub mod vm;
 
