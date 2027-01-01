@@ -237,4 +237,25 @@ grep -q "overcommit_memory=2 commit 200 MiB: Cannot allocate memory" <<<"$(kubec
   && pass "overcommit 2 (strict, ratio 50 on a 256 MiB node): 200 MiB is over CommitLimit, 64 MiB fits" \
   || fail "overcommit 2: $(kubectl logs strict-big) / $(kubectl logs strict-ok)"
 
+echo "== memory.pressure per pod on a kernel node: the Linux layer's per-pod accounting, swap and reclaim"
+A="./target/release/akctl --server 127.0.0.1:15680"
+cat >"$OUT/memp.ak" <<'AK'
+drop drop event "scope" get "pod" = if
+  "memp " emit event "pod" get emit " " emit event "reason" get emit
+  " limit=" emit event "limit" get . "swap=" emit event "swap" get . "reclaimed=" emit event "reclaimed" get .
+then
+AK
+AK_TOKEN=$TOKEN $A hook add memory.pressure "$OUT/memp.ak" --owner memwatch >/dev/null
+# 80 MiB 要放进 limits.memory 64Mi（加上 LimitedSwap 的份额）：换出去一部分，然后一直睡
+run memhog swap-node '[memswap, hog, "80"]' "    resources: {requests: {memory: 64Mi}, limits: {memory: 64Mi}}"
+mp() { AK_TOKEN=$TOKEN $A events | grep "memp memhog "; }
+wait_for "the hog under limits.memory 64Mi triggers a per-pod memory.pressure" 240 mp
+L=$(mp | tail -1)
+echo "    $L"
+S=$(val "$L" swap); R=$(val "$L" reclaimed)
+grep -q "limit=67108864 " <<<"$L" && [[ ${S:-0} -gt 0 && ${R:-0} -ge $S ]] \
+  && pass "the event has the pod's limit, its swap use and the pages reclaimed from it (the kernel's per-pod accounting)" \
+  || fail "memory.pressure: $L"
+kubectl delete pod memhog --wait=false >/dev/null 2>&1 || true
+
 echo "swap-test: $NPASS checks passed"
