@@ -58,6 +58,9 @@ pub struct VStat {
     pub nlink: u32,
     /// socket 文件（AF_UNIX 绑定的路径）
     pub sock: bool,
+    /// 访问时间、状态改变时间（unix 秒；0 时按 mtime 算）
+    pub atime: u64,
+    pub ctime: u64,
 }
 
 /// 卷的写入方式（`vwrite` 的 flags）
@@ -110,6 +113,18 @@ pub trait Host {
     /// 读卷里的符号链接；不是符号链接 EINVAL
     fn vreadlink(&mut self, _m: usize, _rel: &str) -> Result<String, i32> {
         Err(EINVAL)
+    }
+    /// 改卷里文件的访问时间、修改时间（None 是不改；`now_only` 时两个都是现在，有写权限就行）。
+    /// 不记时间的卷（控制面的卷）什么也不做
+    fn vutimes(
+        &mut self,
+        _m: usize,
+        _rel: &str,
+        _atime: Option<u64>,
+        _mtime: Option<u64>,
+        _now_only: bool,
+    ) -> Result<(), i32> {
+        Ok(())
     }
 }
 
@@ -165,9 +180,17 @@ pub struct Stat {
     pub rdev: (u32, u32),
     pub size: u64,
     pub mtime: u64,
+    /// 访问时间、状态改变时间（0 时按 mtime 报）
+    pub atime: u64,
+    pub ctime: u64,
 }
 
 impl Stat {
+    fn times(&self) -> (u64, u64, u64) {
+        let or = |t: u64| if t == 0 { self.mtime } else { t };
+        (or(self.atime), self.mtime, or(self.ctime))
+    }
+
     /// `struct stat`（x86_64，144 字节）
     pub fn to_stat(&self) -> [u8; 144] {
         let mut b = [0u8; 144];
@@ -183,8 +206,10 @@ impl Stat {
         put(&mut b, 48, &self.size.to_le_bytes());
         put(&mut b, 56, &4096u64.to_le_bytes());
         put(&mut b, 64, &self.size.div_ceil(512).to_le_bytes());
-        for o in [72, 88, 104] {
-            put(&mut b, o, &self.mtime.to_le_bytes());
+        // st_atim、st_mtim、st_ctim
+        let (a, m, c) = self.times();
+        for (o, t) in [(72, a), (88, m), (104, c)] {
+            put(&mut b, o, &t.to_le_bytes());
         }
         b
     }
@@ -203,8 +228,10 @@ impl Stat {
         put(&mut b, 32, &self.ino.to_le_bytes());
         put(&mut b, 40, &self.size.to_le_bytes());
         put(&mut b, 48, &self.size.div_ceil(512).to_le_bytes());
-        for o in [64, 80, 96, 112] {
-            put(&mut b, o, &(self.mtime as i64).to_le_bytes());
+        // stx_atime、stx_btime（没有记创建时间：报 ctime）、stx_ctime、stx_mtime
+        let (a, m, c) = self.times();
+        for (o, t) in [(64, a), (80, c), (96, c), (112, m)] {
+            put(&mut b, o, &(t as i64).to_le_bytes());
         }
         put(&mut b, 128, &self.rdev.0.to_le_bytes());
         put(&mut b, 132, &self.rdev.1.to_le_bytes());
@@ -646,6 +673,8 @@ impl Fs {
                     rdev,
                     size: i.size(),
                     mtime: i.mtime,
+                    atime: 0,
+                    ctime: 0,
                 })
             }
             Loc::Vol(m, rel) => {
@@ -681,6 +710,8 @@ impl Fs {
                     rdev: (0, 0),
                     size: s.size,
                     mtime: s.mtime,
+                    atime: s.atime,
+                    ctime: s.ctime,
                 })
             }
         }
@@ -1560,6 +1591,56 @@ impl Fs {
             i.nlink += 1;
         }
         Ok(())
+    }
+
+    /// `utimensat` / `utimes` / `futimesat`：`path` 是 None 时是描述符本身（utimensat 的 NULL 路径）。
+    /// 时间是 None 时不改；`now_only` 是两个都设成现在（权限要求低一些：有写权限就行）。
+    /// 容器的内存文件系统只记修改时间（访问时间按它报）；节点磁盘上的卷两个都记。
+    #[allow(clippy::too_many_arguments)]
+    pub fn utimensat(
+        &mut self,
+        h: &mut dyn Host,
+        files: &Files,
+        dirfd: i32,
+        path: Option<&str>,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now_only: bool,
+        follow: bool,
+    ) -> Result<(), i32> {
+        let l = match path {
+            Some(p) => self.locate(files, dirfd, p, follow)?.loc.ok_or(ENOENT)?,
+            None => match &files.get(dirfd)?.borrow().obj {
+                Obj::Mem(i) => Loc::Mem(*i),
+                Obj::Vol(m, r) => Loc::Vol(*m, r.clone()),
+                _ => return Ok(()),
+            },
+        };
+        match l {
+            Loc::Mem(ino) => {
+                let uid = self.uid;
+                let i = self.mem.get_mut(ino).ok_or(ENOENT)?;
+                if uid != 0 && i.uid != uid {
+                    // 不是属主：只能设成现在，而且要有写权限（内存文件系统不分组：看“其他人”的位）
+                    if !now_only {
+                        return Err(EPERM);
+                    }
+                    if i.mode & 0o002 == 0 {
+                        return Err(EACCES);
+                    }
+                }
+                if let Some(m) = mtime {
+                    i.mtime = m;
+                }
+                Ok(())
+            }
+            Loc::Vol(m, rel) => {
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+                h.vutimes(self.mounts[m].id, &rel, atime, mtime, now_only)
+            }
+        }
     }
 
     pub fn chmodat(

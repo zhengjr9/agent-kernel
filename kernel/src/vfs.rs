@@ -67,6 +67,17 @@ pub trait FileSystem {
     fn page_cache(&self) -> (u64, u64, usize) {
         (0, 0, 0)
     }
+    /// 改访问时间、修改时间（utimensat）
+    fn set_times(
+        &mut self,
+        _path: &str,
+        _atime: Option<u64>,
+        _mtime: Option<u64>,
+        _now_only: bool,
+        _c: Cred,
+    ) -> R<()> {
+        Err(FsError::Perm)
+    }
 }
 
 impl<D: BlockDev> FileSystem for akfs2::Fs<D> {
@@ -87,6 +98,16 @@ impl<D: BlockDev> FileSystem for akfs2::Fs<D> {
     }
     fn page_cache(&self) -> (u64, u64, usize) {
         (self.pc_hits, self.pc_misses, self.page_cache_len())
+    }
+    fn set_times(
+        &mut self,
+        p: &str,
+        a: Option<u64>,
+        m: Option<u64>,
+        now_only: bool,
+        c: Cred,
+    ) -> R<()> {
+        akfs2::Fs::set_times(self, p, a, m, now_only, c)
     }
     fn stat(&mut self, p: &str, c: Cred) -> R<Stat> {
         akfs2::Fs::stat(self, p, c)
@@ -340,6 +361,12 @@ pub fn readlink(p: &str, c: Cred) -> R<String> {
     locked(|| {
         let (fs, i) = resolve(p)?;
         fs.readlink(&i, c)
+    })
+}
+pub fn set_times(p: &str, a: Option<u64>, m: Option<u64>, now_only: bool, c: Cred) -> R<()> {
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.set_times(&i, a, m, now_only, c)
     })
 }
 pub fn mknod(p: &str, mode: u32, c: Cred) -> R<()> {

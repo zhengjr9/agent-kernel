@@ -7,6 +7,7 @@
 #   - 两个 Pod 共用一个 hostPath：一个拿着写锁时另一个 F_SETLK 是 EAGAIN、F_GETLK 报别的 Pod（l_pid 0），
 #     F_SETLKW 等到它退出；两个 Pod 各 3 个进程拿锁给同一个文件里的计数加 1（fcntl、OFD、flock 各一遍），
 #     最后的数对得上。
+#   - 访问时间：节点磁盘上的 atime / mtime / ctime、utimensat 系列，relatime 的规则。
 #
 # 端口：仓库 16100，akd HTTPS 16143 / HTTP 16180，节点网关 16110，Pod 网络交换机 16160（节点那一头 16161）。
 set -euo pipefail
@@ -154,5 +155,14 @@ V=$(kubectl logs cnt-show | tr '\n' ' ')
 [[ $V == "240 240 240 " ]] \
   && pass "2 pods x 3 processes x 40 locked read-modify-write increments of one hostPath file: 240 each with fcntl, OFD and flock locks" \
   || fail "counters: $V"
+
+echo "== access times (relatime) and utimensat"
+pod times '[fstest, times, /vol]' | kubectl apply -f - >/dev/null
+wait_done times
+ok times
+T=$(kubectl logs times | tail -1)
+[[ $T == "times: "*" checks ok" ]] \
+  && pass "atime / mtime / ctime on the node disk ($T): utimensat, UTIME_NOW / UTIME_OMIT, futimens, utimes; relatime updates an atime older than mtime or a day, keeps a fresh one" \
+  || fail "times: $(kubectl logs times | tail -5)"
 
 echo "akfs-test: $NPASS checks passed"

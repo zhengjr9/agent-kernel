@@ -228,6 +228,7 @@ pub mod nr {
     pub const EPOLL_CTL: u64 = 233;
     pub const TGKILL: u64 = 234;
     pub const UTIMES: u64 = 235;
+    pub const FUTIMESAT: u64 = 261;
     pub const WAITID: u64 = 247;
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;

@@ -65,6 +65,11 @@ pub const O_CREATE: u32 = 1;
 pub const O_TRUNC: u32 = 2;
 pub const O_APPEND: u32 = 4;
 
+/// 访问时间的规则（[`Fs::atime`]）：和 Linux 的 relatime、strictatime、noatime 一样
+pub const ATIME_RELATIME: u8 = 0;
+pub const ATIME_STRICT: u8 = 1;
+pub const ATIME_NONE: u8 = 2;
+
 /// 访问者身份。uid 0 是 root，不受权限位限制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cred {
@@ -152,6 +157,9 @@ pub struct Stat {
     pub nlink: u32,
     pub size: u64,
     pub mtime: u64,
+    /// 访问时间（relatime：见 [`Fs::atime`]）和状态改变时间（unix 秒）
+    pub atime: u64,
+    pub ctime: u64,
 }
 
 impl Stat {
@@ -194,6 +202,8 @@ struct Inode {
     direct: [u32; NDIRECT as usize],
     ind: u32,
     dind: u32,
+    /// 访问时间（偏移 96；以前的盘上这里是 0，第一次读时补上）
+    atime: u64,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -226,6 +236,7 @@ impl Inode {
             direct: d,
             ind: rd32(b, 88),
             dind: rd32(b, 92),
+            atime: rd64(b, 96),
         }
     }
     fn encode(&self, b: &mut [u8]) {
@@ -242,6 +253,7 @@ impl Inode {
         }
         wr32(b, 88, self.ind);
         wr32(b, 92, self.dind);
+        wr64(b, 96, self.atime);
     }
     fn is_dir(&self) -> bool {
         self.mode & S_IFMT == S_IFDIR
@@ -297,6 +309,10 @@ pub struct Fs<D: BlockDev> {
     txn: Txn,
     /// 写 mtime 用的当前时间（unix 秒），由使用方设置
     pub now: u64,
+    /// 访问时间怎么记：[`ATIME_RELATIME`]（默认）、[`ATIME_STRICT`]（每次读都记）、[`ATIME_NONE`]（不记）
+    pub atime: u8,
+    /// 统计：读以后写了几次 atime
+    pub atime_updates: u64,
     ino_hint: u64,
     blk_hint: u64,
     pub info: MountInfo,
@@ -399,6 +415,8 @@ impl<D: BlockDev> Fs<D> {
             pc_misses: 0,
             txn: Txn::default(),
             now: 0,
+            atime: ATIME_RELATIME,
+            atime_updates: 0,
             ino_hint: 1,
             blk_hint: 0,
             info: MountInfo::default(),
@@ -977,6 +995,7 @@ impl<D: BlockDev> Fs<D> {
         self.truncate(n, 0)?;
         self.write_data(n, 0, &raw)?;
         n.mtime = self.now;
+        n.ctime = self.now;
         self.put_inode(ino, n)
     }
 
@@ -1122,6 +1141,31 @@ impl<D: BlockDev> Fs<D> {
             nlink: n.nlink,
             size: n.size,
             mtime: n.mtime,
+            atime: if n.atime == 0 { n.mtime } else { n.atime },
+            ctime: if n.ctime == 0 { n.mtime } else { n.ctime },
+        }
+    }
+
+    /// 读过以后按访问时间的规则（[`Fs::atime`]）更新 atime：relatime 时只在 atime 不比 mtime / ctime 新、
+    /// 或者已经是一天以前的时候写（和 Linux 的默认挂载选项一样，所以反复读同一个文件不会每次都写盘）。
+    /// 更新是一个只改 inode 的小事务；失败（盘满了、只读）时不影响读。
+    fn touch_atime(&mut self, ino: u32, n: &Inode) {
+        let now = self.now;
+        let due = match self.atime {
+            ATIME_NONE => false,
+            ATIME_STRICT => now > n.atime,
+            _ => {
+                now > n.atime
+                    && (n.atime <= n.mtime || n.atime <= n.ctime || now - n.atime >= 86_400)
+            }
+        };
+        if due {
+            self.atime_updates += 1;
+            let _ = self.op(|fs| {
+                let mut m = fs.get_inode(ino)?;
+                m.atime = now;
+                fs.put_inode(ino, &m)
+            });
         }
     }
 
@@ -1135,14 +1179,48 @@ impl<D: BlockDev> Fs<D> {
 
     pub fn read_at(&mut self, path: &str, off: u64, len: usize, c: Cred) -> R<Vec<u8>> {
         let parts = Self::split(path)?;
-        let (_, n) = self.walk(&parts, c)?;
+        let (ino, n) = self.walk(&parts, c)?;
         if n.is_dir() {
             return Err(FsError::IsDir);
         }
         if !self.may(&n, c, 4) {
             return Err(FsError::Access);
         }
-        self.read_data(&n, off, len)
+        let d = self.read_data(&n, off, len)?;
+        self.touch_atime(ino, &n);
+        Ok(d)
+    }
+
+    /// 改访问时间和修改时间（utimensat；None 是不改）。设成任意时间要是属主或者 root；都设成现在
+    /// （`now_only`，UTIME_NOW / 参数是 NULL）时有写权限也行。ctime 变成现在。
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now_only: bool,
+        c: Cred,
+    ) -> R<()> {
+        let parts = Self::split(path)?;
+        self.op(|fs| {
+            let (ino, mut n) = fs.walk(&parts, c)?;
+            let owner = c.uid == 0 || c.uid == n.uid;
+            if !owner && !(now_only && fs.may(&n, c, 2)) {
+                return Err(if now_only {
+                    FsError::Access
+                } else {
+                    FsError::Perm
+                });
+            }
+            if let Some(a) = atime {
+                n.atime = a;
+            }
+            if let Some(m) = mtime {
+                n.mtime = m;
+            }
+            n.ctime = fs.now;
+            fs.put_inode(ino, &n)
+        })
     }
 
     /// 读整个文件。
@@ -1193,6 +1271,7 @@ impl<D: BlockDev> Fs<D> {
             let at = if flags & O_APPEND != 0 { n.size } else { off };
             fs.write_data(&mut n, at, data)?;
             n.mtime = fs.now;
+            n.ctime = fs.now;
             fs.put_inode(ino, &n)?;
             Ok(data.len())
         })
@@ -1224,6 +1303,7 @@ impl<D: BlockDev> Fs<D> {
             fs.truncate(&mut n, 0)?;
             fs.write_data(&mut n, 0, data)?;
             n.mtime = fs.now;
+            n.ctime = fs.now;
             fs.put_inode(ino, &n)
         })
     }
@@ -1445,7 +1525,7 @@ impl<D: BlockDev> Fs<D> {
 
     pub fn readdir(&mut self, path: &str, c: Cred) -> R<Vec<DirEntry>> {
         let parts = Self::split(path)?;
-        let (_, n) = self.walk(&parts, c)?;
+        let (ino, n) = self.walk(&parts, c)?;
         if !n.is_dir() {
             return Err(FsError::NotDir);
         }
@@ -1454,6 +1534,7 @@ impl<D: BlockDev> Fs<D> {
         }
         let mut v = self.dir_entries(&n)?;
         v.sort_by(|a, b| a.name.cmp(&b.name));
+        self.touch_atime(ino, &n);
         Ok(v)
     }
 
@@ -1840,6 +1921,71 @@ mod tests {
         assert_eq!(fs.stat("/data", Cred::ROOT), Err(FsError::NotFound));
         assert_eq!(fs.usage().1, BLOCK as u64); // 根目录的一块（还有 /empty）
         fs.check().unwrap();
+    }
+
+    #[test]
+    fn atime_relatime_and_utimes() {
+        let d = Disk::new(16384);
+        let mut fs = Fs::mount(d.clone()).unwrap();
+        let c = Cred::ROOT;
+        fs.now = 1000;
+        fs.write_at("/f", 0, b"data", O_CREATE, 0o644, c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!((st.mtime, st.ctime, st.atime), (1000, 1000, 1000));
+        // 第一次读：atime 不比 mtime 新，记下
+        fs.now = 2000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000);
+        assert_eq!(fs.atime_updates, 1);
+        // 再读（还没过一天、文件没改）：不写盘
+        let w = *d.writes.borrow();
+        fs.now = 3000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000);
+        assert_eq!(*d.writes.borrow(), w, "relatime wrote on a repeated read");
+        // 过了一天：记
+        fs.now = 2000 + 86_400;
+        fs.read_at("/f", 0, 1, c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000 + 86_400);
+        // 改了以后再读：记
+        fs.now += 10;
+        fs.write_at("/f", 0, b"x", 0, 0o644, c).unwrap();
+        fs.now += 10;
+        fs.read_file("/f", c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!(st.atime, fs.now);
+        assert_eq!(st.mtime, fs.now - 10);
+        // 目录：readdir 也记
+        fs.mkdir("/d", 0o755, c, false).unwrap();
+        fs.now += 5;
+        fs.readdir("/d", c).unwrap();
+        assert_eq!(fs.stat("/d", c).unwrap().atime, fs.now);
+        // noatime：不记
+        fs.atime = ATIME_NONE;
+        fs.now += 100_000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, st.atime);
+        // utimes：属主设任意时间，别人（有写权限）只能设成现在
+        fs.set_times("/f", Some(5), Some(6), false, c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!((st.atime, st.mtime, st.ctime), (5, 6, fs.now));
+        fs.chmod("/f", 0o666, c).unwrap();
+        assert_eq!(
+            fs.set_times("/f", Some(1), None, false, U1000),
+            Err(FsError::Perm)
+        );
+        fs.set_times("/f", Some(fs.now), Some(fs.now), true, U1000)
+            .unwrap();
+        fs.chmod("/f", 0o644, c).unwrap();
+        assert_eq!(
+            fs.set_times("/f", Some(fs.now), Some(fs.now), true, U1000),
+            Err(FsError::Access)
+        );
+        // 重新挂载以后还在
+        fs.check().unwrap();
+        let mut fs2 = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(fs2.stat("/f", c).unwrap().atime, fs.now);
+        fs2.check().unwrap();
     }
 
     #[test]

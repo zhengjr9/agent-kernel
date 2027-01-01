@@ -10,6 +10,11 @@
  *       fork PROCS 个进程，每个做 ITERS 次：加写锁（KIND 是 fcntl / ofd / flock，阻塞地等）、读出文件里的
  *       十进制数、sched_yield 几次、写回加 1 的数、fsync、放锁。几个 Pod 一起跑同一个文件时最后的数要对上。
  *       打：counter: KIND PROCS x ITERS done
+ *   fstest times DIR
+ *       访问时间和 utimensat：DIR 上新文件的 atime = mtime = ctime；utimensat 设的 atime / mtime 读得回来、
+ *       ctime 是现在；relatime：atime 不比 mtime 新时读一下就更新，比 mtime 新、又不到一天时读了不变，
+ *       一天以前的读了更新；UTIME_OMIT、UTIME_NOW、futimens（NULL 路径）、utimes；/tmp 上的 mtime 也能设。
+ *       打：times: N checks ok
  *   fstest hold FILE MARK MS     加写锁（F_SETLK）、建 MARK、拿着 MS 毫秒再退出（退出放锁）
  *   fstest probe FILE MARK       等 MARK 出现，F_SETLK 要 EAGAIN、F_GETLK 要报别的 Pod（l_pid 0）的写锁，
  *                                再 F_SETLKW 等到拿到：probe: blocked ok, waited W ms
@@ -25,6 +30,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -275,6 +281,98 @@ static int counter(const char *file, const char *kind, int procs, int iters) {
   return 0;
 }
 
+static struct stat st_of(const char *p) {
+  struct stat st;
+  CHECK(stat(p, &st) == 0, "stat %s", p);
+  return st;
+}
+static void read_all(const char *p) {
+  char buf[64];
+  int fd = open(p, O_RDONLY);
+  CHECK(fd >= 0, "open %s", p);
+  CHECK(read(fd, buf, sizeof buf) >= 0, "read");
+  close(fd);
+}
+static void set_times(const char *p, long at, long mt) {
+  struct timespec ts[2] = {{at, 0}, {mt, 0}};
+  CHECK(utimensat(AT_FDCWD, p, ts, 0) == 0, "utimensat %s %ld %ld", p, at, mt);
+}
+
+static int times_test(const char *dir) {
+  char f[512];
+  snprintf(f, sizeof f, "%s/times.txt", dir);
+  unlink(f);
+  long t0 = time(0);
+  int fd = open(f, O_WRONLY | O_CREAT, 0644);
+  CHECK(fd >= 0 && write(fd, "hello", 5) == 5, "create");
+  close(fd);
+  struct stat st = st_of(f);
+  CHECK(st.st_atime >= t0 - 2 && st.st_mtime >= t0 - 2 && st.st_ctime >= t0 - 2,
+        "new file times %ld %ld %ld (t0 %ld)", (long)st.st_atime, (long)st.st_mtime, (long)st.st_ctime, t0);
+  /* utimensat 设的时间读得回来，ctime 是现在 */
+  set_times(f, 1000000, 2000000);
+  st = st_of(f);
+  CHECK(st.st_atime == 1000000 && st.st_mtime == 2000000, "utimensat: atime %ld mtime %ld", (long)st.st_atime,
+        (long)st.st_mtime);
+  CHECK(st.st_ctime >= t0 - 2, "ctime after utimensat %ld", (long)st.st_ctime);
+  /* relatime：atime 不比 mtime 新，读一下就更新 */
+  read_all(f);
+  st = st_of(f);
+  CHECK(st.st_atime >= t0 - 2, "relatime: read updates an atime older than mtime (atime %ld)", (long)st.st_atime);
+  /* 比 mtime、ctime 都新、不到一天：读了不变（utimensat 把 ctime 设成现在，所以 atime 设在那之后） */
+  long now = time(0);
+  set_times(f, now + 100, now - 200);
+  read_all(f);
+  st = st_of(f);
+  CHECK(st.st_atime == now + 100, "relatime: a fresh atime stays (atime %ld, expected %ld)", (long)st.st_atime,
+        now + 100);
+  /* 一天以前的：读了更新 */
+  set_times(f, now - 2 * 86400, now - 3 * 86400);
+  read_all(f);
+  st = st_of(f);
+  CHECK(st.st_atime >= now - 2 && st.st_mtime == now - 3 * 86400, "relatime: day-old atime updated (%ld, mtime %ld)",
+        (long)st.st_atime, (long)st.st_mtime);
+  /* UTIME_OMIT / UTIME_NOW */
+  struct timespec ts[2] = {{0, UTIME_OMIT}, {12345, 0}};
+  long before = st.st_atime;
+  CHECK(utimensat(AT_FDCWD, f, ts, 0) == 0, "UTIME_OMIT");
+  st = st_of(f);
+  CHECK(st.st_atime == before && st.st_mtime == 12345, "UTIME_OMIT keeps atime %ld, mtime %ld", (long)st.st_atime,
+        (long)st.st_mtime);
+  struct timespec ts2[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
+  set_times(f, 5, 12345);
+  CHECK(utimensat(AT_FDCWD, f, ts2, 0) == 0, "UTIME_NOW");
+  st = st_of(f);
+  CHECK(st.st_atime >= now - 2 && st.st_mtime == 12345, "UTIME_NOW atime %ld", (long)st.st_atime);
+  /* futimens（描述符）、utimes（NULL：现在） */
+  fd = open(f, O_RDONLY);
+  struct timespec ts3[2] = {{777, 0}, {888, 0}};
+  CHECK(futimens(fd, ts3) == 0, "futimens");
+  close(fd);
+  st = st_of(f);
+  CHECK(st.st_atime == 777 && st.st_mtime == 888, "futimens %ld %ld", (long)st.st_atime, (long)st.st_mtime);
+  CHECK(utimes(f, 0) == 0, "utimes NULL");
+  st = st_of(f);
+  CHECK(st.st_atime >= now - 2 && st.st_mtime >= now - 2, "utimes NULL sets now");
+  /* 写文件改 mtime 和 ctime */
+  set_times(f, 100, 100);
+  fd = open(f, O_WRONLY | O_APPEND);
+  CHECK(write(fd, "!", 1) == 1, "append");
+  close(fd);
+  st = st_of(f);
+  CHECK(st.st_mtime >= now - 2 && st.st_ctime >= now - 2, "write updates mtime/ctime");
+  /* 容器的内存文件系统：mtime 能设 */
+  fd = open("/tmp/times.txt", O_WRONLY | O_CREAT, 0644);
+  close(fd);
+  set_times("/tmp/times.txt", 4242, 4343);
+  st = st_of("/tmp/times.txt");
+  CHECK(st.st_mtime == 4343, "/tmp mtime %ld", (long)st.st_mtime);
+  errno = 0;
+  CHECK(utimensat(AT_FDCWD, "/tmp/nonexistent", ts3, 0) == -1 && errno == ENOENT, "ENOENT");
+  printf("times: %d checks ok\n", checks);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
   if (argc >= 3 && strcmp(argv[1], "locks") == 0) {
@@ -304,6 +402,7 @@ int main(int argc, char **argv) {
     printf("locks: %d checks ok\n", checks);
     return 0;
   }
+  if (argc >= 3 && strcmp(argv[1], "times") == 0) return times_test(argv[2]);
   if (argc >= 6 && strcmp(argv[1], "counter") == 0)
     return counter(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
   if (argc >= 5 && strcmp(argv[1], "hold") == 0) {

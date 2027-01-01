@@ -773,6 +773,21 @@ impl lfs::Host for Br<'_, '_> {
         let st = crate::vfs::stat(&p, self.io.cred).map_err(|e| fs_err(&e))?;
         Ok(st.ino as u64 + 0x1_0000_0000)
     }
+    fn vutimes(
+        &mut self,
+        m: usize,
+        rel: &str,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now_only: bool,
+    ) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::set_times(&p, atime, mtime, now_only, self.io.cred)
+                .map_err(|e| fs_err(&e)),
+            // 控制面的卷不记时间
+            None => Ok(()),
+        }
+    }
     fn vreadlink(&mut self, m: usize, rel: &str) -> Result<String, i32> {
         match self.local_full(m, rel) {
             Some(p) => crate::vfs::readlink(&p, self.io.cred).map_err(|e| fs_err(&e)),
@@ -793,6 +808,8 @@ impl lfs::Host for Br<'_, '_> {
                 link: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFLNK,
                 nlink: st.nlink,
                 sock: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFSOCK,
+                atime: st.atime,
+                ctime: st.ctime,
             });
         }
         // 控制面的卷：文件按整个读出来看大小；读不出来再看是不是目录（列得出东西的才算）
@@ -5337,16 +5354,68 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 .accessat(br!(), &lp.g().files, dirfd, &path, mode as u32));
             0
         }
-        nr::UTIMENSAT | nr::UTIMES => {
-            // 时间戳不记（文件的 mtime 在写入时更新）；文件得存在
-            let (dirfd, p) = if n == nr::UTIMES {
-                (lfs::AT_FDCWD, a)
-            } else {
-                (a as i32, b)
+        nr::UTIMENSAT | nr::UTIMES | nr::FUTIMESAT => {
+            // utimensat(dirfd, path, times[2] timespec, flags)、utimes(path, times[2] timeval)、
+            // futimesat(dirfd, path, times[2] timeval)：时间是 NULL 时两个都设成现在
+            let (dirfd, p, tv, ns) = match n {
+                nr::UTIMES => (lfs::AT_FDCWD, a, b, false),
+                nr::FUTIMESAT => (a as i32, b, d, false),
+                _ => (a as i32, b, d, true),
             };
-            if p != 0 {
-                let path = tryr!(lp.cstr(p));
-                tryr!(pod.fs.statat(br!(), &lp.g().files, dirfd, &path, 0));
+            let now = crate::rtc::unix_now();
+            const UTIME_NOW: i64 = (1 << 30) - 1;
+            const UTIME_OMIT: i64 = (1 << 30) - 2;
+            let (at, mt, now_only) = if tv == 0 {
+                (Some(now), Some(now), true)
+            } else {
+                let raw = tryr!(lp.rd(tv, 32));
+                let sec =
+                    |i: usize| i64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
+                let sub =
+                    |i: usize| i64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+                let one = |i: usize| -> Result<Option<u64>, i32> {
+                    if ns && sub(i) == UTIME_OMIT {
+                        return Ok(None);
+                    }
+                    if ns && sub(i) == UTIME_NOW {
+                        return Ok(Some(now));
+                    }
+                    let lim = if ns { 1_000_000_000 } else { 1_000_000 };
+                    if !(0..lim).contains(&sub(i)) || sec(i) < 0 {
+                        return Err(EINVAL);
+                    }
+                    Ok(Some(sec(i) as u64))
+                };
+                let at = tryr!(one(0));
+                let mt = tryr!(one(1));
+                let now_only = ns
+                    && [0, 1]
+                        .iter()
+                        .all(|&i| sub(i) == UTIME_NOW || sub(i) == UTIME_OMIT);
+                (at, mt, now_only)
+            };
+            let follow = !(ns && e as u32 & lfs::AT_SYMLINK_NOFOLLOW != 0);
+            let path = if p == 0 {
+                if !ns {
+                    return Ok(Err(EFAULT));
+                }
+                None
+            } else {
+                Some(tryr!(lp.cstr(p)))
+            };
+            if at.is_some() || mt.is_some() {
+                tryr!(pod.fs.utimensat(
+                    br!(),
+                    &lp.g().files,
+                    dirfd,
+                    path.as_deref(),
+                    at,
+                    mt,
+                    now_only,
+                    follow
+                ));
+            } else if let Some(path) = &path {
+                tryr!(pod.fs.statat(br!(), &lp.g().files, dirfd, path, 0));
             }
             0
         }
