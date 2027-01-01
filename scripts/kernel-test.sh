@@ -5,6 +5,7 @@
 #   - 不同内存大小（-m 512M / 1G）下的启动自检：帧分配器、页表（W^X、保护页）、堆扩展、
 #     ring 3 进程、系统调用、进程隔离、每个 CPU 上同时跑用户程序（自检里一共 27 项）；
 #   - virtio-rng（modern 接口）、ACPI 关机和重启（QEMU 正常退出）；
+#   - KASLR：两次开机别名和内核栈区的位置不一样，`nokaslr` 时是固定的第 256 / 257 项，崩溃记录里记着布局；
 #   - 内核崩溃（空指针、栈溢出、panic）：寄存器和调用栈打到控制台、崩溃记录写进磁盘；
 #   - 文件系统断电：一边写一边随机时刻 kill -9 QEMU，重新开机挂载后检查一致性，重复几轮；
 #   - akfs v1 磁盘自动迁移成 v2。
@@ -14,6 +15,7 @@
 #   - 只碰进程自己的系统调用不拿节点 agent 的大锁（节点日志里拿锁的次数远少于系统调用数）；
 #   - 写内核内存的进程被杀、节点照常跑下一个 Pod；
 #   - 系统调用自检程序在 hostPath 卷上跑通；目录和权限（runAsUser）经 hostPath 生效；
+#   - 进程模型（proctest）：fork / exec / wait、管道、描述符、线程和 TLS、futex、信号、vDSO、按 nice 的 CPU 份额；
 #   - akctl node poweroff：节点经 ACPI 关机，QEMU 退出码 0。
 # 第三部分：vsock 链路（宿主机有 /dev/vhost-vsock 时才跑，否则跳过）。
 #
@@ -79,6 +81,10 @@ for mem in 512M 1G; do
     fail "-m $mem selftest (qemu exit $rc)"
   fi
 done
+K1=$(grep -o '\[kaslr\] .*' "$OUT/selftest-512M.log" || true); K2=$(grep -o '\[kaslr\] .*' "$OUT/selftest-1G.log" || true)
+[[ $K1 == "[kaslr] on: "* && $K2 == "[kaslr] on: "* && $K1 != "$K2" ]] \
+  && pass "KASLR: the alias and kernel stack region move between boots ($(grep -oE 'alias 0x[0-9a-f]+' <<<"$K1") vs $(grep -oE 'alias 0x[0-9a-f]+' <<<"$K2"))" \
+  || fail "kaslr: '$K1' / '$K2'"
 L=$OUT/selftest-512M.log
 grep -q "evil kwrite: write to kernel memory: exit 139" $L && grep -q "isolation: process A's memory is intact" $L \
   && pass "a process writing kernel memory is killed (exit 139) and the kernel keeps running; processes cannot see each other's pages" \
@@ -88,7 +94,9 @@ grep -q "\[rng\]  virtio-rng: 256 bytes of seed" $L && pass "virtio-rng (virtio 
 grep -qE "\[dev\]  .*acpi.*virtio-rng" $L && pass "devices found at boot are listed: $(grep -o '\[dev\].*' $L | cut -c8-)" || fail "devices"
 
 echo "== ACPI power off and reboot"
-rc=0; q 256M "$OUT/acpi-off.log" "node=t acpitest=off" || rc=$?
+rc=0; q 256M "$OUT/acpi-off.log" "node=t acpitest=off nokaslr" || rc=$?
+grep -q "\[kaslr\] off (nokaslr): alias 0xffff800000000000 (slide 0x0), kernel stacks 0xffff808000000000 (slide 0x0)" "$OUT/acpi-off.log" \
+  && pass "nokaslr keeps the fixed layout (alias at PML4 slot 256, kernel stacks at slot 257)" || fail "nokaslr: $(grep kaslr "$OUT/acpi-off.log")"
 [[ $rc -eq 0 ]] && grep -q "PM1a_CNT 0x604" "$OUT/acpi-off.log" && pass "ACPI S5 (FADT PM1a_CNT, DSDT _S5_) powers the VM off: QEMU exit 0" || fail "acpi off (qemu exit $rc)"
 rc=0; q 256M "$OUT/acpi-reboot.log" "node=t acpitest=reboot" || rc=$?
 [[ $rc -eq 0 ]] && pass "ACPI reset register reboots the VM (QEMU -no-reboot exits 0)" || fail "acpi reboot (qemu exit $rc)"
@@ -104,7 +112,9 @@ for kind in stack panic null; do
     || fail "crash $kind (qemu exit $rc): $(tail -5 "$OUT/crash-$kind.log")"
 done
 # 先把输出整个拿下来再找（`| grep -q` 找到就退出，akfs 后面的行写进关掉的管道会报 EPIPE、让管道失败）
-grep -q "null pointer dereference" <<<"$($AKFS crash "$IMG")" && pass "the host tool reads the crash record back (akfs crash)" || fail "akfs crash"
+CR=$($AKFS crash "$IMG")
+grep -q "null pointer dereference" <<<"$CR" && grep -qE "kaslr: on alias 0x[0-9a-f]+ \(slide 0x[0-9a-f]+\), kernel stacks 0x[0-9a-f]+" <<<"$CR" \
+  && pass "the host tool reads the crash record back (akfs crash), with the KASLR layout" || fail "akfs crash: $CR"
 # 符号表经 -initrd 交给内核（run-node.sh 也这样做）：回溯和崩溃记录带函数名
 if scripts/kernel-syms.sh "$KERNEL" "$OUT/kernel.syms"; then
   SIMG=$OUT/crash-syms.img   # 单独一块盘：上面 null 的崩溃记录后面还要用
@@ -174,6 +184,7 @@ $AKFS put "$DISK" /opt/bin/hello "$UBIN/hello" --mode 755 >/dev/null
 $AKFS put "$DISK" /opt/bin/evil "$UBIN/evil" --mode 755 >/dev/null
 $AKFS put "$DISK" /opt/bin/systest "$UBIN/systest" --mode 755 >/dev/null
 $AKFS put "$DISK" /opt/bin/fsutil "$UBIN/fsutil" --mode 755 >/dev/null
+$AKFS put "$DISK" /opt/bin/proctest "$UBIN/proctest" --mode 755 >/dev/null
 : >"$OUT/akd.log"
 ./target/release/akd --api $API --nodes $GW 2>>"$OUT/akd.log" &
 PIDS+=($!)
@@ -224,7 +235,7 @@ pod busy "  binary: /bin/hello
 $BINVOL"
 wait_for "a pod doing 60000 process-local syscalls finishes" 120 phase_is busy Succeeded
 has "busy: 20000 rounds done" $A logs busy || fail "busy logs: $($A logs busy | tail -3)"
-BL=$(tr -d '\r' <"$OUT/ktest.log" | grep -oE "exited with code 0 \([0-9]+ ms cpu, peak [0-9]+ KiB, [0-9]+ syscalls, node lock taken [0-9]+ times\)" \
+BL=$(tr -d '\r' <"$OUT/ktest.log" | grep -oE "exited with code 0 \([0-9]+ ms cpu, peak [0-9]+ KiB, [0-9]+ syscalls, node lock taken [0-9]+ times[,)]" \
   | awk '{s=$(NF-6)+0; k=$(NF-1)+0; if (s >= 60000) print s, k}' | tail -1)
 read -r BS BK <<<"${BL:-0 0}"
 (( BS >= 60000 && BK * 20 < BS )) \
@@ -235,7 +246,7 @@ pod evil "  binary: /bin/evil
   args: [kwrite]
 $BINVOL"
 wait_for "a pod whose process writes kernel memory fails" 60 phase_is evil Failed
-has "segmentation fault: write to a read-only or protected page at 0xffff800000100000 \(kernel memory\)" $A logs evil && [[ $(exitcode evil) == 139 ]] \
+has "segmentation fault: write to (a read-only or protected page|an unmapped address) at 0xffff800000100000 \(kernel memory\)" $A logs evil && [[ $(exitcode evil) == 139 ]] \
   && pass "the process is killed (segfault, exit 139)" || fail "evil: $($A logs evil) code $(exitcode evil)"
 pod after "  program: '\"node still runs: \" emit node emit'"
 wait_for "the node keeps running pods afterwards" 60 has "node still runs: ktest" $A logs after
@@ -248,6 +259,23 @@ $BINVOL"
 wait_for "syscall selftest program on a hostPath volume" 90 has "systest: [0-9]+/[0-9]+ ok" $A logs systest
 has "systest: ([0-9]+)/\1 ok" $A logs systest && [[ $(phase systest) == Succeeded ]] && pass "all syscalls pass: $($A logs systest | grep -o 'systest: .*')" \
   || fail "systest: $($A logs systest)"
+
+echo "== the binary ABI's process model: fork, exec, wait, pipes, descriptors, threads, TLS, signals, vDSO, CPU shares"
+pod proctest "  binary: /bin/proctest
+  args: [/bin/hello, /data, shares]
+  fuel: 5000000
+$BINVOL"
+done_phase() { [[ $(phase "$1") == Succeeded || $(phase "$1") == Failed ]]; }
+wait_for "the process-model selftest pod finishes" 240 done_phase proctest
+PT=$($A logs proctest)
+if grep -qE "proctest: ([0-9]+)/\1 ok" <<<"$PT" && [[ $(phase proctest) == Succeeded ]]; then
+  pass "$(grep -o 'proctest: [0-9/]* ok' <<<"$PT"): fork (copy-on-write) / exec / wait, pipes, fd offsets and O_CLOEXEC, threads + PT_TLS + futex, signal handlers / masks / default actions / SIGSEGV handler, vDSO clock"
+else
+  grep -E "FAIL|proctest:" <<<"$PT" || true; fail "proctest: $(tail -5 <<<"$PT")"
+fi
+grep -q "ok   CPU shares follow nice" <<<"$PT" && pass "time-based CPU shares inside a pod: $(grep -o 'nice 0: [0-9]* ms, nice 10: [0-9]* ms' <<<"$PT")" || fail "cpu shares"
+PS=$(tr -d '\r' <"$OUT/ktest.log" | grep -oE '[0-9]+ forks, [0-9]+ execs, [0-9]+ threads, [0-9]+ signals' | sort -k1nr | head -1)
+[[ -n $PS && ${PS%% *} -gt 10 ]] && pass "the node log counts the pod's forks, execs, threads and signals: $PS" || fail "proc stats: '$PS'"
 
 echo "== directories and permissions through hostPath (VFS shared by user programs and the agent's file tools)"
 pod fs-root "  binary: /bin/fsutil

@@ -483,7 +483,11 @@ impl Pod<'_, '_> {
         let mut next_tick = 0;
         loop {
             if let Some(e) = self.end.take() {
-                return e;
+                // 取消以后（SIGTERM 让进程结束了）：结果照旧报取消的原因，退出码是进程的
+                return match &self.cancel {
+                    Some((why, _)) => (Err(why.clone()), e.1),
+                    None => e,
+                };
             }
             // 取消：先给所有进程发 SIGTERM，宽限期到了还没结束就直接结束
             if let Some(why) = self.host.cancelled() {
@@ -513,8 +517,8 @@ impl Pod<'_, '_> {
                 self.host.tick();
             }
             self.poll_blocked();
-            if let Some(e) = self.end.take() {
-                return e;
+            if self.end.is_some() {
+                continue;
             }
             let Some(tid) = self.pick() else {
                 // 都挂着：放开大锁睡一会儿（最近的截止时刻、最多一个时间片）
