@@ -331,3 +331,18 @@ pub fn map(asp: &mut AddressSpace, vmas: &mut Vmas, base: u64) -> Option<u64> {
     vmas.insert(base + 4096, base + 8192, PROT_READ | PROT_EXEC);
     Some(base + 4096)
 }
+
+/// 内核自己的 `binary` 程序（没有区域表）：同样两页映射到 `base` / `base + 4096`，返回 ELF 映像的地址
+///（auxv 的 AT_SYSINFO_EHDR），没做好时 None。`kernel/user` 的运行库按符号表找 `__vdso_clock_gettime`。
+pub fn map_plain(asp: &mut AddressSpace, base: u64) -> Option<u64> {
+    let (vv, tx) = (
+        VVAR_PA.load(Ordering::Acquire),
+        TEXT_PA.load(Ordering::Acquire),
+    );
+    if vv == 0 || tx == 0 {
+        return None;
+    }
+    asp.map_shared(base, vv, NX, true).ok()?;
+    asp.map_shared(base + 4096, tx, 0, true).ok()?;
+    Some(base + 4096)
+}

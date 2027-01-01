@@ -75,7 +75,7 @@ L=$OUT/crash-kstack.log
 rc=0; big 600G 2 max "$L" "node=t crashtest=kstack" \
   -drive file="$IMG",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on || rc=$?
 grep -q "CPU exception 8 (double fault)" "$L" \
-  && grep -qE "kernel stack overflow: kernel thread stack hit its guard page at 0xffff8080[0-9a-f]+ .*double fault, handled on IST1" "$L" \
+  && grep -qE "kernel stack overflow: kernel thread stack hit its guard page at 0xffff[89a-f][0-9a-f]+ .*double fault, handled on IST1" "$L" \
   && grep -q "crash record written to the node disk" "$L" && [[ $rc -ne 0 && $rc -ne 33 ]] \
   && grep -q "double fault" <<<"$($AKFS crash "$IMG")" \
   && pass "crashtest=kstack at 600 GiB: $(grep -m1 -oE 'kernel thread stack hit its guard page at 0x[0-9a-f]+' "$L"), record on disk (akfs crash)" \

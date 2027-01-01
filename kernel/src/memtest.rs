@@ -1,14 +1,14 @@
 //! 大内存的自检（`memtest=1`，`scripts/bigmem-test.sh`）：内核的虚拟地址布局和物理内存有多大无关。
 //!
-//! - 内核栈区在高半区 PML4 第 257 项，和直接映射（低半区）、别名（第 256 项）都不重叠；
+//! - 内核栈区在高半区自己的一个 PML4 项里（KASLR 每次开机随机挑，`nokaslr` 时是第 257 项），和直接映射（低半区）、别名都不重叠；
 //! - 线程栈、AP 的栈都带保护区：分一批栈，每块的栈顶下面映射着、保护区不映射，进程的页表里
-//!   看到的是同一个映射（第 257 项是共用的），一块也没有退回到堆上；一个线程跑在这样的栈上；
+//!   看到的是同一个映射（栈区那一项是共用的），一块也没有退回到堆上；一个线程跑在这样的栈上；
 //! - 内存超过 512 GiB 时：直接映射覆盖了全部内存（1 GiB 页），512 GiB 以上的页帧能分出来、
 //!   按恒等地址读写；帧分配器的位图不在堆上（放在 4 GiB 以上的一段内存里）；
 //!   进程的页表里没有直接映射；堆扩展先在 512 GiB 以下（退回到堆上的栈要按别名地址交给 CPU）。
 //!
 //! 栈溢出本身（踩到保护区，变成双重错误、报“内核栈溢出”）是 `crashtest=kstack`，脚本在大内存上也跑一遍。
-use crate::paging::{self, ALIAS, ALIAS_SPAN, DIRECT_MAX, KSTACK_SPAN, KSTACK_VA};
+use crate::paging::{self, ALIAS_SPAN, DIRECT_MAX, KSTACK_SPAN};
 use crate::{kstack, mm};
 use alloc::format;
 use alloc::vec::Vec;
@@ -47,20 +47,21 @@ pub fn run(regions: &[crate::pvh::Region], more: bool) {
 }
 
 fn layout(t: &mut Tally) {
-    let (b, e) = (kstack::BASE, kstack::BASE + kstack::SIZE);
+    let (b, e) = (kstack::base(), kstack::base() + kstack::SIZE);
+    let (kv, alias) = (paging::kstack_va(), paging::alias_base());
     t.check(
         "kernel stack area is in its own higher-half PML4 slot, apart from the direct map and the alias",
-        b == KSTACK_VA
-            && e <= KSTACK_VA + KSTACK_SPAN
-            && b >= ALIAS + ALIAS_SPAN
+        b >= kv
+            && e <= kv + KSTACK_SPAN
+            && (e <= alias || b >= alias + ALIAS_SPAN)
             && b > DIRECT_MAX
             && paging::alias(b) == b
             && paging::unalias(b) == b,
         &format!(
-            "stacks {b:#x}..{e:#x}, direct map 0..{:#x} (ram top {:#x}), alias {ALIAS:#x}..{:#x}",
+            "stacks {b:#x}..{e:#x}, direct map 0..{:#x} (ram top {:#x}), alias {alias:#x}..{:#x}",
             DIRECT_MAX,
             mm::top(),
-            ALIAS + ALIAS_SPAN
+            alias + ALIAS_SPAN
         ),
     );
 }
@@ -87,7 +88,7 @@ fn stacks(t: &mut Tally) {
                 && paging::translate_raw(a.cr3(), low - 4096).is_none()
         });
         if kstack::guarded(s)
-            && (KSTACK_VA..KSTACK_VA + KSTACK_SPAN).contains(&top)
+            && (paging::kstack_va()..paging::kstack_va() + KSTACK_SPAN).contains(&top)
             && mapped
             && guard
             && same
@@ -118,7 +119,7 @@ fn stacks(t: &mut Tally) {
     let rsp = RSP.load(Ordering::SeqCst);
     t.check(
         "a kernel thread runs on a guarded stack; no stack fell back to the heap",
-        (kstack::BASE..kstack::BASE + kstack::SIZE).contains(&rsp)
+        (kstack::base()..kstack::base() + kstack::SIZE).contains(&rsp)
             && kstack::HEAP_FALLBACKS.load(Ordering::Relaxed) == 0
             && fallbacks == 0,
         &format!(

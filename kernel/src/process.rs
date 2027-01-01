@@ -75,8 +75,13 @@ global_asm!(
     push r15
     mov gs:[{krsp}], rsp
     mov gs:[{ctx}], rdi
-    movabs rax, 0xFFFF800000000000
+    // 别名的基址（KASLR 每次开机随机，paging.rs 的 AK_ALIAS_BASE；这时 CR3 还是内核的）。
+    // 线程栈一般在内核栈区（高半区，两张页表里地址一样），退回到堆上的栈（低地址）才换成别名
+    mov rax, qword ptr [rip + AK_ALIAS_BASE]
+    bt rsp, 63
+    jc 76f
     or rsp, rax
+76:
     lea rcx, [rip + 77f]
     or rcx, rax
     jmp rcx
@@ -522,6 +527,20 @@ pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
 
 static NEXT_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+/// 新的进程号 / 线程号（和进程共用一个编号空间，整个节点不重复）
+pub fn next_pid() -> u32 {
+    NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// vDSO 在 `binary` 程序里的位置（数据页，ELF 映像在下一页；auxv 的 AT_SYSINFO_EHDR 给出映像的地址）
+pub const VDSO_BASE: u64 = STACK_TOP - 0x1000_0000;
+/// auxv 的类型
+const AT_PAGESZ: u64 = 6;
+const AT_ENTRY: u64 = 9;
+const AT_SYSINFO_EHDR: u64 = 33;
+/// 线程控制块（TCB）的大小：第一个字是线程指针自己（x86_64 的 TLS variant II），留 64 字节
+const TCB_SIZE: u64 = 64;
+
 pub struct Process {
     pub pid: u32,
     pub asp: AddressSpace,
@@ -540,6 +559,12 @@ pub struct Process {
     /// 堆（`grow`）和栈里答应了、还没碰过的页（按需分页：第一次访问时缺页才分配；内存上限按
     /// “已经映射的 + 答应了还没映射的”检查，和 overcommit 的严格模式一样，所以 grow 照旧在超出上限时失败）
     pub lazy: u64,
+    /// 程序的 `PT_TLS`（线程局部存储的模板）：每个线程一份，见 [`Process::new_tls`]
+    pub tls: Option<crate::elf::Tls>,
+    /// vDSO 的 ELF 映像地址（0：没映射）
+    pub vdso: u64,
+    /// 映像里可写的段（fork 以后写时复制的页只有在这里、堆里、栈里才复制成可写的，`.text` / `.rodata` 照旧只读）
+    pub wsegs: Vec<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -571,6 +596,9 @@ impl Process {
             fs_base: 0,
             gs_base: 0,
             lazy: STACK_PAGES,
+            tls: None,
+            vdso: 0,
+            wsegs: Vec::new(),
         };
         let img = crate::elf::load(elf, &mut p.asp).map_err(|e| {
             if e.contains("out of memory") {
@@ -579,6 +607,14 @@ impl Process {
                 SpawnErr::Bad(e)
             }
         })?;
+        p.tls = img.tls;
+        p.wsegs = img.writable.clone();
+        // vDSO（和 Linux 程序共用同一份物理页：时间在用户态算，见 vdso.rs）
+        p.vdso = crate::vdso::map_plain(&mut p.asp, VDSO_BASE).unwrap_or(0);
+        // 主线程的 TLS 块
+        if p.tls.is_some() {
+            p.fs_base = p.new_tls().map_err(|_| SpawnErr::OverLimit)?;
+        }
         // 栈（STACK_PAGES 页）按需分配：下面写 argv / envp 时碰到的页才映射
         p.check_limit()?;
         // 栈布局（从高往低）：字符串区、对齐、auxv(AT_NULL)、envp、NULL、argv、NULL、argc
@@ -602,7 +638,11 @@ impl Process {
         }
         let av = ptrs(argv, &mut sp, &mut p)?;
         let ev = ptrs(envp, &mut sp, &mut p)?;
-        let words = 1 + av.len() + 1 + ev.len() + 1 + 2;
+        let mut aux: Vec<u64> = alloc::vec![AT_PAGESZ, 4096, AT_ENTRY, img.entry];
+        if p.vdso != 0 {
+            aux.extend([AT_SYSINFO_EHDR, p.vdso]);
+        }
+        let words = 1 + av.len() + 1 + ev.len() + 1 + aux.len() + 2;
         sp = (sp - words as u64 * 8) & !15;
         let mut w: Vec<u64> = Vec::with_capacity(words);
         w.push(av.len() as u64);
@@ -610,6 +650,7 @@ impl Process {
         w.push(0);
         w.extend(&ev);
         w.push(0);
+        w.extend(&aux);
         w.extend([0, 0]); // AT_NULL
         let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
         p.write_user(sp, &bytes).map_err(|_| SpawnErr::OverLimit)?;
@@ -621,9 +662,78 @@ impl Process {
         Ok(p)
     }
 
-    /// 已经用掉的内存（页：映射的页 + 页表）
+    /// 已经用掉的内存（页：映射的页 + 页表；fork 以后从父进程借来、还没写过的页和 vDSO 不算）
     pub fn mem_pages(&self) -> u64 {
-        self.asp.pages + self.asp.tables
+        self.asp.charged()
+    }
+
+    /// 写时复制的 fork：新进程和这个共用所有的页（可写的私有页两边都改成只读、谁先写谁复制），
+    /// 堆和栈里答应了还没碰的页子进程也照样答应。寄存器在调用方的线程里（[`UThread::copy`]）。
+    pub fn fork(&mut self) -> Option<Process> {
+        let (asp, _) = self.asp.clone_cow()?;
+        Some(Process {
+            pid: next_pid(),
+            asp,
+            ctx: Box::default(),
+            fx: Fx::initial(),
+            heap_end: self.heap_end,
+            mem_limit: self.mem_limit,
+            cpu_tsc: 0,
+            uid: self.uid,
+            gid: self.gid,
+            fs_base: 0,
+            gs_base: 0,
+            lazy: self.lazy,
+            tls: self.tls,
+            vdso: self.vdso,
+            wsegs: self.wsegs.clone(),
+        })
+    }
+
+    /// 这一页本来是不是可写的（映像的可写段、堆、栈）
+    pub fn writable_at(&self, va: u64) -> bool {
+        let page = va & !4095;
+        (HEAP_BASE..self.heap_end).contains(&page)
+            || (STACK_TOP - STACK_PAGES * 4096..STACK_TOP).contains(&page)
+            || self.wsegs.iter().any(|&(s, e)| (s..e).contains(&page))
+    }
+
+    /// 给一个新线程做一块 TLS（x86_64 的 variant II）：从堆上要一段，低处按对齐放 `PT_TLS` 的初始内容
+    ///（`.tdata` 抄过来、`.tbss` 清零），紧接着是线程控制块，它的第一个字是它自己的地址。返回线程指针
+    ///（FS 基址）。程序没有 `PT_TLS` 时只有线程控制块。
+    pub fn new_tls(&mut self) -> Result<u64, ()> {
+        let (memsz, align, filesz, vaddr) = match self.tls {
+            Some(t) => (t.memsz, t.align.max(16), t.filesz, t.vaddr),
+            None => (0, 16, 0, 0),
+        };
+        let blk = memsz.div_ceil(align) * align;
+        let base = self.grow(blk + TCB_SIZE + align).map_err(|_| ())?;
+        // 线程指针要按 align 对齐，TLS 块在它下面
+        let tp = (base + blk + align - 1) & !(align - 1);
+        let start = tp - blk;
+        if filesz > 0 {
+            let init = self.read_user(vaddr, filesz as usize).ok_or(())?;
+            self.write_user(start, &init)?;
+        }
+        self.write_user(tp, &tp.to_le_bytes())?;
+        Ok(tp)
+    }
+
+    /// 用户态缺页：堆和栈里没碰过的页补上（按需分页），写时复制的页第一次写时复制一份（fork 以后）。
+    /// 返回 true 表示处理好了、接着跑。
+    pub fn fault(&mut self, cr2: u64, error: u64) -> bool {
+        // 取指令（第 4 位）不补页
+        if error & 16 != 0 {
+            return false;
+        }
+        if error & 1 == 0 {
+            return self.fault_in(cr2);
+        }
+        // 页在，写的时候缺页：写时复制（只读的段照样只读：那是真的段错误）
+        if error & 2 != 0 && self.writable_at(cr2) {
+            return matches!(self.asp.break_cow(cr2 & !4095, true), Ok(true));
+        }
+        false
     }
 
     fn check_limit(&self) -> Result<(), SpawnErr> {
@@ -688,10 +798,6 @@ impl Process {
         t
     }
 
-    pub fn cpu_us(&self) -> u64 {
-        self.cpu_tsc * 1000 / crate::clock::tsc_per_ms().max(1)
-    }
-
     /// 从用户内存读 `len` 字节：每一页都必须是映射了的用户页（堆和栈里没碰过的页先补上），否则返回 None（EFAULT）。
     pub fn read_user(&mut self, va: u64, len: usize) -> Option<Vec<u8>> {
         if len > 16 << 20 {
@@ -715,9 +821,16 @@ impl Process {
         let mut done = 0;
         while done < data.len() {
             let a = va.checked_add(done as u64).ok_or(())?;
-            let (pa, f) = self.asp.translate(a).ok_or(())?;
+            let (mut pa, f) = self.asp.translate(a).ok_or(())?;
             if f & W == 0 {
-                return Err(());
+                // 写时复制的页（fork 以后）：先复制一份自己的
+                if !self.writable_at(a) {
+                    return Err(());
+                }
+                match self.asp.break_cow(a & !4095, true) {
+                    Ok(true) => pa = self.asp.translate(a).ok_or(())?.0,
+                    _ => return Err(()),
+                }
             }
             let n = (4096 - (a % 4096) as usize).min(data.len() - done);
             unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
@@ -730,7 +843,7 @@ impl Process {
     /// 第一次访问时缺页补上（[`Process::fault_in`]）。答应的加上已经映射的超过内存上限时失败。
     pub fn grow(&mut self, bytes: u64) -> Result<u64, MapErr> {
         let pages = bytes.div_ceil(4096);
-        if pages > (1 << 20) {
+        if pages > (1 << 22) {
             return Err(MapErr::NoMemory);
         }
         if self.mem_limit > 0 && self.mem_pages() + self.lazy + pages > self.mem_limit {

@@ -24,6 +24,11 @@
 //! | 16 | fs_readdir | 路径, 长, buf, len | 字节数（每行一个名字，目录带 `/`） |
 //! | 17 | fs_chmod | 路径, 长, 权限 | 0 |
 //! | 18 | fs_chown | 路径, 长, uid, gid | 0（只有 root） |
+//! | 19–43 | 进程模型 | fork、exec、wait、clone、thread_exit、thread_join、fsbase、kill、sigaction、sigreturn、sigprocmask、pipe、open、close、lseek、dup2、fstat、getppid、nice、gettid、futex_wait、futex_wake、pause、sigpending、tkill | 见 uproc.rs |
+//! | 228 / 229 / 309 | clock_gettime / clock_getres / getcpu | 和 Linux 的编号一样（vDSO 算不了时的后备） | 见 uproc.rs |
+//!
+//! 0（exit，结束整个进程）、1 / 2（write / read 按进程的描述符表：0 标准输入、1 / 2 Pod 的日志，
+//! 别的是打开的文件和管道）、3、4、6 也在 uproc.rs 处理；这里只剩只碰一个进程的老调用（[`old_sys`]）。
 //!
 //! 文件系统调用的路径是 Pod 里的路径：落在节点磁盘上的卷（hostPath、local）直接走内核 VFS，
 //! 按 Pod 的 uid/gid 检查权限；其他路径（ConfigMap、PVC 这些控制面的卷）经 agent 的 file 工具，
@@ -32,7 +37,7 @@
 //! 资源限制：CPU 时间按 fuel 算（1 fuel = 10 µs，默认 100000 fuel = 1 秒），超了杀掉；
 //! 内存（映射的页 + 页表）不超过 Pod 的 `limits.memory`（没设时最多 256 MiB），超了 grow 返回 -ENOMEM、
 //! 装载或建栈时超了直接以 OOMKilled 结束；输出超过上限杀掉。
-use crate::process::{Process, SpawnErr, Trap};
+use crate::process::Process;
 use ak_agent::{LocalMount, ProcSpec, ProcessRuntime};
 use ak_proto::akfs2::{Cred, FsError, O_APPEND, O_CREATE, O_TRUNC};
 use ak_vm::{Exec, Host, Tool, Value};
@@ -45,7 +50,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EIO: i64 = 5;
-const EBADF: i64 = 9;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
@@ -54,9 +58,9 @@ const ENOSYS: i64 = 38;
 const EOPNOTSUPP: i64 = 95;
 
 /// 时间片（毫秒）
-const SLICE_MS: u64 = 10;
+pub(crate) const SLICE_MS: u64 = 10;
 /// 没设内存上限时的默认上限
-const DEFAULT_MEM: u64 = 256 << 20;
+pub(crate) const DEFAULT_MEM: u64 = 256 << 20;
 
 /// 内核的用户态程序运行时。几个任务线程可以同时用它（每次运行的状态都在自己的栈上）。
 pub struct KernelProcs {
@@ -71,24 +75,18 @@ impl KernelProcs {
     }
 }
 
-/// 一次运行的状态
-struct Run<'a> {
-    spec: &'a ProcSpec<'a>,
-    out: String,
-    stdin: Vec<u8>,
-    stdin_eof: bool,
-    syscalls: u64,
+/// 一次运行（一个 Pod）的状态
+pub(crate) struct Run<'a> {
+    pub spec: &'a ProcSpec<'a>,
+    pub out: String,
+    pub stdin: Vec<u8>,
+    pub stdin_eof: bool,
+    pub syscalls: u64,
     /// 输出超过上限
-    overflow: bool,
+    pub overflow: bool,
 }
 
-enum Next {
-    Go,
-    Exit(i32),
-    Kill(String, i32),
-}
-
-fn errno(e: &FsError) -> i64 {
+pub(crate) fn errno(e: &FsError) -> i64 {
     -e.errno()
 }
 
@@ -99,177 +97,23 @@ impl ProcessRuntime for KernelProcs {
         if let Some(img) = &spec.image {
             return crate::linux::run(spec, img, host);
         }
-        let envs: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let argv: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
-        let envp: Vec<&str> = envs.iter().map(String::as_str).collect();
-        let limit = if spec.mem > 0 {
-            spec.mem as u64
-        } else {
-            DEFAULT_MEM.min(crate::mm::free_bytes() / 2)
-        };
-        crate::virtio_rng::reseed();
-        let mut p = match Process::spawn(spec.elf, &argv, &envp, limit) {
-            Ok(p) => p,
-            Err(SpawnErr::Bad(e)) => return Ok(done(String::new(), Err(format!("exec: {e}")), 0, 126)),
-            Err(SpawnErr::OverLimit) => {
-                return Ok(done(
-                    String::new(),
-                    Err(format!(
-                        "memory limit exceeded (OOMKilled): the program needs more than {} KiB to start",
-                        limit >> 10
-                    )),
-                    0,
-                    137,
-                ))
-            }
-            Err(SpawnErr::NoMemory) => {
-                return Ok(done(String::new(), Err("exec: out of memory".into()), 0, 137))
-            }
-        };
-        p.uid = spec.uid;
-        p.gid = spec.gid;
-        crate::println!(
-            "[proc] pid {} {} started (uid {}, {} KiB mapped, limits: {} ms cpu, {} KiB memory)",
-            p.pid,
-            argv.first().copied().unwrap_or("?"),
-            p.uid,
-            p.mem_pages() * 4,
-            spec.fuel / 100,
-            limit >> 10
-        );
-        let budget_us = spec.fuel.saturating_mul(10);
-        let mut run = Run {
-            spec,
-            out: String::new(),
-            stdin: Vec::new(),
-            stdin_eof: false,
-            syscalls: 0,
-            overflow: false,
-        };
-        let mut next_tick = 0;
-        // 调用时拿着大锁（并发模式）；只有要碰节点共享状态的陷入才再拿（见 [`BigLock`]）
-        let mut big = BigLock {
-            rt: spec.rt,
-            held: true,
-            taken: 0,
-        };
-        let (result, code) = loop {
-            if let Some(why) = host.cancelled() {
-                break (Err(why), 143);
-            }
-            // 每个时间片至少拿一次锁：送出输出、看控制面的消息（CANCEL 等）
-            let now = crate::clock::millis();
-            if now >= next_tick {
-                next_tick = now + SLICE_MS;
-                big.take();
-                host.flush(&run.out);
-                host.tick();
-                if let Some(why) = host.cancelled() {
-                    break (Err(why), 143);
-                }
-            }
-            // 用户代码在节点 agent 的大锁外跑（并发模式），陷入内核以后需要时再拿锁处理；
-            // 被时钟中断打断时先在锁外让出 CPU（时间片用完、有更高优先级的线程）
-            big.release();
-            let trap = p.enter(SLICE_MS);
-            if trap == Trap::Preempt {
-                crate::sched::preempt_point();
-            }
-            if p.cpu_us() > budget_us {
-                break (
-                    Err(format!(
-                        "CPU time limit exceeded: used {} ms of {} ms (process killed)",
-                        p.cpu_us() / 1000,
-                        budget_us / 1000
-                    )),
-                    152,
-                );
-            }
-            match trap {
-                // 输出和控制面的消息在循环开头按时间片处理
-                Trap::Preempt => {}
-                Trap::Syscall => {
-                    run.syscalls += 1;
-                    if run.syscalls % 256 == 0 {
-                        big.take();
-                        host.tick();
-                    }
-                    if !lock_free(p.ctx.rax) {
-                        big.take();
-                    }
-                    match syscall(&mut p, &mut run, host) {
-                        Next::Go => {}
-                        Next::Exit(c) => {
-                            break (
-                                if c == 0 {
-                                    Ok(())
-                                } else {
-                                    Err(format!("process exited with code {c}"))
-                                },
-                                c,
-                            )
-                        }
-                        Next::Kill(m, c) => break (Err(m), c),
-                    }
-                    if run.overflow {
-                        break (Err("output limit exceeded (process killed)".into()), 153);
-                    }
-                }
-                // 按需分页：堆和栈里第一次碰到的页（没映射的缺页）补上再接着跑（只碰这个进程自己的页表）
-                Trap::Fault {
-                    vector: 14,
-                    error,
-                    cr2,
-                    ..
-                } if error & 1 == 0 && error & 16 == 0 && p.fault_in(cr2) => {}
-                Trap::Fault {
-                    vector,
-                    error,
-                    cr2,
-                    rip,
-                } => {
-                    let (what, sig) = describe_fault(vector, error, cr2);
-                    break (
-                        Err(format!("process {} killed: {what} at rip={rip:#x}", p.pid)),
-                        128 + sig,
-                    );
-                }
-            }
-        };
-        // 返回时拿着锁（调用方的约定）
-        big.take();
-        let cpu = p.cpu_us();
-        let pid = p.pid;
-        let pages = p.mem_pages();
-        drop(p);
-        crate::println!(
-            "[proc] pid {pid} exited with code {code} ({} ms cpu, peak {} KiB, {} syscalls, node lock taken {} times){}",
-            cpu / 1000,
-            pages * 4,
-            run.syscalls,
-            big.taken,
-            match &result {
-                Err(e) if code > 128 => format!(": {e}"),
-                _ => String::new(),
-            }
-        );
-        host.flush(&run.out);
-        Ok(done(run.out, result, cpu / 10, code))
+        // 内核自己的 ABI：一个 Pod 里的进程、线程、信号、管道（uproc.rs）
+        crate::uproc::run(spec, host)
     }
 }
 
 /// 节点 agent 的大锁（并发模式；单线程模式没有锁）：用户程序陷入内核以后只在要碰节点共享状态时才拿
 /// （工具调用、标准输入、睡眠和让出、VFS、tick 和送输出），只碰这个进程自己的东西的系统调用
 /// （[`lock_free`]）和按需分页不拿，所以几个用户程序的这些陷入不排队等这把锁。
-struct BigLock {
-    rt: Option<&'static dyn ak_agent::Runtime>,
-    held: bool,
+pub(crate) struct BigLock {
+    pub rt: Option<&'static dyn ak_agent::Runtime>,
+    pub held: bool,
     /// 用户程序跑起来以后又拿了几次（日志、测试用）
-    taken: u64,
+    pub taken: u64,
 }
 
 impl BigLock {
-    fn take(&mut self) {
+    pub fn take(&mut self) {
         if let Some(rt) = self.rt {
             if !self.held {
                 rt.lock();
@@ -278,7 +122,7 @@ impl BigLock {
             }
         }
     }
-    fn release(&mut self) {
+    pub fn release(&mut self) {
         if let Some(rt) = self.rt {
             if self.held {
                 rt.unlock();
@@ -288,14 +132,7 @@ impl BigLock {
     }
 }
 
-/// 不用大锁的系统调用：退出、写标准输出 / 标准错误（进程自己的输出缓冲）、扩大堆、读时钟、
-/// 随机数（随机数发生器自己有锁）、getpid、getuid。它们只碰这个进程自己的地址空间和状态
-/// （帧分配器自己有锁）。
-fn lock_free(n: u64) -> bool {
-    matches!(n, 0 | 1 | 5 | 6 | 8 | 9 | 10)
-}
-
-fn done(out: String, result: Result<(), String>, fuel: u64, code: i32) -> Exec {
+pub(crate) fn done(out: String, result: Result<(), String>, fuel: u64, code: i32) -> Exec {
     Exec {
         result,
         out,
@@ -312,7 +149,7 @@ pub fn describe_fault(vector: u64, error: u64, cr2: u64) -> (String, i32) {
                 " (null pointer)"
             } else if cr2 < crate::paging::USER_BASE {
                 " (below user space)"
-            } else if cr2 >= crate::paging::ALIAS {
+            } else if cr2 >= crate::paging::HIGH_HALF {
                 // 进程的页表里内核只在高半区的别名上（见 paging.rs）
                 " (kernel memory)"
             } else if cr2 >= crate::paging::USER_TOP {
@@ -354,7 +191,7 @@ pub fn describe_fault(vector: u64, error: u64, cr2: u64) -> (String, i32) {
 }
 
 /// 用户内存里的字符串（最长 4 KiB）
-fn user_str(p: &mut Process, ptr: u64, len: u64) -> Result<String, i64> {
+pub(crate) fn user_str(p: &mut Process, ptr: u64, len: u64) -> Result<String, i64> {
     if len > 4096 {
         return Err(EINVAL);
     }
@@ -363,7 +200,7 @@ fn user_str(p: &mut Process, ptr: u64, len: u64) -> Result<String, i64> {
 }
 
 /// Pod 里的路径 → 节点磁盘上的路径（落在 hostPath / local 卷上时）
-fn local_path(mounts: &[LocalMount], path: &str) -> Option<(String, bool)> {
+pub(crate) fn local_path(mounts: &[LocalMount], path: &str) -> Option<(String, bool)> {
     let m = mounts
         .iter()
         .filter(|m| path == m.path || path.starts_with(&format!("{}/", m.path)))
@@ -380,7 +217,7 @@ fn local_path(mounts: &[LocalMount], path: &str) -> Option<(String, bool)> {
     ))
 }
 
-fn clean(path: &str) -> Result<String, i64> {
+pub(crate) fn clean(path: &str) -> Result<String, i64> {
     if !path.starts_with('/') {
         return Err(EINVAL);
     }
@@ -396,7 +233,11 @@ fn clean(path: &str) -> Result<String, i64> {
 }
 
 /// 经 agent 的工具调用（ConfigMap / PVC 等控制面的卷）
-fn via_tool(host: &mut dyn Host, t: Tool, args: Vec<String>) -> Result<Option<String>, i64> {
+pub(crate) fn via_tool(
+    host: &mut dyn Host,
+    t: Tool,
+    args: Vec<String>,
+) -> Result<Option<String>, i64> {
     match host.call(t, args.into_iter().map(Value::Str).collect()) {
         Ok(v) => Ok(v.map(|v| v.to_string())),
         Err(e)
@@ -412,102 +253,25 @@ fn via_tool(host: &mut dyn Host, t: Tool, args: Vec<String>) -> Result<Option<St
     }
 }
 
-fn syscall(p: &mut Process, run: &mut Run, host: &mut dyn Host) -> Next {
-    let c = &p.ctx;
-    let (n, a, b, d, e, f, g) = (c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9);
+/// 老的系统调用（5 grow、7 tool、8 random、9 getpid、10 getuid、11–18 文件系统）：只碰这个进程自己
+/// 和节点的东西。别的编号（退出、读写描述符、睡眠、让出、时间和新的进程、线程、信号、管道、描述符）
+/// 在 uproc.rs。参数 `x` 是 `rdi rsi rdx r10 r8 r9`。
+pub(crate) fn old_sys(
+    p: &mut Process,
+    run: &mut Run,
+    host: &mut dyn Host,
+    n: u64,
+    x: [u64; 6],
+) -> i64 {
+    let [a, b, d, e, f, g] = x;
     let cred = Cred {
         uid: p.uid,
         gid: p.gid,
     };
-    let r: i64 = match n {
-        0 => return Next::Exit(a as i32),
-        1 => match a {
-            1 | 2 => match p.read_user(b, d.min(64 * 1024) as usize) {
-                None => -EFAULT,
-                Some(bytes) => {
-                    if run.out.len() + bytes.len() > run.spec.max_out {
-                        run.overflow = true;
-                    }
-                    run.out.push_str(&String::from_utf8_lossy(&bytes));
-                    bytes.len() as i64
-                }
-            },
-            _ => -EBADF,
-        },
-        2 => {
-            if a != 0 {
-                -EBADF
-            } else {
-                if run.stdin.is_empty() && !run.stdin_eof {
-                    host.flush(&run.out);
-                    match host.call(Tool::Stdin, Vec::new()) {
-                        Ok(Some(v)) => {
-                            let s = v.to_string();
-                            if s.is_empty() {
-                                run.stdin_eof = true;
-                            }
-                            run.stdin.extend_from_slice(s.as_bytes());
-                        }
-                        Ok(None) => run.stdin_eof = true,
-                        Err(m) => return Next::Kill(m, 143),
-                    }
-                }
-                let k = run.stdin.len().min(d as usize);
-                let chunk: Vec<u8> = run.stdin.drain(..k).collect();
-                match p.write_user(b, &chunk) {
-                    Ok(()) => k as i64,
-                    Err(()) => -EFAULT,
-                }
-            }
-        }
-        3 => {
-            host.flush(&run.out);
-            host.tick();
-            // 并发模式：真的让出 CPU（放开大锁）
-            if let Some(rt) = run.spec.rt {
-                rt.unlock();
-                crate::sched::yield_now();
-                rt.lock();
-            }
-            0
-        }
-        4 => {
-            host.flush(&run.out);
-            let until = crate::clock::millis() + a.min(3_600_000);
-            loop {
-                host.tick();
-                if let Some(why) = host.cancelled() {
-                    return Next::Kill(why, 143);
-                }
-                let now = crate::clock::millis();
-                if now >= until {
-                    break;
-                }
-                match run.spec.rt {
-                    // 并发模式：放开大锁真正睡（每 50 ms 醒来看一眼 CANCEL）
-                    Some(rt) => {
-                        rt.unlock();
-                        crate::sched::sleep_ms((until - now).min(50));
-                        rt.lock();
-                    }
-                    None => {
-                        for _ in 0..1000 {
-                            core::hint::spin_loop();
-                        }
-                    }
-                }
-            }
-            0
-        }
+    match n {
         5 => match p.grow(a) {
             Ok(addr) => addr as i64,
             Err(_) => -ENOMEM,
-        },
-        6 => match a {
-            0 => crate::clock::millis() as i64,
-            1 => crate::rtc::unix_now() as i64,
-            2 => p.cpu_us() as i64,
-            _ => -EINVAL,
         },
         7 => tool(p, run, host, a, b, d, e, f, g),
         8 => {
@@ -520,14 +284,12 @@ fn syscall(p: &mut Process, run: &mut Run, host: &mut dyn Host) -> Next {
         }
         9 => p.pid as i64,
         10 => (p.uid as u64 | (p.gid as u64) << 32) as i64,
-        11..=18 => match fs(p, run, host, n, cred) {
+        11..=18 => match fs(p, run, host, n, cred, x) {
             Ok(v) => v,
             Err(e) => -e,
         },
         _ => -ENOSYS,
-    };
-    p.ctx.rax = r as u64;
-    Next::Go
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -597,9 +359,15 @@ fn tool(
     }
 }
 
-fn fs(p: &mut Process, run: &mut Run, host: &mut dyn Host, n: u64, c: Cred) -> Result<i64, i64> {
-    let x = &p.ctx;
-    let (a, b, d, e, f, g) = (x.rdi, x.rsi, x.rdx, x.r10, x.r8, x.r9);
+fn fs(
+    p: &mut Process,
+    run: &mut Run,
+    host: &mut dyn Host,
+    n: u64,
+    c: Cred,
+    x: [u64; 6],
+) -> Result<i64, i64> {
+    let [a, b, d, e, f, g] = x;
     let path = clean(&user_str(p, a, b)?)?;
     let mounts = run.spec.mounts;
     let local = local_path(mounts, &path);
