@@ -19,6 +19,7 @@ const MAX_IMAGE: u64 = 64 << 20;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const DT_NULL: u64 = 0;
@@ -47,10 +48,25 @@ struct Phdr {
     vaddr: u64,
     filesz: u64,
     memsz: u64,
+    align: u64,
+}
+
+/// 线程局部存储的模板（`PT_TLS`）：初始内容在映像里 `vaddr` 起的 `filesz` 字节，整块 `memsz` 字节
+///（后面的是 `.tbss`，清零），按 `align` 对齐。每个线程一份（x86_64 的 variant II：TLS 块在线程指针
+/// 下面，线程指针指着的第一个字是它自己），见 process.rs 的 `Process::new_tls`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tls {
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub align: u64,
 }
 
 pub struct Loaded {
     pub entry: u64,
+    pub tls: Option<Tls>,
+    /// 可写的段（按页对齐的 [起点, 终点)）：fork 以后写时复制的页只有落在这里（或者堆、栈）才复制成可写的
+    pub writable: alloc::vec::Vec<(u64, u64)>,
 }
 
 /// 写用户内存（经页表查物理页，恒等映射访问）；装载和重定位时用，忽略页的只读属性。
@@ -115,6 +131,7 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
             vaddr: u64_at(img, o + 16).ok_or("truncated program header")?,
             filesz: u64_at(img, o + 32).ok_or("truncated program header")?,
             memsz: u64_at(img, o + 40).ok_or("truncated program header")?,
+            align: u64_at(img, o + 48).ok_or("truncated program header")?,
         };
         if p.kind == PT_INTERP {
             return Err("dynamically linked programs are not supported (link statically)".into());
@@ -122,6 +139,7 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
         ph.push(p);
     }
     let mut end = 0;
+    let mut writable = alloc::vec::Vec::new();
     for p in ph.iter().filter(|p| p.kind == PT_LOAD) {
         if p.flags & PF_W != 0 && p.flags & PF_X != 0 {
             return Err("a segment is both writable and executable (W^X)".into());
@@ -143,6 +161,9 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
         }
         let flags =
             if p.flags & PF_W != 0 { W } else { 0 } | if p.flags & PF_X != 0 { 0 } else { NX };
+        if p.flags & PF_W != 0 {
+            writable.push((s & !4095, e.div_ceil(4096) * 4096));
+        }
         let mut va = s & !4095;
         while va < e {
             match asp.map_new(va, flags) {
@@ -161,8 +182,30 @@ pub fn load(img: &[u8], asp: &mut AddressSpace) -> Result<Loaded, String> {
     if base != 0 {
         relocate(img, &ph, base, asp)?;
     }
+    let mut tls = None;
+    if let Some(t) = ph.iter().find(|p| p.kind == PT_TLS) {
+        let align = t.align.max(1);
+        if !align.is_power_of_two() || align > 4096 || t.filesz > t.memsz || t.memsz > 1 << 20 {
+            return Err("bad PT_TLS segment".into());
+        }
+        let va = base
+            .checked_add(t.vaddr)
+            .ok_or("PT_TLS address overflows")?;
+        // 初始内容必须在已经装好的段里（映像里）
+        if t.filesz > 0 && asp.translate(va).is_none() {
+            return Err("PT_TLS is not inside a loaded segment".into());
+        }
+        tls = Some(Tls {
+            vaddr: va,
+            filesz: t.filesz,
+            memsz: t.memsz,
+            align,
+        });
+    }
     Ok(Loaded {
         entry: base + entry,
+        tls,
+        writable,
     })
 }
 
@@ -288,6 +331,7 @@ pub fn load_linux(img: &[u8], asp: &mut AddressSpace, dyn_base: u64) -> Result<L
             vaddr: u64_at(img, o + 16).ok_or("truncated program header")?,
             filesz: u64_at(img, o + 32).ok_or("truncated program header")?,
             memsz: u64_at(img, o + 40).ok_or("truncated program header")?,
+            align: u64_at(img, o + 48).ok_or("truncated program header")?,
         };
         ph.push(p);
     }

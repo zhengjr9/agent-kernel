@@ -54,6 +54,7 @@ mod svm;
 mod swap;
 mod sync;
 mod syscall;
+mod uproc;
 mod utimer;
 mod vcpu;
 mod vdso;
