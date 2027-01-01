@@ -1124,13 +1124,18 @@ fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     }
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let target = sched::cpu(0).apic_id;
     let before = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed);
     RUNNING.store(true, Ordering::SeqCst);
-    sched::spawn("l2-nmi", 1, Some(1), move || {
+    // guest 不绑 CPU（VMX 每个 CPU 都开着时、SVM 一直如此），调度器按每个 CPU 的队列放线程，
+    // 所以往最近一次进 guest 的那个 CPU 发，发送线程自己不绑 CPU，正好在那个 CPU 上时这一轮不发
+    sandbox::L2_RUN_CPU.store(usize::MAX, Ordering::Relaxed);
+    sched::spawn("l2-nmi", 1, None, move || {
         while RUNNING.load(Ordering::SeqCst) {
-            apic::send_nmi(target);
-            SENT.fetch_add(1, Ordering::Relaxed);
+            let c = sandbox::L2_RUN_CPU.load(Ordering::Relaxed);
+            if c < sched::ncpus() && c != sched::this_cpu() {
+                apic::send_nmi(sched::cpu(c).apic_id);
+                SENT.fetch_add(1, Ordering::Relaxed);
+            }
             sched::sleep_ms(2);
         }
     });
