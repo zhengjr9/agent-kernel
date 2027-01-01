@@ -24,6 +24,11 @@
 //! | 16 | fs_readdir | 路径, 长, buf, len | 字节数（每行一个名字，目录带 `/`） |
 //! | 17 | fs_chmod | 路径, 长, 权限 | 0 |
 //! | 18 | fs_chown | 路径, 长, uid, gid | 0（只有 root） |
+//! | 19–43 | 进程模型 | fork、exec、wait、clone、thread_exit、thread_join、fsbase、kill、sigaction、sigreturn、sigprocmask、pipe、open、close、lseek、dup2、fstat、getppid、nice、gettid、futex_wait、futex_wake、pause、sigpending、tkill | 见 uproc.rs |
+//! | 228 / 229 / 309 | clock_gettime / clock_getres / getcpu | 和 Linux 的编号一样（vDSO 算不了时的后备） | 见 uproc.rs |
+//!
+//! 0（exit，结束整个进程）、1 / 2（write / read 按进程的描述符表：0 标准输入、1 / 2 Pod 的日志，
+//! 别的是打开的文件和管道）、3、4、6 也在 uproc.rs 处理；这里只剩只碰一个进程的老调用（[`old_sys`]）。
 //!
 //! 文件系统调用的路径是 Pod 里的路径：落在节点磁盘上的卷（hostPath、local）直接走内核 VFS，
 //! 按 Pod 的 uid/gid 检查权限；其他路径（ConfigMap、PVC 这些控制面的卷）经 agent 的 file 工具，

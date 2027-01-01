@@ -573,7 +573,7 @@ docs/DESIGN.md             完整设计文档，含已覆盖和未覆盖的清�
 | 脚本 | 验证什么 |
 |---|---|
 | `cargo test --workspace` | VM、agent、协议和控制器的单元测试，包括模型客户端、SSE 解析、重试、MCP 和 harness |
-| `scripts/kernel-test.sh` | 49 项，测内核本身：内存大小、帧分配器和页表、每次开机都变的 KASLR 布局（`nokaslr` 时固定）、用户态 ELF Pod 的输出和退出码、26 项的进程模型自检（fork、exec、wait、管道、描述符、带 TLS 的线程、futex、信号、vDSO）和按 nice 的 CPU 份额、只碰进程自己的系统调用不拿节点 agent 的大锁、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
+| `scripts/kernel-test.sh` | 52 项，测内核本身：内存大小、帧分配器和页表、每次开机都变的 KASLR 布局（`nokaslr` 时固定）、用户态 ELF Pod 的输出和退出码、26 项的进程模型自检（fork、exec、wait、管道、描述符、带 TLS 的线程、futex、信号、vDSO）、按 nice 的 CPU 份额和删 Pod 时先收到的 SIGTERM、只碰进程自己的系统调用不拿节点 agent 的大锁、写内核内存的进程被杀而节点照常运行、系统调用、virtio-rng、ACPI 关机和重启、崩溃转储和崩溃记录、写到一半杀掉 QEMU 再挂载、v1 磁盘迁移、经 hostPath 的目录和权限，有 `/dev/vhost-vsock` 时还测 vsock 链路 |
 | `scripts/smoke.sh` | 149 项：QEMU 内核节点上的 Kubernetes API 全链路，含认证、RBAC、持久化、重启、落盘的卷、L2 Pod、加密的跨宿主机 Pod 网络、原始 TCP、UDP、NodePort 和终端 |
 | `scripts/podnet-crypto-test.sh` | 23 项，不用 QEMU 检查叠加网络的加密：线上没有明文、重放和篡改的包被丢掉、密钥不对的进不来、换密钥一帧不丢 |
 | `scripts/netns-test.sh` | 49 项，两台“宿主机”上的两个 QEMU 内核节点：Pod 自己的网络命名空间（服务方和 NetworkPolicy 看到的是 Pod 自己的源地址、同一节点上用同一个端口、自己的回环）、经覆盖网络的 IPv6 Pod 间 http、TCP、UDP 和 ping、双栈和只要 IPv6 的 Service、AAAA 和 `ip6.arpa`、IPv6 的 EndpointSlice、IPv6 的 `ipBlock`，以及 LoadBalancer 的分配、转发（TCP 和 UDP）、`Local` 和 `Cluster`、释放和 `<pending>` |

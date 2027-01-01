@@ -573,7 +573,7 @@ docs/DESIGN.md             完全な設計文書（中国語）。対応済み�
 | スクリプト | 確かめること |
 |---|---|
 | `cargo test --workspace` | VM、エージェント、プロトコル、コントローラのユニットテスト（モデルのクライアント、SSE の解析、リトライ、MCP、ハーネスを含む） |
-| `scripts/kernel-test.sh` | 49 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、起動のたびに変わる KASLR の配置（`nokaslr` では固定）、ユーザーモード ELF Pod の出力と終了コード、26 項目のプロセスモデルの自己テスト（fork、exec、wait、パイプ、ディスクリプタ、TLS 付きスレッド、futex、シグナル、vDSO）と nice による CPU の配分、プロセス内で完結するシステムコールがノードエージェントの大きなロックを取らないこと、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
+| `scripts/kernel-test.sh` | 52 項目でカーネル自体を確認：メモリサイズ、フレームアロケータとページング、起動のたびに変わる KASLR の配置（`nokaslr` では固定）、ユーザーモード ELF Pod の出力と終了コード、26 項目のプロセスモデルの自己テスト（fork、exec、wait、パイプ、ディスクリプタ、TLS 付きスレッド、futex、シグナル、vDSO）、nice による CPU の配分と Pod 削除時の SIGTERM、プロセス内で完結するシステムコールがノードエージェントの大きなロックを取らないこと、カーネルのメモリに書くプロセスの強制終了とノードの継続、システムコール、virtio-rng、ACPI の電源断と再起動、クラッシュダンプとクラッシュ記録、書き込み途中での QEMU 停止と再マウント、v1 ディスクの移行、hostPath 越しのディレクトリと権限。`/dev/vhost-vsock` があれば vsock リンクも |
 | `scripts/smoke.sh` | 149 項目：QEMU 上のカーネルノードで Kubernetes API の全経路。認証、RBAC、永続化、再起動、ディスク上のボリューム、L2 Pod、暗号化されたホスト間の Pod ネットワーク、生の TCP、UDP、NodePort、端末を含みます |
 | `scripts/podnet-crypto-test.sh` | 23 項目：QEMU なしでオーバーレイの暗号化を確認。経路上に平文がないこと、リプレイや改ざんしたパケットの破棄、違う鍵のホストの締め出し、フレームを失わない鍵の入れ替え |
 | `scripts/netns-test.sh` | 49 項目：2 台の「ホスト」上の 2 つの QEMU カーネルノードで、Pod 自身のネットワーク名前空間（サーバーと NetworkPolicy から見える Pod 自身の送信元アドレス、同じノードでの同じポート、専用のループバック）、オーバーレイ越しの IPv6 での Pod 間 http・TCP・UDP・ping、デュアルスタックと IPv6 だけの Service、AAAA と `ip6.arpa`、IPv6 の EndpointSlice、IPv6 の `ipBlock`、LoadBalancer の割り当て・転送（TCP と UDP）・`Local` と `Cluster`・解放と `<pending>` |

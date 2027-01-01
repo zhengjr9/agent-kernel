@@ -282,7 +282,10 @@ pod term "  terminationGracePeriodSeconds: 3
   binary: /bin/proctest
   args: [term, /data/term.txt]
 $BINVOL"
-wait_for "a pod waiting for SIGTERM runs" 60 has "waiting for SIGTERM" $A logs term
+# 跑着的 binary Pod 的输出不实时送：看节点日志里第二个 proctest 起来了，再给它一点时间装好处理函数
+started2() { [[ $(tr -d '\r' <"$OUT/ktest.log" | grep -c '/bin/proctest started') -ge 2 ]]; }
+wait_for "a pod waiting for SIGTERM runs" 60 started2
+sleep 2
 $A delete pod term >/dev/null
 gone() { ! $A get pod "$1" >/dev/null 2>&1; }
 wait_for "the deleted pod goes away" 60 gone term
