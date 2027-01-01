@@ -8,7 +8,7 @@
 //!   进程的页表里没有直接映射；堆扩展先在 512 GiB 以下（退回到堆上的栈要按别名地址交给 CPU）。
 //!
 //! 栈溢出本身（踩到保护区，变成双重错误、报“内核栈溢出”）是 `crashtest=kstack`，脚本在大内存上也跑一遍。
-use crate::paging::{self, ALIAS, ALIAS_SPAN, DIRECT_MAX, KSTACK_SPAN, KSTACK_VA};
+use crate::paging::{self, ALIAS_SPAN, DIRECT_MAX, KSTACK_SPAN};
 use crate::{kstack, mm};
 use alloc::format;
 use alloc::vec::Vec;
@@ -47,20 +47,21 @@ pub fn run(regions: &[crate::pvh::Region], more: bool) {
 }
 
 fn layout(t: &mut Tally) {
-    let (b, e) = (kstack::BASE, kstack::BASE + kstack::SIZE);
+    let (b, e) = (kstack::base(), kstack::base() + kstack::SIZE);
+    let (kv, alias) = (paging::kstack_va(), paging::alias_base());
     t.check(
         "kernel stack area is in its own higher-half PML4 slot, apart from the direct map and the alias",
-        b == KSTACK_VA
-            && e <= KSTACK_VA + KSTACK_SPAN
-            && b >= ALIAS + ALIAS_SPAN
+        b >= kv
+            && e <= kv + KSTACK_SPAN
+            && (e <= alias || b >= alias + ALIAS_SPAN)
             && b > DIRECT_MAX
             && paging::alias(b) == b
             && paging::unalias(b) == b,
         &format!(
-            "stacks {b:#x}..{e:#x}, direct map 0..{:#x} (ram top {:#x}), alias {ALIAS:#x}..{:#x}",
+            "stacks {b:#x}..{e:#x}, direct map 0..{:#x} (ram top {:#x}), alias {alias:#x}..{:#x}",
             DIRECT_MAX,
             mm::top(),
-            ALIAS + ALIAS_SPAN
+            alias + ALIAS_SPAN
         ),
     );
 }
@@ -87,7 +88,7 @@ fn stacks(t: &mut Tally) {
                 && paging::translate_raw(a.cr3(), low - 4096).is_none()
         });
         if kstack::guarded(s)
-            && (KSTACK_VA..KSTACK_VA + KSTACK_SPAN).contains(&top)
+            && (paging::kstack_va()..paging::kstack_va() + KSTACK_SPAN).contains(&top)
             && mapped
             && guard
             && same
@@ -118,7 +119,7 @@ fn stacks(t: &mut Tally) {
     let rsp = RSP.load(Ordering::SeqCst);
     t.check(
         "a kernel thread runs on a guarded stack; no stack fell back to the heap",
-        (kstack::BASE..kstack::BASE + kstack::SIZE).contains(&rsp)
+        (kstack::base()..kstack::base() + kstack::SIZE).contains(&rsp)
             && kstack::HEAP_FALLBACKS.load(Ordering::Relaxed) == 0
             && fallbacks == 0,
         &format!(

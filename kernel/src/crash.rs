@@ -116,13 +116,20 @@ macro_rules! out {
 fn frame(i: usize, a: u64) {
     // 返回地址按 a - 1 查（调用的是不返回的函数时，返回地址正好是下一个函数的开头）
     let look = if i > 0 { a.saturating_sub(1) } else { a };
-    match symbolize(look).filter(|_| a != 0) {
+    // 在别名上执行的代码（入口桩）：减去 KASLR 挑的别名基址，就是映像里的地址，符号表照样能用
+    let img = crate::paging::unalias(look);
+    let shown = if img != look {
+        alloc::format!("{a:#x} (image {:#x})", img + (a - look))
+    } else {
+        alloc::format!("{a:#x}")
+    };
+    match symbolize(img).filter(|_| a != 0) {
         Some((name, off)) => {
             let off = off + (a - look);
             let n = if name.len() > 100 { &name[..100] } else { name };
-            out!("      #{i} {a:#x} {n}+{off:#x}\n")
+            out!("      #{i} {shown} {n}+{off:#x}\n")
         }
-        None => out!("      #{i} {a:#x}\n"),
+        None => out!("      #{i} {shown}\n"),
     }
 }
 
@@ -176,6 +183,22 @@ fn finish(code: u8) -> ! {
     crate::io::halt_forever()
 }
 
+/// 崩溃记录里记下 KASLR 的布局（别名和内核栈区的基址、相对固定布局的偏移）：高半区的地址减去它就能对上
+/// 映像和符号表（映像本身不重定位）
+fn kaslr_line() {
+    let (sa, sk) = crate::paging::kaslr_slide();
+    out!(
+        "    kaslr: {} alias {:#x} (slide {sa:#x}), kernel stacks {:#x} (slide {sk:#x})\n",
+        if crate::paging::kaslr_on() {
+            "on"
+        } else {
+            "off"
+        },
+        crate::paging::alias_base(),
+        crate::kstack::base()
+    );
+}
+
 /// 内核态 CPU 异常（idt.rs 调过来）。
 pub fn exception(f: &Frame) -> ! {
     begin();
@@ -187,6 +210,7 @@ pub fn exception(f: &Frame) -> ! {
         f.error,
         if f.cs & 3 == 3 { "user" } else { "kernel" }
     );
+    kaslr_line();
     // 入口栈（中转栈、IST 栈）是别名地址：按低地址找保护页
     let gcr2 = crate::paging::unalias(cr2);
     let grsp = crate::paging::unalias(f.rsp);
@@ -286,6 +310,7 @@ pub fn panic(info: &core::panic::PanicInfo) -> ! {
         "\n!!! kernel panic on cpu {}: {info}\n",
         crate::sched::this_cpu()
     );
+    kaslr_line();
     let (rbp, rsp): (u64, u64);
     unsafe {
         core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) rbp, out(reg) rsp, options(nomem, nostack));

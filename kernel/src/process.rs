@@ -75,8 +75,13 @@ global_asm!(
     push r15
     mov gs:[{krsp}], rsp
     mov gs:[{ctx}], rdi
-    movabs rax, 0xFFFF800000000000
+    // 别名的基址（KASLR 每次开机随机，paging.rs 的 AK_ALIAS_BASE；这时 CR3 还是内核的）。
+    // 线程栈一般在内核栈区（高半区，两张页表里地址一样），退回到堆上的栈（低地址）才换成别名
+    mov rax, qword ptr [rip + AK_ALIAS_BASE]
+    bt rsp, 63
+    jc 76f
     or rsp, rax
+76:
     lea rcx, [rip + 77f]
     or rcx, rax
     jmp rcx

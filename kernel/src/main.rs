@@ -344,6 +344,34 @@ extern "C" {
     static ak_early_nmis: u64;
 }
 
+/// 启动最早的时候（还没有堆，直接读 PVH 的 start_info）命令行里有没有 `word` 这个参数
+fn early_arg(start_info: u64, word: &[u8]) -> bool {
+    let cmdline = unsafe { core::ptr::read_volatile((start_info + 24) as *const u64) };
+    if cmdline == 0 || cmdline >= 1 << 30 {
+        return false;
+    }
+    // 还没有堆：按词比较，不分配
+    let (mut start, mut i) = (0u64, 0u64);
+    loop {
+        let c = unsafe { core::ptr::read_volatile((cmdline + i) as *const u8) };
+        if c == 0 || c == b' ' || i >= 4096 {
+            let n = i - start;
+            if n == word.len() as u64
+                && (0..n).all(|k| unsafe {
+                    core::ptr::read_volatile((cmdline + start + k) as *const u8) == word[k as usize]
+                })
+            {
+                return true;
+            }
+            if c == 0 || i >= 4096 {
+                return false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
 /// 命令行有 `earlynmi=1` 时（直接读 PVH 的 start_info，这时还没有堆）经 xAPIC 的 ICR 给自己发一个 NMI，
 /// 等临时 IDT 的处理计上数。启动页表把 APIC 那 2 MiB 映射成了不可缓存（boot.rs）。
 fn early_nmi_test(start_info: u64) -> bool {
@@ -388,6 +416,10 @@ fn early_nmi_test(start_info: u64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
+    // KASLR：装 GDT / IDT 之前（它们按别名地址装）用随机数挑别名和内核栈区的位置；`nokaslr` 关掉
+    let nokaslr = early_arg(start_info, b"nokaslr");
+    rng::init();
+    let (kaslr_alias, kaslr_stacks) = paging::kaslr_init(nokaslr);
     // GS 基址指向每 CPU 数据（调度器、锁都靠它），所以最先做
     // 先换上带 TSS 和用户态段的 GDT（重新装段寄存器会清掉 GS 基址），再把 GS 基址指向每 CPU 数据
     // （调度器、锁、系统调用入口都靠它）
@@ -399,6 +431,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     println!(
         "ak-kernel {} — AI Native Agent kernel (x86_64)",
         env!("CARGO_PKG_VERSION")
+    );
+    let (sa, sk) = paging::kaslr_slide();
+    println!(
+        "[kaslr] {}: alias {kaslr_alias:#x} (slide {sa:#x}), kernel stacks {kaslr_stacks:#x} (slide {sk:#x})",
+        if nokaslr { "off (nokaslr)" } else { "on" }
     );
     // 测试：装 IDT 之前给自己发一个 NMI（boot.rs 的临时 IDT 接住它）
     let early_test = early_nmi_test(start_info);

@@ -7,7 +7,7 @@
 //! 崩溃处理按 CR2 报“内核栈溢出”并写崩溃记录，
 //! 而不是悄悄踩坏内存或者三重错误重启。
 //!
-//! 区间是高半区 PML4 第 257 项（[`BASE`] = `0xFFFF_8080_0000_0000`，paging.rs 的 `KSTACK_VA`），
+//! 区间在高半区的一个 PML4 项里（[`base`]：不开 KASLR 时是第 257 项的 `0xFFFF_8080_0000_0000`，开了以后每次开机随机），
 //! 和物理内存的直接映射分开（像 Linux 的 vmalloc 区和直接映射分开一样），所以多大的内存都有保护页
 //! （以前栈区在恒等映射里的 448 GiB 处，内存超过 448 GiB 的机器上只好退回到堆上）。
 //! 这一项有自己的一张 PDPT，进程的页表也抄这一项，所以栈在内核和用户的 CR3 下是同一个地址：
@@ -22,8 +22,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// 栈区的起点（PML4 第 257 项）和大小（64 GiB，13 万多个槽；这一项有 512 GiB，用前 64 GiB）
-pub const BASE: u64 = crate::paging::KSTACK_VA;
+/// 栈区的起点（KASLR：高半区随机的一项里再随机偏移若干 GiB，`nokaslr` 时是第 257 项的开头）和大小
+///（64 GiB，13 万多个槽；这一项有 512 GiB）
+pub fn base() -> u64 {
+    crate::paging::kstack_base()
+}
 pub const SIZE: u64 = 64 << 30;
 const _: () = assert!(SIZE <= crate::paging::KSTACK_SPAN);
 /// 每个槽 512 KiB：上面最多 256 KiB 是栈，下面至少 256 KiB 是保护区
@@ -55,7 +58,7 @@ impl Stack {
     /// 栈顶（16 字节对齐，栈往下长）
     pub fn top(&self) -> u64 {
         match self {
-            Stack::Guarded { slot, .. } => BASE + (slot + 1) * SLOT,
+            Stack::Guarded { slot, .. } => base() + (slot + 1) * SLOT,
             Stack::Heap(b) => (b.as_ptr() as u64 + b.len() as u64) & !15,
         }
     }
@@ -80,7 +83,7 @@ pub fn alloc(bytes: usize) -> Stack {
         }
         if (p.next + 1) * SLOT <= SIZE {
             let slot = p.next;
-            let top = BASE + (slot + 1) * SLOT;
+            let top = base() + (slot + 1) * SLOT;
             let mut ok = true;
             for i in 0..pages {
                 let Some(pa) = crate::mm::alloc_zeroed() else {
@@ -123,7 +126,7 @@ pub fn alloc_forever(bytes: usize) -> u64 {
 /// 一个地址是不是某块内核栈下面的保护区（缺页诊断用）。
 pub fn in_guard(va: u64) -> bool {
     let used = USED.load(Ordering::Acquire);
-    if !(BASE..BASE + used * SLOT).contains(&va) {
+    if !(base()..base() + used * SLOT).contains(&va) {
         return false;
     }
     // 槽内偏移在栈的部分以下就是保护区（每个槽至少一半是保护区；具体映射了多少页

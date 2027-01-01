@@ -166,6 +166,8 @@ ak_early_nmis:
 early_idt:
     .skip 48
     .balign 4096
+    // KASLR 在开机最早的时候往这里补随机挑的别名项（paging.rs 的 kaslr_init）
+    .global boot_pml4
 boot_pml4:
     .skip 4096
 boot_pdpt:

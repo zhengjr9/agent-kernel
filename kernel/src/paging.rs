@@ -77,28 +77,110 @@ pub const fn swap_pte(slot: u64) -> u64 {
 /// 用户地址空间的范围：64 KiB 到 128 TiB（整个低半区；最低的 64 KiB 不映射，和 Linux 的 mmap_min_addr 一样）
 pub const USER_BASE: u64 = 0x0000_0000_0001_0000;
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
-/// 内核低 512 GiB（恒等映射的第一个 PML4 项）的高半区别名：PML4 第 256 项
-pub const ALIAS: u64 = 0xFFFF_8000_0000_0000;
-const ALIAS_SLOT: usize = 256;
+/// 内核低 512 GiB（恒等映射的第一个 PML4 项）的高半区别名：不开 KASLR 时是 PML4 第 256 项
+/// （[`ALIAS_DEFAULT`]），开了以后每次开机在高半区随机挑一项（[`kaslr_init`]），地址在 [`alias_base`]
+pub const ALIAS_DEFAULT: u64 = 0xFFFF_8000_0000_0000;
+const ALIAS_SLOT_DEFAULT: usize = 256;
 /// 别名覆盖的范围：低 512 GiB
 pub const ALIAS_SPAN: u64 = 512 << 30;
-/// 内核栈区：PML4 第 257 项，512 GiB（kstack.rs）
-pub const KSTACK_SLOT: usize = 257;
-pub const KSTACK_VA: u64 = 0xFFFF_0000_0000_0000 | ((KSTACK_SLOT as u64) << 39);
+/// 内核栈区：不开 KASLR 时是 PML4 第 257 项起的 512 GiB（kstack.rs），开了以后是随机的一项、
+/// 项里再随机偏移若干 GiB（[`kstack_base`]）
+const KSTACK_SLOT_DEFAULT: usize = 257;
+pub const KSTACK_DEFAULT: u64 = 0xFFFF_0000_0000_0000 | ((KSTACK_SLOT_DEFAULT as u64) << 39);
 pub const KSTACK_SPAN: u64 = 512 << 30;
 /// 直接映射（恒等映射）最多到这里：四级页表的低半区，128 TiB
 pub const DIRECT_MAX: u64 = USER_TOP;
+/// 高半区的起点（用户程序碰到这以上的地址都是“内核地址”）
+pub const HIGH_HALF: u64 = 0xFFFF_8000_0000_0000;
 
-/// 低地址（< 512 GiB）的别名；内核栈区的地址（第 257 项）在两张页表里本来就一样，原样返回：CPU 在用户的 CR3 下也要访问的东西（IDT、GDT、TSS、入口栈、入口代码、
-/// 每 CPU 数据）都用这个地址。
-pub const fn alias(a: u64) -> u64 {
-    a | ALIAS
+/// 别名的基址（入口汇编按 RIP 相对地址读它：process.rs 的 ENTER_USER）
+#[no_mangle]
+pub static mut AK_ALIAS_BASE: u64 = ALIAS_DEFAULT;
+static mut ALIAS_SLOT: usize = ALIAS_SLOT_DEFAULT;
+static mut KSTACK_SLOT: usize = KSTACK_SLOT_DEFAULT;
+/// 内核栈区在它那一项里的偏移（GiB 对齐）
+static mut KSTACK_OFF: u64 = 0;
+/// KASLR 开着（`nokaslr` 关掉）
+static KASLR_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 别名的基址（512 GiB 对齐）
+#[inline]
+pub fn alias_base() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(AK_ALIAS_BASE)) }
+}
+
+/// 内核栈区那一项的起点（PML4 项对齐，512 GiB）
+pub fn kstack_va() -> u64 {
+    0xFFFF_0000_0000_0000 | ((unsafe { KSTACK_SLOT } as u64) << 39)
+}
+
+/// 内核栈区真正用的起点（kstack.rs 的 `base()`）：那一项里再偏移 KSTACK_OFF
+pub fn kstack_base() -> u64 {
+    kstack_va() + unsafe { KSTACK_OFF }
+}
+
+/// KASLR：开机时（还在启动页表上、装 GDT / IDT 之前）用内核的随机数发生器在高半区挑两项放别名和内核栈区，
+/// 栈区在它那一项里再随机偏移若干 GiB（前 64 GiB 用来放栈，见 kstack.rs）。启动页表（boot.rs 的
+/// `boot_pml4`）里补上新的别名项，之后 GDT、IDT、TSS、每 CPU 数据、SYSCALL 入口都按新的别名地址给 CPU。
+/// 内核映像本身在恒等映射里、不在用户的页表里，不重定位；用户的页表里能看到的内核地址只有这两项，
+/// 所以从用户态（包括侧信道）猜内核的入口代码、IDT、每 CPU 数据和栈要猜这两个随机数。
+/// `off` 为 true（命令行 `nokaslr`）时用固定的第 256、257 项。返回 (别名基址, 栈区基址)。
+pub fn kaslr_init(off: bool) -> (u64, u64) {
+    if !off {
+        let r = crate::rng::u64();
+        // 高半区 256 项里挑：别名一项、栈区另一项
+        let a = 256 + (r & 255) as usize;
+        let mut k = 256 + ((r >> 8) & 255) as usize;
+        if k == a {
+            k = 256 + ((k - 256 + 1) & 255);
+        }
+        // 栈区用 64 GiB，在 512 GiB 的项里按 GiB 偏移 0..448
+        let off = ((r >> 16) % (((KSTACK_SPAN - crate::kstack::SIZE) >> 30) + 1)) << 30;
+        unsafe {
+            ALIAS_SLOT = a;
+            KSTACK_SLOT = k;
+            KSTACK_OFF = off;
+            AK_ALIAS_BASE = 0xFFFF_0000_0000_0000 | ((a as u64) << 39);
+            // 启动页表：新的别名项指向同一张 PDPT（第 0 项的）
+            let bp = core::ptr::addr_of_mut!(boot_pml4) as *mut u64;
+            let low = core::ptr::read_volatile(bp);
+            core::ptr::write_volatile(bp.add(a), low);
+            asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack));
+        }
+        KASLR_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    (alias_base(), kstack_base())
+}
+
+/// 开着 KASLR 吗
+pub fn kaslr_on() -> bool {
+    KASLR_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// 和固定布局比的偏移（崩溃记录、启动日志用）：(别名的偏移, 栈区的偏移)
+pub fn kaslr_slide() -> (u64, u64) {
+    (
+        alias_base() - ALIAS_DEFAULT,
+        kstack_base().wrapping_sub(KSTACK_DEFAULT),
+    )
+}
+
+/// 低地址（< 512 GiB）的别名；内核栈区的地址（两张页表里本来就一样）原样返回：CPU 在用户的 CR3 下也要访问的东西
+/// （IDT、GDT、TSS、入口栈、入口代码、每 CPU 数据）都用这个地址。
+#[inline]
+pub fn alias(a: u64) -> u64 {
+    if a < ALIAS_SPAN {
+        a | alias_base()
+    } else {
+        a
+    }
 }
 
 /// 别名地址 → 低地址（缺页诊断用；不是别名的原样返回）
-pub const fn unalias(a: u64) -> u64 {
-    if a >= ALIAS && a < ALIAS + (512 << 30) {
-        a - ALIAS
+pub fn unalias(a: u64) -> u64 {
+    let b = alias_base();
+    if a >= b && a < b + ALIAS_SPAN {
+        a - b
     } else {
         a
     }
@@ -121,6 +203,8 @@ static mut KPT: [Table; LOW_PT] = [const { Table([0; 512]) }; LOW_PT];
 static mut KSPDPT: Table = Table([0; 512]);
 
 extern "C" {
+    /// 启动页表的 PML4（boot.rs）
+    static mut boot_pml4: u8;
     static __text_start: u8;
     static __text_end: u8;
     static __rodata_end: u8;
@@ -212,7 +296,7 @@ pub fn init(regions: &[Region]) {
         let pds = &mut *core::ptr::addr_of_mut!(KPD);
         let pts = &mut *core::ptr::addr_of_mut!(KPT);
         pml4.0[0] = pdpt.0.as_ptr() as u64 | P | W;
-        // 高半区别名：同一张 PDPT
+        // 高半区别名：同一张 PDPT（哪一项由 KASLR 定）
         pml4.0[ALIAS_SLOT] = pdpt.0.as_ptr() as u64 | P | W;
         // 内核栈区：自己的 PDPT（下面的 PD / PT 由 kstack.rs 按需从帧分配器拿）
         pml4.0[KSTACK_SLOT] = core::ptr::addr_of!(KSPDPT) as u64 | P | W;
@@ -416,7 +500,7 @@ unsafe fn map_kernel_2m(pa: u64, extra: u64) -> bool {
 /// 中间几级表从帧分配器拿。只给 kstack.rs 用，那里的映射建好后不再拆，所以不用做 TLB 击落。
 /// `va` 不在栈区里或者已经映射过时返回 false。
 pub fn map_kernel_page(va: u64, pa: u64) -> bool {
-    if !(KSTACK_VA..KSTACK_VA + KSTACK_SPAN).contains(&va) || va % PAGE != 0 {
+    if !(kstack_va()..kstack_va() + KSTACK_SPAN).contains(&va) || va % PAGE != 0 {
         return false;
     }
     unsafe {

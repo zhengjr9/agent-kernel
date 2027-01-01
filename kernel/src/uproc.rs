@@ -303,15 +303,17 @@ pub fn run(spec: &ProcSpec, host: &mut dyn Host) -> Result<Exec, String> {
         Err(SpawnErr::Bad(e)) => {
             return Ok(sc::done(String::new(), Err(format!("exec: {e}")), 0, 126))
         }
-        Err(SpawnErr::OverLimit) => return Ok(sc::done(
-            String::new(),
-            Err(format!(
+        Err(SpawnErr::OverLimit) => {
+            return Ok(sc::done(
+                String::new(),
+                Err(format!(
                 "memory limit exceeded (OOMKilled): the program needs more than {} KiB to start",
                 limit >> 10
             )),
-            0,
-            137,
-        )),
+                0,
+                137,
+            ))
+        }
         Err(SpawnErr::NoMemory) => {
             return Ok(sc::done(
                 String::new(),

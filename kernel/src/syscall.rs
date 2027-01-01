@@ -144,7 +144,7 @@ pub fn describe_fault(vector: u64, error: u64, cr2: u64) -> (String, i32) {
                 " (null pointer)"
             } else if cr2 < crate::paging::USER_BASE {
                 " (below user space)"
-            } else if cr2 >= crate::paging::ALIAS {
+            } else if cr2 >= crate::paging::HIGH_HALF {
                 // 进程的页表里内核只在高半区的别名上（见 paging.rs）
                 " (kernel memory)"
             } else if cr2 >= crate::paging::USER_TOP {
