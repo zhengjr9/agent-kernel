@@ -13,7 +13,7 @@
 #     每个地址空间自己的锁）：两边在重叠的时间里都在前进，节点日志里有系统调用、缺页是在这个 Pod 的另一个线程
 #     也在内核里的时候处理的（一把 Pod 锁时这不可能）；报告两个比一个快多少（AK_SMP_STRICT=1 时要求至少 1.4 倍）；
 #   - 一个 Pod 里的两个线程、两个进程同时做文件、管道和 socket 的系统调用（读写管道、AF_UNIX socketpair、/tmp 里的文件、
-#     lseek、fstat、dup、close、
+#     lseek、fstat、dup、close、mprotect、brk、
 #     pipe2，两个 worker 之间阻塞地读管道传计数）：九成以上在共享锁下处理，有一部分是在另一个线程也在内核里的时候
 #     处理的（描述符表、打开的文件、管道各有自己的锁），结果都对；
 #   - 两个 Pod 同时读写各自的 hostPath 文件（盘的请求在 VFS 的锁下、不拿大锁），内容都对。
@@ -262,7 +262,7 @@ kubectl logs intra-t | grep -q 'intra: 2 threads done, counter [1-9]' \
 
 echo "== one pod: two threads, and two processes, doing file, pipe and socket syscalls at the same time (per fd table / open file / pipe / socket locks)"
 # partest fileio：管道读写、AF_UNIX socketpair 的 write / read / sendto / recvfrom、/tmp 里的文件 pwrite / pread、lseek、
-# fstat、dup / close、fcntl、writev / readv、pipe2，
+# fstat、dup / close、fcntl、writev / readv、pipe2、mprotect、brk（进程的堆长一页再缩回去），
 # 两个 worker 每 64 轮在共用的管道上交换一个计数（阻塞的读）。这些系统调用都在共享锁下处理
 fwfield() { kubectl logs "$1" | grep "^fileio: worker $2 " | grep -oE "$3" | grep -oE '[0-9]+' | sed -n 1p; }
 fwinwin() {

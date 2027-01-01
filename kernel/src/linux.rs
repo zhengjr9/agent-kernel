@@ -2498,9 +2498,11 @@ fn count_par(sh: Sh) {
 // ------------------------------------------------------------------ 快路径（只拿 Pod 的共享锁）
 
 /// 快路径处理的系统调用：只碰线程自己的状态、自己的地址空间、futex 表的
-const FAST_NRS: [u64; 21] = [
+const FAST_NRS: [u64; 23] = [
     nr::MMAP,
     nr::MUNMAP,
+    nr::MPROTECT,
+    nr::BRK,
     nr::GETPID,
     nr::GETTID,
     nr::GETPPID,
@@ -2712,6 +2714,14 @@ fn fast_syscall(lp: LProc, n: u64, mode: &mut Mode) -> bool {
             None => return false,
         },
         nr::MUNMAP => match fast_munmap(lp, a, b) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::MPROTECT => match fast_mprotect(lp, a, b, d) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::BRK => match fast_brk(lp, a) {
             Some(r) => r,
             None => return false,
         },
@@ -2946,6 +2956,110 @@ fn fast_munmap(lp: LProc, a: u64, b: u64) -> Option<Result<i64, i32>> {
     refund(sh, before as i64 - m.asp.charged() as i64);
     m.lk.unlock();
     Some(Ok(0))
+}
+
+/// mprotect 的快路径：范围里全是匿名私有映射、地址空间里没有换出去的页时拿着地址空间的锁改区域和页表
+/// （权限变了、别的 CPU 上跑着同一个地址空间的线程时 TLB 击落）。别的返回 None（走慢路径）
+fn fast_mprotect(lp: LProc, a: u64, b: u64, d: u64) -> Option<Result<i64, i32>> {
+    if a % 4096 != 0 {
+        return Some(Err(EINVAL));
+    }
+    let prot = d as u32 & 7;
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return Some(Err(EACCES));
+    }
+    let end = a.saturating_add(b.div_ceil(4096) * 4096);
+    let m = lp.m();
+    m.lk.lock();
+    let simple = m.asp.swapped == 0
+        && !m.asp.has_swcache()
+        && m.vmas
+            .iter()
+            .filter(|v| v.start < end && a < v.end)
+            .all(|v| v.obj == 0 && !v.shared);
+    if !simple {
+        m.lk.unlock();
+        return None;
+    }
+    if !m.vmas.protect(a, end, prot) {
+        m.lk.unlock();
+        return Some(Err(ENOMEM));
+    }
+    let mut va = a;
+    let mut changed = false;
+    while va < end {
+        changed |= m.asp.set_prot(va, prot_flags(prot), prot != 0);
+        va += 4096;
+    }
+    if changed && m.refs > 1 {
+        crate::process::shootdown(m.asp.cr3());
+    }
+    m.lk.unlock();
+    Some(Ok(0))
+}
+
+/// brk 的快路径（拿着地址空间的锁）：往上长（不是严格记账时）只加区域；往回缩时要拆的页都是匿名私有、
+/// 没有换出去的页才在这里拆（和 munmap 的快路径一样先击落再放页）。别的返回 None
+fn fast_brk(lp: LProc, want: u64) -> Option<Result<i64, i32>> {
+    if swp::OVERCOMMIT.load(Ordering::Relaxed) == 2 {
+        return None;
+    }
+    let sh = lp.sh;
+    let m = lp.m();
+    m.lk.lock();
+    let r = (|| {
+        if want <= m.brk_start {
+            return Some(m.brk as i64);
+        }
+        let new_top = want.div_ceil(4096) * 4096;
+        let old_top = m.brk.div_ceil(4096) * 4096;
+        if new_top > old_top {
+            if new_top >= MMAP_BOTTOM
+                || m.vmas
+                    .iter()
+                    .any(|v| v.start < new_top && old_top < v.end && v.start >= old_top)
+            {
+                return Some(m.brk as i64);
+            }
+            if !swp::may_commit(sh, (new_top - old_top) / 4096) {
+                return Some(m.brk as i64);
+            }
+            let start = m.brk_start.div_ceil(4096) * 4096;
+            m.vmas.insert(start, new_top, PROT_READ | PROT_WRITE);
+        } else if new_top < old_top {
+            let simple = m.asp.swapped == 0
+                && !m.asp.has_swcache()
+                && m.vmas
+                    .iter()
+                    .filter(|v| v.start < old_top && new_top < v.end)
+                    .all(|v| v.obj == 0 && !v.shared);
+            if !simple {
+                return None;
+            }
+            let before = m.asp.charged();
+            let mut freed = Vec::new();
+            for (s, e) in m.vmas.remove(new_top, old_top) {
+                let mut va = s & !4095;
+                while va < e {
+                    if let Some(pa) = m.asp.unmap_keep(va) {
+                        freed.push(pa);
+                    }
+                    va += 4096;
+                }
+            }
+            if !freed.is_empty() && m.refs > 1 {
+                crate::process::shootdown(m.asp.cr3());
+            }
+            for pa in freed {
+                crate::mm::free(pa);
+            }
+            refund(sh, before as i64 - m.asp.charged() as i64);
+        }
+        m.brk = want;
+        Some(want as i64)
+    })();
+    m.lk.unlock();
+    r.map(Ok)
 }
 
 /// 用户态缺页的快路径（拿着共享锁进来）：区域里的匿名私有页第一次碰（补一页清零的）、写时复制的页第一次写

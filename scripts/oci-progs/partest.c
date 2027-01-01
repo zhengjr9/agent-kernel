@@ -22,7 +22,8 @@
  *   partest fileio MS WORKERS threads|procs
  *       和 intra 一样几个线程或者几个 fork 出来的进程同时跑 MS 毫秒，每一轮做一串文件和管道的系统调用：
  *       往自己的管道写 64 字节再读回来比较、在自己的 AF_UNIX socketpair 上 write / read 或者 sendto / recvfrom 一下、
- *       在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、
+ *       在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、mprotect（只读 / 读写来回换）、brk（进程的堆
+ *       长一页再缩回去）、
  *       fstat、dup 再 close、fcntl(F_GETFL)、每 8 轮 writev / readv 一次、每 64 轮建一对新管道再关掉；
  *       两个 worker 时每 64 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
 #define _GNU_SOURCE
@@ -325,6 +326,8 @@ static void fileio_loop(struct iarg *a) {
   int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
   CHECK(fd >= 0, "open %s", path);
   char buf[512], back[512];
+  char *pg = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(pg != MAP_FAILED, "mmap");
   long t_stop = a->t0 + a->ms;
   long i, xch = 0, expect = 0;
   int me = a->id, peer_in = (me + nfio - 1) % nfio;
@@ -381,6 +384,21 @@ static void fileio_loop(struct iarg *a) {
       int q[2];
       CHECK(pipe2(q, O_CLOEXEC) == 0 && close(q[0]) == 0 && close(q[1]) == 0, "pipe2");
     }
+    /* mprotect 在只读和读写之间来回换、写得进去；brk：进程各自的堆往上长一页、写一下、再缩回去
+       （线程共用一个堆，只问一下现在的位置） */
+    if ((i & 15) == 0) {
+      int rw = (i & 16) != 0;
+      CHECK(mprotect(pg, 4096, rw ? PROT_READ | PROT_WRITE : PROT_READ) == 0, "mprotect");
+      if (rw) pg[i % 4096] = (char)i;
+    }
+    if ((i & 31) == 0) {
+      char *cur = (char *)syscall(SYS_brk, 0);
+      if (a->adds < 0) {
+        CHECK((char *)syscall(SYS_brk, cur + 4096) == cur + 4096, "brk grow");
+        cur[100] = 1;
+        CHECK((char *)syscall(SYS_brk, cur) == cur, "brk shrink");
+      }
+    }
   }
   a->iters = i;
   close(fd);
@@ -415,6 +433,8 @@ static int fileio_main(long ms, int workers, int procs) {
     as[k].t0 = t0;
     as[k].rt0 = rt0;
     as[k].ms = ms;
+    /* adds < 0：这个 worker 是单独的进程（可以动自己的堆） */
+    as[k].adds = procs ? -1 : 0;
   }
   if (procs) {
     pid_t pids[8];
