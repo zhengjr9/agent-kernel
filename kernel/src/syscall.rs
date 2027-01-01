@@ -24,7 +24,7 @@
 //! | 16 | fs_readdir | 路径, 长, buf, len | 字节数（每行一个名字，目录带 `/`） |
 //! | 17 | fs_chmod | 路径, 长, 权限 | 0 |
 //! | 18 | fs_chown | 路径, 长, uid, gid | 0（只有 root） |
-//! | 19–43 | 进程模型 | fork、exec、wait、clone、thread_exit、thread_join、fsbase、kill、sigaction、sigreturn、sigprocmask、pipe、open、close、lseek、dup2、fstat、getppid、nice、gettid、futex_wait、futex_wake、pause、sigpending、tkill | 见 uproc.rs |
+//! | 19–44 | 进程模型 | fork、exec、wait、clone、thread_exit、thread_join、fsbase、kill、sigaction、sigreturn、sigprocmask、pipe、open、close、lseek、dup2、fstat、getppid、nice、gettid、futex_wait、futex_wake、pause、sigpending、tkill、fsync | 见 uproc.rs |
 //! | 228 / 229 / 309 | clock_gettime / clock_getres / getcpu | 和 Linux 的编号一样（vDSO 算不了时的后备） | 见 uproc.rs |
 //!
 //! 0（exit，结束整个进程）、1 / 2（write / read 按进程的描述符表：0 标准输入、1 / 2 Pod 的日志，

@@ -54,6 +54,8 @@ pub const SYS_FUTEX_WAKE: u64 = 40;
 pub const SYS_PAUSE: u64 = 41;
 pub const SYS_SIGPENDING: u64 = 42;
 pub const SYS_TKILL: u64 = 43;
+/// 把文件写回节点磁盘（akfs 是回写缓存：不 fsync 的话最多 5 秒后才落盘）
+pub const SYS_FSYNC: u64 = 44;
 /// vDSO 算不了的时钟（进程 / 线程的 CPU 时间）走它：编号和 Linux 的 clock_gettime 一样
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 
@@ -97,6 +99,7 @@ pub const EBADF: i64 = 9;
 pub const ECHILD: i64 = 10;
 pub const EAGAIN: i64 = 11;
 pub const EPIPE: i64 = 32;
+pub const EINVAL: i64 = 22;
 pub const ETIMEDOUT: i64 = 110;
 
 /// 原始系统调用。
@@ -729,6 +732,10 @@ pub fn open(path: &str, flags: u64, mode: u32) -> i64 {
 
 pub fn close(fd: i64) -> i64 {
     unsafe { syscall6(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0) }
+}
+
+pub fn fsync(fd: i64) -> i64 {
+    unsafe { syscall6(SYS_FSYNC, fd as u64, 0, 0, 0, 0, 0) }
 }
 
 pub fn lseek(fd: i64, off: i64, whence: u64) -> i64 {

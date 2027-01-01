@@ -1224,6 +1224,23 @@ impl Pod<'_, '_> {
                     _ => R::Val(-ESRCH),
                 }
             }
+            // fsync(fd)：节点磁盘的 akfs 是回写缓存，写下去的数据马上看得到，落盘要等 fsync、
+            // sync、5 秒的回写线程、卸载或关机；这里把这个文件的脏页写回（一个带日志的事务）
+            44 => {
+                let Some(fd) = self.procs.get(&pid).and_then(|p| p.fds.get(&(a as i32))) else {
+                    return R::Val(-EBADF);
+                };
+                let f = fd.f.borrow();
+                match &f.kind {
+                    Kind::Disk { full, cred, .. } => match crate::vfs::fsync(full, *cred) {
+                        Ok(()) => R::Val(0),
+                        Err(e) => R::Val(sc::errno(&e)),
+                    },
+                    // 控制面的卷关闭时整个写回去，这里没有要落盘的
+                    Kind::Remote { .. } => R::Val(0),
+                    Kind::Stdin | Kind::Log | Kind::PipeR(_) | Kind::PipeW(_) => R::Val(-EINVAL),
+                }
+            }
             // clock_gettime / clock_getres（Linux 的编号：vDSO 算不了的时钟走这里）
             228 => {
                 let ns = match a {

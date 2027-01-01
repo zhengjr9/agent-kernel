@@ -324,14 +324,26 @@ fn main(args: &[&str], _env: &[&str]) -> i32 {
     close(d);
     let fd = open(&path, O_APPEND | O_WRONLY, 0);
     write(fd as u64, b"gh");
+    let fs = fsync(fd);
     close(fd);
+    let fsp = match pipe(0) {
+        Ok((r, w)) => {
+            let x = fsync(w as i64);
+            close(r as i64);
+            close(w as i64);
+            x
+        }
+        Err(e) => e,
+    };
     let fd = open(&path, O_RDONLY, 0);
     let all = read_all(fd);
     let end = lseek(fd, 0, SEEK_END);
     close(fd);
     t.check(
-        "fd offsets, dup2, O_APPEND, fstat",
+        "fd offsets, dup2, O_APPEND, fstat, fsync",
         w == 6
+            && fs == 0
+            && fsp == -EINVAL
             && s == 2
             && n == 3
             && &b == b"cde"
@@ -341,7 +353,7 @@ fn main(args: &[&str], _env: &[&str]) -> i32 {
             && all == "abcdefgh"
             && end == 8,
         &format!(
-            "read {:?} then {:?}, size {size}, file {all:?}",
+            "read {:?} then {:?}, size {size}, file {all:?}, fsync {fs} / pipe {fsp}",
             core::str::from_utf8(&b).unwrap_or("?"),
             b2[0] as char
         ),
