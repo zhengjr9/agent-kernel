@@ -86,9 +86,11 @@ OTHER=ck-b; [[ $FIRST == ck-b ]] && OTHER=ck-a
 echo "    running on $FIRST"
 tid() { curl -s "http://$API/tasks" | python3 -c 'import json,sys; print(next(t["id"] for t in json.load(sys.stdin) if t["name"]=="l2-long"))'; }
 ckseq() { curl -s "http://$API/checkpoints/$(tid)" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("seq",0))' 2>/dev/null || echo 0; }
-# 两步做完（每步 2 次工具调用）以后、程序跑完以前杀掉节点
-step2() { [[ $(ckseq) -ge 4 ]]; }
-wait_for "the control plane has a checkpoint after step 2 from $FIRST" 120 step2
+# 检查点模式下每步 4 次调用（notify、kv!、sleep 和 node 也经 L1，各占一个编号）。第 2 步的 kv!（#6）做完以后
+# 杀掉节点：这时任务在算、在睡 4 秒，没有做了一半的有副作用的调用。早了会杀在 notify / kv! 的 BEGIN 和 DONE
+# 之间，控制面按“结果未知、不重做”让任务失败（这是该有的行为，不是这里要测的）
+step2() { [[ $(ckseq) -ge 6 ]]; }
+wait_for "the control plane has a checkpoint after step 2's kv! from $FIRST" 120 step2
 SEQ=$(ckseq)
 has '"phase":"Succeeded"' $A get pod l2-long && fail "the pod finished before its node could be killed (checkpoint seq $SEQ)"
 has "^[0-9]+ +1 +[0-9]+ +$FIRST" $A checkpoints && pass "akctl checkpoints shows the latest checkpoint from $FIRST (seq $SEQ)" || fail "checkpoints: $($A checkpoints)"
