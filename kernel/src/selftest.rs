@@ -586,30 +586,44 @@ fn valid(d: &[u8]) -> Option<u64> {
     (content(i) == d).then_some(i)
 }
 
+/// 回写的断电测试里一个日志文件的第 `i` 条记录（定长 12 字节）
+fn wb_record(i: u64) -> Vec<u8> {
+    format!("r{i:010}\n").into_bytes()
+}
+
+/// 拿着 VFS 的锁用根文件系统（后台的回写线程也会拿这把锁碰它）
+fn with_root<T>(f: impl FnOnce(&mut dyn crate::vfs::FileSystem) -> T) -> T {
+    crate::vfs::with_root(|r| f(r.expect("the disk is mounted")))
+}
+
 /// `fstest=write`：不停地改写一组文件、建删目录（脚本在中途杀掉 QEMU）；
 /// `fstest=check`：开机挂载（必要时重放日志）后做一致性检查，每个文件都必须是某一次完整写入的内容。
+/// `fstest=wb`：经回写缓存往 4 个日志文件里追加定长记录（每个文件每 7 条 fsync 一次，打出 fsync 过几条），
+/// 每 25 条写一个临时文件、改名盖掉 `/wb/cfg`（改名返回以后它一定是完整的新内容）；
+/// `fstest=wbcheck`：一致性检查，每个日志文件必须是从 0 开始连续的完整记录（某一次回写以后的样子），
+/// 打出每个文件有几条、cfg 是第几版（脚本和写的时候打出来的 fsync 过的条数比）。
 pub fn fs_crash_test(mode: &str, n: u64) -> ! {
-    let Some(root) = crate::vfs::root() else {
+    if crate::vfs::root().is_none() {
         crate::println!("[fstest] FAIL: no disk");
         crate::io::qemu_exit(0x11);
         crate::io::halt_forever()
-    };
+    }
     let c = Cred::ROOT;
     match mode {
         "write" => {
-            let _ = root.mkdir("/crash", 0o755, c, true);
+            let _ = with_root(|r| r.mkdir("/crash", 0o755, c, true));
             for i in 0..n {
                 let f = format!("/crash/f{}", i % 8);
-                if let Err(e) = root.write_file(&f, &content(i), c) {
+                if let Err(e) = with_root(|r| r.write_file(&f, &content(i), c)) {
                     crate::println!("[fstest] write {f}: {e}");
                 }
                 if i % 5 == 0 {
-                    let _ = root.mkdir(&format!("/crash/d{i}"), 0o700, c, false);
-                    let _ = root.write_file(&format!("/crash/d{i}/x"), &content(i), c);
+                    let _ = with_root(|r| r.mkdir(&format!("/crash/d{i}"), 0o700, c, false));
+                    let _ = with_root(|r| r.write_file(&format!("/crash/d{i}/x"), &content(i), c));
                 }
                 if i % 5 == 0 && i >= 10 {
-                    let _ = root.remove(&format!("/crash/d{}/x", i - 10), c);
-                    let _ = root.remove(&format!("/crash/d{}", i - 10), c);
+                    let _ = with_root(|r| r.remove(&format!("/crash/d{}/x", i - 10), c));
+                    let _ = with_root(|r| r.remove(&format!("/crash/d{}", i - 10), c));
                 }
                 crate::println!("[fstest] wrote {i}");
             }
@@ -617,12 +631,105 @@ pub fn fs_crash_test(mode: &str, n: u64) -> ! {
             crate::io::qemu_exit(0x10);
             crate::io::halt_forever()
         }
+        "wb" => {
+            let _ = with_root(|r| r.mkdir("/wb", 0o755, c, true));
+            for i in 0..n {
+                let k = i % 4;
+                let f = format!("/wb/f{k}");
+                let rec = i / 4;
+                if let Err(e) = with_root(|r| {
+                    r.write_at(
+                        &f,
+                        0,
+                        &wb_record(rec),
+                        ak_proto::akfs2::O_APPEND | ak_proto::akfs2::O_CREATE,
+                        0o644,
+                        c,
+                    )
+                }) {
+                    crate::println!("[fstest] write {f}: {e}");
+                }
+                if rec % 7 == 6 {
+                    match with_root(|r| r.fsync(&f, c)) {
+                        Ok(()) => crate::println!("[fstest] synced f{k} {}", rec + 1),
+                        Err(e) => crate::println!("[fstest] fsync {f}: {e}"),
+                    }
+                }
+                if i % 25 == 24 {
+                    let v = i / 25;
+                    let body = format!("cfg {v}\n{}\nend\n", "x".repeat((v as usize * 37) % 3000));
+                    let ok = with_root(|r| {
+                        r.write_at(
+                            "/wb/cfg.tmp",
+                            0,
+                            body.as_bytes(),
+                            ak_proto::akfs2::O_CREATE | ak_proto::akfs2::O_TRUNC,
+                            0o644,
+                            c,
+                        )?;
+                        r.rename("/wb/cfg.tmp", "/wb/cfg", c)
+                    });
+                    match ok {
+                        Ok(()) => crate::println!("[fstest] renamed cfg {v}"),
+                        Err(e) => crate::println!("[fstest] cfg {v}: {e}"),
+                    }
+                }
+                crate::println!("[fstest] wrote {i}");
+            }
+            crate::println!("[fstest] write done");
+            crate::io::qemu_exit(0x10);
+            crate::io::halt_forever()
+        }
+        "wbcheck" => {
+            let fsck = with_root(|r| r.check());
+            let mut ok = fsck.is_ok();
+            let mut counts = Vec::new();
+            for k in 0..4 {
+                let d = with_root(|r| r.read_at(&format!("/wb/f{k}"), 0, 1 << 24, c))
+                    .unwrap_or_default();
+                let m = (d.len() / 12) as u64;
+                let good = d.len() % 12 == 0
+                    && (0..m)
+                        .all(|i| d[i as usize * 12..(i as usize + 1) * 12] == wb_record(i)[..]);
+                if !good {
+                    crate::println!(
+                        "[fstest] f{k}: {} bytes are not whole consecutive records",
+                        d.len()
+                    );
+                    ok = false;
+                }
+                counts.push(format!("f{k} {m}"));
+            }
+            let cfg = with_root(|r| r.read_at("/wb/cfg", 0, 1 << 20, c)).unwrap_or_default();
+            let cfg = String::from_utf8_lossy(&cfg).into_owned();
+            let ver = cfg
+                .strip_prefix("cfg ")
+                .and_then(|x| x.split('\n').next())
+                .and_then(|v| v.parse::<u64>().ok());
+            let cfg_ok = match ver {
+                Some(v) => {
+                    cfg == format!("cfg {v}\n{}\nend\n", "x".repeat((v as usize * 37) % 3000))
+                }
+                None => cfg.is_empty(),
+            };
+            if !cfg_ok {
+                crate::println!("[fstest] cfg is torn: {} bytes", cfg.len());
+                ok = false;
+            }
+            crate::println!(
+                "[fstest] wbcheck: fsck {fsck:?}, records {}, cfg {}",
+                counts.join(" "),
+                ver.map(|v| format!("{v}")).unwrap_or_else(|| "none".into())
+            );
+            crate::println!("[fstest] {}", if ok { "PASS" } else { "FAIL" });
+            crate::io::qemu_exit(if ok { 0x10 } else { 0x11 });
+            crate::io::halt_forever()
+        }
         "ls" => {
             // 列出整个磁盘（迁移测试用）并做一致性检查
-            for (f, len) in root.walk_files("/").unwrap_or_default() {
-                let st = root.stat(&f, c);
-                let head = root
-                    .read_at(&f, 0, 32, c)
+            for (f, len) in with_root(|r| r.walk_files("/")).unwrap_or_default() {
+                let st = with_root(|r| r.stat(&f, c));
+                let head = with_root(|r| r.read_at(&f, 0, 32, c))
                     .map(|d| String::from_utf8_lossy(&d).into_owned())
                     .unwrap_or_default();
                 crate::println!(
@@ -631,18 +738,21 @@ pub fn fs_crash_test(mode: &str, n: u64) -> ! {
                     st.map(|s| s.uid).unwrap_or(0)
                 );
             }
-            let fsck = root.check();
+            let fsck = with_root(|r| r.check());
             crate::println!("[fstest] fsck {fsck:?}");
             crate::println!("[fstest] {}", if fsck.is_ok() { "PASS" } else { "FAIL" });
             crate::io::qemu_exit(if fsck.is_ok() { 0x10 } else { 0x11 });
             crate::io::halt_forever()
         }
         _ => {
-            let fsck = root.check();
+            let fsck = with_root(|r| r.check());
             let mut good = 0;
             let mut bad = Vec::new();
-            for (f, _) in root.walk_files("/crash").unwrap_or_default() {
-                match root.read_at(&f, 0, 1 << 20, c).ok().and_then(|d| valid(&d)) {
+            for (f, _) in with_root(|r| r.walk_files("/crash")).unwrap_or_default() {
+                match with_root(|r| r.read_at(&f, 0, 1 << 20, c))
+                    .ok()
+                    .and_then(|d| valid(&d))
+                {
                     Some(_) => good += 1,
                     None => bad.push(f),
                 }

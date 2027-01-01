@@ -258,6 +258,10 @@ impl Platform for KernelPlatform {
             }
         }
         println!("[acpi] power {action} requested by the control plane");
+        // 回写缓存里的数据先落盘（和卸载一样）
+        if let Err(e) = vfs::sync_all() {
+            println!("[disk] sync before power {action}: {e}");
+        }
         match action {
             "reboot" => acpi::reboot(),
             _ => acpi::power_off(),

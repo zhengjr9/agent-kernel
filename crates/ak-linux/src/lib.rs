@@ -211,6 +211,7 @@ pub mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     pub const SETRLIMIT: u64 = 160;
     pub const SYNC: u64 = 162;
+    pub const SYNCFS: u64 = 306;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;

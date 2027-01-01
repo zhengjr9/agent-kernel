@@ -788,6 +788,24 @@ impl lfs::Host for Br<'_, '_> {
             None => Ok(()),
         }
     }
+    fn vsync(&mut self, m: usize, rel: &str) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::fsync(&p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Ok(()),
+        }
+    }
+    fn vtruncate(&mut self, m: usize, rel: &str, size: u64) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::truncate(&p, size, self.io.cred).map_err(|e| fs_err(&e)),
+            // 控制面的卷只有整文件读写：读出来、改长度、整个写回去
+            None => {
+                let old = self.vread(m, rel, 0, usize::MAX >> 1)?;
+                let mut new = old;
+                new.resize(size as usize, 0);
+                self.vwrite(m, rel, 0, &new, V_TRUNC, 0o644).map(|_| ())
+            }
+        }
+    }
     fn vreadlink(&mut self, m: usize, rel: &str) -> Result<String, i32> {
         match self.local_full(m, rel) {
             Some(p) => crate::vfs::readlink(&p, self.io.cred).map_err(|e| fs_err(&e)),
@@ -1479,8 +1497,10 @@ fn meminfo(sh: Option<Sh>, limit: u64, resident: u64, swapped: u64, swap_limit: 
     // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
     let cached = crate::vfs::page_cache().2 as u64 * 4;
     let shmem = crate::mm::shared_pages() * 4;
+    // Dirty：节点磁盘的回写缓存里还没写回的块
+    let dirty = crate::vfs::writeback_stats().1 as u64 * 4;
     format!(
-        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\n",
+        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nDirty:          {dirty} kB\nWriteback:             0 kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\n",
         swap_limit * 4,
         swap_limit.saturating_sub(swapped) * 4,
         swp::commit_limit() * 4,
@@ -4822,6 +4842,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 return Ok(Err(EINVAL));
             }
             mmx::sync_all(lp.sh, false);
+            // MS_SYNC：写回到文件以后再等节点磁盘的回写缓存落盘
+            if d & 4 != 0 {
+                let _ = crate::vfs::sync_all();
+            }
             0
         }
         nr::MPROTECT => {
@@ -5432,7 +5456,18 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             0
         }
         nr::FLOCK => tryr!(locks::flock(lp, fd, b as u32)),
-        nr::FSYNC | nr::FDATASYNC | nr::SYNC => 0,
+        nr::FSYNC | nr::FDATASYNC => {
+            // 节点磁盘上的文件：回写缓存里它的数据写回（一个事务），返回时已经在盘上
+            tryr!(pod.fs.fsync_fd(br!(), &lp.g().files, fd));
+            0
+        }
+        nr::SYNC | nr::SYNCFS => {
+            if n == nr::SYNCFS {
+                tryr!(lp.g().files.get(fd));
+            }
+            let _ = crate::vfs::sync_all();
+            0
+        }
         nr::STATFS | nr::FSTATFS => {
             let mut buf = [0u8; 120];
             buf[..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC

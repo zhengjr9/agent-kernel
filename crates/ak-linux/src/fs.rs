@@ -114,6 +114,14 @@ pub trait Host {
     fn vreadlink(&mut self, _m: usize, _rel: &str) -> Result<String, i32> {
         Err(EINVAL)
     }
+    /// 卷里的文件写回盘上（fsync；节点磁盘的回写缓存）。没有缓存的卷什么也不做
+    fn vsync(&mut self, _m: usize, _rel: &str) -> Result<(), i32> {
+        Ok(())
+    }
+    /// 卷里的文件截断或者加长到 `size`；不支持的卷 EOPNOTSUPP
+    fn vtruncate(&mut self, _m: usize, _rel: &str, _size: u64) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
     /// 改卷里文件的访问时间、修改时间（None 是不改；`now_only` 时两个都是现在，有写权限就行）。
     /// 不记时间的卷（控制面的卷）什么也不做
     fn vutimes(
@@ -1732,8 +1740,26 @@ impl Fs {
             Obj::Vol(m, rel) if len == 0 => h
                 .vwrite(self.mounts[*m].id, rel, 0, &[], V_TRUNC, 0o644)
                 .map(|_| ()),
-            Obj::Vol(..) => Err(EOPNOTSUPP),
+            Obj::Vol(m, rel) => {
+                if f.flags & O_ACCMODE == O_RDONLY {
+                    return Err(EINVAL);
+                }
+                if self.mounts[*m].ro {
+                    return Err(EROFS);
+                }
+                h.vtruncate(self.mounts[*m].id, rel, len)
+            }
             _ => Err(EINVAL),
+        }
+    }
+
+    /// fsync / fdatasync：描述符指着卷上的文件时让卷写回（节点磁盘的回写缓存）；别的什么也不做
+    pub fn fsync_fd(&self, h: &mut dyn Host, files: &Files, fd: i32) -> Result<(), i32> {
+        let f = files.get(fd)?;
+        let f = f.borrow();
+        match &f.obj {
+            Obj::Vol(m, rel) => h.vsync(self.mounts[*m].id, rel),
+            _ => Ok(()),
         }
     }
 
@@ -1750,7 +1776,12 @@ impl Fs {
             Loc::Vol(m, rel) if len == 0 => h
                 .vwrite(self.mounts[m].id, &rel, 0, &[], V_TRUNC, 0o644)
                 .map(|_| ()),
-            Loc::Vol(..) => Err(EOPNOTSUPP),
+            Loc::Vol(m, rel) => {
+                if self.mounts[m].ro {
+                    return Err(EROFS);
+                }
+                h.vtruncate(self.mounts[m].id, &rel, len)
+            }
         }
     }
 

@@ -15,6 +15,10 @@
  *       ctime 是现在；relatime：atime 不比 mtime 新时读一下就更新，比 mtime 新、又不到一天时读了不变，
  *       一天以前的读了更新；UTIME_OMIT、UTIME_NOW、futimens（NULL 路径）、utimes；/tmp 上的 mtime 也能设。
  *       打：times: N checks ok
+ *   fstest wb FILE
+ *       节点磁盘的回写缓存：4 KiB 一次写 3 MiB（不 fsync），/proc/meminfo 的 Dirty 看得到、stat 的长度对、
+ *       读回来对；fsync 以后 Dirty 降下来；两个描述符交替 O_APPEND；ftruncate 截短、加长（中间是 0）。
+ *       打：wb: N checks ok, wrote 3 MiB in W ms, fsync F ms, Dirty A kB before fsync, B kB after
  *   fstest hold FILE MARK MS     加写锁（F_SETLK）、建 MARK、拿着 MS 毫秒再退出（退出放锁）
  *   fstest probe FILE MARK       等 MARK 出现，F_SETLK 要 EAGAIN、F_GETLK 要报别的 Pod（l_pid 0）的写锁，
  *                                再 F_SETLKW 等到拿到：probe: blocked ok, waited W ms
@@ -373,6 +377,69 @@ static int times_test(const char *dir) {
   return 0;
 }
 
+static long dirty_kb(void) {
+  char buf[4096] = {0};
+  int fd = open("/proc/meminfo", O_RDONLY);
+  CHECK(fd >= 0, "open /proc/meminfo");
+  CHECK(read(fd, buf, sizeof buf - 1) > 0, "read meminfo");
+  close(fd);
+  char *p = strstr(buf, "Dirty:");
+  CHECK(p != 0, "no Dirty in /proc/meminfo: %s", buf);
+  return atol(p + 6);
+}
+
+static int wb_test(const char *file) {
+  enum { BLK = 4096, N = 768 };
+  static char blk[BLK], back[BLK];
+  int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0, "open %s", file);
+  long t0 = now_ms();
+  for (int i = 0; i < N; i++) {
+    memset(blk, 'a' + i % 26, BLK);
+    snprintf(blk, 16, "blk %06d", i);
+    CHECK(write(fd, blk, BLK) == BLK, "write %d", i);
+  }
+  long tw = now_ms() - t0;
+  long d0 = dirty_kb();
+  CHECK(d0 >= N * 4 / 2, "Dirty %ld kB after writing %d KiB without fsync", d0, N * 4);
+  struct stat st;
+  CHECK(fstat(fd, &st) == 0 && st.st_size == (off_t)N * BLK, "size %ld", (long)st.st_size);
+  for (int i = 0; i < N; i += 37) {
+    CHECK(pread(fd, back, BLK, (off_t)i * BLK) == BLK, "pread %d", i);
+    char want[16];
+    snprintf(want, 16, "blk %06d", i);
+    CHECK(memcmp(back, want, 10) == 0 && back[BLK - 1] == 'a' + i % 26, "block %d reads back", i);
+  }
+  t0 = now_ms();
+  CHECK(fsync(fd) == 0, "fsync");
+  long tf = now_ms() - t0;
+  long d1 = dirty_kb();
+  CHECK(d1 < d0 / 2, "Dirty after fsync %ld kB (before %ld)", d1, d0);
+  /* 两个描述符交替追加 */
+  int a = open(file, O_WRONLY | O_APPEND), b = open(file, O_WRONLY | O_APPEND);
+  CHECK(a >= 0 && b >= 0, "open append");
+  for (int i = 0; i < 10; i++) CHECK(write(i % 2 ? b : a, i % 2 ? "B" : "A", 1) == 1, "append");
+  close(a);
+  close(b);
+  char tail[11] = {0};
+  CHECK(pread(fd, tail, 10, (off_t)N * BLK) == 10 && strcmp(tail, "ABABABABAB") == 0, "appends: %s", tail);
+  /* ftruncate：截短、加长 */
+  CHECK(ftruncate(fd, 5) == 0, "ftruncate 5");
+  CHECK(fstat(fd, &st) == 0 && st.st_size == 5, "size after truncate %ld", (long)st.st_size);
+  CHECK(ftruncate(fd, 10000) == 0, "ftruncate 10000");
+  char z[10000];
+  CHECK(pread(fd, z, sizeof z, 0) == 10000 && memcmp(z, "blk 0", 5) == 0, "extended read");
+  int zeros = 1;
+  for (int i = 5; i < 10000; i++) zeros &= z[i] == 0;
+  CHECK(zeros, "extended part reads as zeros");
+  CHECK(truncate(file, 0) == 0, "truncate by path");
+  close(fd);
+  CHECK(st_of(file).st_size == 0, "size 0");
+  printf("wb: %d checks ok, wrote %d KiB in %ld ms, fsync %ld ms, Dirty %ld kB before fsync, %ld kB after\n", checks,
+         N * 4, tw, tf, d0, d1);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
   if (argc >= 3 && strcmp(argv[1], "locks") == 0) {
@@ -403,6 +470,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc >= 3 && strcmp(argv[1], "times") == 0) return times_test(argv[2]);
+  if (argc >= 3 && strcmp(argv[1], "wb") == 0) return wb_test(argv[2]);
   if (argc >= 6 && strcmp(argv[1], "counter") == 0)
     return counter(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
   if (argc >= 5 && strcmp(argv[1], "hold") == 0) {

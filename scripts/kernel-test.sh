@@ -7,6 +7,7 @@
 #   - virtio-rng（modern 接口）、ACPI 关机和重启（QEMU 正常退出）；
 #   - 内核崩溃（空指针、栈溢出、panic）：寄存器和调用栈打到控制台、崩溃记录写进磁盘；
 #   - 文件系统断电：一边写一边随机时刻 kill -9 QEMU，重新开机挂载后检查一致性，重复几轮；
+#     回写缓存（追加、fsync、改名）也一样断电几轮：fsync 过的、改名返回过的都在，文件都是完整的记录；
 #   - akfs v1 磁盘自动迁移成 v2。
 # 第二部分起 akd + 一个内核节点（带磁盘）：
 #   - 节点报告上次的崩溃（事件 + akctl node crash）、设备标签、内存大小；
@@ -142,6 +143,42 @@ for round in 1 2 3; do
   fi
 done
 $AKFS fsck "$FS" >/dev/null && pass "host-side fsck agrees ($($AKFS fsck "$FS"))" || fail "host fsck"
+
+echo "== filesystem write-back: kill QEMU in the middle of buffered appends, fsync and rename, remount, check"
+# fstest=wb：4 个日志文件经回写缓存追加定长记录、每 7 条 fsync、每 25 条写临时文件再改名盖掉 cfg；
+# 断电以后每个文件必须是从 0 开始连续的完整记录（某一次回写以后的样子），fsync 过的条数一定在，
+# 改名返回过的 cfg 版本一定在而且完整
+for round in 1 2 3; do
+  WB=$OUT/wb-$round.img
+  truncate -s 0 "$WB" && truncate -s 32M "$WB"
+  : >"$OUT/wb-write-$round.log"
+  qemu-system-x86_64 -machine q35 -accel tcg -cpu max -m 256M -display none -no-reboot \
+    -serial file:"$OUT/wb-write-$round.log" -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -kernel "$KERNEL" -append "node=t fstest=wb fsn=1000000" $(disk "$WB") &
+  QP=$!
+  PIDS+=($QP)
+  for _ in $(seq 1 300); do grep -q "fstest\] synced" "$OUT/wb-write-$round.log" && break; sleep 0.2; done
+  sleep $((RANDOM % 4 + 1)).$((RANDOM % 10))
+  kill -9 $QP 2>/dev/null || true
+  wait $QP 2>/dev/null || true
+  rc=0; q 256M "$OUT/wb-check-$round.log" "node=t fstest=wbcheck" $(disk "$WB") || rc=$?
+  line=$(grep -o "wbcheck: .*" "$OUT/wb-check-$round.log" | tr -d '\r' | tail -1)
+  bad=""
+  for k in 0 1 2 3; do
+    got=$(grep -oE "f$k [0-9]+" <<<"$line" | awk '{print $2}')
+    want=$(grep -oE "synced f$k [0-9]+" "$OUT/wb-write-$round.log" | tail -1 | awk '{print $3}')
+    [[ -n $got && ${got:-0} -ge ${want:-0} ]] || bad="$bad f$k:$got<$want"
+  done
+  gotc=$(grep -oE "cfg [0-9]+" <<<"$line" | awk '{print $2}')
+  wantc=$(grep -oE "renamed cfg [0-9]+" "$OUT/wb-write-$round.log" | tail -1 | awk '{print $3}')
+  [[ -z $wantc || ( -n $gotc && $gotc -ge $wantc ) ]] || bad="$bad cfg:$gotc<$wantc"
+  if [[ $rc -eq 33 && -z $bad ]] && grep -q "\[fstest\] PASS" "$OUT/wb-check-$round.log"; then
+    pass "write-back round $round: killed after $(grep -o "wrote [0-9]*" "$OUT/wb-write-$round.log" | tail -1) appends; fsck clean, every log is whole consecutive records ($(grep -oE 'records .*' <<<"$line" | cut -c1-60)), every fsync'ed record and the last renamed cfg (${wantc:-none}) survived"
+  else
+    cat "$OUT/wb-check-$round.log" | tail -5; fail "write-back after crash round $round:$bad"
+  fi
+  $AKFS fsck "$WB" >/dev/null || fail "host fsck of the write-back image"
+done
 
 echo "== akfs v1 disk migrates to v2"
 V1=$OUT/v1.img
