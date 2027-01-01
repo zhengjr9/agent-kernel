@@ -67,6 +67,35 @@ pub trait FileSystem {
     fn page_cache(&self) -> (u64, u64, usize) {
         (0, 0, 0)
     }
+    /// 回写缓存：一个文件写回（fsync）、全部写回（sync、关机）、到时间的写回（后台线程）
+    fn fsync(&mut self, _path: &str, _c: Cred) -> R<()> {
+        Ok(())
+    }
+    fn sync(&mut self) -> R<()> {
+        Ok(())
+    }
+    fn flush_expired(&mut self) -> usize {
+        0
+    }
+    /// 回写缓存的统计：(脏文件数, 脏块数, 回写的事务数, 回写的块数, 预读的块数)
+    fn writeback_stats(&self) -> (usize, usize, u64, u64, u64) {
+        (0, 0, 0, 0, 0)
+    }
+    /// 截断或者加长（truncate / ftruncate）
+    fn truncate(&mut self, _path: &str, _size: u64, _c: Cred) -> R<()> {
+        Err(FsError::Perm)
+    }
+    /// 改访问时间、修改时间（utimensat）
+    fn set_times(
+        &mut self,
+        _path: &str,
+        _atime: Option<u64>,
+        _mtime: Option<u64>,
+        _now_only: bool,
+        _c: Cred,
+    ) -> R<()> {
+        Err(FsError::Perm)
+    }
 }
 
 impl<D: BlockDev> FileSystem for akfs2::Fs<D> {
@@ -87,6 +116,37 @@ impl<D: BlockDev> FileSystem for akfs2::Fs<D> {
     }
     fn page_cache(&self) -> (u64, u64, usize) {
         (self.pc_hits, self.pc_misses, self.page_cache_len())
+    }
+    fn set_times(
+        &mut self,
+        p: &str,
+        a: Option<u64>,
+        m: Option<u64>,
+        now_only: bool,
+        c: Cred,
+    ) -> R<()> {
+        akfs2::Fs::set_times(self, p, a, m, now_only, c)
+    }
+    fn fsync(&mut self, p: &str, c: Cred) -> R<()> {
+        akfs2::Fs::fsync(self, p, c)
+    }
+    fn sync(&mut self) -> R<()> {
+        akfs2::Fs::sync(self)
+    }
+    fn flush_expired(&mut self) -> usize {
+        akfs2::Fs::flush_expired(self)
+    }
+    fn writeback_stats(&self) -> (usize, usize, u64, u64, u64) {
+        (
+            self.dirty_files(),
+            self.dirty_blocks(),
+            self.flushes,
+            self.flushed_blocks,
+            self.ra_blocks,
+        )
+    }
+    fn truncate(&mut self, p: &str, size: u64, c: Cred) -> R<()> {
+        akfs2::Fs::truncate_path(self, p, size, c)
     }
     fn stat(&mut self, p: &str, c: Cred) -> R<Stat> {
         akfs2::Fs::stat(self, p, c)
@@ -221,7 +281,63 @@ pub fn mount_disk(blk: crate::virtio_blk::VirtioBlk) -> Result<akfs2::MountInfo,
     let info = fs.info.clone();
     unsafe { *core::ptr::addr_of_mut!(CRASH_DEV) = Some(&mut fs.dev as *mut _) };
     mount("/", "akfs", fs);
+    start_flusher();
     Ok(info)
+}
+
+/// 回写的后台线程：每秒把脏了超过 5 秒的文件写回（拿着 VFS 的锁，等盘时睡在盘的完成事件上）
+fn start_flusher() {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    crate::sched::spawn("akfs-flush", 1, None, || loop {
+        crate::sched::sleep_ms(1000);
+        let now = crate::rtc::unix_now();
+        locked(|| {
+            for m in mounts().iter_mut() {
+                m.fs.set_time(now);
+                m.fs.flush_expired();
+            }
+        });
+    });
+}
+
+/// 所有文件系统没写回的数据写回（sync(2)、关机、重启之前）
+pub fn sync_all() -> R<()> {
+    locked(|| {
+        let mut err = None;
+        for m in mounts().iter_mut() {
+            if let Err(e) = m.fs.sync() {
+                err.get_or_insert(e);
+            }
+        }
+        err.map_or(Ok(()), Err)
+    })
+}
+
+pub fn fsync(p: &str, c: Cred) -> R<()> {
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.fsync(&i, c)
+    })
+}
+
+pub fn truncate(p: &str, size: u64, c: Cred) -> R<()> {
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.truncate(&i, size, c)
+    })
+}
+
+/// 所有文件系统的回写统计加起来：(脏文件数, 脏块数, 回写的事务数, 回写的块数, 预读的块数)
+pub fn writeback_stats() -> (usize, usize, u64, u64, u64) {
+    locked(|| {
+        mounts().iter().fold((0, 0, 0, 0, 0), |a, m| {
+            let (f, b, t, w, r) = m.fs.writeback_stats();
+            (a.0 + f, a.1 + b, a.2 + t, a.3 + w, a.4 + r)
+        })
+    })
 }
 
 /// `/run`：内存里的文件系统。
@@ -229,6 +345,7 @@ pub fn mount_run() {
     if let Ok(fs) = akfs2::Fs::mount(RamDisk(vec![0u8; 4 << 20])) {
         mount("/run", "ramfs", Box::new(fs));
     }
+    start_flusher();
 }
 
 /// 找路径所在的文件系统，返回它和文件系统内部的路径。
@@ -342,6 +459,12 @@ pub fn readlink(p: &str, c: Cred) -> R<String> {
         fs.readlink(&i, c)
     })
 }
+pub fn set_times(p: &str, a: Option<u64>, m: Option<u64>, now_only: bool, c: Cred) -> R<()> {
+    locked(|| {
+        let (fs, i) = resolve(p)?;
+        fs.set_times(&i, a, m, now_only, c)
+    })
+}
 pub fn mknod(p: &str, mode: u32, c: Cred) -> R<()> {
     locked(|| {
         let (fs, i) = resolve(p)?;
@@ -352,6 +475,16 @@ pub fn rename(old: &str, new: &str, c: Cred) -> R<()> {
     locked(|| {
         let (fs, a, b) = same_fs(old, new)?;
         fs.rename(&a, &b, c)
+    })
+}
+
+/// 路径所在的文件系统的编号（同一个文件系统上的文件编号相同；和 inode 号一起认“是不是同一个文件”，
+/// 文件锁用）
+pub fn fs_id(p: &str) -> Option<usize> {
+    locked(|| {
+        resolve(p)
+            .ok()
+            .map(|(fs, _)| fs as *const dyn FileSystem as *const u8 as usize)
     })
 }
 

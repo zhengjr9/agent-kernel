@@ -141,6 +141,8 @@ pub fn overcommit_mode() -> u8 {
 /// 起 kswapd（老化、节点内存低时换出）
 pub fn start_reclaim() {
     swp::start_kswapd();
+    // 打开的文件、管道的锁等久了让出 CPU（拿着锁的线程可能正被抢占）
+    ak_linux::sync::set_relax(crate::sched::yield_now);
 }
 
 /// 校验过的根文件系统归档：(摘要, 内容)，最近用的在后面
@@ -288,6 +290,9 @@ struct Group {
     cont_report: bool,
     /// `/proc/<pid>/oom_score_adj`（-1000..1000）：开始时是 Pod 按 QoS 算的值，子进程继承
     oom_adj: i32,
+    /// 描述符表的锁：快路径（共享锁下的 read / write / close / dup / pipe……，linuxfio.rs）碰 `files` 时拿；
+    /// 独占锁下不用拿（没有快路径在跑）
+    files_lk: ak_linux::sync::Lk<()>,
 }
 
 /// Pod 的输入输出和卷（`ak_linux::fs::Host` 的状态）
@@ -390,6 +395,10 @@ struct Pod<'a> {
     pin: Option<(usize, u64, u64)>,
     /// 这个 Pod 上次算出来的承诺量（页；别的 Pod 算全节点的 Committed_AS 时这个 Pod 正忙就用它）
     committed: core::sync::atomic::AtomicU64,
+    /// 快路径读写容器的内存文件系统（`fs.mem`）时拿（睡眠锁；独占锁下不用拿）
+    fs_lk: crate::sched::Mutex,
+    /// 快路径往 Pod 的输出（`io.out`）里写时拿
+    out_lk: SpinLock<()>,
 }
 
 /// [`run_ctr`] 的选项：多容器 Pod 的一个容器（`linuxpod.rs`）和单独一个容器的 Pod 不同的地方
@@ -686,6 +695,7 @@ fn new_group(
         stop_report: None,
         cont_report: false,
         oom_adj: 0,
+        files_lk: ak_linux::sync::Lk::new(()),
     })
 }
 
@@ -773,6 +783,39 @@ impl lfs::Host for Br<'_, '_> {
         let st = crate::vfs::stat(&p, self.io.cred).map_err(|e| fs_err(&e))?;
         Ok(st.ino as u64 + 0x1_0000_0000)
     }
+    fn vutimes(
+        &mut self,
+        m: usize,
+        rel: &str,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now_only: bool,
+    ) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::set_times(&p, atime, mtime, now_only, self.io.cred)
+                .map_err(|e| fs_err(&e)),
+            // 控制面的卷不记时间
+            None => Ok(()),
+        }
+    }
+    fn vsync(&mut self, m: usize, rel: &str) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::fsync(&p, self.io.cred).map_err(|e| fs_err(&e)),
+            None => Ok(()),
+        }
+    }
+    fn vtruncate(&mut self, m: usize, rel: &str, size: u64) -> Result<(), i32> {
+        match self.local_full(m, rel) {
+            Some(p) => crate::vfs::truncate(&p, size, self.io.cred).map_err(|e| fs_err(&e)),
+            // 控制面的卷只有整文件读写：读出来、改长度、整个写回去
+            None => {
+                let old = self.vread(m, rel, 0, usize::MAX >> 1)?;
+                let mut new = old;
+                new.resize(size as usize, 0);
+                self.vwrite(m, rel, 0, &new, V_TRUNC, 0o644).map(|_| ())
+            }
+        }
+    }
     fn vreadlink(&mut self, m: usize, rel: &str) -> Result<String, i32> {
         match self.local_full(m, rel) {
             Some(p) => crate::vfs::readlink(&p, self.io.cred).map_err(|e| fs_err(&e)),
@@ -793,6 +836,8 @@ impl lfs::Host for Br<'_, '_> {
                 link: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFLNK,
                 nlink: st.nlink,
                 sock: st.mode & ak_proto::akfs2::S_IFMT == ak_proto::akfs2::S_IFSOCK,
+                atime: st.atime,
+                ctime: st.ctime,
             });
         }
         // 控制面的卷：文件按整个读出来看大小；读不出来再看是不是目录（列得出东西的才算）
@@ -1462,8 +1507,10 @@ fn meminfo(sh: Option<Sh>, limit: u64, resident: u64, swapped: u64, swap_limit: 
     // Cached：节点磁盘的页缓存；Shmem：被共享的页（写时复制的 fork、共享映射、vDSO）
     let cached = crate::vfs::page_cache().2 as u64 * 4;
     let shmem = crate::mm::shared_pages() * 4;
+    // Dirty：节点磁盘的回写缓存里还没写回的块
+    let dirty = crate::vfs::writeback_stats().1 as u64 * 4;
     format!(
-        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\n",
+        "MemTotal:       {kb} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:               0 kB\nCached:         {cached} kB\nShmem:          {shmem} kB\nDirty:          {dirty} kB\nWriteback:             0 kB\nSwapTotal:      {} kB\nSwapFree:       {} kB\nCommitLimit:    {} kB\nCommitted_AS:   {} kB\n",
         swap_limit * 4,
         swap_limit.saturating_sub(swapped) * 4,
         swp::commit_limit() * 4,
@@ -1495,6 +1542,7 @@ fn proc_global(sh: Sh, path: &str) {
                 swp::OOM_KILLS.load(Relaxed),
             )
         }
+        "/proc/locks" => locks::proc_locks(sh),
         "/proc/swaps" => {
             let mut t = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
             if crate::swap::enabled() {
@@ -1728,6 +1776,8 @@ pub fn run_ctr(
         flushed: 0,
         pin: None,
         committed: core::sync::atomic::AtomicU64::new(0),
+        fs_lk: crate::sched::Mutex::new(),
+        out_lk: SpinLock::new(()),
     };
     // 生命周期只是借用检查的事：所有线程都在这个函数返回之前结束
     let sh: Sh = (&mut pod as *mut Pod<'_>).cast();
@@ -1945,6 +1995,7 @@ fn run_pod(sh: Sh, spec: &ProcSpec, img: &ImageRun, drain: bool) -> Result<Exec,
         drop(unsafe { Box::from_raw(m) });
     }
     mmx::drop_all(sh);
+    locks::pod_gone(sh);
     host(sh).flush(&p.io.out);
     Ok(done(core::mem::take(&mut p.io.out), result, cpu / 10, code))
 }
@@ -2275,7 +2326,7 @@ fn task_main(sh: Sh, tid: u32) {
             }
             Trap::Syscall => {
                 let n = unsafe { (*th).ctx.rax };
-                if FAST_NRS.contains(&n) {
+                if FAST_NRS.contains(&n) || fio::NRS.contains(&n) {
                     plock_shared(sh);
                     mode = Mode::Shared;
                     count_syscall(sh);
@@ -2447,9 +2498,11 @@ fn count_par(sh: Sh) {
 // ------------------------------------------------------------------ 快路径（只拿 Pod 的共享锁）
 
 /// 快路径处理的系统调用：只碰线程自己的状态、自己的地址空间、futex 表的
-const FAST_NRS: [u64; 21] = [
+const FAST_NRS: [u64; 23] = [
     nr::MMAP,
     nr::MUNMAP,
+    nr::MPROTECT,
+    nr::BRK,
     nr::GETPID,
     nr::GETTID,
     nr::GETPPID,
@@ -2661,6 +2714,18 @@ fn fast_syscall(lp: LProc, n: u64, mode: &mut Mode) -> bool {
             None => return false,
         },
         nr::MUNMAP => match fast_munmap(lp, a, b) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::MPROTECT => match fast_mprotect(lp, a, b, d) {
+            Some(r) => r,
+            None => return false,
+        },
+        nr::BRK => match fast_brk(lp, a) {
+            Some(r) => r,
+            None => return false,
+        },
+        n if fio::NRS.contains(&n) => match fio::fast(lp, n, x, mode) {
             Some(r) => r,
             None => return false,
         },
@@ -2893,6 +2958,110 @@ fn fast_munmap(lp: LProc, a: u64, b: u64) -> Option<Result<i64, i32>> {
     Some(Ok(0))
 }
 
+/// mprotect 的快路径：范围里全是匿名私有映射、地址空间里没有换出去的页时拿着地址空间的锁改区域和页表
+/// （权限变了、别的 CPU 上跑着同一个地址空间的线程时 TLB 击落）。别的返回 None（走慢路径）
+fn fast_mprotect(lp: LProc, a: u64, b: u64, d: u64) -> Option<Result<i64, i32>> {
+    if a % 4096 != 0 {
+        return Some(Err(EINVAL));
+    }
+    let prot = d as u32 & 7;
+    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+        return Some(Err(EACCES));
+    }
+    let end = a.saturating_add(b.div_ceil(4096) * 4096);
+    let m = lp.m();
+    m.lk.lock();
+    let simple = m.asp.swapped == 0
+        && !m.asp.has_swcache()
+        && m.vmas
+            .iter()
+            .filter(|v| v.start < end && a < v.end)
+            .all(|v| v.obj == 0 && !v.shared);
+    if !simple {
+        m.lk.unlock();
+        return None;
+    }
+    if !m.vmas.protect(a, end, prot) {
+        m.lk.unlock();
+        return Some(Err(ENOMEM));
+    }
+    let mut va = a;
+    let mut changed = false;
+    while va < end {
+        changed |= m.asp.set_prot(va, prot_flags(prot), prot != 0);
+        va += 4096;
+    }
+    if changed && m.refs > 1 {
+        crate::process::shootdown(m.asp.cr3());
+    }
+    m.lk.unlock();
+    Some(Ok(0))
+}
+
+/// brk 的快路径（拿着地址空间的锁）：往上长（不是严格记账时）只加区域；往回缩时要拆的页都是匿名私有、
+/// 没有换出去的页才在这里拆（和 munmap 的快路径一样先击落再放页）。别的返回 None
+fn fast_brk(lp: LProc, want: u64) -> Option<Result<i64, i32>> {
+    if swp::OVERCOMMIT.load(Ordering::Relaxed) == 2 {
+        return None;
+    }
+    let sh = lp.sh;
+    let m = lp.m();
+    m.lk.lock();
+    let r = (|| {
+        if want <= m.brk_start {
+            return Some(m.brk as i64);
+        }
+        let new_top = want.div_ceil(4096) * 4096;
+        let old_top = m.brk.div_ceil(4096) * 4096;
+        if new_top > old_top {
+            if new_top >= MMAP_BOTTOM
+                || m.vmas
+                    .iter()
+                    .any(|v| v.start < new_top && old_top < v.end && v.start >= old_top)
+            {
+                return Some(m.brk as i64);
+            }
+            if !swp::may_commit(sh, (new_top - old_top) / 4096) {
+                return Some(m.brk as i64);
+            }
+            let start = m.brk_start.div_ceil(4096) * 4096;
+            m.vmas.insert(start, new_top, PROT_READ | PROT_WRITE);
+        } else if new_top < old_top {
+            let simple = m.asp.swapped == 0
+                && !m.asp.has_swcache()
+                && m.vmas
+                    .iter()
+                    .filter(|v| v.start < old_top && new_top < v.end)
+                    .all(|v| v.obj == 0 && !v.shared);
+            if !simple {
+                return None;
+            }
+            let before = m.asp.charged();
+            let mut freed = Vec::new();
+            for (s, e) in m.vmas.remove(new_top, old_top) {
+                let mut va = s & !4095;
+                while va < e {
+                    if let Some(pa) = m.asp.unmap_keep(va) {
+                        freed.push(pa);
+                    }
+                    va += 4096;
+                }
+            }
+            if !freed.is_empty() && m.refs > 1 {
+                crate::process::shootdown(m.asp.cr3());
+            }
+            for pa in freed {
+                crate::mm::free(pa);
+            }
+            refund(sh, before as i64 - m.asp.charged() as i64);
+        }
+        m.brk = want;
+        Some(want as i64)
+    })();
+    m.lk.unlock();
+    r.map(Ok)
+}
+
 /// 用户态缺页的快路径（拿着共享锁进来）：区域里的匿名私有页第一次碰（补一页清零的）、写时复制的页第一次写
 /// （复制一份）、别的线程刚补好的页，拿着地址空间自己的锁在这里处理；文件映射、共享映射、换出去的页、
 /// 快到内存上限、节点内存不够、不该访问的地址返回 false（走慢路径：换入、回收、OOM、信号）。
@@ -3112,7 +3281,8 @@ fn group_dead(sh: Sh, pid: u32, last: i32) {
             );
         }
     }
-    // 文件在这里关掉（管道的写端没了，读的一方读到结束）
+    // 文件在这里关掉（管道的写端没了，读的一方读到结束）；进程的 POSIX 文件锁放掉
+    locks::process_gone(sh, pid);
     drop(g);
     pod(sh).kick();
 }
@@ -3751,6 +3921,7 @@ fn execve(lp: LProc, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result
     t.robust = 0;
     t.altstack = (0, 0, sig::SS_DISABLE);
     release_mm(sh, old);
+    locks::exec_closing(lp);
     let g = lp.g();
     g.exe = l.exe;
     g.argv = l.argv;
@@ -3866,7 +4037,10 @@ fn syscall(lp: LProc) {
 
 /// /proc/self/… 换成 /proc/<pid>/…，按需生成会变的文件（maps、status、cmdline、stat）
 fn proc_path(lp: LProc, path: &str) -> String {
-    if matches!(path, "/proc/meminfo" | "/proc/vmstat" | "/proc/swaps") {
+    if matches!(
+        path,
+        "/proc/meminfo" | "/proc/vmstat" | "/proc/swaps" | "/proc/locks"
+    ) {
         proc_global(lp.sh, path);
         return path.to_string();
     }
@@ -4227,7 +4401,7 @@ const EPOLLRDHUP: u32 = 0x2000;
 const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
 
-fn epoll_of(files: &Files, fd: i32) -> Option<alloc::rc::Rc<dyn lfs::ExtFile>> {
+fn epoll_of(files: &Files, fd: i32) -> Option<alloc::sync::Arc<dyn lfs::ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
@@ -4237,7 +4411,7 @@ fn epoll_of(files: &Files, fd: i32) -> Option<alloc::rc::Rc<dyn lfs::ExtFile>> {
 }
 
 fn epoll_create(lp: LProc, flags: u32) -> Result<i64, i32> {
-    let ep: alloc::rc::Rc<dyn lfs::ExtFile> = alloc::rc::Rc::new(Epoll {
+    let ep: alloc::sync::Arc<dyn lfs::ExtFile> = alloc::sync::Arc::new(Epoll {
         list: core::cell::RefCell::new(Vec::new()),
     });
     let p = pod(lp.sh);
@@ -4281,7 +4455,11 @@ fn epoll_ctl(lp: LProc, epfd: i32, op: u32, fd: i32, ev: u64) -> Result<i64, i32
 }
 
 /// 现在就绪的项：(事件, 数据)。`consume` 时记下这次报过的状态（EPOLLET / EPOLLONESHOT 用）
-fn epoll_scan(lp: LProc, ep: &alloc::rc::Rc<dyn lfs::ExtFile>, consume: bool) -> Vec<(u32, u64)> {
+fn epoll_scan(
+    lp: LProc,
+    ep: &alloc::sync::Arc<dyn lfs::ExtFile>,
+    consume: bool,
+) -> Vec<(u32, u64)> {
     let e = ep.as_any().downcast_ref::<Epoll>().unwrap();
     let mut out = Vec::new();
     let mut l = e.list.borrow_mut();
@@ -4498,6 +4676,7 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 .openat(br!(), &mut lp.g().files, dirfd, &path, flags, mode)) as i64
         }
         nr::CLOSE => {
+            locks::closing(lp, fd);
             tryr!(lp.g().files.close(fd));
             0
         }
@@ -4611,8 +4790,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                     fl.flags = keep | (d as u32 & (lfs::O_APPEND | lfs::O_NONBLOCK));
                     0
                 }
-                // F_GETLK / F_SETLK / F_SETLKW：一个 Pod 里同时只有一个进程在跑，锁总能拿到
-                5..=7 | 36..=38 => 0,
+                // F_GETLK / F_SETLK / F_SETLKW、F_OFD_GETLK / F_OFD_SETLK / F_OFD_SETLKW（linuxlock.rs）
+                5..=7 | 36..=38 => tryr!(locks::fcntl(lp, fd, b, d)),
                 // F_GETPIPE_SZ
                 1032 => 65536,
                 _ => return Ok(Err(EINVAL)),
@@ -4630,6 +4809,8 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 tryr!(lp.g().files.get(fd));
                 return Ok(Ok(b as i64));
             }
+            tryr!(lp.g().files.get(fd));
+            locks::closing(lp, b as i32);
             tryr!(lp
                 .g()
                 .files
@@ -4795,6 +4976,10 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 return Ok(Err(EINVAL));
             }
             mmx::sync_all(lp.sh, false);
+            // MS_SYNC：写回到文件以后再等节点磁盘的回写缓存落盘
+            if d & 4 != 0 {
+                let _ = crate::vfs::sync_all();
+            }
             0
         }
         nr::MPROTECT => {
@@ -5327,16 +5512,68 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
                 .accessat(br!(), &lp.g().files, dirfd, &path, mode as u32));
             0
         }
-        nr::UTIMENSAT | nr::UTIMES => {
-            // 时间戳不记（文件的 mtime 在写入时更新）；文件得存在
-            let (dirfd, p) = if n == nr::UTIMES {
-                (lfs::AT_FDCWD, a)
-            } else {
-                (a as i32, b)
+        nr::UTIMENSAT | nr::UTIMES | nr::FUTIMESAT => {
+            // utimensat(dirfd, path, times[2] timespec, flags)、utimes(path, times[2] timeval)、
+            // futimesat(dirfd, path, times[2] timeval)：时间是 NULL 时两个都设成现在
+            let (dirfd, p, tv, ns) = match n {
+                nr::UTIMES => (lfs::AT_FDCWD, a, b, false),
+                nr::FUTIMESAT => (a as i32, b, d, false),
+                _ => (a as i32, b, d, true),
             };
-            if p != 0 {
-                let path = tryr!(lp.cstr(p));
-                tryr!(pod.fs.statat(br!(), &lp.g().files, dirfd, &path, 0));
+            let now = crate::rtc::unix_now();
+            const UTIME_NOW: i64 = (1 << 30) - 1;
+            const UTIME_OMIT: i64 = (1 << 30) - 2;
+            let (at, mt, now_only) = if tv == 0 {
+                (Some(now), Some(now), true)
+            } else {
+                let raw = tryr!(lp.rd(tv, 32));
+                let sec =
+                    |i: usize| i64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
+                let sub =
+                    |i: usize| i64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+                let one = |i: usize| -> Result<Option<u64>, i32> {
+                    if ns && sub(i) == UTIME_OMIT {
+                        return Ok(None);
+                    }
+                    if ns && sub(i) == UTIME_NOW {
+                        return Ok(Some(now));
+                    }
+                    let lim = if ns { 1_000_000_000 } else { 1_000_000 };
+                    if !(0..lim).contains(&sub(i)) || sec(i) < 0 {
+                        return Err(EINVAL);
+                    }
+                    Ok(Some(sec(i) as u64))
+                };
+                let at = tryr!(one(0));
+                let mt = tryr!(one(1));
+                let now_only = ns
+                    && [0, 1]
+                        .iter()
+                        .all(|&i| sub(i) == UTIME_NOW || sub(i) == UTIME_OMIT);
+                (at, mt, now_only)
+            };
+            let follow = !(ns && e as u32 & lfs::AT_SYMLINK_NOFOLLOW != 0);
+            let path = if p == 0 {
+                if !ns {
+                    return Ok(Err(EFAULT));
+                }
+                None
+            } else {
+                Some(tryr!(lp.cstr(p)))
+            };
+            if at.is_some() || mt.is_some() {
+                tryr!(pod.fs.utimensat(
+                    br!(),
+                    &lp.g().files,
+                    dirfd,
+                    path.as_deref(),
+                    at,
+                    mt,
+                    now_only,
+                    follow
+                ));
+            } else if let Some(path) = &path {
+                tryr!(pod.fs.statat(br!(), &lp.g().files, dirfd, path, 0));
             }
             0
         }
@@ -5352,7 +5589,19 @@ fn sys(lp: LProc, n: u64, x: [u64; 6]) -> Result<Result<i64, i32>, Act> {
             tryr!(r);
             0
         }
-        nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::FLOCK => 0,
+        nr::FLOCK => tryr!(locks::flock(lp, fd, b as u32)),
+        nr::FSYNC | nr::FDATASYNC => {
+            // 节点磁盘上的文件：回写缓存里它的数据写回（一个事务），返回时已经在盘上
+            tryr!(pod.fs.fsync_fd(br!(), &lp.g().files, fd));
+            0
+        }
+        nr::SYNC | nr::SYNCFS => {
+            if n == nr::SYNCFS {
+                tryr!(lp.g().files.get(fd));
+            }
+            let _ = crate::vfs::sync_all();
+            0
+        }
         nr::STATFS | nr::FSTATFS => {
             let mut buf = [0u8; 120];
             buf[..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC
@@ -5910,10 +6159,14 @@ fn mmap(lp: LProc, x: [u64; 6]) -> Result<i64, i32> {
     Ok(start as i64)
 }
 
+#[path = "linuxfio.rs"]
+mod fio;
 #[path = "linuxinotify.rs"]
 mod inofy;
 #[path = "linuxfd.rs"]
 mod lfd;
+#[path = "linuxlock.rs"]
+mod locks;
 #[path = "linuxmm.rs"]
 mod mmx;
 #[path = "linuxnet.rs"]

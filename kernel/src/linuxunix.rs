@@ -5,20 +5,22 @@
 //! - 名字表在 Pod 里一份（`Pod::unix`）：同一个 Pod 的线程和进程（fork 出来的、exec 过的）都能互连，
 //!   别的 Pod 看不到（Linux 的抽象名字也是按网络命名空间分的）。一个 Pod 只有一个容器，所以没有
 //!   “同一个 Pod 的几个容器之间”的情况。
-//! - 传过去的描述符是打开的文件本身（`Rc<RefCell<OpenFile>>`），收方装进自己的描述符表，和 Linux 一样共享
+//! - 传过去的描述符是打开的文件本身（`Arc<Lk<OpenFile>>`），收方装进自己的描述符表，和 Linux 一样共享
 //!   偏移和状态。传在路上、还没收的描述符在对方的接收队列里拿着引用。
 //! - 阻塞的 accept / connect（backlog 满了）/ send（对方队列满了）/ recv 放开大锁睡（linux.rs 的 `block`），
 //!   对方的系统调用做完后叫醒。
-use super::{block, pod, LProc};
+//! - 连上的 socket 上不带地址、不带控制消息的 read / write / recvfrom / sendto 在 Pod 的共享锁下处理
+//!   （[`fast_recv`]、[`fast_send`]，linuxfio.rs 调；socket 的状态有它自己的锁），同一个 Pod 的几个线程、进程
+//!   同时收发；队列最前面带着描述符时走慢路径。
+use super::{block, block_shared, pod, upgrade, LProc, Mode};
 use ak_linux::errno::*;
-use ak_linux::fs::{ExtFile, OpenFile, O_NONBLOCK, O_RDWR};
+use ak_linux::fs::{ExtFile, O_NONBLOCK, O_RDWR};
 use ak_linux::nr;
 use ak_linux::unix::{self as ux, Addr, Cred, EpRef, Kind};
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
-pub type FileRef = Rc<RefCell<OpenFile>>;
+pub type FileRef = ak_linux::fs::FileRef;
 pub type Names = ux::Names<FileRef>;
 
 const SOCK_NONBLOCK: u32 = 0o4000;
@@ -50,11 +52,11 @@ impl Drop for USock {
     }
 }
 
-pub fn is_unix(x: &Rc<dyn ExtFile>) -> bool {
+pub fn is_unix(x: &Arc<dyn ExtFile>) -> bool {
     x.as_any().is::<USock>()
 }
 
-fn ep(x: &Rc<dyn ExtFile>) -> &EpRef<FileRef> {
+fn ep(x: &Arc<dyn ExtFile>) -> &EpRef<FileRef> {
     &x.as_any().downcast_ref::<USock>().unwrap().ep
 }
 
@@ -75,7 +77,7 @@ fn nonblock(lp: LProc, fd: i32) -> bool {
 }
 
 fn install(lp: LProc, e: EpRef<FileRef>, flags: u32) -> Result<i32, i32> {
-    let x: Rc<dyn ExtFile> = Rc::new(USock { ep: e });
+    let x: Arc<dyn ExtFile> = Arc::new(USock { ep: e });
     let fl = O_RDWR
         | if flags & SOCK_NONBLOCK != 0 {
             O_NONBLOCK
@@ -351,21 +353,106 @@ fn recv(
     }
 }
 
+/// 快路径的收（共享锁下）：队列空时（没开非阻塞）在共享锁下睡；队列最前面带着描述符时返回 None
+/// （什么都没拿，走慢路径）
+pub fn fast_recv(
+    lp: LProc,
+    x: &Arc<dyn ExtFile>,
+    len: usize,
+    nb: bool,
+    mode: &mut Mode,
+    n: u64,
+) -> Option<Result<Vec<u8>, i32>> {
+    let e = ep(x);
+    let len = len.min(1 << 20);
+    let r = block_shared(lp, mode, None, true, |_| match ux::recv_plain(e, len) {
+        Ok(None) => Some(None),
+        Ok(Some(d)) => Some(Some(Ok(d))),
+        Err(EAGAIN) if nb => Some(Some(Err(EAGAIN))),
+        Err(EAGAIN) => None,
+        Err(x) => Some(Some(Err(x))),
+    });
+    match r {
+        Ok(None) => None,
+        Ok(Some(r)) => {
+            pod(lp.sh).kick();
+            Some(r)
+        }
+        Err(EINTR) => {
+            lp.t().restart = Some(n);
+            Some(Err(EINTR))
+        }
+        Err(x) => Some(Err(x)),
+    }
+}
+
+/// 快路径的发（共享锁下，不带描述符、不带地址）：对方队列满了（没开非阻塞）在共享锁下睡；
+/// EPIPE 时换成独占锁发 SIGPIPE（`nosig` 是 MSG_NOSIGNAL）
+pub fn fast_send(
+    lp: LProc,
+    x: &Arc<dyn ExtFile>,
+    data: &[u8],
+    nb: bool,
+    nosig: bool,
+    mode: &mut Mode,
+) -> Result<usize, i32> {
+    let e = ep(x);
+    let cred = my_cred(lp);
+    let stream = e.borrow().kind == Kind::Stream;
+    let mut none: Vec<FileRef> = Vec::new();
+    let mut done = 0usize;
+    let r = block_shared(lp, mode, None, true, |_| loop {
+        match ux::send(e, &data[done..], &mut none, cred, None) {
+            Ok(k) => {
+                done += k;
+                if done >= data.len() || !stream || nb {
+                    return Some(Ok(done));
+                }
+            }
+            Err(EAGAIN) if !nb => return None,
+            Err(EAGAIN) if done > 0 => return Some(Ok(done)),
+            Err(x) => return Some(Err(x)),
+        }
+    });
+    pod(lp.sh).kick();
+    let r = match r {
+        Ok(r) => r,
+        Err(EINTR) if done > 0 => Ok(done),
+        Err(x) => Err(x),
+    };
+    if r == Err(EPIPE) && !nosig {
+        use ak_linux::signal as sg;
+        upgrade(lp.sh, mode);
+        super::send_thread(
+            lp.sh,
+            lp.tid(),
+            sg::SIGPIPE,
+            sg::Info {
+                signo: sg::SIGPIPE,
+                code: sg::SI_USER,
+                pid: lp.pid(),
+                ..Default::default()
+            },
+        );
+    }
+    r
+}
+
 /// read / readv 从 AF_UNIX socket（传过来的描述符丢掉，和 Linux 一样）
-pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+pub fn read(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
     recv(lp, fd, ep(x), len, 0).map(|r| r.data)
 }
 
 /// write / writev 到 AF_UNIX socket
-pub fn write(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
+pub fn write(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
     send(lp, fd, ep(x), data, Vec::new(), None, None, 0)
 }
 
-pub fn poll(x: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(x: &Arc<dyn ExtFile>) -> u16 {
     ux::poll(ep(x))
 }
 
-pub fn pending(x: &Rc<dyn ExtFile>) -> usize {
+pub fn pending(x: &Arc<dyn ExtFile>) -> usize {
     ep(x).borrow().pending()
 }
 
@@ -492,7 +579,7 @@ fn msg(
 }
 
 /// AF_UNIX socket 上的 socket 系统调用（socket / socketpair 之外）
-pub fn sys(lp: LProc, n: u64, x: [u64; 6], s: &Rc<dyn ExtFile>) -> Result<i64, i32> {
+pub fn sys(lp: LProc, n: u64, x: [u64; 6], s: &Arc<dyn ExtFile>) -> Result<i64, i32> {
     let [a, b, d, e, f, g] = x;
     let fd = a as i32;
     let nb = nonblock(lp, fd);

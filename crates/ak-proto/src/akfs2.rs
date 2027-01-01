@@ -65,6 +65,11 @@ pub const O_CREATE: u32 = 1;
 pub const O_TRUNC: u32 = 2;
 pub const O_APPEND: u32 = 4;
 
+/// 访问时间的规则（[`Fs::atime`]）：和 Linux 的 relatime、strictatime、noatime 一样
+pub const ATIME_RELATIME: u8 = 0;
+pub const ATIME_STRICT: u8 = 1;
+pub const ATIME_NONE: u8 = 2;
+
 /// 访问者身份。uid 0 是 root，不受权限位限制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cred {
@@ -152,6 +157,9 @@ pub struct Stat {
     pub nlink: u32,
     pub size: u64,
     pub mtime: u64,
+    /// 访问时间（relatime：见 [`Fs::atime`]）和状态改变时间（unix 秒）
+    pub atime: u64,
+    pub ctime: u64,
 }
 
 impl Stat {
@@ -194,6 +202,8 @@ struct Inode {
     direct: [u32; NDIRECT as usize],
     ind: u32,
     dind: u32,
+    /// 访问时间（偏移 96；以前的盘上这里是 0，第一次读时补上）
+    atime: u64,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -226,6 +236,7 @@ impl Inode {
             direct: d,
             ind: rd32(b, 88),
             dind: rd32(b, 92),
+            atime: rd64(b, 96),
         }
     }
     fn encode(&self, b: &mut [u8]) {
@@ -242,6 +253,7 @@ impl Inode {
         }
         wr32(b, 88, self.ind);
         wr32(b, 92, self.dind);
+        wr64(b, 96, self.atime);
     }
     fn is_dir(&self) -> bool {
         self.mode & S_IFMT == S_IFDIR
@@ -268,6 +280,23 @@ struct Txn {
     /// 这次释放的块（提交后才真的在位图里清掉，事务里不会被重新分配）
     freed: Vec<u64>,
 }
+
+/// 一个文件还没写到盘上的数据（回写的页缓存，见 [`Fs::writeback`]）
+#[derive(Debug, Clone, Default)]
+struct Dirty {
+    /// 文件里的第几块 → 这一块的新内容（整块，文件末尾以后是 0）
+    blocks: BTreeMap<u64, Vec<u8>>,
+    /// 写了这些以后文件的长度和修改时间
+    size: u64,
+    mtime: u64,
+    /// 第一次变脏的时刻（unix 秒）：过了 [`Fs::dirty_expire`] 秒由后台回写
+    since: u64,
+}
+
+/// 一次回写事务最多写多少块（元数据：inode、间接块、位图块都只有几块，放得进日志）
+const FLUSH_CHUNK: usize = 1024;
+/// 一次设备请求最多读、写多少块（virtio-blk 一个请求 64 KiB）
+const RUN_MAX: usize = 16;
 
 /// 挂载时发生了什么
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -297,6 +326,33 @@ pub struct Fs<D: BlockDev> {
     txn: Txn,
     /// 写 mtime 用的当前时间（unix 秒），由使用方设置
     pub now: u64,
+    /// 访问时间怎么记：[`ATIME_RELATIME`]（默认）、[`ATIME_STRICT`]（每次读都记）、[`ATIME_NONE`]（不记）
+    pub atime: u8,
+    /// 统计：读以后写了几次 atime
+    pub atime_updates: u64,
+    /// 回写：`write_at` 改的数据先留在内存里（[`Dirty`]），读、stat 看得到；`fsync` / [`Fs::sync`] / 卸载、
+    /// 脏了超过 [`Fs::dirty_expire`] 秒（后台线程调 [`Fs::flush_expired`]）、脏块多过 [`Fs::dirty_limit`] 时
+    /// 才按文件写回：每次回写是一个事务（数据写时复制到新块、相邻的块一次写，inode 和间接块进日志），
+    /// 所以崩溃以后每个文件是某一次回写之后的样子，`fsync` 返回了的一定在盘上。false 时每次写直接是一个事务（以前的样子）
+    pub writeback: bool,
+    dirty: BTreeMap<u32, Dirty>,
+    dirty_count: usize,
+    /// 最多攒多少脏块（默认 1024 块，4 MiB），多了马上回写
+    pub dirty_limit: usize,
+    /// 脏了多少秒以后由后台回写（默认 5 秒）
+    pub dirty_expire: u64,
+    /// 统计：回写了几次（事务）、几块
+    pub flushes: u64,
+    pub flushed_blocks: u64,
+    /// 预读：顺序读的时候多读后面的块（窗口从 4 块翻倍到这么多块，默认 32 块，128 KiB）
+    pub readahead_max: usize,
+    /// 每个文件上次读到哪一块、预读窗口多大
+    ra: BTreeMap<u32, (u64, usize, u64)>,
+    /// 统计：预读的块数、读数据的设备请求数
+    pub ra_blocks: u64,
+    pub data_reads: u64,
+    /// 位图里置上的位数（算剩多少块：回写预留空间用）
+    used_bits: u64,
     ino_hint: u64,
     blk_hint: u64,
     pub info: MountInfo,
@@ -399,6 +455,20 @@ impl<D: BlockDev> Fs<D> {
             pc_misses: 0,
             txn: Txn::default(),
             now: 0,
+            atime: ATIME_RELATIME,
+            atime_updates: 0,
+            writeback: true,
+            dirty: BTreeMap::new(),
+            dirty_count: 0,
+            dirty_limit: 1024,
+            dirty_expire: 5,
+            flushes: 0,
+            flushed_blocks: 0,
+            readahead_max: 32,
+            ra: BTreeMap::new(),
+            ra_blocks: 0,
+            data_reads: 0,
+            used_bits: 0,
             ino_hint: 1,
             blk_hint: 0,
             info: MountInfo::default(),
@@ -494,17 +564,29 @@ impl<D: BlockDev> Fs<D> {
     }
     fn set_bit(&mut self, b: u64, v: bool) {
         let w = &mut self.bitmap[(b / 8) as usize];
+        let was = *w & (1 << (b % 8)) != 0;
         if v {
             *w |= 1 << (b % 8);
         } else {
             *w &= !(1 << (b % 8));
         }
+        match (was, v) {
+            (false, true) => self.used_bits += 1,
+            (true, false) => self.used_bits -= 1,
+            _ => {}
+        }
+    }
+
+    /// 还空着的数据块
+    fn free_blocks(&self) -> u64 {
+        (self.bitmap.len() as u64 * 8).saturating_sub(self.used_bits)
     }
 
     fn load_bitmap(&mut self) -> R<()> {
         let mut bm = vec![0u8; self.sb.bblocks as usize * BLOCK];
         self.dev.read(self.sb.bstart * SPB, &mut bm).map_err(io)?;
         bm.truncate((self.sb.blocks as usize).div_ceil(8));
+        self.used_bits = bm.iter().map(|b| b.count_ones() as u64).sum();
         self.bitmap = bm;
         Ok(())
     }
@@ -562,6 +644,39 @@ impl<D: BlockDev> Fs<D> {
                 }
             }
         }
+    }
+
+    /// 把文件的第 `first`..=`last` 块读进页缓存：缓存里没有的、盘上相邻的块一次读（最多 [`RUN_MAX`] 块）
+    fn fetch(&mut self, n: &Inode, first: u64, last: u64) -> R<()> {
+        if self.page_cache_blocks == 0 {
+            return Ok(());
+        }
+        let mut run: Vec<u64> = Vec::new();
+        for idx in first..=last {
+            let b = self.bmap(n, idx)?;
+            let missing = b != 0 && !self.pcache.contains_key(&b);
+            if !missing || run.last().is_some_and(|l| l + 1 != b) || run.len() >= RUN_MAX {
+                self.read_run(&run)?;
+                run.clear();
+            }
+            if missing {
+                run.push(b);
+            }
+        }
+        self.read_run(&run)
+    }
+
+    fn read_run(&mut self, run: &[u64]) -> R<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; run.len() * BLOCK];
+        self.dev.read(run[0] * SPB, &mut buf).map_err(io)?;
+        self.data_reads += 1;
+        for (k, b) in run.iter().enumerate() {
+            self.pc_put(*b, buf[k * BLOCK..(k + 1) * BLOCK].to_vec());
+        }
+        Ok(())
     }
 
     fn read_raw(&mut self, b: u64) -> R<Vec<u8>> {
@@ -977,6 +1092,7 @@ impl<D: BlockDev> Fs<D> {
         self.truncate(n, 0)?;
         self.write_data(n, 0, &raw)?;
         n.mtime = self.now;
+        n.ctime = self.now;
         self.put_inode(ino, n)
     }
 
@@ -1122,6 +1238,31 @@ impl<D: BlockDev> Fs<D> {
             nlink: n.nlink,
             size: n.size,
             mtime: n.mtime,
+            atime: if n.atime == 0 { n.mtime } else { n.atime },
+            ctime: if n.ctime == 0 { n.mtime } else { n.ctime },
+        }
+    }
+
+    /// 读过以后按访问时间的规则（[`Fs::atime`]）更新 atime：relatime 时只在 atime 不比 mtime / ctime 新、
+    /// 或者已经是一天以前的时候写（和 Linux 的默认挂载选项一样，所以反复读同一个文件不会每次都写盘）。
+    /// 更新是一个只改 inode 的小事务；失败（盘满了、只读）时不影响读。
+    fn touch_atime(&mut self, ino: u32, n: &Inode) {
+        let now = self.now;
+        let due = match self.atime {
+            ATIME_NONE => false,
+            ATIME_STRICT => now > n.atime,
+            _ => {
+                now > n.atime
+                    && (n.atime <= n.mtime || n.atime <= n.ctime || now - n.atime >= 86_400)
+            }
+        };
+        if due {
+            self.atime_updates += 1;
+            let _ = self.op(|fs| {
+                let mut m = fs.get_inode(ino)?;
+                m.atime = now;
+                fs.put_inode(ino, &m)
+            });
         }
     }
 
@@ -1130,19 +1271,67 @@ impl<D: BlockDev> Fs<D> {
     pub fn stat(&mut self, path: &str, c: Cred) -> R<Stat> {
         let parts = Self::split(path)?;
         let (ino, n) = self.walk(&parts, c)?;
-        Ok(Self::stat_of(ino, &n))
+        let mut st = Self::stat_of(ino, &n);
+        // 还没写回的写：长度和修改时间按内存里的
+        if let Some(d) = self.dirty.get(&ino) {
+            st.size = d.size;
+            st.mtime = d.mtime;
+            st.ctime = d.mtime;
+        }
+        Ok(st)
     }
 
     pub fn read_at(&mut self, path: &str, off: u64, len: usize, c: Cred) -> R<Vec<u8>> {
         let parts = Self::split(path)?;
-        let (_, n) = self.walk(&parts, c)?;
+        let (ino, n) = self.walk(&parts, c)?;
         if n.is_dir() {
             return Err(FsError::IsDir);
         }
         if !self.may(&n, c, 4) {
             return Err(FsError::Access);
         }
-        self.read_data(&n, off, len)
+        let d = self.read_file_data(ino, &n, off, len)?;
+        // relatime 比的是现在的修改时间（还没写回的写也算）
+        let mut eff = n.clone();
+        if let Some(dd) = self.dirty.get(&ino) {
+            eff.mtime = dd.mtime;
+            eff.ctime = dd.mtime;
+        }
+        self.touch_atime(ino, &eff);
+        Ok(d)
+    }
+
+    /// 改访问时间和修改时间（utimensat；None 是不改）。设成任意时间要是属主或者 root；都设成现在
+    /// （`now_only`，UTIME_NOW / 参数是 NULL）时有写权限也行。ctime 变成现在。
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now_only: bool,
+        c: Cred,
+    ) -> R<()> {
+        let parts = Self::split(path)?;
+        self.settle(&parts, false)?;
+        self.op(|fs| {
+            let (ino, mut n) = fs.walk(&parts, c)?;
+            let owner = c.uid == 0 || c.uid == n.uid;
+            if !owner && !(now_only && fs.may(&n, c, 2)) {
+                return Err(if now_only {
+                    FsError::Access
+                } else {
+                    FsError::Perm
+                });
+            }
+            if let Some(a) = atime {
+                n.atime = a;
+            }
+            if let Some(m) = mtime {
+                n.mtime = m;
+            }
+            n.ctime = fs.now;
+            fs.put_inode(ino, &n)
+        })
     }
 
     /// 读整个文件。
@@ -1151,7 +1340,65 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// 按偏移写；`flags` 取 [`O_CREATE`] / [`O_TRUNC`] / [`O_APPEND`]。新文件的权限是 `mode`（0644 之类）。
+    /// 开着回写（[`Fs::writeback`]，默认）时数据先进内存（建文件、截断照样马上是一个事务），见 [`Dirty`]。
     pub fn write_at(
+        &mut self,
+        path: &str,
+        off: u64,
+        data: &[u8],
+        flags: u32,
+        mode: u32,
+        c: Cred,
+    ) -> R<usize> {
+        if !self.writeback {
+            return self.write_at_sync(path, off, data, flags, mode, c);
+        }
+        let parts = Self::split(path)?;
+        if parts.is_empty() {
+            return Err(FsError::IsDir);
+        }
+        let ino = match self.walk(&parts, c) {
+            Ok((ino, n)) => {
+                if n.is_dir() {
+                    return Err(FsError::IsDir);
+                }
+                if !self.may(&n, c, 2) {
+                    return Err(FsError::Access);
+                }
+                if flags & O_TRUNC != 0 {
+                    // 截断：没写回的数据一起扔掉
+                    self.discard(ino);
+                    self.op(|fs| {
+                        let mut n = fs.get_inode(ino)?;
+                        fs.truncate(&mut n, 0)?;
+                        n.mtime = fs.now;
+                        n.ctime = fs.now;
+                        fs.put_inode(ino, &n)
+                    })?;
+                }
+                ino
+            }
+            Err(FsError::NotFound) if flags & O_CREATE != 0 => {
+                // 新文件：建 inode 和目录项是一个事务，数据再进回写缓存
+                let ino = self.op(|fs| {
+                    let (pino, mut pn) = fs.parent(&parts, c, false)?;
+                    if !fs.may(&pn, c, 1) {
+                        return Err(FsError::Access);
+                    }
+                    let name = parts[parts.len() - 1];
+                    fs.create_in(pino, &mut pn, name, S_IFREG | (mode & 0o7777), c)
+                        .map(|(i, _)| i)
+                })?;
+                ino
+            }
+            Err(e) => return Err(e),
+        };
+        self.buffer_write(ino, off, data, flags & O_APPEND != 0)?;
+        Ok(data.len())
+    }
+
+    /// 不经过回写缓存的 `write_at`（一次写一个事务）
+    fn write_at_sync(
         &mut self,
         path: &str,
         off: u64,
@@ -1193,16 +1440,25 @@ impl<D: BlockDev> Fs<D> {
             let at = if flags & O_APPEND != 0 { n.size } else { off };
             fs.write_data(&mut n, at, data)?;
             n.mtime = fs.now;
+            n.ctime = fs.now;
             fs.put_inode(ino, &n)?;
             Ok(data.len())
         })
     }
 
     /// 整个文件替换成 `data`；上级目录不存在时建出来（agent 的 file! 工具用，和 v1 的平铺路径兼容）。
+    /// 不经过回写缓存：整个替换是一个事务（崩溃以后是旧内容或者新内容），这个文件没写回的数据扔掉。
     pub fn write_file(&mut self, path: &str, data: &[u8], c: Cred) -> R<()> {
         let parts = Self::split(path)?;
         if parts.is_empty() {
             return Err(FsError::IsDir);
+        }
+        if !self.dirty.is_empty() {
+            if let Ok((ino, n)) = self.walk(&parts, c) {
+                if !n.is_dir() && self.may(&n, c, 2) {
+                    self.discard(ino);
+                }
+            }
         }
         self.op(|fs| {
             let (pino, mut pn) = fs.parent(&parts, c, true)?;
@@ -1224,6 +1480,7 @@ impl<D: BlockDev> Fs<D> {
             fs.truncate(&mut n, 0)?;
             fs.write_data(&mut n, 0, data)?;
             n.mtime = fs.now;
+            n.ctime = fs.now;
             fs.put_inode(ino, &n)
         })
     }
@@ -1252,6 +1509,7 @@ impl<D: BlockDev> Fs<D> {
         if parts.is_empty() {
             return Err(FsError::Perm);
         }
+        self.settle(&parts, true)?;
         self.op(|fs| {
             let (pino, mut pn) = fs.parent(&parts, c, false)?;
             if !fs.may(&pn, c, 3) {
@@ -1388,6 +1646,10 @@ impl<D: BlockDev> Fs<D> {
                 "cannot move {old} into its own subdirectory {new}"
             )));
         }
+        // 改名之前先把要搬的文件写回（“写临时文件、改名盖掉旧文件”以后崩溃也不会是空文件），
+        // 被盖掉的文件没写回的数据扔掉
+        self.settle(&op, false)?;
+        self.settle(&np, true)?;
         self.op(|fs| {
             let (sino, mut sn) = fs.parent(&op, c, false)?;
             let (dino, mut dn) = fs.parent(&np, c, false)?;
@@ -1445,7 +1707,7 @@ impl<D: BlockDev> Fs<D> {
 
     pub fn readdir(&mut self, path: &str, c: Cred) -> R<Vec<DirEntry>> {
         let parts = Self::split(path)?;
-        let (_, n) = self.walk(&parts, c)?;
+        let (ino, n) = self.walk(&parts, c)?;
         if !n.is_dir() {
             return Err(FsError::NotDir);
         }
@@ -1454,6 +1716,7 @@ impl<D: BlockDev> Fs<D> {
         }
         let mut v = self.dir_entries(&n)?;
         v.sort_by(|a, b| a.name.cmp(&b.name));
+        self.touch_atime(ino, &n);
         Ok(v)
     }
 
@@ -1508,7 +1771,8 @@ impl<D: BlockDev> Fs<D> {
                 if child.is_dir() {
                     stack.push((cp, child));
                 } else {
-                    out.push((cp, child.size));
+                    let size = self.dirty.get(&e.ino).map_or(child.size, |d| d.size);
+                    out.push((cp, size));
                 }
             }
         }
@@ -1577,6 +1841,7 @@ impl<D: BlockDev> Fs<D> {
     /// 一致性检查：每个用到的块恰好被引用一次、位图和引用完全一致、目录项都指向在用的 inode、
     /// 没有在用却不在任何目录里的 inode。返回 (文件数, 目录数)。
     pub fn check(&mut self) -> Result<(usize, usize), String> {
+        self.sync().map_err(|e| e.to_string())?;
         let mut refs: BTreeSet<u64> = BTreeSet::new();
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         let (dstart, nblk) = (self.sb.dstart, self.sb.blocks);
@@ -1700,6 +1965,296 @@ impl<D: BlockDev> Fs<D> {
         Ok(())
     }
 
+    // ------------------------------------------------------------ 回写的页缓存和预读
+
+    /// 还没写回的块数、文件数
+    pub fn dirty_blocks(&self) -> usize {
+        self.dirty_count
+    }
+    pub fn dirty_files(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// 读文件的 [off, off + len)：盘上的内容（顺序读时预读）盖上还没写回的块
+    fn read_file_data(&mut self, ino: u32, n: &Inode, off: u64, len: usize) -> R<Vec<u8>> {
+        let size = self.dirty.get(&ino).map_or(n.size, |d| d.size);
+        if off >= size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = off.saturating_add(len as u64).min(size);
+        // 预读：这次从上次读到的地方（或者文件开头）接着读时窗口翻倍（4 块起，最多 readahead_max 块），
+        // 预读过的用掉一半时再往后读一个窗口（和 Linux 的异步预读一样，不是每次读都去碰盘）；跳着读不预读
+        if off < n.size {
+            let first = off / BLOCK as u64;
+            let last = (end.min(n.size) - 1) / BLOCK as u64;
+            let (next, win, ra_end) = self.ra.get(&ino).copied().unwrap_or((u64::MAX, 0, 0));
+            let seq = first == next || first == 0;
+            let max_idx = (n.size - 1) / BLOCK as u64;
+            let (win, upto) = if seq {
+                let w = (win * 2).clamp(4, self.readahead_max.max(4));
+                if ra_end < last + (w as u64) / 2 {
+                    (w, (last + w as u64).min(max_idx))
+                } else {
+                    (w, ra_end.max(last))
+                }
+            } else {
+                (0, last)
+            };
+            self.fetch(n, first, upto)?;
+            self.ra_blocks += upto.saturating_sub(ra_end.max(last));
+            if self.ra.len() > 256 {
+                self.ra.clear();
+            }
+            self.ra.insert(ino, (last + 1, win, upto));
+        }
+        let mut out = self.read_data(n, off, (end - off) as usize)?;
+        out.resize((end - off) as usize, 0);
+        if let Some(d) = self.dirty.get(&ino) {
+            let b0 = off / BLOCK as u64;
+            let b1 = (end - 1) / BLOCK as u64;
+            for (idx, blk) in d.blocks.range(b0..=b1) {
+                let bs = idx * BLOCK as u64;
+                let s = bs.max(off);
+                let e = (bs + BLOCK as u64).min(end);
+                out[(s - off) as usize..(e - off) as usize]
+                    .copy_from_slice(&blk[(s - bs) as usize..(e - bs) as usize]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 写进回写缓存（`n` 是盘上的 inode）。空间不够时先把别的脏数据写回（写时复制的旧块放掉），还不够就 NoSpace，
+    /// 所以盘满了在 `write` 的时候就报出来，不会等到回写时才丢数据。
+    fn buffer_write(&mut self, ino: u32, off: u64, data: &[u8], append: bool) -> R<()> {
+        let mut n = self.get_inode(ino)?;
+        let size0 = self.dirty.get(&ino).map_or(n.size, |d| d.size);
+        let at = if append { size0 } else { off };
+        let end = at.checked_add(data.len() as u64).ok_or(FsError::TooBig)?;
+        if end > (NDIRECT + PPB + PPB * PPB) * BLOCK as u64 {
+            return Err(FsError::TooBig);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (first, last) = (at / BLOCK as u64, (end - 1) / BLOCK as u64);
+        let have = |fs: &Self, i: u64| {
+            fs.dirty
+                .get(&ino)
+                .is_some_and(|d| d.blocks.contains_key(&i))
+        };
+        let new = (first..=last).filter(|i| !have(self, *i)).count() as u64;
+        // 回写时每一块都要一块新块（写时复制），间接块、位图另外留一点
+        let reserve = |k: u64| k + k / PPB + 8;
+        if reserve(self.dirty_count as u64 + new) > self.free_blocks() {
+            self.sync()?;
+            // 这个文件自己也可能刚写回了：盘上的 inode 换了块
+            n = self.get_inode(ino)?;
+            let new = (first..=last).count() as u64;
+            if reserve(new) > self.free_blocks() {
+                return Err(FsError::NoSpace);
+            }
+        }
+        let disk_blocks = n.size.div_ceil(BLOCK as u64);
+        for idx in first..=last {
+            let bs = idx * BLOCK as u64;
+            let s = bs.max(at);
+            let e = (bs + BLOCK as u64).min(end);
+            if !have(self, idx) {
+                let full = s == bs && e == bs + BLOCK as u64;
+                let blk = if !full && idx < disk_blocks {
+                    match self.bmap(&n, idx)? {
+                        0 => vec![0u8; BLOCK],
+                        b => self.data_block(b)?,
+                    }
+                } else {
+                    vec![0u8; BLOCK]
+                };
+                let now = self.now;
+                self.dirty
+                    .entry(ino)
+                    .or_insert_with(|| Dirty {
+                        size: n.size,
+                        mtime: n.mtime,
+                        since: now,
+                        ..Dirty::default()
+                    })
+                    .blocks
+                    .insert(idx, blk);
+                self.dirty_count += 1;
+            }
+            let d = self.dirty.get_mut(&ino).unwrap();
+            let blk = d.blocks.get_mut(&idx).unwrap();
+            blk[(s - bs) as usize..(e - bs) as usize]
+                .copy_from_slice(&data[(s - at) as usize..(e - at) as usize]);
+        }
+        let now = self.now;
+        let d = self.dirty.get_mut(&ino).unwrap();
+        d.size = d.size.max(end);
+        d.mtime = now;
+        if self.dirty_count > self.dirty_limit {
+            self.flush_ino(ino)?;
+            // 还多（很多个文件各脏一点）：从最早脏的开始写
+            while self.dirty_count > self.dirty_limit {
+                let Some(oldest) = self
+                    .dirty
+                    .iter()
+                    .min_by_key(|(_, d)| d.since)
+                    .map(|(i, _)| *i)
+                else {
+                    break;
+                };
+                self.flush_ino(oldest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 扔掉一个文件没写回的数据（文件被截断、整个替换、删掉了）
+    fn discard(&mut self, ino: u32) {
+        if let Some(d) = self.dirty.remove(&ino) {
+            self.dirty_count -= d.blocks.len();
+        }
+    }
+
+    /// 改名、删除、改时间之前：路径指着的文件没写回的数据写回（`dropping` 而且是最后一个名字时扔掉）
+    fn settle(&mut self, parts: &[&str], dropping: bool) -> R<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        if let Ok((ino, n)) = self.walk(parts, Cred::ROOT) {
+            if self.dirty.contains_key(&ino) {
+                if dropping && n.nlink <= 1 {
+                    self.discard(ino);
+                } else {
+                    self.flush_ino(ino)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 把一个文件没写回的数据写回：每 [`FLUSH_CHUNK`] 块一个事务（数据写到新块上、相邻的一次写；inode、间接块、
+    /// 位图进日志）。写回失败时剩下的数据扔掉、返回错误（和 Linux 一样：回写失败的页不会一直留着，错误报给 fsync）。
+    fn flush_ino(&mut self, ino: u32) -> R<()> {
+        let Some(mut d) = self.dirty.remove(&ino) else {
+            return Ok(());
+        };
+        self.dirty_count -= d.blocks.len();
+        let idxs: Vec<u64> = d.blocks.keys().copied().collect();
+        let nchunks = idxs.len().div_ceil(FLUSH_CHUNK).max(1);
+        for ci in 0..nchunks {
+            let ch =
+                &idxs[(ci * FLUSH_CHUNK).min(idxs.len())..((ci + 1) * FLUSH_CHUNK).min(idxs.len())];
+            let part: Vec<(u64, Vec<u8>)> = ch
+                .iter()
+                .map(|i| (*i, d.blocks.remove(i).unwrap()))
+                .collect();
+            // 最后一个事务才把长度设到底：中间崩溃时文件不会多出还没写的那一段
+            let size = if ci + 1 == nchunks {
+                d.size
+            } else {
+                d.size.min((ch[ch.len() - 1] + 1) * BLOCK as u64)
+            };
+            let mtime = d.mtime;
+            let r = self.op(|fs| {
+                let mut n = fs.get_inode(ino)?;
+                if n.mode == 0 || n.is_dir() {
+                    return Ok(());
+                }
+                let mut newb = Vec::with_capacity(part.len());
+                for _ in &part {
+                    newb.push(fs.alloc_block()?);
+                }
+                let mut i = 0;
+                while i < part.len() {
+                    let mut j = i + 1;
+                    while j < part.len() && newb[j] == newb[j - 1] + 1 && j - i < RUN_MAX {
+                        j += 1;
+                    }
+                    let mut buf = Vec::with_capacity((j - i) * BLOCK);
+                    for (_, blk) in &part[i..j] {
+                        buf.extend_from_slice(blk);
+                    }
+                    fs.dev.write(newb[i] * SPB, &buf).map_err(io)?;
+                    i = j;
+                }
+                for (k, (idx, blk)) in part.iter().enumerate() {
+                    let old = fs.bmap(&n, *idx)?;
+                    fs.set_bmap(&mut n, *idx, newb[k] as u32)?;
+                    if old != 0 {
+                        fs.free_block(old);
+                    }
+                    fs.pc_put(newb[k], blk.clone());
+                }
+                n.size = n.size.max(size);
+                n.mtime = mtime;
+                n.ctime = mtime;
+                fs.put_inode(ino, &n)
+            });
+            self.flushes += 1;
+            self.flushed_blocks += part.len() as u64;
+            r?;
+        }
+        // 只改了长度（写了 0 块）：上面的循环也做了一次事务
+        Ok(())
+    }
+
+    /// 把所有没写回的数据写回（sync、卸载）。第一个错误返回，别的文件照样写。
+    pub fn sync(&mut self) -> R<()> {
+        let mut err = None;
+        while let Some(ino) = self.dirty.keys().next().copied() {
+            if let Err(e) = self.flush_ino(ino) {
+                err.get_or_insert(e);
+            }
+        }
+        err.map_or(Ok(()), Err)
+    }
+
+    /// fsync：这个文件没写回的数据写回（目录、不存在的文件什么也不做）
+    pub fn fsync(&mut self, path: &str, c: Cred) -> R<()> {
+        let parts = Self::split(path)?;
+        let (ino, _) = self.walk(&parts, c)?;
+        self.flush_ino(ino)
+    }
+
+    /// 后台回写：脏了超过 [`Fs::dirty_expire`] 秒的文件写回。返回写回了几个文件
+    pub fn flush_expired(&mut self) -> usize {
+        let now = self.now;
+        let exp = self.dirty_expire;
+        let due: Vec<u32> = self
+            .dirty
+            .iter()
+            .filter(|(_, d)| now >= d.since.saturating_add(exp))
+            .map(|(i, _)| *i)
+            .collect();
+        for ino in &due {
+            let _ = self.flush_ino(*ino);
+        }
+        due.len()
+    }
+
+    /// 截断或者加长到 `size`（truncate / ftruncate；加长的部分读出来是 0）；要有写权限
+    pub fn truncate_path(&mut self, path: &str, size: u64, c: Cred) -> R<()> {
+        let parts = Self::split(path)?;
+        if size > (NDIRECT + PPB + PPB * PPB) * BLOCK as u64 {
+            return Err(FsError::TooBig);
+        }
+        self.settle(&parts, false)?;
+        self.op(|fs| {
+            let (ino, mut n) = fs.walk(&parts, c)?;
+            if n.is_dir() {
+                return Err(FsError::IsDir);
+            }
+            if !fs.may(&n, c, 2) {
+                return Err(FsError::Access);
+            }
+            fs.truncate(&mut n, size)?;
+            n.mtime = fs.now;
+            n.ctime = fs.now;
+            fs.put_inode(ino, &n)
+        })
+    }
+
     // ------------------------------------------------------------ 和 v1 一样的平铺接口（root 身份）
 
     pub fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1735,6 +2290,13 @@ impl<D: BlockDev> Fs<D> {
             .filter(|(n, _)| n.starts_with(prefix))
             .map(|(n, l)| (n, l.min(u32::MAX as u64) as u32))
             .collect()
+    }
+}
+
+/// 卸载（放掉文件系统）时把没写回的数据写回（出错就算了：没有人可以报）
+impl<D: BlockDev> Drop for Fs<D> {
+    fn drop(&mut self) {
+        let _ = self.sync();
     }
 }
 
@@ -1840,6 +2402,278 @@ mod tests {
         assert_eq!(fs.stat("/data", Cred::ROOT), Err(FsError::NotFound));
         assert_eq!(fs.usage().1, BLOCK as u64); // 根目录的一块（还有 /empty）
         fs.check().unwrap();
+    }
+
+    #[test]
+    fn atime_relatime_and_utimes() {
+        let d = Disk::new(16384);
+        let mut fs = Fs::mount(d.clone()).unwrap();
+        let c = Cred::ROOT;
+        fs.now = 1000;
+        fs.write_at("/f", 0, b"data", O_CREATE, 0o644, c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!((st.mtime, st.ctime, st.atime), (1000, 1000, 1000));
+        // 第一次读：atime 不比 mtime 新，记下
+        fs.now = 2000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000);
+        assert_eq!(fs.atime_updates, 1);
+        // 再读（还没过一天、文件没改）：不写盘
+        let w = *d.writes.borrow();
+        fs.now = 3000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000);
+        assert_eq!(*d.writes.borrow(), w, "relatime wrote on a repeated read");
+        // 过了一天：记
+        fs.now = 2000 + 86_400;
+        fs.read_at("/f", 0, 1, c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, 2000 + 86_400);
+        // 改了以后再读：记
+        fs.now += 10;
+        fs.write_at("/f", 0, b"x", 0, 0o644, c).unwrap();
+        fs.now += 10;
+        fs.read_file("/f", c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!(st.atime, fs.now);
+        assert_eq!(st.mtime, fs.now - 10);
+        // 目录：readdir 也记
+        fs.mkdir("/d", 0o755, c, false).unwrap();
+        fs.now += 5;
+        fs.readdir("/d", c).unwrap();
+        assert_eq!(fs.stat("/d", c).unwrap().atime, fs.now);
+        // noatime：不记
+        fs.atime = ATIME_NONE;
+        fs.now += 100_000;
+        fs.read_file("/f", c).unwrap();
+        assert_eq!(fs.stat("/f", c).unwrap().atime, st.atime);
+        // utimes：属主设任意时间，别人（有写权限）只能设成现在
+        fs.set_times("/f", Some(5), Some(6), false, c).unwrap();
+        let st = fs.stat("/f", c).unwrap();
+        assert_eq!((st.atime, st.mtime, st.ctime), (5, 6, fs.now));
+        fs.chmod("/f", 0o666, c).unwrap();
+        assert_eq!(
+            fs.set_times("/f", Some(1), None, false, U1000),
+            Err(FsError::Perm)
+        );
+        fs.set_times("/f", Some(fs.now), Some(fs.now), true, U1000)
+            .unwrap();
+        fs.chmod("/f", 0o644, c).unwrap();
+        assert_eq!(
+            fs.set_times("/f", Some(fs.now), Some(fs.now), true, U1000),
+            Err(FsError::Access)
+        );
+        // 重新挂载以后还在
+        fs.check().unwrap();
+        let mut fs2 = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(fs2.stat("/f", c).unwrap().atime, fs.now);
+        fs2.check().unwrap();
+    }
+
+    #[test]
+    fn writeback_buffers_until_fsync() {
+        let d = Disk::new(16384);
+        let mut fs = Fs::mount(d.clone()).unwrap();
+        let c = Cred::ROOT;
+        fs.now = 100;
+        fs.write("/a", b"old").unwrap();
+        let w0 = *d.writes.borrow();
+        // 几次小写：都在内存里，盘上一次也没写
+        for i in 0..20u64 {
+            fs.write_at("/a", i * 100, &[b'x' + (i % 3) as u8; 100], 0, 0o644, c)
+                .unwrap();
+        }
+        assert_eq!(*d.writes.borrow(), w0, "buffered writes reached the disk");
+        assert_eq!(fs.dirty_files(), 1);
+        assert_eq!(fs.dirty_blocks(), 1);
+        // 读、stat、列目录都看得到
+        let st = fs.stat("/a", c).unwrap();
+        assert_eq!(st.size, 2000);
+        let data = fs.read_file("/a", c).unwrap();
+        assert_eq!(data.len(), 2000);
+        assert_eq!(&data[100..103], b"yyy");
+        assert_eq!(fs.walk_files("/").unwrap(), vec![("/a".into(), 2000)]);
+        // 这时断电：盘上还是旧内容
+        let mut crash = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(crash.read_file("/a", c).unwrap(), b"old");
+        crash.check().unwrap();
+        drop(crash);
+        // fsync：一次事务写回
+        fs.fsync("/a", c).unwrap();
+        assert_eq!(fs.flushes, 1);
+        assert_eq!(fs.dirty_blocks(), 0);
+        let mut after = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(after.read_file("/a", c).unwrap(), data);
+        after.check().unwrap();
+        // 新文件：建文件马上落盘，数据先在内存里
+        fs.write_at("/n", 0, &[5u8; 9000], O_CREATE, 0o600, c)
+            .unwrap();
+        let mut crash = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(crash.stat("/n", c).unwrap().size, 0);
+        drop(crash);
+        // 卸载（放掉）时写回
+        drop(fs);
+        let mut fs = Fs::mount(d.snapshot()).unwrap();
+        assert_eq!(fs.read_file("/n", c).unwrap(), vec![5u8; 9000]);
+        assert_eq!(fs.stat("/n", c).unwrap().mode & 0o777, 0o600);
+        fs.check().unwrap();
+        // 关掉回写：每次写直接落盘
+        fs.writeback = false;
+        let w = *fs.dev.writes.borrow();
+        fs.write_at("/n", 0, b"!", 0, 0o644, c).unwrap();
+        assert!(*fs.dev.writes.borrow() > w);
+    }
+
+    #[test]
+    fn writeback_survives_a_crash_at_every_write() {
+        let base = Disk::new(8192);
+        {
+            let mut fs = Fs::mount(base.clone()).unwrap();
+            fs.write("/d/f", b"A").unwrap();
+            fs.write("/d/g", b"G").unwrap();
+        }
+        let c = Cred::ROOT;
+        let mid: Vec<u8> = {
+            let mut v = b"A".to_vec();
+            v.extend(core::iter::repeat_n(b'B', 5000));
+            v[100..200].fill(b'C');
+            v
+        };
+        let mut fin = mid.clone();
+        fin.extend(core::iter::repeat_n(b'D', 9000));
+        let ops = |fs: &mut Fs<Disk>| {
+            let _ = fs.write_at("/d/f", 0, &[b'B'; 5000], O_APPEND, 0o644, c);
+            let _ = fs.write_at("/d/f", 100, &[b'C'; 100], 0, 0o644, c);
+            let _ = fs.fsync("/d/f", c);
+            let _ = fs.write_at("/d/f", 0, &[b'D'; 9000], O_APPEND, 0o644, c);
+            let _ = fs.write_at("/d/tmp", 0, b"new g", O_CREATE, 0o644, c);
+            // 写临时文件再改名盖掉旧的：改名之前先写回
+            let _ = fs.rename("/d/tmp", "/d/g", c);
+            let _ = fs.sync();
+        };
+        let probe = base.snapshot();
+        ops(&mut Fs::mount(probe.clone()).unwrap());
+        let total = *probe.writes.borrow();
+        assert!(total > 10);
+        for torn in [0, 3] {
+            for cut in 0..=total {
+                let mut d = base.snapshot();
+                d.torn = torn;
+                *d.budget.borrow_mut() = Some(cut);
+                {
+                    let mut fs = Fs::mount(d.clone()).unwrap();
+                    ops(&mut fs);
+                    // 放掉时不要再写（断电以后什么都写不进去）
+                    fs.dirty.clear();
+                    fs.dirty_count = 0;
+                }
+                let mut fs = Fs::mount(d.snapshot()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+                fs.check()
+                    .unwrap_or_else(|e| panic!("cut {cut} torn {torn}: {e}"));
+                let f = fs.read_file("/d/f", c).unwrap();
+                assert!(
+                    f == b"A" || f == mid || f == fin,
+                    "cut {cut} torn {torn}: {} bytes",
+                    f.len()
+                );
+                let g = fs.read_file("/d/g", c).unwrap();
+                assert!(g == b"G" || g == b"new g", "cut {cut}: g = {g:?}");
+                // 改名生效了，内容就一定是新的（不会是空文件）
+                if fs.stat("/d/tmp", c).is_err() && g != b"G" {
+                    assert_eq!(g, b"new g");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn writeback_limits_expiry_and_space() {
+        let d = Disk::new(4096);
+        let mut fs = Fs::mount(d.clone()).unwrap();
+        let c = Cred::ROOT;
+        // 脏块多了马上写回
+        fs.dirty_limit = 8;
+        fs.write_at("/big", 0, &[1u8; 20 * BLOCK], O_CREATE, 0o644, c)
+            .unwrap();
+        assert_eq!(fs.dirty_blocks(), 0);
+        assert!(fs.flushes >= 1);
+        // 到时间的写回
+        fs.dirty_limit = 1024;
+        fs.now = 1000;
+        fs.write_at("/t", 0, b"tick", O_CREATE, 0o644, c).unwrap();
+        fs.now = 1003;
+        assert_eq!(fs.flush_expired(), 0);
+        fs.now = 1005;
+        assert_eq!(fs.flush_expired(), 1);
+        assert_eq!(fs.dirty_files(), 0);
+        // 盘满：write 自己报 NoSpace，不等到写回
+        let mut err = None;
+        for i in 0..200u64 {
+            if let Err(e) = fs.write_at(
+                "/fill",
+                i * 64 * 1024,
+                &[9u8; 64 * 1024],
+                O_CREATE,
+                0o644,
+                c,
+            ) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(err, Some(FsError::NoSpace));
+        fs.sync().unwrap();
+        fs.check().unwrap();
+        assert_eq!(fs.read_file("/big", c).unwrap(), vec![1u8; 20 * BLOCK]);
+        // 删掉没写回的文件：数据直接扔掉
+        fs.write_at("/gone", 0, &[3u8; 3 * BLOCK], O_CREATE, 0o644, c)
+            .ok();
+        fs.remove("/fill", c).unwrap();
+        fs.write_at("/gone", 0, &[3u8; 3 * BLOCK], O_CREATE, 0o644, c)
+            .unwrap();
+        let f0 = fs.flushes;
+        fs.remove("/gone", c).unwrap();
+        assert_eq!(fs.flushes, f0);
+        assert_eq!(fs.dirty_blocks(), 0);
+        // 截断 / 加长
+        fs.write_at("/tr", 0, b"0123456789", O_CREATE, 0o644, c)
+            .unwrap();
+        fs.truncate_path("/tr", 4, c).unwrap();
+        assert_eq!(fs.read_file("/tr", c).unwrap(), b"0123");
+        fs.truncate_path("/tr", 6000, c).unwrap();
+        let t = fs.read_file("/tr", c).unwrap();
+        assert_eq!(t.len(), 6000);
+        assert!(t[4..].iter().all(|b| *b == 0));
+        fs.check().unwrap();
+    }
+
+    #[test]
+    fn readahead_batches_sequential_reads() {
+        let d = Disk::new(16384);
+        let data: Vec<u8> = (0..64 * BLOCK).map(|i| (i % 253) as u8).collect();
+        {
+            let mut fs = Fs::mount(d.clone()).unwrap();
+            fs.write("/seq", &data).unwrap();
+        }
+        let c = Cred::ROOT;
+        let mut fs = Fs::mount(d.snapshot()).unwrap();
+        let mut got = Vec::new();
+        for i in 0..64u64 {
+            got.extend(fs.read_at("/seq", i * BLOCK as u64, BLOCK, c).unwrap());
+        }
+        assert_eq!(got, data);
+        // 64 块顺序读：预读把它们合成了很少几个请求（一次最多 16 块）
+        assert!(
+            fs.data_reads <= 12,
+            "sequential: {} data reads",
+            fs.data_reads
+        );
+        assert!(fs.ra_blocks > 0);
+        // 跳着读不预读
+        let mut fs = Fs::mount(d.snapshot()).unwrap();
+        for i in [40u64, 3, 60, 17, 29] {
+            fs.read_at("/seq", i * BLOCK as u64, 10, c).unwrap();
+        }
+        assert_eq!(fs.data_reads, 5, "random: {}", fs.data_reads);
     }
 
     #[test]
@@ -2028,7 +2862,12 @@ mod tests {
         assert!(fs.pcache.len() <= 2);
         let mut fs2 = Fs::mount(d.snapshot()).unwrap();
         assert_eq!(fs2.read("/other").unwrap().unwrap(), vec![1u8; 4 * BLOCK]);
-        assert!(fs2.pc_misses >= 4);
+        // 4 块是盘上相邻的：预读一次请求读进来
+        assert!(
+            (1..=2).contains(&fs2.data_reads),
+            "data reads {}",
+            fs2.data_reads
+        );
     }
 
     #[test]

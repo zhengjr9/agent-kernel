@@ -12,8 +12,8 @@ use ak_linux::errno::*;
 use ak_linux::fs::{ExtFile, Files, Obj, O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN};
 use ak_linux::inotify::{self as ino, Inotify};
 use ak_linux::nr;
-use alloc::rc::{Rc, Weak};
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -39,6 +39,10 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// 还有活着的 inotify 实例吗（只读：快路径在共享锁下看）
+    pub fn active(&self) -> bool {
+        self.live.iter().any(|w| w.strong_count() > 0)
+    }
     fn each(&mut self, mut f: impl FnMut(&mut Inotify)) {
         self.live.retain(|w| w.strong_count() > 0);
         for w in &self.live {
@@ -57,7 +61,7 @@ impl Registry {
 }
 
 /// 描述符指着的 inotify 实例
-pub fn of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
+pub fn of(files: &Files, fd: i32) -> Option<Arc<dyn ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
@@ -71,15 +75,15 @@ pub fn init(lp: LProc, flags: u32) -> Result<i64, i32> {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return Err(EINVAL);
     }
-    let x = Rc::new(InFd(RefCell::new(Inotify::new())));
+    let x = Arc::new(InFd(RefCell::new(Inotify::new())));
     let p = pod(lp.sh);
-    p.inotify.live.push(Rc::downgrade(&x));
+    p.inotify.live.push(Arc::downgrade(&x));
     let fl = O_RDWR | (flags & O_NONBLOCK);
     p.fs.install_ext(&mut lp.g().files, x, fl, flags & O_CLOEXEC != 0)
         .map(|fd| fd as i64)
 }
 
-fn inst(lp: LProc, fd: i32) -> Result<Rc<dyn ExtFile>, i32> {
+fn inst(lp: LProc, fd: i32) -> Result<Arc<dyn ExtFile>, i32> {
     of(&lp.g().files, fd).ok_or_else(|| {
         if lp.g().files.get(fd).is_ok() {
             EINVAL
@@ -127,7 +131,7 @@ pub fn rm_watch(lp: LProc, fd: i32, wd: i32) -> Result<i64, i32> {
 }
 
 /// read：没有事件时睡到有（O_NONBLOCK 时 EAGAIN）
-pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+pub fn read(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
     let n = x.as_any().downcast_ref::<InFd>().unwrap();
     let nb = lp
         .g()
@@ -141,7 +145,7 @@ pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u
     })?
 }
 
-pub fn poll(x: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(x: &Arc<dyn ExtFile>) -> u16 {
     let n = x.as_any().downcast_ref::<InFd>().unwrap();
     if n.0.borrow().queue.is_empty() {
         0
@@ -151,7 +155,7 @@ pub fn poll(x: &Rc<dyn ExtFile>) -> u16 {
 }
 
 /// FIONREAD
-pub fn pending_bytes(x: &Rc<dyn ExtFile>) -> usize {
+pub fn pending_bytes(x: &Arc<dyn ExtFile>) -> usize {
     x.as_any()
         .downcast_ref::<InFd>()
         .map(|n| n.0.borrow().pending_bytes())
@@ -195,7 +199,7 @@ fn abs_at(lp: LProc, dirfd: i32, path: &str) -> Option<(String, bool, bool)> {
 /// 描述符打开的普通文件或目录的路径和是不是可写打开的、是不是最后一个引用
 fn fd_path(lp: LProc, fd: i32) -> Option<(String, bool, bool)> {
     let f = lp.g().files.get(fd).ok()?;
-    let last = Rc::strong_count(&f) <= 2;
+    let last = Arc::strong_count(&f) <= 2;
     let b = f.borrow();
     match b.obj {
         Obj::Mem(_) | Obj::Vol(..) => Some((b.path.clone(), b.flags & O_ACCMODE != O_RDONLY, last)),

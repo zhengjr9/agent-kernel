@@ -19,7 +19,7 @@ use super::{block, LProc};
 use ak_linux::errno::*;
 use ak_linux::fs::{ExtFile, Files, Obj, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use ak_linux::nr;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -164,7 +164,7 @@ fn release_port(ns: Ipv4Address, tcp: bool, port: u16) {
 }
 
 /// 描述符指着的 socket（AF_INET / AF_INET6 的 [`Sock`]，或者 AF_UNIX 的 `unixsock::USock`）
-pub fn sock_of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
+pub fn sock_of(files: &Files, fd: i32) -> Option<Arc<dyn ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
@@ -173,7 +173,7 @@ pub fn sock_of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
     }
 }
 
-fn st(x: &Rc<dyn ExtFile>) -> &RefCell<S> {
+fn st(x: &Arc<dyn ExtFile>) -> &RefCell<S> {
     &x.as_any().downcast_ref::<Sock>().unwrap().s
 }
 
@@ -619,7 +619,7 @@ fn put_opt(lp: LProc, v: u32, val: u64, lenp: u64) -> Result<i64, i32> {
 fn msg(
     lp: LProc,
     fd: i32,
-    s: &Rc<dyn ExtFile>,
+    s: &Arc<dyn ExtFile>,
     send: bool,
     mh: u64,
     flags: u32,
@@ -725,7 +725,7 @@ fn socket(lp: LProc, family: u16, ty: u32) -> Result<i64, i32> {
         );
         return Err(EAFNOSUPPORT);
     };
-    let x: Rc<dyn ExtFile> = Rc::new(Sock {
+    let x: Arc<dyn ExtFile> = Arc::new(Sock {
         s: RefCell::new(new_sock(family, kind == SOCK_STREAM, ns)),
     });
     let flags = O_RDWR
@@ -739,7 +739,7 @@ fn socket(lp: LProc, family: u16, ty: u32) -> Result<i64, i32> {
         .map(|fd| fd as i64)
 }
 
-fn bind(s: &Rc<dyn ExtFile>, ep: IpEndpoint) -> Result<(), i32> {
+fn bind(s: &Arc<dyn ExtFile>, ep: IpEndpoint) -> Result<(), i32> {
     let mut x = st(s).borrow_mut();
     if x.st != St::New {
         return Err(EINVAL);
@@ -788,7 +788,7 @@ fn new_listener(ns: Ipv4Address, addr: Option<IpAddress>, port: u16) -> Result<S
     Ok(l.sockets.add(t))
 }
 
-fn listen(s: &Rc<dyn ExtFile>, backlog: i32) -> Result<(), i32> {
+fn listen(s: &Arc<dyn ExtFile>, backlog: i32) -> Result<(), i32> {
     let mut x = st(s).borrow_mut();
     if !x.tcp {
         return Err(EOPNOTSUPP);
@@ -834,7 +834,7 @@ fn ready_conn(x: &S) -> Option<usize> {
 
 fn accept(
     lp: LProc,
-    s: &Rc<dyn ExtFile>,
+    s: &Arc<dyn ExtFile>,
     nb: bool,
     addr: u64,
     lenp: u64,
@@ -885,7 +885,7 @@ fn accept(
     c.h = Some(h);
     c.lport = lport;
     c.peer = peer;
-    let c: Rc<dyn ExtFile> = Rc::new(Sock { s: RefCell::new(c) });
+    let c: Arc<dyn ExtFile> = Arc::new(Sock { s: RefCell::new(c) });
     let fl = O_RDWR
         | if flags & SOCK_NONBLOCK != 0 {
             O_NONBLOCK
@@ -901,7 +901,7 @@ fn accept(
     Ok(nfd as i64)
 }
 
-fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(), i32> {
+fn connect(lp: LProc, s: &Arc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(), i32> {
     let tcp_sock = st(s).borrow().tcp;
     let ep = resolve_service(lp, ep, !tcp_sock)?;
     if !tcp_sock {
@@ -1021,7 +1021,7 @@ fn connect(lp: LProc, s: &Rc<dyn ExtFile>, ep: IpEndpoint, nb: bool) -> Result<(
 }
 
 /// 正在连的 TCP socket 连上了没有：Some(Ok) 连上，Some(Err) 失败（被拒），None 还在连
-fn check_connect(s: &Rc<dyn ExtFile>) -> Option<Result<(), i32>> {
+fn check_connect(s: &Arc<dyn ExtFile>) -> Option<Result<(), i32>> {
     let mut x = st(s).borrow_mut();
     if x.st != St::Connecting {
         return Some(if x.st == St::Connected {
@@ -1048,7 +1048,7 @@ fn check_connect(s: &Rc<dyn ExtFile>) -> Option<Result<(), i32>> {
 fn send_on(
     lp: LProc,
     fd: i32,
-    s: &Rc<dyn ExtFile>,
+    s: &Arc<dyn ExtFile>,
     data: &[u8],
     flags: u32,
     to: Option<IpEndpoint>,
@@ -1073,7 +1073,7 @@ fn send_on(
 }
 
 /// write / writev 到 socket
-pub fn send(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
+pub fn send(lp: LProc, fd: i32, s: &Arc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
     if ux::is_unix(s) {
         return ux::write(lp, fd, s, data);
     }
@@ -1083,7 +1083,7 @@ pub fn send(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usiz
 
 fn send_impl(
     lp: LProc,
-    s: &Rc<dyn ExtFile>,
+    s: &Arc<dyn ExtFile>,
     data: &[u8],
     nb: bool,
     to: Option<IpEndpoint>,
@@ -1208,7 +1208,7 @@ fn send_impl(
 }
 
 /// read / readv 从 socket
-pub fn recv(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+pub fn recv(lp: LProc, fd: i32, s: &Arc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
     if ux::is_unix(s) {
         return ux::read(lp, fd, s, len);
     }
@@ -1219,7 +1219,7 @@ pub fn recv(lp: LProc, fd: i32, s: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u
 fn recv_from(
     lp: LProc,
     fd: i32,
-    s: &Rc<dyn ExtFile>,
+    s: &Arc<dyn ExtFile>,
     len: usize,
     flags: u32,
 ) -> Result<(Vec<u8>, Option<IpEndpoint>), i32> {
@@ -1362,7 +1362,7 @@ fn recv_from(
 }
 
 /// poll / select / epoll 用的就绪状态
-pub fn poll(lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(lp: LProc, s: &Arc<dyn ExtFile>) -> u16 {
     if ux::is_unix(s) {
         return ux::poll(s);
     }
@@ -1432,7 +1432,7 @@ pub fn poll(lp: LProc, s: &Rc<dyn ExtFile>) -> u16 {
 }
 
 /// FIONREAD：能读的字节数
-pub fn pending(s: &Rc<dyn ExtFile>) -> usize {
+pub fn pending(s: &Arc<dyn ExtFile>) -> usize {
     if ux::is_unix(s) {
         return ux::pending(s);
     }

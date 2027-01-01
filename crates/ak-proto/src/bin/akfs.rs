@@ -94,9 +94,15 @@ fn main() {
         ["mkfs", img] => {
             let mut fs = open(img, true);
             if !fs.info.formatted {
-                // 已经是 akfs：重新格式化
-                let dev = fs.dev;
-                fs = Fs::format(dev).unwrap_or_else(|e| die(&e));
+                // 已经是 akfs：重新格式化（先卸载，再在同一个镜像上格式化）
+                drop(fs);
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(img)
+                    .unwrap_or_else(|e| die(&format!("{img}: {e}")));
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                fs = Fs::format(Img(f, len)).unwrap_or_else(|e| die(&e));
             }
             let (t, _) = fs.usage();
             println!("{img}: akfs v2, {} MiB of data blocks", t >> 20);

@@ -11,7 +11,7 @@ use ak_linux::errno::*;
 use ak_linux::evfd::{self, EventFd, TimerFd};
 use ak_linux::fs::{ExtFile, Files, Obj, O_NONBLOCK, O_RDWR, POLLIN, POLLOUT};
 use ak_linux::signal as sig;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
@@ -38,7 +38,7 @@ ext!(TmFd);
 ext!(SigFd);
 
 /// 描述符指着的 eventfd / timerfd / signalfd
-pub fn of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
+pub fn of(files: &Files, fd: i32) -> Option<Arc<dyn ExtFile>> {
     let f = files.get(fd).ok()?;
     let b = f.borrow();
     match &b.obj {
@@ -51,7 +51,7 @@ pub fn of(files: &Files, fd: i32) -> Option<Rc<dyn ExtFile>> {
     }
 }
 
-fn install(lp: LProc, x: Rc<dyn ExtFile>, flags: u32) -> Result<i64, i32> {
+fn install(lp: LProc, x: Arc<dyn ExtFile>, flags: u32) -> Result<i64, i32> {
     let fl = O_RDWR | (flags & O_NONBLOCK);
     pod(lp.sh)
         .fs
@@ -75,7 +75,7 @@ pub fn eventfd(lp: LProc, init: u32, flags: u32) -> Result<i64, i32> {
         count: init as u64,
         semaphore: flags & evfd::EFD_SEMAPHORE != 0,
     };
-    install(lp, Rc::new(EvFd(RefCell::new(e))), flags)
+    install(lp, Arc::new(EvFd(RefCell::new(e))), flags)
 }
 
 /// 时钟 `clock` 上现在的纳秒数
@@ -100,10 +100,10 @@ pub fn timerfd_create(lp: LProc, clock: u32, flags: u32) -> Result<i64, i32> {
         clock,
         ..TimerFd::default()
     };
-    install(lp, Rc::new(TmFd(RefCell::new(t))), flags)
+    install(lp, Arc::new(TmFd(RefCell::new(t))), flags)
 }
 
-fn timer_of(lp: LProc, fd: i32) -> Result<Rc<dyn ExtFile>, i32> {
+fn timer_of(lp: LProc, fd: i32) -> Result<Arc<dyn ExtFile>, i32> {
     let x = of(&lp.g().files, fd).ok_or_else(|| {
         if lp.g().files.get(fd).is_ok() {
             EINVAL
@@ -156,7 +156,7 @@ pub fn signalfd(lp: LProc, fd: i32, mask: u64, size: u64, flags: u32) -> Result<
         s.0.set(m);
         return Ok(fd as i64);
     }
-    install(lp, Rc::new(SigFd(Cell::new(m))), flags)
+    install(lp, Arc::new(SigFd(Cell::new(m))), flags)
 }
 
 /// 拿走一个掩码里的挂起信号（先看这个线程的，再看进程的）
@@ -174,7 +174,7 @@ fn take_signal(lp: LProc, mask: u64) -> Option<(u32, sig::Info)> {
     Some((s, info))
 }
 
-pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
+pub fn read(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, len: usize) -> Result<Vec<u8>, i32> {
     let nb = nonblock(lp, fd);
     let any = x.as_any();
     if let Some(e) = any.downcast_ref::<EvFd>() {
@@ -248,7 +248,7 @@ pub fn read(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, len: usize) -> Result<Vec<u
     Err(EINVAL)
 }
 
-pub fn write(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
+pub fn write(lp: LProc, fd: i32, x: &Arc<dyn ExtFile>, data: &[u8]) -> Result<usize, i32> {
     let Some(e) = x.as_any().downcast_ref::<EvFd>() else {
         return Err(EINVAL);
     };
@@ -267,7 +267,7 @@ pub fn write(lp: LProc, fd: i32, x: &Rc<dyn ExtFile>, data: &[u8]) -> Result<usi
 }
 
 /// poll / select / epoll 用的就绪状态
-pub fn poll(lp: LProc, x: &Rc<dyn ExtFile>) -> u16 {
+pub fn poll(lp: LProc, x: &Arc<dyn ExtFile>) -> u16 {
     let any = x.as_any();
     if let Some(e) = any.downcast_ref::<EvFd>() {
         let e = e.0.borrow();
