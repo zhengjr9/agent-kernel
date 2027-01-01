@@ -1149,15 +1149,16 @@ fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
             Err(alloc::format!("{} not available", tool.name()))
         }
     }
-    let src = "0 300000 0 do i + loop \"sum: \" emit .";
+    // 跑得久一点（KVM 上约 0.2 秒，每 2 ms 一个 NMI），guest 在 L1 里处理退出、被抢占的时候来的 NMI 不算
+    let src = "0 3000000 0 do i + loop \"sum: \" emit .";
     let lim = ak_vm::Limits {
-        fuel: 50_000_000,
+        fuel: 500_000_000,
         ..ak_vm::Limits::default()
     };
     let r = rt.run(src, &[], &lim, &mut NoHost);
     RUNNING.store(false, Ordering::SeqCst);
     let exits = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed) - before;
-    let ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "sum: 44999850000 ") && exits > 0;
+    let ok = matches!(&r, Ok(e) if e.result.is_ok() && e.out == "sum: 4499998500000 ") && exits > 0;
     println!(
         "[l2nmi] {:?}: {} NMIs sent to the L2 cpu, {exits} NMI exits handled in L1 -> {}",
         r.as_ref().map(|e| (e.out.clone(), e.result.clone())),
