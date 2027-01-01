@@ -243,10 +243,13 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 )
             }
         }
-        // 批准通知的投递记录（本进程的，最近 500 条）：渠道、目标、试了几次、成功了没有
+        // 批准通知的投递记录（随状态持久化、复制，最近 500 条）：渠道、目标、试了几次、成功了没有
         ("GET", ["approvals", "notifications"]) => Resp::json(
             200,
-            crate::approval_notify::log_json(q("approval").and_then(|x| x.parse().ok())),
+            crate::approval_notify::log_json(
+                &st.lock().unwrap(),
+                q("approval").and_then(|x| x.parse().ok()),
+            ),
         ),
         ("GET", ["approvals", id]) => {
             let s = st.lock().unwrap();

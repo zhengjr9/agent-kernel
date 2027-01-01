@@ -156,7 +156,12 @@ pub fn parse(s: &State, ns: &str, data: &[(String, String)]) -> Result<Policy, S
             return Err(format!("notifyEmail: {a:?} is not an email address"));
         }
         let server = get("smtpServer")
-            .map(|v| v.trim().trim_start_matches("smtp://").to_string())
+            .map(|v| {
+                v.trim()
+                    .trim_start_matches("smtp://")
+                    .trim_start_matches("smtps://")
+                    .to_string()
+            })
             .filter(|v| !v.is_empty())
             .ok_or("notifyEmail needs smtpServer (host:port)")?;
         let from = get("smtpFrom")
@@ -175,11 +180,47 @@ pub fn parse(s: &State, ns: &str, data: &[(String, String)]) -> Result<Policy, S
                 Some((u.to_string(), pw.to_string()))
             }
         };
+        let implicit = get("smtpServer").is_some_and(|v| v.trim().starts_with("smtps://"));
+        let tls = match get("smtpTLS") {
+            None if implicit => crate::approval_notify::SmtpTls::Smtps,
+            None => crate::approval_notify::SmtpTls::Auto,
+            Some(v) => crate::approval_notify::SmtpTls::parse(v)
+                .ok_or_else(|| format!("smtpTLS: {v:?} is not starttls, smtps or none"))?,
+        };
+        // 校验 SMTP 服务器证书的 CA：同命名空间的 ConfigMap 里的 PEM（`名字/键`，没写键时是 `ca.crt`）
+        let ca = match get("smtpCA") {
+            None => None,
+            Some(r) => {
+                let (name, key) = r.trim().split_once('/').unwrap_or((r.trim(), "ca.crt"));
+                let cm = s
+                    .configmaps
+                    .get(&(ns.to_string(), name.to_string()))
+                    .ok_or_else(|| format!("smtpCA: configmap {ns}/{name} not found"))?;
+                let pem = cm
+                    .data
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| format!("smtpCA: configmap {ns}/{name} has no key {key:?}"))?;
+                crate::approval_notify::smtp_tls_config(Some(&pem))?;
+                Some(pem)
+            }
+        };
+        let server_name = get("smtpServerName")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(n) = &server_name {
+            rustls::pki_types::ServerName::try_from(n.clone())
+                .map_err(|_| format!("smtpServerName: {n:?} is not a host name or IP address"))?;
+        }
         p.email = Some(crate::approval_notify::Email {
             to,
             server,
             from,
             auth,
+            tls,
+            ca,
+            server_name,
         });
     }
     if let Some(v) = get("notifyRetries") {

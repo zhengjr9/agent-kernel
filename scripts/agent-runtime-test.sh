@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Agent 运行时的集成测试：控制面 + 两个模拟节点（不需要 QEMU）。
 # 覆盖：AgentScript 的新值类型和异常；按 Pod 隔离的记忆、命名空间里共享的作用域、记忆在控制面重启后还在；
+#       按 Pod 的 memory.pressure（离 limits.memory 多远）和 PodMetrics 的内存；
+#       批准通知的邮件经 STARTTLS / SMTPS（证书按测试时生成的 CA 校验，别的 CA 签的不认），投递记录持久化；
 #       带身份和命名空间的 Hook、签名校验（只收签名的 Hook）、证书链签名（集群 CA、到期、CRL 吊销、CA 轮换、
 #       和 OpenSSL 互通）、复制的信任配置、完整参数、admission Hook；
 #       预算；人工批准（akctl 批准、kubectl create --raw 拒绝、超时）；审计记录；
@@ -13,8 +15,9 @@ API=127.0.0.1:21180
 HTTPS=127.0.0.1:21443
 GW=127.0.0.1:21170
 WEB=21190
-# 假的 SMTP 服务器（批准的邮件通知）
+# 假的 SMTP 服务器（批准的邮件通知）：STARTTLS 的和隐式 TLS（SMTPS）的
 SMTP=16352
+SMTPS=16410
 D=$ROOT/target/agent-runtime
 A=./target/release/akctl
 export AK_SERVER=$API
@@ -52,6 +55,9 @@ export AK_TOKEN=$ADMIN
 SECRET=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
 scripts/gen-cert.sh "$D/tls" 127.0.0.1 >/dev/null
+# 假的 SMTP 服务器的证书（测试时生成的 CA 签的），和一个不相干的 CA（校验要失败）
+scripts/gen-cert.sh "$D/smtp-tls" 127.0.0.1 localhost >/dev/null
+scripts/gen-cert.sh "$D/rogue-tls" 127.0.0.1 >/dev/null
 
 # 一个记账的 HTTP 服务：POST /step/N 记次数，GET /slow 慢慢回，GET /stats 返回计数，
 # GET /slow-started 返回开始过几次 /slow，GET /slowpar 也慢慢回（不计数，par 的检查用）
@@ -98,8 +104,13 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 PIDS+=($!)
-# 假的 SMTP 服务器：第一条连接回 421（测重试）
-python3 scripts/fake-smtp.py $SMTP "$D/mail.jsonl" --fail-first 1 > "$D/smtp.log" 2>&1 &
+# 假的 SMTP 服务器：第一条连接回 421（测重试），EHLO 里提供 STARTTLS
+python3 scripts/fake-smtp.py $SMTP "$D/mail.jsonl" --fail-first 1 \
+  --tls-cert "$D/smtp-tls/server.crt" --tls-key "$D/smtp-tls/server.key" > "$D/smtp.log" 2>&1 &
+PIDS+=($!)
+# 隐式 TLS（SMTPS）的
+python3 scripts/fake-smtp.py $SMTPS "$D/mail-smtps.jsonl" \
+  --tls-cert "$D/smtp-tls/server.crt" --tls-key "$D/smtp-tls/server.key" --smtps > "$D/smtps.log" 2>&1 &
 PIDS+=($!)
 
 start_akd() {
@@ -495,7 +506,7 @@ for l in open(sys.argv[1]):
     assert json.loads(r["body"])["type"]==r["event"], r' "$D/hooks.jsonl" \
   && pass "every notification is signed with the namespace's secret (X-AK-Signature)" || fail "signatures: $(cat "$D/hooks.jsonl")"
 
-echo "== approval notifications by Slack (incoming webhook) and email (SMTP), per policy, with retries"
+echo "== approval notifications by Slack (incoming webhook) and email (SMTP with STARTTLS), per policy, with retries"
 cat > "$D/notif.yaml" <<EOF
 apiVersion: v1
 kind: Namespace
@@ -508,11 +519,19 @@ stringData: {login: "akd:mail-pass-1"}
 ---
 apiVersion: v1
 kind: ConfigMap
+metadata: {name: smtp-ca, namespace: notif}
+data:
+  ca.crt: |
+$(sed 's/^/    /' "$D/smtp-tls/ca.crt")
+---
+apiVersion: v1
+kind: ConfigMap
 metadata: {name: ak-approval, namespace: notif}
 data:
   notifySlack: http://127.0.0.1:$WEB/slack, http://127.0.0.1:$WEB/slack-gone
   notifyEmail: secops@example.com, oncall@example.com
   smtpServer: 127.0.0.1:$SMTP
+  smtpCA: smtp-ca/ca.crt
   smtpFrom: akd@cluster.test
   smtpAuthSecret: smtp-cred/login
   notifyRetries: "3"
@@ -550,9 +569,10 @@ assert len(ms)==2, ms
 ms.sort(key=lambda m: "X-AK-Event: approval.requested" not in m["data"])
 for m,ev in zip(ms,["requested","approved"]):
     assert m["from"]=="akd@cluster.test" and m["to"]==["secops@example.com","oncall@example.com"] and m["auth"]=="akd", m
+    assert m["tls"] and m["auth_tls"], ("AUTH and the message go inside STARTTLS", m)
     assert "Subject: [ak] approval #%s %s: notify for pod notif/notified"%(n,ev) in m["data"], m["data"]
     assert "X-AK-Event: approval.%s"%ev in m["data"] and "Tool: notify" in m["data"], m["data"]' "$D/mail.jsonl" "$NID" \
-  && pass "the emails reached both recipients with AUTH PLAIN, the right subject and headers" || fail "mail: $(cat "$D/mail.jsonl")"
+  && pass "the emails reached both recipients over STARTTLS (AUTH PLAIN inside TLS), the right subject and headers" || fail "mail: $(cat "$D/mail.jsonl")"
 del=$(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/approvals/notifications?approval=$NID")
 python3 -c 'import json,sys
 d=json.loads(sys.argv[1])
@@ -565,6 +585,119 @@ e=by("email","requested")
 assert e and e[0]["ok"] and e[0]["attempts"]==2, d
 assert not [x for x in d if x["event"]=="approval.vote"], d' "$del" \
   && pass "deliveries are recorded: a 503 / an SMTP 421 were retried, a 404 was not, votes were filtered out" || fail "deliveries: $del"
+
+echo "== approval emails over SMTPS (implicit TLS); a server certificate from another CA is refused"
+cat > "$D/notif2.yaml" <<EOF
+apiVersion: v1
+kind: Namespace
+metadata: {name: notif2}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: smtp-cred, namespace: notif2}
+stringData: {login: "akd2:mail-pass-2"}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: smtp-ca, namespace: notif2}
+data:
+  ca.crt: |
+$(sed 's/^/    /' "$D/smtp-tls/ca.crt")
+  rogue.crt: |
+$(sed 's/^/    /' "$D/rogue-tls/ca.crt")
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-approval, namespace: notif2}
+data:
+  notifyEmail: secops@example.com
+  smtpServer: smtps://127.0.0.1:$SMTPS
+  smtpServerName: localhost
+  smtpCA: smtp-ca/ca.crt
+  smtpFrom: akd@cluster.test
+  smtpAuthSecret: smtp-cred/login
+  notifyEvents: requested
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: smtps-mail, namespace: notif2}
+spec:
+  caps: [notify]
+  program: |
+    "x" notify "sent" emit
+  agent: {approval: [notify]}
+EOF
+$A apply -f "$D/notif2.yaml" >/dev/null
+wait_for "the SMTPS request waits" 20 bash -c "$A approval ls | grep -q notif2/smtps-mail"
+N2=$($A approval ls --all | awk '$3=="notif2/smtps-mail"{print $1}' | head -1)
+wait_for "the email went through the SMTPS server" 20 bash -c "[[ \$(wc -l < '$D/mail-smtps.jsonl' 2>/dev/null) -ge 1 ]]"
+python3 -c 'import json,sys
+ms=[json.loads(l) for l in open(sys.argv[1])]
+assert len(ms)==1 and ms[0]["tls"] and ms[0]["auth_tls"] and ms[0]["auth"]=="akd2", ms
+assert "Subject: [ak] approval #%s requested"%sys.argv[2] in ms[0]["data"], ms' "$D/mail-smtps.jsonl" "$N2" \
+  && pass "SMTPS: TLS from the first byte, the certificate checked against smtpCA for smtpServerName, AUTH inside TLS" || fail "smtps mail: $(cat "$D/mail-smtps.jsonl")"
+$A approval deny "$N2" --note "test" >/dev/null
+wait_for "smtps-mail finishes" 20 has "Succeeded|Failed" phase_ns notif2 smtps-mail
+# 同一个命名空间换成一个不相干的 CA：证书校验不过，不重试，邮件没发出去
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-approval, namespace: notif2}\ndata:\n  notifyEmail: secops@example.com\n  smtpServer: 127.0.0.1:%s\n  smtpCA: smtp-ca/rogue.crt\n  smtpFrom: akd@cluster.test\n  smtpAuthSecret: smtp-cred/login\n  notifyEvents: requested\n  notifyRetries: "3"\n  notifyBackoffMs: "100"\n' "$SMTP" | $A apply -f - >/dev/null
+sed -e 's/smtps-mail/rogue-mail/' "$D/notif2.yaml" | awk '/^kind: Pod/{p=1} p' | sed '1i apiVersion: v1' > "$D/notif3.yaml"
+$A apply -f "$D/notif3.yaml" >/dev/null
+wait_for "the request with the wrong CA waits" 20 bash -c "$A approval ls | grep -q notif2/rogue-mail"
+N3=$($A approval ls --all | awk '$3=="notif2/rogue-mail"{print $1}' | head -1)
+deliv() { curl -s -H "Authorization: Bearer $ADMIN" "http://$API/approvals/notifications?approval=$1"; }
+wait_for "the delivery with the wrong CA is recorded" 20 has '"channel":"email"' deliv "$N3"
+python3 -c 'import json,sys
+d=json.loads(sys.argv[1])
+assert len(d)==1 and not d[0]["ok"] and d[0]["attempts"]==1 and "certificate" in d[0]["error"], d' "$(deliv "$N3")" \
+  && pass "a server certificate from another CA is refused, not retried, and recorded ($(deliv "$N3" | grep -oE '"error":"[^"]{0,60}'))" || fail "rogue CA: $(deliv "$N3")"
+grep -q "approval #$N3 " "$D/mail.jsonl" && fail "the mail must not be sent to a server with an untrusted certificate" || pass "nothing was sent to the server with the untrusted certificate"
+$A approval deny "$N3" --note "test" >/dev/null
+wait_for "rogue-mail finishes" 20 has "Succeeded|Failed" phase_ns notif2 rogue-mail
+
+echo "== memory.pressure per pod: how close each pod is to its limits.memory"
+cat > "$D/memp.ak" <<'EOF'
+drop drop event "scope" get "pod" = if
+  "pod-pressure " emit event "pod" get emit " " emit event "percent" get . event "reason" get emit
+  " limit=" emit event "limit" get .
+then
+EOF
+cat > "$D/memp.yaml" <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata: {name: memp}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: hog, namespace: memp}
+spec:
+  resources: {limits: {memory: 1Mi}}
+  program: |
+    "x" 15 0 do dup cat loop -> s
+    [ 28 0 do s i cat loop ] -> big
+    12000 sleep big len . "done" emit
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: calm, namespace: memp}
+spec:
+  resources: {limits: {memory: 1Mi}}
+  program: |
+    "x" 10 0 do dup cat loop -> s
+    12000 sleep "done" emit
+EOF
+$A -n memp hook add memory.pressure "$D/memp.ak" --owner memwatch --sign "ci:$SECRET" >/dev/null
+wait_for "the namespaced memory.pressure hook is installed on sim-a" 10 has "memory.pressure +memwatch .*sim-a:ok" $A -n memp hook ls
+$A apply -f "$D/memp.yaml" >/dev/null
+wait_for "the pod near its limit triggers memory.pressure with its own numbers" 30 has "pod-pressure hog (7[5-9]|8[0-9]|9[0-9]) limit limit=1048576" $A events
+mq=$(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/apis/metrics.k8s.io/v1beta1/namespaces/memp/pods/hog" || true)
+python3 -c 'import json,sys
+m=json.loads(sys.argv[1]); v=m["containers"][0]["usage"]["memory"]
+assert v.endswith("Ki") and int(v[:-2])>700, v' "$mq" \
+  && pass "PodMetrics shows the memory the node reported for the pod ($(grep -oE '"memory":"[0-9]+Ki"' <<<"$mq"))" || fail "pod metrics: $mq"
+wait_for "hog finishes" 30 has "Succeeded" phase_ns memp hog
+wait_for "calm (which ran after hog, far from its limit) finishes" 40 has "Succeeded" phase_ns memp calm
+has "pod-pressure calm" $A events && fail "a pod far from its limit must not trigger memory.pressure" || pass "the pod far from its limit does not trigger it"
+for id in $($A -n memp hook ls | awk '$3 == "memwatch" {print $1}'); do $A -n memp hook rm "$id" >/dev/null; done
 
 echo "== tool quotas across pods and time windows (ak-tools)"
 printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-tools, namespace: ops}\ndata:\n  budgets: namespace/hourly/notify=3, pod/total/kv!=1\n' | $A apply -f - >/dev/null
@@ -652,6 +785,11 @@ start_akd
 has "pod/default/mem-writer" $A memory ls && pass "memory survives a control-plane restart" || fail "memory after restart: $($A memory ls)"
 has "approval.approved" $A audit && pass "audit records survive a restart" || fail "audit after restart"
 has "approved" $A approval ls --all && pass "approvals survive a restart" || fail "approvals after restart"
+del=$(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/approvals/notifications?approval=$NID")
+python3 -c 'import json,sys
+d=json.loads(sys.argv[1])
+assert [x for x in d if x["channel"]=="email" and x["ok"]] and [x for x in d if x["channel"]=="slack"], d' "$del" \
+  && pass "the notification delivery log survives a restart" || fail "deliveries after restart: $del"
 $A delete pod mem-writer >/dev/null
 has "pod/default/mem-writer" $A memory ls && fail "a deleted pod's memory must go" || pass "deleting a pod deletes its own memory scope"
 

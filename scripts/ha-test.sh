@@ -2,7 +2,7 @@
 # 控制面高可用测试：3 个 akd 副本用 Raft 选主、复制日志；杀掉主副本后剩下的两个选出新主副本，
 # 节点（2 个模拟节点 + 1 个走 virtio-net 的 QEMU 内核节点）自动连到新主副本，数据都在，
 # 新任务照常调度；确认过的写入在主副本马上被杀掉后还在；落后太多的副本用快照追上；主副本只剩
-# 自己时写入回 503 而且它退位；三个副本全部重启后状态从 Raft 日志恢复；只剩一个副本时没有主副本；
+# 自己时写入回 503 而且它退位；批准通知的投递记录随状态复制；三个副本全部重启后状态从 Raft 日志恢复；只剩一个副本时没有主副本；
 # 在线改成员：一边写一边加第 4 个副本（learner 追上后升为投票成员），删掉一个跟随者，再删掉主副本自己。
 # 所有副本都开着交叉检查（AKD_HA_CHECK=1）：增量复制的结果每次都和整个状态比较，最后要求没有对不上的。
 set -euo pipefail
@@ -204,6 +204,15 @@ for i in 1 2 3; do no_mismatch "$i" && [[ $(checked "$i") -gt 0 ]] || ok=""; don
 [[ -n "$ok" ]] && pass "incremental replication matches the whole state on every replica ($(checked "$L") checks on the leader, $(checked "$F") on follower $F)" \
   || fail "cross-check: $(for i in 1 2 3; do status "$i"; echo; done)"
 
+echo "== the approval notification delivery log is replicated"
+# 通知发到慢服务（只认 GET，POST 回 501：永久的失败，试一次就记下）
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-approval, namespace: default}\ndata:\n  notifyURLs: http://127.0.0.1:48099/hook\n  notifyEvents: requested\n---\napiVersion: v1\nkind: Pod\nmetadata: {name: wants-ok}\nspec:\n  nodeSelector: {kubernetes.io/hostname: sim-a}\n  caps: [notify]\n  program: |\n    "x" notify\n  agent: {approval: [notify], approvalTimeoutSeconds: 3600}\n' | $A apply -f - >/dev/null
+deliv() { curl -s -H "Authorization: Bearer $TOKEN" "http://$1/approvals/notifications"; }
+wait_for "the leader records the webhook delivery" 20 has '"channel":"webhook".*"error":"HTTP 501"' deliv "${API[$L]}"
+DELIV=$(deliv "${API[$L]}" | grep -oE '"id":[0-9]+,"approval":[0-9]+' | head -1)
+# 拒绝掉，Pod 跑完，不占 sim-a 的任务槽
+$A approval deny "$(grep -oE '[0-9]+$' <<<"$DELIV")" --note "ha test" >/dev/null
+
 echo "== kill the leader"
 # metadata.uid 随对象复制：切换主副本、整体重启以后都不变
 uidof() { $A get "$1" "$2" -o json 2>/dev/null | grep -oE '"uid":"[0-9a-f-]{36}"' | head -1 || true; }
@@ -219,6 +228,7 @@ NL=$(leader)
 [[ "$NL" != "$L" ]] && pass "new leader is replica $NL" || fail "leader did not change"
 has '"mode":"ha"' $A get configmap settings -o json && pass "configmap written before the failover is still there" || fail "configmap lost"
 has '"k":"committed"' $A get configmap acked -o json && pass "the write acknowledged just before the leader was killed survived" || fail "acked write lost: $($A get configmaps 2>&1)"
+has "$DELIV" deliv "${API[$NL]}" && pass "the new leader has the notification delivery log ($DELIV)" || fail "delivery log after failover: $(deliv "${API[$NL]}")"
 has "ran before the failover on ha-kernel" $A logs before && pass "pod output survived the failover" || fail "pod lost"
 [[ $(uidof configmap settings) == "$UID_CM" && $(uidof pod before) == "$UID_POD" ]] \
   && pass "uids are the same on the new leader" || fail "uids after failover: $(uidof configmap settings) $(uidof pod before)"

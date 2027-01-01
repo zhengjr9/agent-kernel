@@ -827,6 +827,15 @@ pub static FIELDS: &[Field] = &[
         s.next_audit = v.u64().unwrap_or(0).max(top);
         Ok(())
     }),
+    // 批准通知的投递记录（approval_notify.rs）
+    keyed!(
+        "notify_log",
+        notify_log,
+        key_id,
+        parse_id,
+        crate::approval_notify::delivery_json,
+        crate::approval_notify::restore_delivery
+    ),
     // 模型 harness 的持久状态（见 hstore.rs）
     keyed!(
         "model_sessions",

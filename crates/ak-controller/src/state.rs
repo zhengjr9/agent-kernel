@@ -671,6 +671,9 @@ pub struct State {
     pub ckpt_parts: Tracked<String, crate::checkpoint::Part>,
     /// Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 `hookpki.rs`）：随持久化保存、随高可用复制
     pub hook_trust: crate::hookpki::Trust,
+    /// 批准通知的投递记录（见 approval_notify.rs）：随状态持久化、随高可用复制，最近 500 条
+    pub notify_log: Tracked<u64, crate::approval_notify::Delivery>,
+    pub next_notify: u64,
 }
 
 impl State {
@@ -769,6 +772,8 @@ impl State {
             watch_cache: Default::default(),
             ckpt_parts: self.ckpt_parts.clone(),
             hook_trust: self.hook_trust.clone(),
+            notify_log: self.notify_log.clone(),
+            next_notify: self.next_notify,
         }
     }
 
