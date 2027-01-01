@@ -80,6 +80,10 @@ const O_WRONLY: u64 = 16;
 const O_RDWR: u64 = 32;
 /// wait 的标志
 const WNOHANG: u64 = 1;
+/// 没收到宽限期（老的控制面）时 SIGTERM 之后等多久（和 Linux 程序的 Pod 一样）
+const DEFAULT_GRACE_MS: u64 = 30_000;
+/// 所有线程都挂着时任务线程一次最多睡多久（毫秒）
+const IDLE_MS: u64 = 50;
 /// 管道的容量
 const PIPE_CAP: usize = 64 * 1024;
 /// 一个进程最多的描述符数
@@ -494,7 +498,15 @@ impl Pod<'_, '_> {
                 let now = crate::clock::millis();
                 match &self.cancel {
                     None => {
-                        let grace = self.host.cancel_grace_ms().unwrap_or(0).min(30_000);
+                        let grace = self
+                            .host
+                            .cancel_grace_ms()
+                            .unwrap_or(DEFAULT_GRACE_MS)
+                            .min(30_000);
+                        crate::println!(
+                            "[proc] pid {}: {why}: SIGTERM to every process, {grace} ms grace period",
+                            self.init
+                        );
                         self.cancel = Some((why.clone(), now + grace));
                         let all: Vec<u32> = self.live_procs();
                         for k in all {
@@ -521,7 +533,8 @@ impl Pod<'_, '_> {
                 continue;
             }
             let Some(tid) = self.pick() else {
-                // 都挂着：放开大锁睡一会儿（最近的截止时刻、最多一个时间片）
+                // 都挂着：放开大锁睡一会儿（最近的截止时刻，最多 50 ms：能叫醒它们的只有到点、
+                // 信号和取消，和以前的 sleep 一样每 50 ms 看一眼控制面）
                 let now = crate::clock::millis();
                 let wake = self
                     .threads
@@ -529,8 +542,8 @@ impl Pod<'_, '_> {
                     .filter(|t| t.st == St::Blocked)
                     .filter_map(|t| t.w.deadline)
                     .min()
-                    .unwrap_or(now + sc::SLICE_MS);
-                let ms = wake.saturating_sub(now).clamp(1, sc::SLICE_MS);
+                    .unwrap_or(now + IDLE_MS);
+                let ms = wake.saturating_sub(now).clamp(1, IDLE_MS);
                 self.big.release();
                 match self.run.spec.rt {
                     Some(_) => crate::sched::sleep_ms(ms),
@@ -926,7 +939,7 @@ impl Pod<'_, '_> {
         let n = c.rax;
         let x = [c.rdi, c.rsi, c.rdx, c.r10, c.r8, c.r9];
         let pid = t.pid;
-        if self.needs_lock(pid, n, x[0]) {
+        if self.needs_lock(tid, pid, n, x[0]) {
             self.big.take();
         }
         let r = self.sys(tid, pid, n, x);
@@ -953,8 +966,13 @@ impl Pod<'_, '_> {
 
     /// 要不要拿节点 agent 的大锁：工具、标准输入、VFS、控制面的卷、exec、睡眠和让出要；只碰 Pod 自己的
     /// （进程、线程、信号、管道、日志、内存、时钟）不要
-    fn needs_lock(&self, pid: u32, n: u64, a: u64) -> bool {
+    fn needs_lock(&self, tid: u32, pid: u32, n: u64, a: u64) -> bool {
         match n {
+            // sleep 只有第一次（送出输出）要锁，挂着重试时不要
+            4 => self
+                .threads
+                .get(&tid)
+                .is_none_or(|t| t.w.deadline.is_none()),
             0 | 5 | 6 | 8 | 9 | 10 | 19 | 21..=30 | 32 | 34 | 36..=43 | 228 | 229 | 309 => false,
             1 | 2 | 33 | 35 => {
                 let Some(fd) = self.procs.get(&pid).and_then(|p| p.fds.get(&(a as i32))) else {
@@ -998,7 +1016,13 @@ impl Pod<'_, '_> {
                 R::Val(0)
             }
             4 => {
-                self.host.flush(&self.run.out);
+                if self
+                    .threads
+                    .get(&tid)
+                    .is_some_and(|t| t.w.deadline.is_none())
+                {
+                    self.host.flush(&self.run.out);
+                }
                 let dl = self.deadline(tid, a.min(3_600_000));
                 if crate::clock::millis() >= dl {
                     R::Val(0)

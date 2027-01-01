@@ -3,6 +3,7 @@
 //! 信号（处理函数、掩码、默认动作、忽略、pause 被打断、SIGSEGV 处理函数、SIGPIPE、SIGCHLD）、
 //! vDSO 的时钟、孤儿过继给 1 号进程、按 nice 的 CPU 份额。
 //! 参数：`proctest <hello 的路径> <可写目录> [shares]`；`shares` 时多测一项 CPU 份额（要 1 秒多的 CPU）。
+//! `proctest term <文件>`：等 SIGTERM，收到时写这个文件、正常退出（测删 Pod 时的优雅终止）。
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -81,6 +82,17 @@ extern "C" fn on_usr2(_s: u64, _a: u64, _f: u64) {
 extern "C" fn on_chld(_s: u64, _a: u64, _f: u64) {
     CHLD.fetch_add(1, Ordering::SeqCst);
 }
+static mut TERM_PATH: [u8; 128] = [0; 128];
+static TERM_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// `term` 模式：收到 SIGTERM（Pod 被删掉、宽限期里）时写一个文件再正常退出
+extern "C" fn on_term(_s: u64, _a: u64, _f: u64) {
+    let n = TERM_LEN.load(Ordering::SeqCst) as usize;
+    let p = unsafe { core::str::from_utf8(&(&*core::ptr::addr_of!(TERM_PATH))[..n]).unwrap_or("") };
+    fs_write(p, 0, b"got SIGTERM", O_CREATE | O_TRUNC);
+    exit(0);
+}
+
 extern "C" fn on_segv(s: u64, a: u64, _f: u64) {
     // 出错地址是 0x10：空指针加偏移
     exit(if s == 11 && a == 0x10 { 42 } else { 43 });
@@ -170,6 +182,17 @@ fn main(args: &[&str], _env: &[&str]) -> i32 {
     if args.get(1) == Some(&"fdcheck") {
         let fd: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
         return if fstat(fd).is_ok() { 1 } else { 0 };
+    }
+    if args.get(1) == Some(&"term") {
+        let p = args.get(2).copied().unwrap_or("/data/term.txt").as_bytes();
+        let n = p.len().min(128);
+        unsafe { (&mut *core::ptr::addr_of_mut!(TERM_PATH))[..n].copy_from_slice(&p[..n]) };
+        TERM_LEN.store(n as u64, Ordering::SeqCst);
+        sigaction(SIGTERM, on_term, 0, 0);
+        println!("waiting for SIGTERM");
+        loop {
+            pause();
+        }
     }
     let hello = args.get(1).copied().unwrap_or("/bin/hello");
     let dir = args.get(2).copied().unwrap_or("/data");

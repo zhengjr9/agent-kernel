@@ -277,6 +277,20 @@ grep -q "ok   CPU shares follow nice" <<<"$PT" && pass "time-based CPU shares in
 PS=$(tr -d '\r' <"$OUT/ktest.log" | grep -oE '[0-9]+ forks, [0-9]+ execs, [0-9]+ threads, [0-9]+ signals' | sort -k1nr | head -1)
 [[ -n $PS && ${PS%% *} -gt 10 ]] && pass "the node log counts the pod's forks, execs, threads and signals: $PS" || fail "proc stats: '$PS'"
 
+# 删 Pod：宽限期里进程先收到 SIGTERM，它的处理函数写一个文件再退出
+pod term "  terminationGracePeriodSeconds: 3
+  binary: /bin/proctest
+  args: [term, /data/term.txt]
+$BINVOL"
+wait_for "a pod waiting for SIGTERM runs" 60 has "waiting for SIGTERM" $A logs term
+$A delete pod term >/dev/null
+gone() { ! $A get pod "$1" >/dev/null 2>&1; }
+wait_for "the deleted pod goes away" 60 gone term
+pod term-check "  binary: /bin/fsutil
+  args: [cat, /data/term.txt]
+$BINVOL"
+wait_for "deleting a binary pod sends SIGTERM first: its handler ran and wrote a file before exiting" 60 has "cat /data/term.txt: got SIGTERM" $A logs term-check
+
 echo "== directories and permissions through hostPath (VFS shared by user programs and the agent's file tools)"
 pod fs-root "  binary: /bin/fsutil
   args: [id, mkdir, /data/private, \"700\", write, /data/private/secret, s3cret, write, /data/public.txt, hello, chmod, /data/public.txt, \"644\", mkdir, /data/shared, \"777\", ls, /data]
