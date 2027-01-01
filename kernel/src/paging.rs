@@ -945,6 +945,16 @@ impl AddressSpace {
         }
     }
 
+    /// 交换缓存里有页（拆映射时要放掉槽的引用：linux.rs 的快路径不碰它）
+    pub fn has_swcache(&self) -> bool {
+        !self.swcache.is_empty()
+    }
+
+    /// `va` 的页在交换缓存里（写时复制时要放掉槽的引用：linux.rs 的快路径不碰它）
+    pub fn in_swcache(&self, va: u64) -> bool {
+        self.swcache.contains_key(&(va & !(PAGE - 1)))
+    }
+
     /// `va` 那一页换出去了：返回槽号
     pub fn swap_entry(&self, va: u64) -> Option<u64> {
         let p = self.pte(va & !(PAGE - 1))?;

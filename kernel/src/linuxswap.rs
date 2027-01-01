@@ -80,11 +80,11 @@ fn pinned(pins: &Pins, m: *mut Mm, va: u64) -> bool {
 struct Others {
     pods: Vec<Sh>,
     /// 这次锁上的（放的时候放开）
-    taken: Vec<*const crate::sched::Mutex>,
+    taken: Vec<*const crate::rwsem::RwSem>,
     skipped: bool,
 }
 
-fn lock_of(sh: Sh) -> *const crate::sched::Mutex {
+fn lock_of(sh: Sh) -> *const crate::rwsem::RwSem {
     unsafe { &*(*sh).lk }
 }
 

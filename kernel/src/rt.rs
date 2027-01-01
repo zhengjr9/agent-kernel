@@ -60,6 +60,7 @@ impl ak_agent::Runtime for KernelRt {
 
 /// 设备中断处理函数：只推进事件计数（真正的收包在拿着大锁的线程里做）。
 pub fn device_irq(_v: u8) {
+    crate::irq::count_here();
     // 盘有自己的完成事件（virtio_blk.rs）
     crate::virtio_blk::irq();
     EVENT.notify();

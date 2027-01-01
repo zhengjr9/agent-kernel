@@ -230,6 +230,66 @@ pub fn run() -> bool {
         woke != 0,
         alloc::format!("waiter woke {} ms after notify", woke.saturating_sub(sent)),
     );
+    // 8. 每个 CPU 自己的运行队列锁下的睡眠 / 唤醒：几对线程用事件计数来回传 500 次（跨 CPU 的唤醒、
+    //    刚睡下就被叫醒），一次也不能丢（丢了就要等到 1 秒的超时）
+    let pairs = ncpus.max(2);
+    let rounds = 500u64;
+    let finished = Arc::new(AtomicUsize::new(0));
+    let lost = Arc::new(AtomicU64::new(0));
+    let t0 = clock::millis();
+    for i in 0..pairs {
+        let evs: Arc<[sched::Event; 2]> = Arc::new([sched::Event::new(), sched::Event::new()]);
+        let turn = Arc::new(AtomicU64::new(0));
+        for side in 0..2u64 {
+            let (evs, turn, f, lost) = (evs.clone(), turn.clone(), finished.clone(), lost.clone());
+            sched::spawn(&alloc::format!("pp{i}.{side}"), 2, None, move || {
+                for r in 0..rounds {
+                    let mine = r * 2 + side;
+                    // 等轮到自己（另一边改了 turn 再通知自己的事件）
+                    loop {
+                        let seen = evs[side as usize].seq();
+                        if turn.load(Ordering::Acquire) == mine {
+                            break;
+                        }
+                        if !evs[side as usize].wait(seen, 1000)
+                            && turn.load(Ordering::Acquire) != mine
+                        {
+                            lost.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    turn.store(mine + 1, Ordering::Release);
+                    evs[(1 - side) as usize].notify();
+                }
+                f.fetch_add(1, Ordering::Release);
+            });
+        }
+    }
+    let deadline = clock::millis() + 30_000;
+    while finished.load(Ordering::Acquire) < pairs * 2 && clock::millis() < deadline {
+        sched::sleep_ms(5);
+    }
+    let took = clock::millis() - t0;
+    let l = lost.load(Ordering::Relaxed);
+    ok &= report(
+        "wake ping-pong",
+        finished.load(Ordering::Acquire) == pairs * 2 && l == 0,
+        alloc::format!(
+            "{pairs} pair(s) passed a token {} times in {took} ms, {l} lost wakeup(s); {}",
+            pairs as u64 * rounds * 2,
+            sched::rq_summary()
+        ),
+    );
+    // 9. 无时钟空闲：别的 CPU 空闲时停过自己的时钟，0 号 CPU 一直有
+    if irq && ncpus > 1 {
+        let z: Vec<u64> = (0..ncpus)
+            .map(|c| sched::cpu(c).nohz.load(Ordering::Relaxed))
+            .collect();
+        ok &= report(
+            "tickless idle",
+            z[0] == 0 && z[1..].iter().any(|&n| n > 0),
+            alloc::format!("timer stopped on idle: {z:?} times per cpu"),
+        );
+    }
     crate::println!("[sched-test] {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

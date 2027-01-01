@@ -490,6 +490,30 @@ pub fn shootdown(cr3: u64) {
     }
 }
 
+/// 别的 CPU 上正在用户态跑地址空间 `cr3` 的线程：发调度 IPI 让它马上回到内核（不等它；有挂起的信号、
+/// 要结束时，它回到自己的内核线程就去处理，不用等下一个时钟中断）。返回发了几个
+pub fn kick_user(cr3: u64) -> usize {
+    use core::sync::atomic::Ordering;
+    let me = crate::sched::this_cpu();
+    let mut k = 0;
+    for c in 0..crate::sched::ncpus() {
+        if c == me {
+            continue;
+        }
+        let pc = crate::sched::cpu(c);
+        if pc.user_seq.load(Ordering::SeqCst) & 1 == 1 && pc.user_cr3 & 0x000F_FFFF_FFFF_F000 == cr3
+        {
+            crate::apic::send_ipi(pc.apic_id, crate::apic::VEC_RESCHED);
+            k += 1;
+        }
+    }
+    KICKS.fetch_add(k as u64, Ordering::Relaxed);
+    k
+}
+
+/// [`kick_user`] 发过几个 IPI（统计）
+pub static KICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// 栈顶（用户地址空间最高处往下留 64 KiB 空洞）和大小
 pub const STACK_TOP: u64 = USER_TOP - 0x1_0000;
 pub const STACK_PAGES: u64 = 32;

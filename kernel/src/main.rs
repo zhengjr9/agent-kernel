@@ -40,6 +40,7 @@ mod pvh;
 mod rng;
 mod rt;
 mod rtc;
+mod rwsem;
 mod sandbox;
 mod sched;
 mod schedtest;
@@ -628,6 +629,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         .unwrap_or(sched::MAX_CPUS)
         .max(1);
     let ncpus = smp::start_aps(want);
+    // `nohz=0`：别的 CPU 空闲时也不停时钟（默认停掉，见 sched.rs 的“无时钟空闲”）
+    sched::set_nohz(boot.arg("nohz") != Some("0"));
+    // `irqaff=spread|bsp|CPU 列表`：设备中断发给哪些 CPU（见 irq.rs）
+    irq::configure(boot.arg("irqaff"));
     sched::start();
     // Intel：每个 CPU 都 VMXON 成功了没有（决定 L2 guest 能不能在任何 CPU 上跑、几个槽能不能用）
     if virt == "vmx" && v.state == "on" {

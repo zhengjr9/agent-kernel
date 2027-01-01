@@ -85,7 +85,7 @@ struct Shared {
     busy: u32,
     unix: unixsock::Names,
     /// 几个容器共用的 Pod 锁（它们共用 [`Shared::unix`]，见 linux.rs 的 `Pod::lk`）
-    lock: alloc::sync::Arc<crate::sched::Mutex>,
+    lock: alloc::sync::Arc<crate::rwsem::RwSem>,
 }
 
 /// 一个容器的宿主：转给 Pod 的任务宿主，另外
@@ -368,7 +368,7 @@ pub fn run(spec: &ProcSpec, img: &ImageRun, host: &mut dyn Host) -> Result<Exec,
         rt,
         busy: 0,
         unix: Default::default(),
-        lock: alloc::sync::Arc::new(crate::sched::Mutex::new()),
+        lock: alloc::sync::Arc::new(crate::rwsem::RwSem::new()),
     });
     let sh: *mut Shared = &mut *shared;
     let policy = match img.restart.as_str() {

@@ -4,7 +4,8 @@
 #   smp-a 两个 CPU（两个任务槽）、smp-b 一个 CPU 两个任务槽 →
 #   两个 CPU 密集的 Pod 在 smp-a 上同时跑（时间区间重叠、两个 CPU 都忙）并报告加速比 →
 #   smp-b 上一个死循环的 Pod 跑着的时候，第二个 Pod 和一个服务型 Pod 照样及时响应（抢占）→
-#   高优先级的 Pod 后到先完成 → sleep / time / ms 工具 → 控制台里的中断计数（APIC 定时器、MSI-X）。
+#   高优先级的 Pod 后到先完成 → sleep / time / ms 工具 → 控制台里的中断计数（APIC 定时器、MSI-X）→
+#   每个 CPU 的运行队列、中断亲和（设备中断分到两个 CPU 上）、无时钟空闲。
 # 加速比在 QEMU TCG 下受宿主机空闲 CPU 的限制，只报告；AK_SMP_STRICT=1（KVM）时要求至少 1.5 倍。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -72,7 +73,9 @@ echo "== cluster: akd + smp-a (2 cpus, 2 slots) + smp-b (1 cpu, 2 slots)"
 ./target/release/akd --api $API --nodes $GW --pod-net $POD 2>>target/smp-akd.log &
 PIDS+=($!)
 sleep 0.5
-AK_NET=1 AK_CPUS=2 AK_MEM=512M AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2" scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
+rm -f target/smp/smp-a.img
+AK_NET=1 AK_CPUS=2 AK_MEM=512M AK_PODNET=$POD AK_LOGDIR=$LOGS AK_DISK=target/smp/smp-a.img AK_KARGS="stats=2" \
+  scripts/run-node.sh smp-a $GW >/dev/null 2>&1 &
 PIDS+=($!)
 AK_NET=1 AK_CPUS=1 AK_SLOTS=2 AK_PODNET=$POD AK_LOGDIR=$LOGS AK_KARGS="stats=2 l2vcpus=2" scripts/run-node.sh smp-b $GW >/dev/null 2>&1 &
 PIDS+=($!)
@@ -320,5 +323,19 @@ grep -qE 'timer=[1-9][0-9]{2,}' <<<"$last" && grep -qE 'msix=[1-9]' <<<"$last" \
   && pass "smp-a: APIC timer and virtio-net MSI-X interrupts counted" || fail "irq counters: $last"
 grep -q 'control link on virtio-net (MSI-X interrupts)' $LOGS/smp-a.log && pass "control link is interrupt-driven" || fail "link irq"
 grep -qE 'resched_ipi=[1-9]' <<<"$last" && pass "reschedule IPIs between cpus" || fail "no IPIs: $last"
+
+echo "== per-cpu run queues, interrupt affinity, tickless idle"
+# 每个 CPU 一个运行队列：统计行按 CPU 列出排队数、切换次数、拉过来 / 偷来的线程
+grep -qE ' rq=[0-9]+/[0-9]+ runs=[1-9][0-9]*/[1-9][0-9]* pulls=[0-9]+/[0-9]+ cpu_steals=[0-9]+/[0-9]+ affine=[0-9]+/[0-9]+' <<<"$last" \
+  && pass "per-cpu run queues in the stats line: $(grep -oE 'rq=[0-9/]+ runs=[0-9/]+' <<<"$last")" || fail "rq stats: $last"
+# 中断亲和（默认 spread）：设备（上联和 Pod 网络的 virtio-net、virtio-blk）从 1 号 CPU 起轮流分，两个 CPU 都收到设备中断
+aff=$(grep -E '^\[irq\]  (virtio|serial)' $LOGS/smp-a.log | tr -d '\r')
+grep -q -- '-> cpu0' <<<"$aff" && grep -q -- '-> cpu1' <<<"$aff" && grep -q 'virtio-blk' <<<"$aff" \
+  && pass "irqaff=spread: $(sed -E 's/.*\]  ([a-z-]+): .* -> (cpu[0-9]+)/\1->\2/' <<<"$aff" | tr '\n' ' ')" || fail "irq affinity: $aff"
+read -r d0 d1 <<<"$(grep -oE 'dev_per_cpu=[0-9]+/[0-9]+' <<<"$last" | grep -oE '[0-9]+' | tr '\n' ' ')"
+(( ${d0:-0} > 0 && ${d1:-0} > 0 )) && pass "device interrupts handled on both cpus ($d0 / $d1)" || fail "device irqs per cpu: $last"
+# 无时钟空闲：1 号 CPU 空闲时停过时钟（0 号一直有时钟）
+read -r z0 z1 <<<"$(grep -oE 'nohz=[0-9]+/[0-9]+' <<<"$last" | grep -oE '[0-9]+' | tr '\n' ' ')"
+(( ${z0:-1} == 0 && ${z1:-0} > 0 )) && pass "tickless idle: cpu1 stopped its tick $z1 times, cpu0 keeps it" || fail "nohz: $last"
 
 echo "smp test passed ($N checks)"

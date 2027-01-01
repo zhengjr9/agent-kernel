@@ -11,7 +11,14 @@
  *       samples: t:count ...（t 是从开始算的毫秒）
  *   partest io FILES DIR NAME N
  *       同样建 NAME、等齐 N 个 Pod，然后在 DIR 里写 FILES 个 16 KiB 的文件（每个写完 fsync）、全部读回来比较：
- *       partest-io: NAME FILES files ok in MS ms (start S end E) */
+ *       partest-io: NAME FILES files ok in MS ms (start S end E)
+ *   partest intra MS WORKERS threads|procs
+ *       一个 Pod 里的几个线程（threads）或者几个进程（procs，fork 出来的）同时跑 MS 毫秒：每一轮算一会儿，
+ *       再做一串只碰自己的系统调用（getppid、getuid、clock_gettime 走 syscall 不走 vDSO、每 16 轮一个没人等的
+ *       私有 futex WAKE），每 4 轮碰一页还没碰过的匿名内存（按需分页的缺页；16 MiB 用完了 munmap 再 mmap 一块）。
+ *       每个 worker 每 100 毫秒记一次进度，最后各打一行：
+ *       intra: worker K ITERS iterations, FAULTS faults (start S end E) samples: t:count ...
+ *       （S、E 是 CLOCK_REALTIME 的毫秒）。线程那种另外用一把互斥锁加一个共享计数（每 256 轮），最后对一下数。 */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -178,8 +185,125 @@ static int io_main(const char *dir, const char *name, int files, long rt0, long 
   return ok == files ? 0 : 1;
 }
 
+/* ---- intra：一个 Pod 里几个线程 / 进程同时做快路径的系统调用和缺页 ---- */
+#define REGION (16L << 20)
+static long intra_shared;
+static pthread_mutex_t intra_mu = PTHREAD_MUTEX_INITIALIZER;
+
+struct iarg { int id; long t0, rt0, ms, iters, faults, adds; };
+
+static void intra_loop(struct iarg *a) {
+  unsigned long x = 0x9e3779b97f4a7c15ul ^ (unsigned long)(a->id + 1);
+  long st[NSAMP], sc[NSAMP];
+  int ns = 0;
+  long next = 0, sum = 0;
+  int futex_word = 0;
+  char *m = mmap(0, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(m != MAP_FAILED, "mmap");
+  long off = 0;
+  long t_stop = a->t0 + a->ms;
+  long i;
+  for (i = 0;; i++) {
+    if ((i & 15) == 0) {
+      long t = now_ms(CLOCK_MONOTONIC);
+      if (t >= t_stop) break;
+      if (t - a->t0 >= next && ns < NSAMP) {
+        st[ns] = t - a->t0;
+        sc[ns++] = i;
+        next += 100;
+      }
+      syscall(SYS_futex, &futex_word, 1 | 128 /* FUTEX_WAKE_PRIVATE */, 1, 0, 0, 0);
+    }
+    for (int k = 0; k < 300; k++) {
+      x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    }
+    sum += (long)x;
+    sum += syscall(SYS_getppid);
+    sum += syscall(SYS_getuid);
+    struct timespec ts;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+    sum += ts.tv_nsec;
+    if ((i & 3) == 0) {
+      if (off >= REGION) {
+        CHECK(munmap(m, REGION) == 0, "munmap");
+        m = mmap(0, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(m != MAP_FAILED, "mmap again");
+        off = 0;
+      }
+      m[off] = (char)i;
+      CHECK(m[off] == (char)i, "page %ld", off);
+      off += 4096;
+      a->faults++;
+    }
+    if (a->adds >= 0 && (i & 255) == 0) {
+      pthread_mutex_lock(&intra_mu);
+      intra_shared++;
+      pthread_mutex_unlock(&intra_mu);
+      a->adds++;
+    }
+  }
+  a->iters = i;
+  long t1 = now_ms(CLOCK_MONOTONIC);
+  char line[NSAMP * 16 + 256];
+  int n = snprintf(line, sizeof line, "intra: worker %d %ld iterations, %ld faults (start %ld end %ld) samples:", a->id, i,
+                   a->faults, a->rt0, a->rt0 + (t1 - a->t0));
+  for (int k = 0; k < ns && n < (int)sizeof line - 32; k++) n += snprintf(line + n, sizeof line - n, " %ld:%ld", st[k], sc[k]);
+  printf("%s (sum %lx)\n", line, (unsigned long)sum & 0xff);
+}
+
+static void *intra_thr(void *p) {
+  intra_loop(p);
+  return 0;
+}
+
+static int intra_main(long ms, int workers, int procs) {
+  if (workers < 1 || workers > 8) workers = 1;
+  long rt0 = now_ms(CLOCK_REALTIME);
+  long t0 = now_ms(CLOCK_MONOTONIC);
+  struct iarg as[8];
+  memset(as, 0, sizeof as);
+  for (int k = 0; k < workers; k++) {
+    as[k].id = k;
+    as[k].t0 = t0;
+    as[k].rt0 = rt0;
+    as[k].ms = ms;
+    as[k].adds = procs ? -1 : 0;
+  }
+  if (procs) {
+    pid_t pids[8];
+    for (int k = 0; k < workers; k++) {
+      pids[k] = fork();
+      CHECK(pids[k] >= 0, "fork");
+      if (pids[k] == 0) {
+        intra_loop(&as[k]);
+        fflush(stdout);
+        _exit(0);
+      }
+    }
+    for (int k = 0; k < workers; k++) {
+      int st;
+      CHECK(waitpid(pids[k], &st, 0) == pids[k] && WIFEXITED(st) && WEXITSTATUS(st) == 0, "worker %d status %d", k, st);
+    }
+    printf("intra: %d processes done\n", workers);
+    return 0;
+  }
+  pthread_t th[8];
+  for (int k = 1; k < workers; k++) CHECK(pthread_create(&th[k], 0, intra_thr, &as[k]) == 0, "pthread_create");
+  intra_loop(&as[0]);
+  long adds = as[0].adds;
+  for (int k = 1; k < workers; k++) {
+    CHECK(pthread_join(th[k], 0) == 0, "pthread_join");
+    adds += as[k].adds;
+  }
+  CHECK(intra_shared == adds, "shared counter %ld, expected %ld", intra_shared, adds);
+  printf("intra: %d threads done, counter %ld\n", workers, intra_shared);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
+  if (argc >= 5 && strcmp(argv[1], "intra") == 0)
+    return intra_main(atol(argv[2]), atoi(argv[3]), strcmp(argv[4], "procs") == 0);
   int io = argc >= 6 && strcmp(argv[1], "io") == 0;
   if (argc < 6 || (!io && strcmp(argv[1], "run") != 0)) {
     printf("usage: partest run MS DIR NAME N [THREADS] | partest io FILES DIR NAME N\n");

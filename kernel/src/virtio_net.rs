@@ -197,7 +197,7 @@ impl VirtioNet {
             }
             // MSI-X：收到帧（和发完帧）时来中断，叫醒等着的线程；没有 APIC / MSI-X 时照旧轮询。
             // 打开 MSI-X 以后设备配置区往后挪 4 个字节（MAC 在这之前已经读好了）
-            n.irq = crate::irq::msix_for(&dev, |vec_entry| {
+            n.irq = crate::irq::msix_for(&dev, "virtio-net", |vec_entry| {
                 outw(io + MSIX_CONFIG, vec_entry);
                 for q in 0..2 {
                     outw(io + QUEUE_SEL, q);
