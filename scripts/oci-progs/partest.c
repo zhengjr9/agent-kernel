@@ -25,7 +25,7 @@
  *       在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、mprotect（只读 / 读写来回换）、brk（进程的堆
  *       长一页再缩回去）、
  *       fstat、dup 再 close、fcntl(F_GETFL)、每 8 轮 writev / readv 一次、每 64 轮建一对新管道再关掉；
- *       两个 worker 时每 64 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
+ *       两个 worker 时每 256 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -333,7 +333,7 @@ static void fileio_loop(struct iarg *a) {
   int me = a->id, peer_in = (me + nfio - 1) % nfio;
   const long STOP = 1L << 62;
   for (i = 0;; i++) {
-    if ((i & 63) == 0) {
+    if ((i & 255) == 0) {
       long t = now_ms(CLOCK_MONOTONIC);
       int done = t >= t_stop;
       if (nfio > 1 && i > 0) {

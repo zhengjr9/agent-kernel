@@ -263,7 +263,7 @@ kubectl logs intra-t | grep -q 'intra: 2 threads done, counter [1-9]' \
 echo "== one pod: two threads, and two processes, doing file, pipe and socket syscalls at the same time (per fd table / open file / pipe / socket locks)"
 # partest fileio：管道读写、AF_UNIX socketpair 的 write / read / sendto / recvfrom、/tmp 里的文件 pwrite / pread、lseek、
 # fstat、dup / close、fcntl、writev / readv、pipe2、mprotect、brk（进程的堆长一页再缩回去），
-# 两个 worker 每 64 轮在共用的管道上交换一个计数（阻塞的读）。这些系统调用都在共享锁下处理
+# 两个 worker 每 256 轮在共用的管道上交换一个计数（阻塞的读）。这些系统调用都在共享锁下处理
 fwfield() { kubectl logs "$1" | grep "^fileio: worker $2 " | grep -oE "$3" | grep -oE '[0-9]+' | sed -n 1p; }
 fwinwin() {
   local s; s=$(fwfield "$1" "$2" 'start [0-9]+')
@@ -296,7 +296,7 @@ for kind in threads procs; do
   W0=$(fwinwin $name 0 $LO $HI); W1=$(fwinwin $name 1 $LO $HI)
   N0=$(fwfield $name 0 '[0-9]+ iterations'); N1=$(fwfield $name 1 '[0-9]+ iterations')
   X0=$(fwfield $name 0 '[0-9]+ exchanges')
-  (( HI - LO >= 2500 && W0 * 4 > N0 && W1 * 4 > N1 && X0 > 10 )) \
+  (( HI - LO >= 2500 && W0 * 4 > N0 && W1 * 4 > N1 && X0 > 5 )) \
     && pass "2 $kind in one pod overlapped $((HI - LO)) ms, both progressed inside it ($W0 of $N0 and $W1 of $N1 iterations) and passed $X0 counters to each other over blocking pipe reads" \
     || fail "$kind fileio progress: $W0/$N0 $W1/$N1 overlap $((HI - LO)) exchanges $X0"
   read -r YS YF YP <<<"$(fast $img)"

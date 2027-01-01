@@ -49,8 +49,10 @@ jobs:
         run: ./scripts/oci-test.sh
       - name: kernel features for Linux programs (copy-on-write fork, shared mappings, vDSO, job control, inotify, akfs links, CPU shares, egress NAT)
         run: ./scripts/linux-kernel-test.sh
-      - name: Linux pods off the node lock (two pods' syscalls and page faults in parallel on a 2-CPU node, futex, copy-on-write, disk I/O)
+      - name: Linux pods off the node lock (two pods' syscalls and page faults in parallel on a 2-CPU node, futex, copy-on-write, file/pipe/socket syscalls of two threads and two processes on the shared pod lock, disk I/O)
         run: ./scripts/linux-par-test.sh
+      - name: node-disk file system for Linux programs (POSIX / OFD / flock locks across pods, relatime, write-back page cache, ftruncate)
+        run: ./scripts/akfs-test.sh
       - name: node memory for Linux programs (swap to a second disk, LRU reclaim, LimitedSwap, OOM killer by oom_score_adj, overcommit)
         run: ./scripts/swap-test.sh
       - name: agent harness (fake Anthropic / OpenAI / MCP servers, no real model API)
