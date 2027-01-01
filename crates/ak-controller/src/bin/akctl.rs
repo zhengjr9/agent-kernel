@@ -52,6 +52,7 @@ const USAGE: &str = "akctl [--server 127.0.0.1:8080] <命令>
                                       把序列号记进目录/revoked，签一份 CRL（目录/crl.pem）
   hook trust [--keys 文件] [--ca 文件] [--crl 文件]
                                       不带参数：看信任配置；带参数：换上（复制给每个副本）
+  hook kv [节点 | '*']                Hook 的 kv 在控制面上的那份（持久化；`*` 是 cluster/ 开头、节点之间共享的）
   hook add … --sign-cert 证书.pem:私钥.pem
                                       用签名证书签（证书文件里可以跟着中间 CA）
   approval ls [--all]                 等人工批准的工具调用（--all 包括决定过的）
@@ -1276,6 +1277,11 @@ fn main() {
             )
         }
         ["memory", "ls"] => print!("{}", get("/memory?format=text")),
+        ["hook", "kv"] => print!("{}", get("/hookkv?format=text")),
+        ["hook", "kv", node] => print!(
+            "{}",
+            get(&format!("/hookkv?format=text&node={}", enc(node)))
+        ),
         ["memory", "get", scope] => print!(
             "{}",
             get(&format!("/memory?format=text&scope={}", enc(scope)))

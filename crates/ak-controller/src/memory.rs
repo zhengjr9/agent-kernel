@@ -6,8 +6,13 @@
 //! - Pod 可以在 `spec.agent.memory.scope` 里写一个名字，默认作用域就换成命名空间里共享的
 //!   `ns/<命名空间>/<名字>`；`spec.agent.memory.shared` 列出的名字用 `@名字/键` 访问。
 //!
-//! 每个作用域有配额（键数、字节数，Pod 可以调低或调高到上限），对话历史每段最多保留
-//! [`MAX_HISTORY`] 条（旧的丢掉）。模型 harness 可以直接用这里的 [`append`] / [`history`]。
+//! 每个作用域有配额（键数、字节数），对话历史每段最多保留 [`MAX_HISTORY`] 条（旧的丢掉）。
+//! Pod 自己的作用域按 Pod 的 `spec.agent.memory.maxKeys` / `maxBytes`（调低或调高到上限）；
+//! **共享作用域有自己的配额对象**：命名空间的 `ak-memory` ConfigMap 里 `<作用域名>.maxKeys`、
+//! `<作用域名>.maxBytes`（字节数或 `4Mi` 这样的写法；`*.maxKeys` / `*.maxBytes` 给没单独写的共享作用域），
+//! 写了的共享作用域不管哪个 Pod 写都按它算（以前按写入的那个 Pod 的设置算，几个 Pod 设得不一样时
+//! 谁写谁说了算）；没写的照旧按写入的 Pod 算。也都封顶在 [`CEILING_KEYS`] / [`CEILING_BYTES`]。
+//! 模型 harness 可以直接用这里的 [`append`] / [`history`]。
 use crate::json::{self, Json, Obj};
 use crate::state::{unix_now, State, Task};
 use std::collections::BTreeMap;
@@ -71,6 +76,54 @@ impl Default for Quota {
             bytes: DEFAULT_MAX_BYTES,
         }
     }
+}
+
+/// 共享作用域的配额对象：命名空间里这个名字的 ConfigMap
+pub const CONFIGMAP: &str = "ak-memory";
+
+/// 共享作用域（`ns/<命名空间>/<名字>`）自己的配额（`ak-memory` ConfigMap 里写了的话）；
+/// 写错了的值不算（照旧按写入的 Pod），`Err` 里是错误（进事件）
+pub fn scope_quota(s: &State, scope: &str) -> Result<Option<Quota>, String> {
+    let Some(rest) = scope.strip_prefix("ns/") else {
+        return Ok(None);
+    };
+    let Some((ns, name)) = rest.split_once('/') else {
+        return Ok(None);
+    };
+    let Some(cm) = s.configmaps.get(&(ns.to_string(), CONFIGMAP.to_string())) else {
+        return Ok(None);
+    };
+    let get = |k: &str| {
+        cm.data
+            .iter()
+            .find(|(x, _)| x == &format!("{name}.{k}"))
+            .or_else(|| cm.data.iter().find(|(x, _)| x == &format!("*.{k}")))
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let num = |k: &str, ceil: u64| -> Result<Option<u64>, String> {
+        match get(k) {
+            None => Ok(None),
+            Some(v) => crate::storage::parse_quantity(&v)
+                .map(|n| Some(n.min(ceil)))
+                .map_err(|e| format!("{ns}/{CONFIGMAP}: {name}.{k}: {e}")),
+        }
+    };
+    let (keys, bytes) = (
+        num("maxKeys", CEILING_KEYS)?,
+        num("maxBytes", CEILING_BYTES)?,
+    );
+    if keys.is_none() && bytes.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Quota {
+        keys: keys.unwrap_or(DEFAULT_MAX_KEYS),
+        bytes: bytes.unwrap_or(DEFAULT_MAX_BYTES),
+    }))
+}
+
+/// 写一个作用域时用的配额：共享作用域有自己的配额对象时用它，否则 `writer`（写入的 Pod 的）
+pub fn effective_quota(s: &State, scope: &str, writer: Quota) -> Quota {
+    scope_quota(s, scope).ok().flatten().unwrap_or(writer)
 }
 
 pub fn pod_scope(ns: &str, name: &str) -> String {
@@ -300,8 +353,8 @@ pub fn handle(
     val: &str,
     extra: &str,
 ) -> Result<String, String> {
-    let q = quota_of(t);
     let (scope, key) = resolve(t, key)?;
+    let q = effective_quota(s, &scope, quota_of(t));
     match op {
         "set" => put(s, &scope, &key, val, q).map(|_| String::new()),
         "get" => Ok(get(s, &scope, &key).unwrap_or_default()),
@@ -370,15 +423,19 @@ pub fn restore_elem(s: &mut State, j: &Json) -> Result<(), String> {
     Ok(())
 }
 
-/// API 的视图：一个作用域的概要
-pub fn summary_json(scope: &str, m: &Store) -> String {
-    Obj::new()
+/// API 的视图：一个作用域的概要（共享作用域有自己的配额时带上 `maxKeys`、`maxBytes`）
+pub fn summary_json(s: &State, scope: &str, m: &Store) -> String {
+    let o = Obj::new()
         .s("scope", scope)
         .n("keys", m.keys.len())
         .n("conversations", m.history.len())
         .n("bytes", m.bytes)
-        .n("updated", m.updated)
-        .finish()
+        .n("updated", m.updated);
+    match scope_quota(s, scope) {
+        Ok(Some(q)) => o.n("maxKeys", q.keys).n("maxBytes", q.bytes).finish(),
+        Ok(None) => o.finish(),
+        Err(e) => o.s("quotaError", &e).finish(),
+    }
 }
 
 #[cfg(test)]
@@ -461,5 +518,63 @@ mod tests {
         s.delete_pod(a);
         assert!(get(&s, &pod_scope("default", "a"), "k").is_none());
         assert!(get(&s, &shared_scope("default", "team"), "shared").is_some());
+    }
+
+    #[test]
+    fn shared_scopes_have_their_own_quota_object() {
+        let mut s = State::default();
+        // 两个写同一个共享作用域的 Pod，自己的设置不一样：没有配额对象时谁写谁说了算
+        let mut small = crate::governance::AgentOpts::default();
+        small.memory.shared = vec!["kb".into()];
+        small.memory.max_keys = Some(1);
+        let mut big = small.clone();
+        big.memory.max_keys = Some(100);
+        let p1 = pod(&mut s, "ops", "p1", small);
+        let p2 = pod(&mut s, "ops", "p2", big);
+        let (t1, t2) = (Who::of(&s.tasks[&p1]), Who::of(&s.tasks[&p2]));
+        handle(&mut s, &t2, "set", "@kb/a", "1", "").unwrap();
+        handle(&mut s, &t2, "set", "@kb/b", "2", "").unwrap();
+        assert!(handle(&mut s, &t1, "set", "@kb/c", "3", "")
+            .unwrap_err()
+            .contains("1 keys allowed"));
+        // 命名空间的 ak-memory：kb 的配额是 3 个键、64 字节，不管哪个 Pod 写
+        s.configmaps.insert(
+            ("ops".into(), CONFIGMAP.into()),
+            crate::k8s::ConfigMap {
+                meta: crate::state::Meta {
+                    name: CONFIGMAP.into(),
+                    namespace: "ops".into(),
+                    ..Default::default()
+                },
+                data: vec![
+                    ("kb.maxKeys".into(), "3".into()),
+                    ("*.maxBytes".into(), "64".into()),
+                ],
+                created: 0,
+            },
+        );
+        let kb = shared_scope("ops", "kb");
+        assert_eq!(
+            scope_quota(&s, &kb).unwrap().map(|q| (q.keys, q.bytes)),
+            Some((3, 64))
+        );
+        handle(&mut s, &t1, "set", "@kb/c", "3", "").unwrap();
+        assert!(handle(&mut s, &t2, "set", "@kb/d", "4", "")
+            .unwrap_err()
+            .contains("3 keys allowed"));
+        assert!(handle(&mut s, &t2, "set", "@kb/a", &"x".repeat(64), "")
+            .unwrap_err()
+            .contains("64 bytes allowed"));
+        // Pod 自己的作用域不受它影响
+        handle(&mut s, &t2, "set", "mine", &"x".repeat(200), "").unwrap();
+        assert!(summary_json(&s, &kb, &s.memory[&kb]).contains("\"maxKeys\":3"));
+        // 写错了：不算（照旧按写入的 Pod），概要里有错误
+        s.configmaps
+            .get_mut(&("ops".into(), CONFIGMAP.into()))
+            .unwrap()
+            .data = vec![("kb.maxKeys".into(), "lots".into())];
+        assert!(scope_quota(&s, &kb).is_err());
+        assert!(summary_json(&s, &kb, &s.memory[&kb]).contains("quotaError"));
+        handle(&mut s, &t2, "set", "@kb/d", "4", "").unwrap();
     }
 }

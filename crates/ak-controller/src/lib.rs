@@ -24,6 +24,9 @@ pub mod aggregator;
 pub mod apf;
 pub mod api;
 pub mod approval_notify;
+// 幂等键的大结果（分块缓存）
+pub mod bigresult;
+// Hook 的 kv 在控制面上的那一份（持久化、共享的键）
 pub mod approvals;
 pub mod auth;
 pub mod cbor;
@@ -34,6 +37,7 @@ pub mod conversion;
 pub mod crd;
 pub mod csi;
 pub mod dryrun;
+pub mod hookkv;
 // 双栈：Pod 和 Service 的 IPv6 地址、AAAA、IPv6 的 EndpointSlice
 pub mod dualstack;
 pub mod egress;

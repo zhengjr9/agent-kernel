@@ -240,6 +240,7 @@ pub fn on_ckpt(s: &mut State, node: &str, m: &Msg) {
         if let Some(j) = s.journal.get_mut(&task) {
             j.calls.retain(|k, _| *k > seq);
         }
+        crate::bigresult::forget(s, task, |q| q <= seq);
     }
 }
 
@@ -263,6 +264,25 @@ pub fn on_begin(s: &mut State, node: &str, m: &Msg) {
         .get(&task)
         .and_then(|j| j.calls.get(&seq))
         .cloned();
+    // 分块存的大结果（bigresult.rs）：`part=` 是节点来要其中一块；不带 `part=` 时先回块数
+    if let Some(part) = m.get_u64("part") {
+        let line = crate::bigresult::on_fetch(s, task, seq, part, l);
+        if let Some(n) = s.nodes.get(node) {
+            n.send(line);
+        }
+        return;
+    }
+    if let (Some(Call { done: Some(_), .. }), Some((n, sum, ok))) =
+        (&prev, crate::bigresult::meta(s, task, seq))
+    {
+        let line = l
+            .text("text", &crate::bigresult::replay_head(n, sum, ok))
+            .finish();
+        if let Some(nd) = s.nodes.get(node) {
+            nd.send(line);
+        }
+        return;
+    }
     let answer = match prev {
         Some(Call {
             done: Some((ok, text)),
@@ -338,11 +358,24 @@ pub fn on_done(s: &mut State, node: &str, m: &Msg) {
         return;
     }
     let seq = m.get_u64("seq").unwrap_or(0);
+    let ok = m.get("status") == Some("ok");
+    // 分块报的大结果：最后一块到了、拼得对才算做完（bigresult.rs）
+    if m.get("parts").is_some() {
+        let started = s
+            .journal
+            .get(&task)
+            .is_some_and(|j| j.calls.contains_key(&seq));
+        if started && crate::bigresult::on_part(s, task, seq, m) {
+            if let Some(c) = s.journal.get_mut(&task).and_then(|j| j.calls.get_mut(&seq)) {
+                c.done = Some((ok, String::new()));
+            }
+        }
+        return;
+    }
     let text = m.get_text("text").unwrap_or_default();
     if text.len() > MAX_CACHED {
         return;
     }
-    let ok = m.get("status") == Some("ok");
     if let Some(j) = s.journal.get_mut(&task) {
         if let Some(c) = j.calls.get_mut(&seq) {
             c.done = Some((ok, text));
@@ -378,6 +411,7 @@ pub fn forget(s: &mut State, task: u64) {
     }
     s.ckpt_parts.remove(&base_key(task));
     s.journal.remove(&task);
+    crate::bigresult::forget(s, task, |_| true);
 }
 
 // ------------------------------------------------------------------ 持久化

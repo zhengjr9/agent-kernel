@@ -836,6 +836,24 @@ pub static FIELDS: &[Field] = &[
         crate::approval_notify::delivery_json,
         crate::approval_notify::restore_delivery
     ),
+    // 节点上 Hook 的 kv（hookkv.rs）
+    keyed!(
+        "hook_kv",
+        hook_kv,
+        key_name,
+        parse_name,
+        crate::hookkv::elem_json,
+        crate::hookkv::restore_elem
+    ),
+    // 有副作用的调用的大结果（bigresult.rs）
+    keyed!(
+        "journal_parts",
+        journal_parts,
+        key_name,
+        parse_name,
+        crate::bigresult::part_json,
+        crate::bigresult::restore_part
+    ),
     // 模型 harness 的持久状态（见 hstore.rs）
     keyed!(
         "model_sessions",

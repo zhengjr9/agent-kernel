@@ -356,6 +356,8 @@ fn register(s: &mut State, name: &str, m: &Msg, conn: u64, tx: mpsc::Sender<Stri
     for h in s.hooks.values().filter(|h| h.on_nodes()) {
         node.send(h.line());
     }
+    // Hook 的 kv：这个节点存着的那份和共享的那份（节点手里没有表时用，见 hookkv.rs）
+    crate::hookkv::on_register(s, name, &node);
     s.nodes.insert(name.into(), node);
     // 删掉的 local 卷：节点不在线时没清掉的磁盘文件现在清
     let gc: Vec<String> = s
@@ -960,6 +962,7 @@ fn on_message(s: &mut State, node: &str, m: &Msg, tx: &mpsc::Sender<String>) {
                 let _ = tx.send(line);
             }
         }
+        "HKV" => crate::hookkv::on_hkv(s, node, m),
         "CKPT" => crate::checkpoint::on_ckpt(s, node, m),
         "BEGIN" => crate::checkpoint::on_begin(s, node, m),
         "QUOTA" => crate::toolquota::on_request(s, node, m),

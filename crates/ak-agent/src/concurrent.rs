@@ -409,6 +409,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         (None, Some(prog), None) => run_vm(&prog, &lim, &mut host, resume.as_deref()),
         (None, None, None) => failed("nothing to run".into()),
     };
+    // 预支了没用完的工具配额还给控制面（在 RESULT 之前）
+    host.quota_return();
     drop(host);
     give_back(iso);
     exec

@@ -39,6 +39,9 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
     if let Some(a) = crate::agentbus::attr(req, segs) {
         return Some(a);
     }
+    if let Some(a) = crate::hookkv::attr(req, segs) {
+        return Some(a);
+    }
     let resource = match segs.first() {
         Some(&"memory") => "memory",
         Some(&"approvals") => "approvals",
@@ -85,6 +88,9 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
     if let Some(r) = crate::agentbus::route(req, st, text) {
         return Some(r);
     }
+    if let Some(r) = crate::hookkv::route(req, st, text) {
+        return Some(r);
+    }
     let q = |k: &str| req.query.get(k).map(String::as_str);
     Some(match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["memory"]) => {
@@ -93,17 +99,24 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 None => {
                     if text {
                         let mut o = format!(
-                            "{:<40} {:>6} {:>6} {:>9}\n",
-                            "SCOPE", "KEYS", "CONVS", "BYTES"
+                            "{:<40} {:>6} {:>6} {:>9} {:>8} {:>9}\n",
+                            "SCOPE", "KEYS", "CONVS", "BYTES", "MAXKEYS", "MAXBYTES"
                         );
                         for (k, m) in s.memory.iter() {
+                            // 共享作用域自己的配额（ak-memory ConfigMap）；没有的按写入的 Pod 算，写 -
+                            let (mk, mb) = match crate::memory::scope_quota(&s, k) {
+                                Ok(Some(q)) => (q.keys.to_string(), q.bytes.to_string()),
+                                _ => ("-".into(), "-".into()),
+                            };
                             let _ = writeln!(
                                 o,
-                                "{:<40} {:>6} {:>6} {:>9}",
+                                "{:<40} {:>6} {:>6} {:>9} {:>8} {:>9}",
                                 k,
                                 m.keys.len(),
                                 m.history.len(),
-                                m.bytes
+                                m.bytes,
+                                mk,
+                                mb
                             );
                         }
                         Resp::text(o)
@@ -113,7 +126,7 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                             json::arr(
                                 s.memory
                                     .iter()
-                                    .map(|(k, m)| crate::memory::summary_json(k, m)),
+                                    .map(|(k, m)| crate::memory::summary_json(&s, k, m)),
                             ),
                         )
                     }
@@ -167,7 +180,8 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 return Some(Resp::err(400, "scope is pod/<ns>/<name> or ns/<ns>/<name>"));
             }
             let mut s = st.lock().unwrap();
-            match crate::memory::put(&mut s, scope, key, &req.body, Default::default()) {
+            let q = crate::memory::effective_quota(&s, scope, Default::default());
+            match crate::memory::put(&mut s, scope, key, &req.body, q) {
                 Ok(()) => Resp::json(200, Obj::new().s("scope", scope).s("key", key).finish()),
                 Err(e) => Resp::err(403, &e),
             }

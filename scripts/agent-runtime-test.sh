@@ -2,12 +2,15 @@
 # Agent 运行时的集成测试：控制面 + 两个模拟节点（不需要 QEMU）。
 # 覆盖：AgentScript 的新值类型和异常；按 Pod 隔离的记忆、命名空间里共享的作用域、记忆在控制面重启后还在；
 #       按 Pod 的 memory.pressure（离 limits.memory 多远）和 PodMetrics 的内存；
+#       Hook 的 kv 持久化在控制面（节点重启、控制面重启都接着用）、cluster/ 的键在节点之间共享；
+#       共享作用域自己的记忆配额（ak-memory）；
 #       批准通知的邮件经 STARTTLS / SMTPS（证书按测试时生成的 CA 校验，别的 CA 签的不认），投递记录持久化；
 #       带身份和命名空间的 Hook、签名校验（只收签名的 Hook）、证书链签名（集群 CA、到期、CRL 吊销、CA 轮换、
 #       和 OpenSSL 互通）、复制的信任配置、完整参数、admission Hook；
 #       预算；人工批准（akctl 批准、kubectl create --raw 拒绝、超时）；审计记录；
 #       检查点：任务跑到一半节点被杀掉，Pod 重新调度到另一个节点从检查点接着跑，
-#       已经做过的有副作用的调用（POST）不重做。
+#       已经做过的有副作用的调用（POST）不重做；结果超过 256 KiB 的分块缓存、重放时也不重做；
+#       工具配额的预支（一次批几次、没用完的还回来）。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -90,6 +93,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 f.write(json.dumps({"sig": self.headers.get("X-AK-Signature", ""), "event": self.headers.get("X-AK-Event", ""), "body": body.decode()}) + "\n")
             return self.reply("ok")
         with lock: counts[self.path] = counts.get(self.path, 0) + 1
+        if self.path == "/big":
+            # 180 KiB 的回答（幂等键的大结果分块缓存；模拟节点的 http 最多读 200 KiB）
+            return self.reply("x" * 184320)
         self.reply("posted " + self.path)
     def do_GET(self):
         if self.path == "/slow":
@@ -174,6 +180,29 @@ out=$($A logs mem-reader)
 [[ "$out" == "[] team-value" ]] && pass "another pod cannot read a pod's keys; the shared team scope is visible" || fail "reader: $out"
 has "pod/default/mem-writer" $A memory ls && has "ns/default/team" $A memory ls && pass "akctl memory ls shows both scopes" || fail "memory ls: $($A memory ls)"
 has "assistant: hi there" $A memory history pod/default/mem-writer chat && pass "conversation history is stored" || fail "history"
+# 共享作用域自己的配额对象（ak-memory ConfigMap）：两个设置不一样的 Pod 写同一个共享作用域，都按它算
+cat > "$D/memq.yaml" <<'YAML'
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-memory}
+data: {kb.maxKeys: "2", kb.maxBytes: 1Ki}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: kb-a}
+spec:
+  caps: [kv]
+  program: |
+    "@kb/a" "1" kv! "@kb/b" "2" kv! try "@kb/c" "3" kv! "c-ok" emit catch error-msg emit end
+  agent: {memory: {shared: [kb], maxKeys: 100}}
+YAML
+$A apply -f "$D/memq.yaml" >/dev/null
+wait_for "kb-a finishes" 20 has "Succeeded" phase kb-a
+has "memory quota exceeded: 2 keys allowed" $A logs kb-a \
+  && pass "the shared scope's own quota (ak-memory) applies, not the writing pod's maxKeys: 100" || fail "kb-a: $($A logs kb-a)"
+has "ns/default/kb +2 +0 +[0-9]+ +2 +1024" $A memory ls && pass "akctl memory ls shows the shared scope's quota" || fail "memory ls: $($A memory ls)"
+$A delete configmap ak-memory >/dev/null
+
 
 echo "== hooks: signatures, identity, namespaces, full arguments"
 cat > "$D/no-evil.ak" <<'EOF'
@@ -722,6 +751,23 @@ q=$($A -n ops logs q1; $A -n ops logs q2)
 [[ $(grep -c "^kv-ok$" <<<"$q") == 2 && $(grep -c "tool quota exhausted: .*kv!" <<<"$q") == 2 ]] \
   && pass "each pod gets one kv! in total" || fail "kv quota: $q"
 has "namespace +rolling-1h +notify +3 +3" $A -n ops toolquotas && pass "akctl toolquotas shows what was used" || fail "toolquotas: $($A -n ops toolquotas)"
+# 预支：剩得多时一次批好几次，节点在本地扣；跑完把没用完的还回来，账本上正好是用了的次数
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-tools, namespace: ops}\ndata:\n  budgets: namespace/hourly/notify=3, pod/total/kv!=1, namespace/daily/kv@=400\n' | $A apply -f - >/dev/null
+cat > "$D/q3.yaml" <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: q3, namespace: ops}
+spec:
+  caps: [kv]
+  program: |
+    21 0 do "k" kv@ drop loop "reads done" emit
+YAML
+$A apply -f "$D/q3.yaml" >/dev/null
+wait_for "q3 finishes" 30 has "Succeeded" phase_ns ops q3
+has "namespace +daily +kv@ +400 +21 +379" $A -n ops toolquotas \
+  && pass "21 quota-checked calls in 2 grants: the unused part of the second one went back (used = 21)" || fail "grants: $($A -n ops toolquotas)"
+grep -q "quota grants: 2 request(s) for 21 call(s)" "$D/sim-a.log" "$D/sim-b.log" 2>/dev/null \
+  && pass "the node asked the control plane twice for 21 calls" || fail "node log: $(grep 'quota grants' "$D"/sim-*.log)"
 
 echo "== audit"
 out=$($A audit)
@@ -779,7 +825,58 @@ has '"attempts":2' curl -s -H "Authorization: Bearer $ADMIN" "http://$API/tasks/
   && pass "the pod ran twice (attempts=2)" || fail "attempts"
 grep -q "task .*: start" "$D/sim-b.log" && pass "sim-b's agent started the resumed task" || fail "sim-b log"
 
-echo "== the control plane restarts: memory, approvals and audit are persisted"
+echo "== hook kv: persisted on the control plane, cluster/ keys shared between nodes"
+start_node sim-a
+wait_for "sim-a is back" 15 has "sim-a +Ready" $A nodes
+cat > "$D/hkv.ak" <<'AK'
+drop "beats" kv@ dup len 0 = if drop "0" then num 1 + dup "beats" swap kv!
+"cluster/from-" node cat "1" kv!
+"hkv " emit node emit " beats=" emit . "cluster=" emit "cluster/" kvs len .
+AK
+$A hook add heartbeat "$D/hkv.ak" --owner hkv --caps kv --sign "ci:$SECRET" >/dev/null
+wait_for "each node sees the other's cluster/ key" 30 bash -c "$A events | grep -q 'hkv sim-a beats=[0-9]* cluster=2' && $A events | grep -q 'hkv sim-b beats=[0-9]* cluster=2'"
+wait_for "sim-b counted three heartbeats, stored on the control plane" 30 has "^beats	([3-9]|[1-9][0-9])$" $A hook kv sim-b
+has "cluster/from-sim-a	1" $A hook kv '*' && pass "akctl hook kv '*' shows the shared keys" || fail "shared: $($A hook kv '*')"
+N=$($A hook kv sim-b | awk -F'\t' '$1 == "beats" {print $2}')
+kill "$PID_sim_b"; wait "$PID_sim_b" 2>/dev/null || true
+start_node sim-b
+wait_for "sim-b restarts" 15 has "sim-b +Ready" $A nodes
+wait_for "the restarted sim-b counts on from $N (its hook kv came back from the control plane)" 20 has "hkv sim-b beats=$((N + 1)) " $A events
+[[ $($A events | grep -c "hkv sim-b beats=1 ") == 1 ]] && pass "the count did not start again from 1" || fail "restarted from 1: $($A events | grep 'hkv sim-b' | tail -5)"
+
+# pad（256 KiB）加上结果，第一次调用以后的检查点太大、不存：重新调度以后从头跑，重放到做过的 POST
+echo "== a side-effecting call's big result is cached in chunks and not repeated after a reschedule"
+cat > "$D/big.yaml" <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: big-job}
+spec:
+  caps: [http]
+  program: |
+    "x" 18 0 do dup cat loop -> pad
+    "POST" "http://127.0.0.1:$WEB/big" "" http -> b
+    "big " emit b len . cr
+    "GET" "http://127.0.0.1:$WEB/slow" "" http drop
+    "done on " emit node emit
+  agent: {checkpoint: true, maxString: 1048576}
+YAML
+SLOW0=$(curl -s "http://127.0.0.1:$WEB/slow-started")
+$A apply -f "$D/big.yaml" >/dev/null
+wait_for "big-job posted once and is inside the slow GET" 30 has "^$((SLOW0 + 1))$" curl -s "http://127.0.0.1:$WEB/slow-started"
+BN=$($A get pod big-job -o json | grep -oE '"nodeName":"sim-[ab]"' | head -1 | cut -d'"' -f4)
+[[ -n $BN ]] || fail "big-job's node"
+eval "kill \$PID_${BN//-/_}"
+echo "  killed $BN"
+wait_for "big-job is rescheduled and finishes" 60 has "Succeeded" phase big-job
+out=$($A logs big-job)
+grep -q "^big 184320 $" <<<"$out" && grep -q "^done on sim-" <<<"$out" && ! grep -q "done on $BN" <<<"$out" \
+  && pass "the rerun on the other node got the 180 KiB result from the control plane" || fail "big-job: $out"
+has '"/big": 1' curl -s "http://127.0.0.1:$WEB/stats" && pass "the POST was not repeated" || fail "POST /big: $(curl -s "http://127.0.0.1:$WEB/stats")"
+grep -q "call #1 (http) already done before the restart" "$D"/sim-*.log && pass "the node used the cached result (call #1 already done)" || fail "node logs"
+start_node "$BN"
+wait_for "$BN is back" 15 has "$BN +Ready" $A nodes
+
+echo "== the control plane restarts: memory, approvals, audit and hook kv are persisted"
 kill "$AKD"; wait "$AKD" 2>/dev/null || true
 start_akd
 has "pod/default/mem-writer" $A memory ls && pass "memory survives a control-plane restart" || fail "memory after restart: $($A memory ls)"
@@ -790,6 +887,12 @@ python3 -c 'import json,sys
 d=json.loads(sys.argv[1])
 assert [x for x in d if x["channel"]=="email" and x["ok"]] and [x for x in d if x["channel"]=="slack"], d' "$del" \
   && pass "the notification delivery log survives a restart" || fail "deliveries after restart: $del"
+has "^beats	[0-9]+$" $A hook kv sim-b && pass "the hook kv survives a restart" || fail "hook kv after restart: $($A hook kv)"
+# 节点没重启、手里有表：重新注册时交上来的为准，接着数
+B1=$($A hook kv sim-b | awk -F'\t' '$1 == "beats" {print $2}')
+beats_after() { $A events | grep -oE "hkv sim-b beats=[0-9]+" | cut -d= -f2 | awk -v b="$1" '$1 > b {f=1} END {exit !f}'; }
+wait_for "sim-b keeps counting after akd's restart (past $B1, not from 1)" 20 beats_after "$B1"
+$A events | grep -q "hkv sim-b beats=1 " && fail "sim-b's count started again after akd's restart" || pass "the node's own table won over the control plane's copy"
 $A delete pod mem-writer >/dev/null
 has "pod/default/mem-writer" $A memory ls && fail "a deleted pod's memory must go" || pass "deleting a pod deletes its own memory scope"
 
