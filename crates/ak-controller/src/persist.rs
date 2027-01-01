@@ -884,6 +884,28 @@ pub static FIELDS: &[Field] = &[
             Ok(())
         }
     ),
+    // 检查点的内容：底和增量各一个对象（见 checkpoint.rs），新来一个增量时只写这一块
+    keyed!(
+        "ckptparts",
+        ckpt_parts,
+        key_name,
+        parse_name,
+        crate::checkpoint::part_json,
+        crate::checkpoint::restore_part
+    ),
+    // Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 hookpki.rs）
+    plain!(
+        "hooktrust",
+        |s| crate::hookpki::trust_json(&s.hook_trust),
+        |s, v| {
+            s.hook_trust = if v.obj().is_some() {
+                crate::hookpki::restore_trust(v)
+            } else {
+                crate::hookpki::Trust::default()
+            };
+            Ok(())
+        }
+    ),
 ];
 
 pub fn field(name: &str) -> Option<&'static Field> {

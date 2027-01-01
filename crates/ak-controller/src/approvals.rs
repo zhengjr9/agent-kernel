@@ -11,14 +11,18 @@
 //! owners.required: "2"
 //! notifyURLs: https://hooks.example/approvals, http://pager:8080/ak
 //! notifySecret: approval-hook/key   # 同命名空间的 Secret：给通知签名（X-AK-Signature: sha256=…）
+//! notifySlack: https://hooks.slack.com/services/…   # 还有 Slack、邮件这些渠道和重试的设置，见 approval_notify.rs
+//! notifyEmail: secops@example.com
+//! smtpServer: mail.internal:25
 //! ```
 //!
 //! 每个人只能决定一次（同一个人不能在两级都签），拒绝马上生效，最后一级的人数够了才算批准。
 //! 策略在请求建立的时候定下来（记在请求里），之后改 ConfigMap 不影响已经在等的请求。
 //!
 //! **通知**：事件流（`approval.requested`、`approval.vote`、`approval.approved` / `denied` / `expired`）、
-//! 审计记录，和 `notifyURLs` 的 webhook：akd 把 `{"type":…,"approval":{…}}` POST 过去（失败重试三次，
-//! 记进 akd 的日志），配了 `notifySecret` 时带 `X-AK-Signature: sha256=<HMAC-SHA256(密钥, 请求体)>`。
+//! 审计记录，和策略里配的渠道：`notifyURLs` 的 webhook（akd 把 `{"type":…,"approval":{…}}` POST 过去，
+//! 配了 `notifySecret` 时带 `X-AK-Signature: sha256=<HMAC-SHA256(密钥, 请求体)>`）、Slack 的 incoming webhook、
+//! 经 SMTP 的邮件；失败按策略重试（默认一共试 3 次），见 approval_notify.rs。
 //!
 //! **kubectl**：每条请求在 `agent.ak.dev/v1` 的 `Approval` 资源里有一份镜像（名字 `approval-<编号>`，
 //! 在 Pod 的命名空间里），`kubectl get approvals`、`kubectl get approval approval-5 -o yaml`、`-w` 都能用。
@@ -42,6 +46,13 @@ pub struct Policy {
     pub secret: Option<String>,
     /// 配置错了（ConfigMap 里写错了）：照常用默认的一级，错误进事件
     pub error: Option<String>,
+    /// Slack 的 incoming webhook 地址
+    pub slack: Vec<String>,
+    /// 邮件（SMTP）
+    pub email: Option<crate::approval_notify::Email>,
+    pub retry: crate::approval_notify::Retry,
+    /// 只发这几种事件（`requested`、`vote`、`approved`、`denied`、`expired`）；空是全发
+    pub events: Vec<String>,
 }
 
 impl Default for Policy {
@@ -51,6 +62,10 @@ impl Default for Policy {
             notify: Vec::new(),
             secret: None,
             error: None,
+            slack: Vec::new(),
+            email: None,
+            retry: crate::approval_notify::Retry::default(),
+            events: Vec::new(),
         }
     }
 }
@@ -109,19 +124,90 @@ pub fn parse(s: &State, ns: &str, data: &[(String, String)]) -> Result<Policy, S
             p.notify.push(url);
         }
     }
-    if let Some(sec) = get("notifySecret") {
+    // 同命名空间的 Secret 里的一个值（`名字/键`，没写键时是 `key`）
+    let secret_value = |what: &str, sec: &str| -> Result<String, String> {
         let (name, key) = sec.trim().split_once('/').unwrap_or((sec.trim(), "key"));
         let secret = s
             .secrets
             .get(&(ns.to_string(), name.to_string()))
-            .ok_or_else(|| format!("notifySecret: secret {ns}/{name} not found"))?;
-        let v = secret
+            .ok_or_else(|| format!("{what}: secret {ns}/{name} not found"))?;
+        secret
             .data
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.trim().to_string())
-            .ok_or_else(|| format!("notifySecret: secret {ns}/{name} has no key {key:?}"))?;
-        p.secret = Some(v);
+            .ok_or_else(|| format!("{what}: secret {ns}/{name} has no key {key:?}"))
+    };
+    if let Some(sec) = get("notifySecret") {
+        p.secret = Some(secret_value("notifySecret", sec)?);
+    }
+    let mut slack = list(get("notifySlack").unwrap_or(""));
+    if let Some(sec) = get("notifySlackSecret") {
+        slack.push(secret_value("notifySlackSecret", sec)?);
+    }
+    for url in slack {
+        crate::model::split_url(&url).map_err(|e| format!("notifySlack: {e}"))?;
+        p.slack.push(url);
+    }
+    let to = list(get("notifyEmail").unwrap_or(""));
+    if !to.is_empty() {
+        let bad = |a: &String| !a.contains('@') || a.contains(['<', '>', '\r', '\n']);
+        if let Some(a) = to.iter().find(|a| bad(a)) {
+            return Err(format!("notifyEmail: {a:?} is not an email address"));
+        }
+        let server = get("smtpServer")
+            .map(|v| v.trim().trim_start_matches("smtp://").to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or("notifyEmail needs smtpServer (host:port)")?;
+        let from = get("smtpFrom")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| "akd@localhost".into());
+        if bad(&from) {
+            return Err(format!("smtpFrom: {from:?} is not an email address"));
+        }
+        let auth = match get("smtpAuthSecret") {
+            None => None,
+            Some(sec) => {
+                let v = secret_value("smtpAuthSecret", sec)?;
+                let (u, pw) = v
+                    .split_once(':')
+                    .ok_or("smtpAuthSecret: the value must be user:password")?;
+                Some((u.to_string(), pw.to_string()))
+            }
+        };
+        p.email = Some(crate::approval_notify::Email {
+            to,
+            server,
+            from,
+            auth,
+        });
+    }
+    if let Some(v) = get("notifyRetries") {
+        p.retry.retries = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| *n <= 10)
+            .ok_or("notifyRetries must be a whole number from 0 to 10")?;
+    }
+    if let Some(v) = get("notifyBackoffMs") {
+        p.retry.backoff_ms = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| *n <= 30_000)
+            .ok_or("notifyBackoffMs must be a whole number of milliseconds up to 30000")?;
+    }
+    if let Some(v) = get("notifyEvents") {
+        for e in list(v) {
+            let e = e.trim_start_matches("approval.").to_string();
+            if !["requested", "vote", "approved", "denied", "expired"].contains(&e.as_str()) {
+                return Err(format!(
+                    "notifyEvents: unknown event {e:?} (requested, vote, approved, denied, expired)"
+                ));
+            }
+            p.events.push(e);
+        }
     }
     Ok(p)
 }
@@ -181,53 +267,25 @@ pub fn notify(s: &mut State, a: &Approval, kind: &str) {
         let obj = s.tasks.get(&a.task).map(crate::state::ObjRef::pod);
         s.event_for(obj, &a.node, "governance", "approval.policy-error", e);
     }
-    if p.notify.is_empty() {
+    let short = kind.strip_prefix("approval.").unwrap_or(kind);
+    if !p.events.is_empty() && !p.events.iter().any(|e| e == short) {
         return;
     }
-    let body = Obj::new()
-        .s("type", kind)
-        .raw("approval", &crate::governance::approval_json(&a.id, a))
-        .s("waitingFor", &waiting_for(a))
-        .finish();
-    let sig = p.secret.as_ref().map(|k| {
-        format!(
-            "sha256={}",
-            crate::governance::hmac_sign(k.as_bytes(), &body)
-        )
-    });
-    let kind = kind.to_string();
-    for url in p.notify {
-        let (body, sig, kind) = (body.clone(), sig.clone(), kind.clone());
-        std::thread::spawn(move || {
-            let mut headers: Vec<(&str, String)> = vec![
-                ("Content-Type", "application/json".into()),
-                ("X-AK-Event", kind.clone()),
-            ];
-            if let Some(s) = &sig {
-                headers.push(("X-AK-Signature", s.clone()));
-            }
-            let mut last = String::new();
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(500 << attempt));
-                }
-                match crate::model::request(
-                    "POST",
-                    &url,
-                    &headers,
-                    &body,
-                    std::time::Instant::now() + std::time::Duration::from_secs(10),
-                    None,
-                    None,
-                ) {
-                    Ok(r) if (200..300).contains(&r.code) => return,
-                    Ok(r) => last = format!("HTTP {}", r.code),
-                    Err(f) => last = f.msg,
-                }
-            }
-            eprintln!("[approvals] notification {kind} to {url} failed: {last}");
-        });
+    if p.notify.is_empty() && p.slack.is_empty() && p.email.is_none() {
+        return;
     }
+    crate::approval_notify::send(
+        crate::approval_notify::Send {
+            webhooks: p.notify,
+            secret: p.secret,
+            slack: p.slack,
+            email: p.email,
+            retry: p.retry,
+        },
+        a,
+        kind,
+        &waiting_for(a),
+    );
 }
 
 // ------------------------------------------------------------------ kubectl 的 Approval 资源

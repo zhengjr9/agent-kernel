@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Agent 运行时的集成测试：控制面 + 两个模拟节点（不需要 QEMU）。
 # 覆盖：AgentScript 的新值类型和异常；按 Pod 隔离的记忆、命名空间里共享的作用域、记忆在控制面重启后还在；
-#       带身份和命名空间的 Hook、签名校验（只收签名的 Hook）、完整参数、admission Hook；
+#       带身份和命名空间的 Hook、签名校验（只收签名的 Hook）、证书链签名（集群 CA、到期、CRL 吊销、CA 轮换、
+#       和 OpenSSL 互通）、复制的信任配置、完整参数、admission Hook；
 #       预算；人工批准（akctl 批准、kubectl create --raw 拒绝、超时）；审计记录；
 #       检查点：任务跑到一半节点被杀掉，Pod 重新调度到另一个节点从检查点接着跑，
 #       已经做过的有副作用的调用（POST）不重做。
@@ -12,6 +13,8 @@ API=127.0.0.1:21180
 HTTPS=127.0.0.1:21443
 GW=127.0.0.1:21170
 WEB=21190
+# 假的 SMTP 服务器（批准的邮件通知）
+SMTP=16352
 D=$ROOT/target/agent-runtime
 A=./target/release/akctl
 export AK_SERVER=$API
@@ -42,7 +45,9 @@ rm -rf "$D" && mkdir -p "$D/data"
 ADMIN=adm-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 BOB=bob-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 CAROL=carol-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '%s,alice,system:masters\n%s,bob,system:masters\n%s,carol,system:masters\n' "$ADMIN" "$BOB" "$CAROL" > "$D/tokens.csv"
+# dave 没有任何权限（RBAC 的拒绝用）
+DAVE=dave-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '%s,alice,system:masters\n%s,bob,system:masters\n%s,carol,system:masters\n%s,dave,\n' "$ADMIN" "$BOB" "$CAROL" "$DAVE" > "$D/tokens.csv"
 export AK_TOKEN=$ADMIN
 SECRET=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
@@ -61,6 +66,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0); body = self.rfile.read(n)
+        if self.path in ("/slack", "/slack-gone"):
+            # Slack 的 incoming webhook：第一次回 503（测重试），之后 200 "ok"；/slack-gone 一直 404（永久的错误）
+            with lock:
+                counts[self.path] = counts.get(self.path, 0) + 1
+                first = counts[self.path] == 1
+            if self.path == "/slack-gone":
+                self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+            if first:
+                self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers(); return
+            with lock, open(sys.argv[2] + ".slack", "a") as f:
+                f.write(body.decode() + "\n")
+            return self.reply("ok")
         if self.path == "/approval-hook":
             # 批准的通知：记下请求体和签名
             with lock, open(sys.argv[2], "a") as f:
@@ -80,6 +97,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
+PIDS+=($!)
+# 假的 SMTP 服务器：第一条连接回 421（测重试）
+python3 scripts/fake-smtp.py $SMTP "$D/mail.jsonl" --fail-first 1 > "$D/smtp.log" 2>&1 &
 PIDS+=($!)
 
 start_akd() {
@@ -217,6 +237,86 @@ printf '# test signing key\nci hmac-sha256 %s\n' "$SECRET" > "$D/hook-keys"
 for o in rot rot2 idk; do
   for id in $($A hook ls | awk -v o=$o '$3 == o {print $1}'); do $A hook rm "$id" >/dev/null; done
 done
+
+echo "== hook signing certificates: a cluster CA, expiry, CRL revocation, CA rotation, OpenSSL interop"
+PKI=$D/pki
+$A hook ca create "$PKI/ca1" --cn "cluster hook CA" >/dev/null
+SER1=$($A hook cert issue "$PKI/ca1" "ci signer" --out "$PKI/ci" | grep -oE 'serial [0-9a-f]+' | cut -d' ' -f2)
+out=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/ci.pem:$PKI/ci.key" 2>&1 || true)
+grep -q "no hook-signing CA is configured" <<<"$out" && pass "a certificate signature is refused before a CA is trusted" || fail "cert before CA: $out"
+out=$(AK_TOKEN=$DAVE $A hook trust set --ca "$PKI/ca1/ca.pem" 2>&1 || true)
+grep -q "HTTP 403" <<<"$out" && pass "only a user allowed to update hooktrust can change the trust configuration" || fail "dave trust: $out"
+$A hook trust set --ca "$PKI/ca1/ca.pem" >/dev/null && has 'subject: cluster hook CA' $A hook trust \
+  && pass "akctl hook trust set puts the CA into the replicated trust configuration" || fail "trust: $($A hook trust)"
+C1=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/ci.pem:$PKI/ci.key" | grep -o '[0-9]\+' | head -1)
+has "^ *$C1 .*cert:ci%20signer serial=$SER1" $A hook ls && pass "a hook signed with a CA-issued signer certificate is accepted (hook ls shows the certificate's CN and serial)" || fail "cert hook: $($A hook ls)"
+wait_for "the certificate-signed hook is installed on sim-a" 10 has "^ *$C1 .*sim-a:ok" $A hook ls
+printf '%s\n' '2' > "$D/ok2.ak"
+out=$($A hook add heartbeat "$D/ok2.ak" --owner certy --sign-cert "$PKI/ci.pem:$PKI/ca1/ca.key" 2>&1 || true)
+grep -q "bad signature" <<<"$out" && pass "a signature by another key than the certificate's is refused" || fail "wrong key: $out"
+$A hook ca create "$PKI/rogue" --cn "rogue CA" >/dev/null
+$A hook cert issue "$PKI/rogue" "mallory" --out "$PKI/mallory" >/dev/null
+out=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/mallory.pem:$PKI/mallory.key" 2>&1 || true)
+grep -q "not issued by a trusted CA" <<<"$out" && pass "a certificate from an untrusted CA is refused" || fail "rogue CA: $out"
+# 有效期：一张 6 秒的证书，到期以后它签的 Hook 被卸载、也不能再签
+$A hook cert issue "$PKI/ca1" "short lived" --secs 6 --out "$PKI/short" >/dev/null
+C2=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/short.pem:$PKI/short.key" | grep -o '[0-9]\+' | head -1)
+wait_for "the hook signed with an expired certificate is uninstalled" 20 bash -c "! $A hook ls | grep -q '^ *$C2 '"
+has "hook.expired .*hook $C2: certificate" $A audit && pass "the expiry is audited (hook.expired)" || fail "audit: $($A audit | tail -3)"
+out=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/short.pem:$PKI/short.key" 2>&1 || true)
+grep -q "is not valid now" <<<"$out" && pass "an expired certificate cannot sign new hooks" || fail "expired cert: $out"
+# 吊销：CA 签的 CRL 列出签名证书的序列号，控制面分发 CRL，用它签的 Hook 马上卸载（节点上也卸）
+$A hook crl "$PKI/ca1" --revoke "$SER1" >/dev/null
+$A hook trust set --crl "$PKI/ca1/crl.pem" >/dev/null || fail "trust set --crl"
+has "^ *$C1 " $A hook ls && fail "the hook signed with the revoked certificate is still there" || pass "the hook signed with the revoked certificate is uninstalled"
+has "hook.revoked .*hook $C1: certificate serial $SER1" $A audit && pass "the revocation by CRL is audited" || fail "audit: $($A audit | tail -3)"
+out=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/ci.pem:$PKI/ci.key" 2>&1 || true)
+grep -q "is revoked" <<<"$out" && pass "the revoked certificate cannot sign new hooks" || fail "revoked cert: $out"
+curl -s -H "Authorization: Bearer $ADMIN" "http://$API/hooktrust/crl" | openssl crl -noout -text 2>/dev/null | grep -qi "serial number: *$SER1" \
+  && pass "the control plane distributes the CRL (GET /hooktrust/crl, OpenSSL reads it and lists the serial)" || fail "crl: $(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/hooktrust/crl" | head -3)"
+has "^ *- \"?$SER1\"?$" $A hook trust && pass "akctl hook trust lists the revoked serial" || fail "trust: $($A hook trust)"
+# CA 的轮换：新旧 CA 并存，两边签的都收；去掉旧 CA 以后旧 CA 签的证书不能再签新的 Hook，装上的照旧
+$A hook ca create "$PKI/ca2" --cn "cluster hook CA 2" >/dev/null
+$A hook cert issue "$PKI/ca2" "ci signer 2" --out "$PKI/ci2" >/dev/null
+$A hook cert issue "$PKI/ca1" "ci signer 3" --out "$PKI/ci3" >/dev/null
+cat "$PKI/ca1/ca.pem" "$PKI/ca2/ca.pem" > "$PKI/both.pem"
+$A hook trust set --ca "$PKI/both.pem" >/dev/null
+C3=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/ci2.pem:$PKI/ci2.key" | grep -o '[0-9]\+' | head -1)
+C4=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$PKI/ci3.pem:$PKI/ci3.key" | grep -o '[0-9]\+' | head -1)
+[[ -n $C3 && -n $C4 ]] && pass "while rotating, certificates from the old and the new CA both sign" || fail "rotation: $C3 $C4"
+$A hook trust set --ca "$PKI/ca2/ca.pem" --crl /dev/null >/dev/null
+out=$($A hook add heartbeat "$D/ok2.ak" --owner certy --sign-cert "$PKI/ci3.pem:$PKI/ci3.key" 2>&1 || true)
+grep -q "not issued by a trusted CA" <<<"$out" && has "^ *$C4 " $A hook ls \
+  && pass "after the old CA is removed its certificates cannot sign new hooks; installed ones stay" || fail "old CA removed: $out"
+# OpenSSL 建的 CA 和签名证书（Ed25519）也能用；OpenSSL 也认 akctl 签的证书
+if command -v openssl >/dev/null; then
+  O=$PKI/openssl; mkdir -p "$O"
+  openssl req -x509 -newkey ed25519 -nodes -keyout "$O/ca.key" -out "$O/ca.pem" -subj "/CN=openssl hook CA" -days 30 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+  openssl req -newkey ed25519 -nodes -keyout "$O/s.key" -out "$O/s.csr" -subj "/CN=openssl signer" 2>/dev/null
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=codeSigning\n' > "$O/ext"
+  openssl x509 -req -in "$O/s.csr" -CA "$O/ca.pem" -CAkey "$O/ca.key" -CAcreateserial -days 5 -extfile "$O/ext" -out "$O/s.pem" 2>/dev/null
+  cat "$PKI/ca2/ca.pem" "$O/ca.pem" > "$PKI/both2.pem"
+  $A hook trust set --ca "$PKI/both2.pem" >/dev/null
+  $A hook add heartbeat "$D/ok.ak" --owner certy --sign-cert "$O/s.pem:$O/s.key" >/dev/null \
+    && pass "an OpenSSL-made CA and Ed25519 signer certificate work" || fail "openssl cert"
+  openssl verify -CAfile "$PKI/ca2/ca.pem" "$PKI/ci2.pem" 2>&1 | grep -q ": OK" \
+    && pass "OpenSSL verifies a signer certificate made by akctl hook cert issue" || fail "openssl verify: $(openssl verify -CAfile "$PKI/ca2/ca.pem" "$PKI/ci2.pem" 2>&1)"
+else
+  echo "  SKIP openssl is not installed"
+fi
+# 复制的密钥表：和 --hook-keys 同样的格式，同名的按复制的那份；按密钥名吊销照旧
+S4=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf 'rk hmac-sha256 %s\n' "$S4" > "$D/rkeys"
+$A hook trust set --keys "$D/rkeys" >/dev/null
+RK=$($A hook add heartbeat "$D/ok.ak" --owner certy --sign "rk:$S4" | grep -o '[0-9]\+' | head -1)
+$A hook add heartbeat "$D/ok2.ak" --owner certy --sign "ci:$SECRET" >/dev/null \
+  && [[ -n $RK ]] && pass "keys from the replicated trust configuration and from --hook-keys both work" || fail "replicated keys"
+printf 'rk hmac-sha256 %s revoked\n' "$S4" > "$D/rkeys"
+$A hook trust set --keys "$D/rkeys" >/dev/null
+has "^ *$RK " $A hook ls && fail "the hook signed with the revoked replicated key is still there" || pass "revoking a replicated key by name uninstalls its hooks"
+$A hook trust set --keys /dev/null --ca /dev/null --crl /dev/null >/dev/null
+for id in $($A hook ls | awk '$3 == "certy" {print $1}'); do $A hook rm "$id" >/dev/null; done
 
 echo "== budgets"
 printf '%s\n' '4 0 do try "k" kv@ drop "." emit catch error-msg emit cr end loop' > "$D/budget.ak"
@@ -394,6 +494,77 @@ for l in open(sys.argv[1]):
     assert r["sig"]==want, r
     assert json.loads(r["body"])["type"]==r["event"], r' "$D/hooks.jsonl" \
   && pass "every notification is signed with the namespace's secret (X-AK-Signature)" || fail "signatures: $(cat "$D/hooks.jsonl")"
+
+echo "== approval notifications by Slack (incoming webhook) and email (SMTP), per policy, with retries"
+cat > "$D/notif.yaml" <<EOF
+apiVersion: v1
+kind: Namespace
+metadata: {name: notif}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: smtp-cred, namespace: notif}
+stringData: {login: "akd:mail-pass-1"}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ak-approval, namespace: notif}
+data:
+  notifySlack: http://127.0.0.1:$WEB/slack, http://127.0.0.1:$WEB/slack-gone
+  notifyEmail: secops@example.com, oncall@example.com
+  smtpServer: 127.0.0.1:$SMTP
+  smtpFrom: akd@cluster.test
+  smtpAuthSecret: smtp-cred/login
+  notifyRetries: "3"
+  notifyBackoffMs: "200"
+  notifyEvents: requested, approved
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: notified, namespace: notif}
+spec:
+  caps: [notify]
+  program: |
+    "page the on-call" notify "paged" emit
+  agent: {approval: [notify]}
+EOF
+$A apply -f "$D/notif.yaml" >/dev/null
+wait_for "the request waits" 20 bash -c "$A approval ls | grep -q notif/notified"
+NID=$($A approval ls --all | awk '$3=="notif/notified"{print $1}' | head -1)
+$A approval approve "$NID" --note "go" >/dev/null
+wait_for "the approved call goes ahead" 20 has "^paged$" $A -n notif logs notified
+wait_for "Slack got the requested and approved messages (after a 503 and a retry)" 20 bash -c "[[ \$(wc -l < '$D/hooks.jsonl.slack' 2>/dev/null) -ge 2 ]]"
+python3 -c 'import json,sys
+ms=[json.loads(l) for l in open(sys.argv[1])]
+texts=sorted(m["text"] for m in ms)
+n=sys.argv[2]
+assert texts==["approval #%s approved: notify for pod notif/notified"%n, "approval #%s requested: notify for pod notif/notified"%n], texts
+for m in ms:
+    assert m["blocks"][0]["type"]=="header" and "*Tool:* notify" in m["blocks"][1]["text"]["text"], m' "$D/hooks.jsonl.slack" "$NID" \
+  && pass "the Slack messages use the incoming-webhook format (text and blocks), only the events the policy asks for" || fail "slack: $(cat "$D/hooks.jsonl.slack")"
+wait_for "two emails went through the SMTP server" 20 bash -c "[[ \$(wc -l < '$D/mail.jsonl' 2>/dev/null) -ge 2 ]]"
+python3 -c 'import json,sys
+ms=[json.loads(l) for l in open(sys.argv[1])]
+n=sys.argv[2]
+assert len(ms)==2, ms
+ms.sort(key=lambda m: "X-AK-Event: approval.requested" not in m["data"])
+for m,ev in zip(ms,["requested","approved"]):
+    assert m["from"]=="akd@cluster.test" and m["to"]==["secops@example.com","oncall@example.com"] and m["auth"]=="akd", m
+    assert "Subject: [ak] approval #%s %s: notify for pod notif/notified"%(n,ev) in m["data"], m["data"]
+    assert "X-AK-Event: approval.%s"%ev in m["data"] and "Tool: notify" in m["data"], m["data"]' "$D/mail.jsonl" "$NID" \
+  && pass "the emails reached both recipients with AUTH PLAIN, the right subject and headers" || fail "mail: $(cat "$D/mail.jsonl")"
+del=$(curl -s -H "Authorization: Bearer $ADMIN" "http://$API/approvals/notifications?approval=$NID")
+python3 -c 'import json,sys
+d=json.loads(sys.argv[1])
+by=lambda ch,ev: [x for x in d if x["channel"]==ch and x["event"]=="approval."+ev]
+s=[x for x in by("slack","requested") if x["ok"]]
+assert s and s[0]["attempts"]==2 and s[0]["target"]=="slack:127.0.0.1", d
+gone=[x for x in by("slack","requested") if not x["ok"]]
+assert gone and gone[0]["attempts"]==1 and "404" in gone[0]["error"], d
+e=by("email","requested")
+assert e and e[0]["ok"] and e[0]["attempts"]==2, d
+assert not [x for x in d if x["event"]=="approval.vote"], d' "$del" \
+  && pass "deliveries are recorded: a 503 / an SMTP 421 were retried, a 404 was not, votes were filtered out" || fail "deliveries: $del"
 
 echo "== tool quotas across pods and time windows (ak-tools)"
 printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ak-tools, namespace: ops}\ndata:\n  budgets: namespace/hourly/notify=3, pod/total/kv!=1\n' | $A apply -f - >/dev/null

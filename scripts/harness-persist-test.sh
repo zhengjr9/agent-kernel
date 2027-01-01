@@ -11,6 +11,7 @@
 #   - 执行记录的上限（transcriptMaxSteps）和按时间清理（transcriptRetentionSeconds）；
 #   - 会话、请求、预算的接口和 akctl，删 Pod、删命名空间时一起清掉。
 # 高可用（3 个副本，AKD_HA_CHECK=1 交叉检查）：杀掉主副本以后 chat 历史、用量、用完的预算都在新的主副本上，
+# Hook 签名的信任配置（在旧的主副本上设的 CA 和密钥表）在新的主副本上照样校验签名，
 # 正在跑的 Agent 循环在新的主副本上接着做完、工具只执行一次；最后各副本的交叉检查没有对不上的。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -257,6 +258,13 @@ for i in 1 2 3; do start_r "$i"; done
 wait_until 20 leader || fail "no leader"
 L=$(leader)
 pass "replica $L is the leader"
+# Hook 签名的信任配置（CA 和密钥表）只在主副本上设一次，随复制到每个副本：副本不用各自放密钥文件
+$H hook ca create "$D/hookca" --cn "ha hook CA" >/dev/null
+$H hook cert issue "$D/hookca" "ha signer" --out "$D/hasigner" >/dev/null
+HK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf 'hak hmac-sha256 %s\n' "$HK" > "$D/hakeys"
+./target/release/akctl --server "${HAPI[$L]}" hook trust set --ca "$D/hookca/ca.pem" --keys "$D/hakeys" >/dev/null || fail "hook trust set on the leader"
+printf '1\n' > "$D/hb.ak"
 ./target/release/ak-node-sim --name hp-ha --server "${HGW[1]},${HGW[2]},${HGW[3]}" 2>"$D/sim-ha.log" &
 PIDS+=($!)
 wait_until 30 bash -c "$H nodes | grep -q 'hp-ha .*Ready'" || fail "node did not join the leader"
@@ -278,6 +286,10 @@ wait_until 20 leader || fail "no new leader"
 L2=$(leader)
 pass "replica $L2 took over"
 LA=${HAPI[$L2]}
+./target/release/akctl --server "$LA" hook add heartbeat "$D/hb.ak" --owner ha --sign-cert "$D/hasigner.pem:$D/hasigner.key" >/dev/null \
+  && ./target/release/akctl --server "$LA" hook add heartbeat "$D/hb.ak" --owner ha --sign "hak:$HK" >/dev/null \
+  && pass "the new leader verifies certificate- and key-signed hooks with the replicated trust configuration (no key file on any replica)" \
+  || fail "replicated hook trust: $(curl -s "http://$LA/hooktrust")"
 out=$(wait_pod "$LA" ha hchat)
 expect "chat history continues on the new leader" "who am I? (turn 2; first: My name is Grace)" "$out"
 [[ $(usage_of "$LA" hab) == "$before_b" ]] && pass "usage is on the new leader ($before_b)" || fail "usage after failover: $(usage_of "$LA" hab)"

@@ -232,6 +232,11 @@ pub trait Isolator {
     /// 下一个任务的 Pod 要几个 CPU（按 `limits.cpu`，没有时按 `requests.cpu`，向上取整到整核，见
     /// [`pod_vcpus`]；0 是没说）：内核的 L2 运行时按它定新开的 guest 有几个 vCPU。默认忽略。
     fn want_vcpus(&mut self, _n: usize) {}
+    /// 运行时里的任务能做检查点、能从检查点接着跑（内核的 L2 运行时：guest 里的虚拟机把状态序列化成和 L1 一样的
+    /// 检查点，经 [`ak_vm::Host::checkpoint`] 交回；开始时经 [`ak_vm::Host::take_resume`] 拿检查点）。默认不能。
+    fn checkpoints(&self) -> bool {
+        false
+    }
 }
 
 /// Pod 的 CPU（毫核：`limits.cpu`，没写时 `requests.cpu`）→ 隔离运行时的 vCPU 数：向上取整到整核，最多 4 个
@@ -2035,8 +2040,9 @@ impl Agent {
             ],
         );
         let mut opts = core::mem::take(&mut self.task_opts);
-        if iso.is_some() || bin.is_some() {
-            // L2 沙箱里的任务和用户态程序不做检查点（虚拟机在 guest 里 / 进程的状态拿不出来）
+        if bin.is_some() || iso.is_some() && !isolator.as_ref().is_some_and(|i| i.checkpoints()) {
+            // 用户态程序不做检查点（进程的状态拿不出来）；隔离运行时能做检查点时（L2 沙箱：guest 里的虚拟机
+            // 自己序列化）照常做，不能时也不做
             opts.ckpt = false;
             opts.resume = None;
         }
@@ -2145,9 +2151,13 @@ impl Agent {
                         ),
                         (None, Some(p)) => match isolator.as_mut() {
                             // 隔离运行：程序在 L2 里重新编译执行，L1 这里只做了一次预检
-                            Some(i) => i
-                                .run(src, &caps_ref, &lim, &mut host)
-                                .unwrap_or_else(|e| failed(format!("runtime {}: {e}", i.kind()))),
+                            // 检查点交给运行时：guest 开始时经 take_resume 拿走，接着跑不了时 resume_failed
+                            Some(i) => {
+                                host.opts.resume = resume.clone();
+                                i.run(src, &caps_ref, &lim, &mut host).unwrap_or_else(|e| {
+                                    failed(format!("runtime {}: {e}", i.kind()))
+                                })
+                            }
                             // 并发模式下（分发线程跑服务型 Pod 的请求）程序在大锁外执行
                             None => run_vm(&p, &lim, &mut host, resume.as_deref()),
                         },
@@ -2369,22 +2379,7 @@ fn run_vm(p: &Program, lim: &Limits, host: &mut TaskHost<'_>, resume: Option<&st
         };
         match r {
             Ok(e) => return e,
-            Err(why) => {
-                let id = host.task;
-                host.plat.console(&format!(
-                    "[agent] task {id}: cannot resume from the checkpoint ({why}); starting over\n"
-                ));
-                host.link.write_str(
-                    &Line::new("EVENT")
-                        .kv("node", host.node)
-                        .kv("source", &format!("task:{id}"))
-                        .kv("point", "checkpoint.discarded")
-                        .text("text", &why)
-                        .finish(),
-                );
-                host.opts.seq = 0;
-                host.opts.counts.clear();
-            }
+            Err(why) => host.resume_failed(&why),
         }
     }
     match host.rt {
@@ -3367,6 +3362,29 @@ impl Host for TaskHost<'_> {
         lim: &Limits,
     ) -> Option<Vec<ak_vm::LaneOut>> {
         self.par_lanes(p, lanes, lim)
+    }
+    fn take_resume(&mut self) -> Option<String> {
+        if self.depth != 0 || self.lanes.lane != 0 {
+            return None;
+        }
+        self.opts.resume.take()
+    }
+    /// 检查点用不了：从头跑（编号和计数清零），发 `checkpoint.discarded` 事件
+    fn resume_failed(&mut self, why: &str) {
+        let id = self.task;
+        self.plat.console(&format!(
+            "[agent] task {id}: cannot resume from the checkpoint ({why}); starting over\n"
+        ));
+        self.link.write_str(
+            &Line::new("EVENT")
+                .kv("node", self.node)
+                .kv("source", &format!("task:{id}"))
+                .kv("point", "checkpoint.discarded")
+                .text("text", why)
+                .finish(),
+        );
+        self.opts.seq = 0;
+        self.opts.counts.clear();
     }
     fn checkpoint(&mut self, state: String) {
         if state.len() > MAX_CHECKPOINT {
@@ -6583,6 +6601,125 @@ mod tests {
             .iter()
             .any(|m| m.get("point") == Some("checkpoint.discarded")));
     }
+    /// 能做检查点的假隔离器（和内核的 L2 运行时一样：开始时 take_resume 拿检查点，接着跑不了时 resume_failed）
+    struct CkL2;
+    impl Isolator for CkL2 {
+        fn kind(&self) -> &'static str {
+            "l2"
+        }
+        fn checkpoints(&self) -> bool {
+            true
+        }
+        fn run(
+            &mut self,
+            src: &str,
+            caps: &[&str],
+            lim: &Limits,
+            host: &mut dyn ak_vm::Host,
+        ) -> Result<ak_vm::Exec, String> {
+            let p = ak_vm::compile(src, caps).map_err(|e| e.to_string())?;
+            if let Some(st) = host.take_resume() {
+                match ak_vm::resume(&p, &st, lim, host) {
+                    Ok(e) => return Ok(e),
+                    Err(why) => host.resume_failed(&why),
+                }
+            }
+            Ok(ak_vm::run(&p, Vec::new(), lim, host))
+        }
+    }
+
+    /// 隔离运行时里的任务也做检查点、也能接着跑；检查点和 L1 的是同一个格式（L2 的接着在 L1 上跑，反过来也行）
+    #[test]
+    fn isolated_tasks_checkpoint_and_resume_across_runtimes() {
+        let prog = r#"0 -> n 3 0 do "hit" notify n 1 + -> n "k" n kv! loop "n=" emit n ."#;
+        let run = |a: &mut Agent, p: &mut Pipe, iso: bool, extra: &[(&str, &str)]| {
+            let mut l = pod_run(1, "default", "kv,notify", prog).kv("ckpt", "1");
+            if iso {
+                l = l.kv("iso", "l2");
+            }
+            for (k, v) in extra {
+                l = if *k == "resume" || *k == "counts" {
+                    l.text(k, v)
+                } else {
+                    l.kv(k, v)
+                };
+            }
+            p.feed(&l.finish());
+            a.poll(p, &mut Clock(0));
+            p.take()
+        };
+        // 不能做检查点的隔离器：不做（和以前一样）
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        a.isolator = Some(alloc::boxed::Box::new(FakeL2(0)));
+        let tx = run(&mut a, &mut p, true, &[("run", "1")]);
+        assert!(lines_of(&tx, "CKPT").is_empty());
+        // 能做的：每次工具调用以后一个检查点，增量照常
+        a.isolator = Some(alloc::boxed::Box::new(CkL2));
+        let tx = run(&mut a, &mut p, true, &[("run", "1")]);
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        let ck = lines_of(&tx, "CKPT");
+        assert_eq!(ck.len(), 6);
+        assert_eq!(
+            lines_of(&tx, "BEGIN").len(),
+            6,
+            "idempotency keys as for L1"
+        );
+        let state = ck[2].get_text("state").unwrap_or_else(|| {
+            // 第 3 个是增量：按前两个拼出来
+            let s0 = ck[0].get_text("state").unwrap();
+            let s1 = ak_proto::delta::apply_obj(&s0, &ck[1].get_text("mid").unwrap()).unwrap();
+            ak_proto::delta::apply_obj(&s1, &ck[2].get_text("mid").unwrap()).unwrap()
+        });
+        // L2 的检查点在 L1 上接着跑（另一个节点，没有隔离器）：第 4 次调用做过了，不再发
+        let (mut b, mut q) = (agent(), Pipe::default());
+        b.registered = true;
+        q.done.insert(4, "ok\n".into());
+        let resume = [
+            ("run", "2"),
+            ("seq", "3"),
+            ("counts", "*=3,kv!=1,notify=2"),
+            ("resume", state.as_str()),
+        ];
+        let tx = run(&mut b, &mut q, false, &resume);
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        let notes = |tx: &str| -> Vec<u64> {
+            lines_of(tx, "EVENT")
+                .iter()
+                .filter(|m| m.get("point") == Some("notify"))
+                .filter_map(|m| m.get_u64("idem"))
+                .collect()
+        };
+        assert_eq!(notes(&tx), [5]);
+        // 同一个检查点在 L2 里接着跑：一样
+        let (mut c, mut r) = (agent(), Pipe::default());
+        c.registered = true;
+        c.isolator = Some(alloc::boxed::Box::new(CkL2));
+        r.done.insert(4, "ok\n".into());
+        let tx = run(&mut c, &mut r, true, &resume);
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        assert_eq!(notes(&tx), [5]);
+        assert_eq!(
+            lines_of(&tx, "CKPT").first().and_then(|m| m.get_u64("seq")),
+            Some(4)
+        );
+        // 坏的检查点：L2 里从头跑，编号从 0 开始，控制面收到 checkpoint.discarded
+        let tx = run(
+            &mut c,
+            &mut r,
+            true,
+            &[("run", "3"), ("seq", "3"), ("resume", "{}")],
+        );
+        assert_eq!(result_of(&tx, 1).1, "n=3 ");
+        assert!(lines_of(&tx, "EVENT")
+            .iter()
+            .any(|m| m.get("point") == Some("checkpoint.discarded")));
+        assert_eq!(
+            lines_of(&tx, "CKPT").first().and_then(|m| m.get_u64("seq")),
+            Some(1)
+        );
+    }
+
     #[test]
     fn memory_pressure_hook_fires_when_free_memory_is_low() {
         struct Low(u64, u64);

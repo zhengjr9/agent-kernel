@@ -393,6 +393,14 @@ pub trait Host {
     fn par(&mut self, _p: &Program, _lanes: &[Lane], _lim: &Limits) -> Option<Vec<LaneOut>> {
         None
     }
+    /// 隔离运行时（L2 沙箱）里的任务开始时：拿走要从它接着跑的检查点（只给一次，None 是从头跑）。
+    /// 检查点的格式和 [`Host::checkpoint`] 收到的一样，guest 里同一份虚拟机代码用 [`resume`] 接着跑。
+    fn take_resume(&mut self) -> Option<String> {
+        None
+    }
+    /// [`Host::take_resume`] 给的检查点用不了（程序换了、内容坏了）：任务从头跑，宿主把调用编号和
+    /// 计数清零，并告诉控制面（`why` 是 [`resume`] 的错误）。
+    fn resume_failed(&mut self, _why: &str) {}
 }
 
 /// `par` 的一条线：一个执行令牌和 `par` 开始时命名值（全局）的一份拷贝。

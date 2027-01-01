@@ -173,8 +173,7 @@ pub fn tick(s: &mut State) -> usize {
                 BTreeMap::new()
             };
         let hook_ok = |n: &str| hooked.get(n).is_none_or(|v| v.veto.is_none());
-        let hook_score = |n: &str| hooked.get(n).map_or(0, |v| v.score);
-        let best = s
+        let candidates: Vec<&crate::state::Node> = s
             .nodes
             .values()
             .filter(|n| {
@@ -186,6 +185,23 @@ pub fn tick(s: &mut State) -> usize {
                     && crate::resources::extended_short(s, &n.name, &t.spec.resources).is_none()
                     && hook_ok(&n.name)
             })
+            .collect();
+        // schedule Hook 的分数在候选节点之间归一化到 0..=MAX_HOOK_SCORE（和 Kubernetes 打分插件的 NormalizeScore
+        // 一样）：几个 Hook 加起来、分数写得多大都不会压过亲和性的偏好分以外的东西太多，节点之间的先后不变
+        let raw: Vec<i64> = candidates
+            .iter()
+            .map(|n| hooked.get(&n.name).map_or(0, |v| v.score))
+            .collect();
+        let norm = crate::governance::normalize_scores(&raw);
+        let hook_score = |name: &str| {
+            candidates
+                .iter()
+                .position(|n| n.name == name)
+                .map_or(0, |i| norm[i])
+        };
+        let best = candidates
+            .iter()
+            .copied()
             .max_by_key(|n| {
                 // 要 http 工具的 Pod 优先去有上联网卡的节点（只接了 Pod 网络的节点只能访问集群里的地址）
                 let uplink =

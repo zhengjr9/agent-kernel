@@ -666,6 +666,11 @@ pub struct State {
     /// watch 缓存的持久部分（见 rv.rs）：每个对象的版本号、删掉的对象、计数器。随状态持久化和复制，
     /// 重启和换主副本以后客户端手里的 resourceVersion 还能接着 watch
     pub watch_cache: Tracked<String, String>,
+    /// 检查点的内容（见 `checkpoint.rs`）：每个 Pod 一份底（整份）和其后的增量，一块一个对象，
+    /// 持久化和复制时只写新的那一块（`checkpoints` 里只有概要）
+    pub ckpt_parts: Tracked<String, crate::checkpoint::Part>,
+    /// Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 `hookpki.rs`）：随持久化保存、随高可用复制
+    pub hook_trust: crate::hookpki::Trust,
 }
 
 impl State {
@@ -762,6 +767,8 @@ impl State {
             disrupted: self.disrupted.clone(),
             life_rt: Default::default(),
             watch_cache: Default::default(),
+            ckpt_parts: self.ckpt_parts.clone(),
+            hook_trust: self.hook_trust.clone(),
         }
     }
 
@@ -1104,8 +1111,7 @@ impl State {
         t.adopt_by = None;
         t.phase = if ok { Phase::Succeeded } else { Phase::Failed };
         // 跑完了：检查点和调用日志都不要了
-        self.checkpoints.remove(&id);
-        self.journal.remove(&id);
+        crate::checkpoint::forget(self, id);
         let t = self.tasks.get_mut(&id).expect("checked above");
         t.output.set(out);
         t.fuel_used = fuel;

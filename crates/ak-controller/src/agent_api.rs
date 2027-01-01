@@ -8,8 +8,10 @@
 //! | `PUT /memory?scope=S&key=K`（请求体是值） / `DELETE /memory?scope=S[&key=K]` | 写、删 |
 //! | `GET /approvals[?status=pending]`、`GET /approvals/ID` | 批准请求 |
 //! | `POST /approvals/ID/approve`、`POST /approvals/ID/deny`（请求体可以写理由） | 决定 |
+//! | `GET /approvals/notifications[?approval=ID]` | 批准通知的投递记录（webhook、Slack、邮件，见 approval_notify.rs） |
 //! | `GET /audit[?since=N]` | 审计记录 |
 //! | `GET /checkpoints`、`GET /checkpoints/ID` | 检查点概要（不带状态本身） |
+//! | `GET /hooktrust`、`PUT /hooktrust`、`GET /hooktrust/crl` | Hook 签名的信任配置（复制的密钥表、CA、CRL，见 hookpki.rs） |
 //!
 //! `kubectl get --raw` / `kubectl create --raw` 也能用这些路径（RBAC 的 API 组是 `ak.agent`，
 //! 资源 memory、approvals、audit、checkpoints；决定批准是 approvals 的 update）。
@@ -42,6 +44,7 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
         Some(&"approvals") => "approvals",
         Some(&"audit") => "audit",
         Some(&"checkpoints") => "checkpoints",
+        Some(&"hooktrust") => "hooktrust",
         _ => return None,
     };
     let ns = match resource {
@@ -53,6 +56,9 @@ pub fn attr(req: &Req, segs: &[&str]) -> Option<(&'static str, Option<String>, &
         _ => None,
     };
     let verb = match (req.method.as_str(), segs.len()) {
+        // 信任配置是一个对象：读是 get、改是 update
+        ("GET", _) if resource == "hooktrust" => "get",
+        ("PUT", _) if resource == "hooktrust" => "update",
         ("GET", 1) if resource != "memory" || !req.query.contains_key("scope") => "list",
         ("GET", _) => "get",
         ("POST", 3) if resource == "approvals" => "update",
@@ -237,6 +243,11 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 )
             }
         }
+        // 批准通知的投递记录（本进程的，最近 500 条）：渠道、目标、试了几次、成功了没有
+        ("GET", ["approvals", "notifications"]) => Resp::json(
+            200,
+            crate::approval_notify::log_json(q("approval").and_then(|x| x.parse().ok())),
+        ),
         ("GET", ["approvals", id]) => {
             let s = st.lock().unwrap();
             match id
@@ -321,6 +332,63 @@ pub fn route(req: &Req, st: &Shared, text: bool) -> Option<Resp> {
                 ),
             )
         }
+        ("GET", ["hooktrust"]) => {
+            let s = st.lock().unwrap();
+            Resp::json(200, crate::hookpki::summary_json(&s.hook_trust))
+        }
+        // 控制面分发的 CRL（信任列表里的 CA 签的，PEM）
+        ("GET", ["hooktrust", "crl"]) => {
+            let s = st.lock().unwrap();
+            Resp::text(s.hook_trust.crl_pem.clone())
+        }
+        ("PUT", ["hooktrust"]) => {
+            let Ok(body) = Json::parse(&req.body) else {
+                return Some(Resp::err(
+                    400,
+                    "want a JSON object {\"keys\", \"ca\", \"crl\"}",
+                ));
+            };
+            let mut s = st.lock().unwrap();
+            let now = crate::state::unix_now();
+            match crate::hookpki::update(&s.hook_trust, &body, &user_of(req), now) {
+                Err(e) => Resp::err(400, &format!("hook trust rejected: {e}")),
+                Ok(t) => {
+                    let msg = format!(
+                        "generation {}: {} key(s), {} CA(s), {} CRL(s) with {} revoked serial(s)",
+                        t.generation,
+                        t.keys.len(),
+                        t.cas.len(),
+                        t.crls.len(),
+                        t.crls.iter().map(|l| l.revoked.len()).sum::<usize>()
+                    );
+                    s.hook_trust = t;
+                    let gone = crate::governance::enforce_trust(&mut s, now);
+                    crate::governance::audit(
+                        &mut s,
+                        "hooktrust.update",
+                        &user_of(req),
+                        0,
+                        "",
+                        "",
+                        "",
+                        &format!("{msg}; {gone} hook(s) uninstalled"),
+                    );
+                    s.event(
+                        "control-plane",
+                        "akd",
+                        "hook-keys",
+                        &format!("hook trust {msg}"),
+                    );
+                    Resp::json(
+                        200,
+                        Obj::new()
+                            .n("generation", s.hook_trust.generation)
+                            .n("uninstalled", gone as u64)
+                            .finish(),
+                    )
+                }
+            }
+        }
         ("GET", ["checkpoints", id]) => {
             let s = st.lock().unwrap();
             match id
@@ -381,8 +449,36 @@ pub fn add_hook(req: &Req, st: &Shared) -> Resp {
         &req.body,
     );
     let signer = match req.query.get("sig").filter(|x| !x.is_empty()) {
+        // 证书签的：chain= 是逗号分开的 base64 DER（签名证书在前，中间 CA 在后），按信任列表里的 CA 和 CRL 校验
+        Some(sig) if sig.starts_with("x509:") => {
+            let chain: Option<Vec<Vec<u8>>> = req
+                .query
+                .get("chain")
+                .map(|c| {
+                    c.split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(json::b64_decode)
+                        .collect()
+                })
+                .unwrap_or(Some(Vec::new()));
+            let Some(chain) = chain else {
+                return Resp::err(403, "hook signature rejected: chain= is not base64");
+            };
+            match crate::hookpki::verify_hook_cert(
+                &s.hook_trust,
+                &chain,
+                &sig["x509:".len()..],
+                &msg,
+                &msg2,
+                &user_of(req),
+                crate::state::unix_now(),
+            ) {
+                Ok(k) => Some(k),
+                Err(e) => return Resp::err(403, &format!("hook signature rejected: {e}")),
+            }
+        }
         Some(sig) => match crate::governance::verify_hook(
-            &s.hook_keys,
+            &crate::governance::keys_of(&s),
             sig,
             &msg,
             &msg2,

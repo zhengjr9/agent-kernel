@@ -391,8 +391,9 @@ fn main() {
             eprintln!("[akd] {} hook signing key(s) loaded", hook_keys.len());
         }
         if require_signed {
-            if hook_keys.is_empty() {
-                die("--require-signed-hooks needs --hook-keys");
+            if hook_keys.is_empty() && s.hook_trust.keys.is_empty() && s.hook_trust.cas.is_empty() {
+                // 密钥和 CA 也可以之后用 `akctl hook trust set` 设（复制给每个副本）
+                eprintln!("[akd] --require-signed-hooks without --hook-keys: set keys or a CA with akctl hook trust set");
             }
             eprintln!("[akd] only signed hooks are accepted");
         }

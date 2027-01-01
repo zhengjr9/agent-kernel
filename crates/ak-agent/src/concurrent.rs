@@ -281,8 +281,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         ],
     );
     let mut opts = job.opts.clone();
-    if job.iso.is_some() || job.bin.is_some() {
-        // L2 沙箱里的任务和用户态程序不做检查点（虚拟机在 guest 里 / 进程的状态拿不出来）
+    if job.bin.is_some() || job.iso.is_some() && !iso.as_ref().is_some_and(|i| i.checkpoints()) {
+        // 用户态程序不做检查点（进程的状态拿不出来）；隔离运行时能做时（L2 沙箱：guest 里的虚拟机自己序列化）照常做
         opts.ckpt = false;
         opts.resume = None;
     }
@@ -396,6 +396,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         (None, _, Some(i)) => {
             // 隔离运行时按 Pod 的 CPU 定 guest 的 vCPU 数（L2：limits.cpu / requests.cpu 向上取整）
             i.want_vcpus(crate::pod_vcpus(job.cpu_req, job.cpu_lim));
+            // 检查点交给运行时：guest 开始时经 take_resume 拿走
+            host.opts.resume = resume.clone();
             rt.unlock();
             let r = i.run(&job.src, &caps_ref, &lim, &mut Released::new(&mut host, rt));
             rt.lock();
@@ -518,6 +520,14 @@ impl Host for Released<'_, '_> {
     fn checkpoint(&mut self, state: String) {
         self.rt.lock();
         self.host.checkpoint(state);
+        self.rt.unlock();
+    }
+    fn take_resume(&mut self) -> Option<String> {
+        self.host.take_resume()
+    }
+    fn resume_failed(&mut self, why: &str) {
+        self.rt.lock();
+        self.host.resume_failed(why);
         self.rt.unlock();
     }
     fn flush(&mut self, out: &str) {
