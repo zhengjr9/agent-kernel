@@ -21,7 +21,8 @@
  *       （S、E 是 CLOCK_REALTIME 的毫秒）。线程那种另外用一把互斥锁加一个共享计数（每 256 轮），最后对一下数。
  *   partest fileio MS WORKERS threads|procs
  *       和 intra 一样几个线程或者几个 fork 出来的进程同时跑 MS 毫秒，每一轮做一串文件和管道的系统调用：
- *       往自己的管道写 64 字节再读回来比较、在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、
+ *       往自己的管道写 64 字节再读回来比较、在自己的 AF_UNIX socketpair 上 write / read 或者 sendto / recvfrom 一下、
+ *       在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、
  *       fstat、dup 再 close、fcntl(F_GETFL)、每 8 轮 writev / readv 一次、每 64 轮建一对新管道再关掉；
  *       两个 worker 时每 64 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
 #define _GNU_SOURCE
@@ -35,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -315,8 +317,9 @@ static void fileio_loop(struct iarg *a) {
   long st[NSAMP], sc[NSAMP];
   int ns = 0;
   long next = 0;
-  int p[2];
+  int p[2], sp[2];
   CHECK(pipe(p) == 0, "pipe");
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "socketpair");
   char path[64];
   snprintf(path, sizeof path, "/tmp/fileio-%d-%d", a->id, (int)getpid());
   int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -353,6 +356,13 @@ static void fileio_loop(struct iarg *a) {
     memcpy(buf, &i, sizeof i);
     CHECK(write(p[1], buf, 64) == 64, "pipe write");
     CHECK(read(p[0], back, 64) == 64 && memcmp(buf, back, 64) == 0, "pipe read");
+    if ((i & 1) == 0) {
+      CHECK(write(sp[0], buf, 64) == 64, "unix write");
+      CHECK(read(sp[1], back, 64) == 64 && memcmp(buf, back, 64) == 0, "unix read");
+    } else {
+      CHECK(sendto(sp[1], buf, 48, 0, 0, 0) == 48, "unix sendto");
+      CHECK(recvfrom(sp[0], back, 48, 0, 0, 0) == 48 && memcmp(buf, back, 48) == 0, "unix recvfrom");
+    }
     off_t off = (i % 16) * 512;
     CHECK(pwrite(fd, buf, 512, off) == 512, "pwrite");
     CHECK(pread(fd, back, 512, off) == 512 && memcmp(buf, back, 512) == 0, "pread");
@@ -377,6 +387,8 @@ static void fileio_loop(struct iarg *a) {
   unlink(path);
   close(p[0]);
   close(p[1]);
+  close(sp[0]);
+  close(sp[1]);
   long t1 = now_ms(CLOCK_MONOTONIC);
   char line[NSAMP * 16 + 256];
   int n = snprintf(line, sizeof line, "fileio: worker %d %ld iterations, %ld exchanges (start %ld end %ld) samples:", a->id,

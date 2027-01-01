@@ -1,6 +1,7 @@
 //! 文件描述符的快路径：只拿 Pod 的共享锁处理的 read / write / pread64 / pwrite64 / readv / writev / lseek /
-//! fstat / close / dup / dup2 / dup3 / fcntl（描述符标志、状态标志、F_DUPFD）/ pipe / pipe2，
-//! 所以同一个 Pod 的几个线程、几个进程（fork 以后共用管道和打开的文件）在几个 CPU 上同时读写管道和文件。
+//! fstat / close / dup / dup2 / dup3 / fcntl（描述符标志、状态标志、F_DUPFD）/ pipe / pipe2，和连上的 AF_UNIX
+//! socket 上不带地址、不带控制消息的 read / write / recvfrom / sendto，所以同一个 Pod 的几个线程、几个进程（fork
+//! 以后共用管道、socket 和打开的文件）在几个 CPU 上同时读写管道、socket 和文件。
 //!
 //! 共享锁下碰的东西各有各的锁（锁的顺序从前到后）：
 //! - 描述符表：线程组（进程）自己的 [`super::Group::files_lk`]（同一个进程的线程共用描述符表；fork 出来的进程
@@ -27,7 +28,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// 快路径处理的系统调用
-pub const NRS: [u64; 15] = [
+pub const NRS: [u64; 17] = [
+    nr::SENDTO,
+    nr::RECVFROM,
     nr::READ,
     nr::WRITE,
     nr::PREAD64,
@@ -52,6 +55,8 @@ enum Kind {
     /// 节点磁盘上的卷（hostPath / local）：VFS 里的完整路径、是不是只读挂的
     Vol(String, bool),
     Dev(Dev),
+    /// AF_UNIX socket（linuxunix.rs）
+    Unix(alloc::sync::Arc<dyn lfs::ExtFile>),
 }
 
 /// 节点磁盘上的卷里的完整路径（控制面那一侧的卷是 None：要等控制面，走慢路径）
@@ -77,6 +82,7 @@ fn kind(sh: Sh, f: &FileRef) -> Option<Kind> {
             Kind::Vol(local_path(sh, mnt.id, rel)?, mnt.ro)
         }
         Obj::Dev(d) if *d != Dev::Stdin => Kind::Dev(*d),
+        Obj::Ext(x) if super::unixsock::is_unix(x) => Kind::Unix(x.clone()),
         _ => return None,
     })
 }
@@ -255,6 +261,39 @@ pub fn fast(lp: LProc, n: u64, x: [u64; 6], mode: &mut Mode) -> Option<Result<i6
             }
             write(lp, fd, &all, None, mode, n)
         }
+        nr::SENDTO | nr::RECVFROM => {
+            // 不带地址、只带 MSG_DONTWAIT / MSG_NOSIGNAL 的：和 write / read 一样（只有 AF_UNIX socket 走快路径）
+            const MSG_DONTWAIT: u64 = 0x40;
+            const MSG_NOSIGNAL: u64 = 0x4000;
+            if x[4] != 0 || e & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+                return None;
+            }
+            let f = match get(lp, fd) {
+                Ok(f) => f,
+                Err(err) => return Some(Err(err)),
+            };
+            let Some(Kind::Unix(s)) = kind(lp.sh, &f) else {
+                return None;
+            };
+            let nb = f.borrow().flags & O_NONBLOCK != 0 || e & MSG_DONTWAIT != 0;
+            if n == nr::SENDTO {
+                let data = fast_rd(lp, b, (d as usize).min(1 << 20))?;
+                Some(
+                    super::unixsock::fast_send(lp, &s, &data, nb, e & MSG_NOSIGNAL != 0, mode)
+                        .map(|k| k as i64),
+                )
+            } else {
+                let iov = [(b, d as usize)];
+                if !writable(lp, &iov) {
+                    return None;
+                }
+                let data = match super::unixsock::fast_recv(lp, &s, d as usize, nb, mode, n)? {
+                    Ok(v) => v,
+                    Err(err) => return Some(Err(err)),
+                };
+                Some(scatter(lp, &iov, &data).map(|_| data.len() as i64))
+            }
+        }
         nr::LSEEK => lseek(lp, fd, b as i64, d as u32),
         nr::FSTAT => fstat(lp, fd, b),
         nr::CLOSE => close(lp, fd),
@@ -322,6 +361,16 @@ fn read(
     }
     let len = iov.iter().map(|x| x.1).sum::<usize>().min(16 << 20);
     let data: Vec<u8> = match k {
+        Kind::Unix(s) => {
+            if at.is_some() {
+                return None;
+            }
+            let nb = f.borrow().flags & O_NONBLOCK != 0;
+            match super::unixsock::fast_recv(lp, &s, len, nb, mode, n)? {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            }
+        }
         Kind::Pipe => {
             let (nb, pipe) = {
                 let o = f.borrow();
@@ -433,6 +482,13 @@ fn write(
     let append = f.borrow().flags & O_APPEND != 0;
     let r: Result<usize, i32> = match k {
         Kind::Pipe => return pipe_write(lp, &f, data, mode, n),
+        Kind::Unix(s) => {
+            if at.is_some() {
+                return None;
+            }
+            let nb = f.borrow().flags & O_NONBLOCK != 0;
+            super::unixsock::fast_send(lp, &s, data, nb, false, mode)
+        }
         Kind::Mem(ino) => {
             let mut o = f.borrow_mut();
             let p = pod(lp.sh);
@@ -555,7 +611,7 @@ fn lseek(lp: LProc, fd: i32, off: i64, whence: u32) -> Option<Result<i64, i32>> 
         Err(e) => return Some(Err(e)),
     };
     let size = match kind(lp.sh, &f)? {
-        Kind::Pipe => return Some(Err(ESPIPE)),
+        Kind::Pipe | Kind::Unix(_) => return Some(Err(ESPIPE)),
         Kind::Mem(ino) => {
             let p = pod(lp.sh);
             p.fs_lk.lock();
@@ -606,7 +662,7 @@ fn fstat(lp: LProc, fd: i32, buf: u64) -> Option<Result<i64, i32>> {
             let mut h = FastHost(sh);
             pod(sh).fs.stat_loc(&mut h, &Loc::Vol(m, rel))
         }
-        Kind::Pipe | Kind::Dev(_) => {
+        Kind::Pipe | Kind::Dev(_) | Kind::Unix(_) => {
             let files = lfs::Files {
                 fds: alloc::vec![Some(lfs::Fd {
                     file: f.clone(),

@@ -12,7 +12,8 @@
 #   - 一个 Pod 里的两个线程、另一个 Pod 里的两个进程（fork）同时做只碰自己的系统调用和按需分页（Pod 的共享锁、
 #     每个地址空间自己的锁）：两边在重叠的时间里都在前进，节点日志里有系统调用、缺页是在这个 Pod 的另一个线程
 #     也在内核里的时候处理的（一把 Pod 锁时这不可能）；报告两个比一个快多少（AK_SMP_STRICT=1 时要求至少 1.4 倍）；
-#   - 一个 Pod 里的两个线程、两个进程同时做文件和管道的系统调用（读写管道、/tmp 里的文件、lseek、fstat、dup、close、
+#   - 一个 Pod 里的两个线程、两个进程同时做文件、管道和 socket 的系统调用（读写管道、AF_UNIX socketpair、/tmp 里的文件、
+#     lseek、fstat、dup、close、
 #     pipe2，两个 worker 之间阻塞地读管道传计数）：九成以上在共享锁下处理，有一部分是在另一个线程也在内核里的时候
 #     处理的（描述符表、打开的文件、管道各有自己的锁），结果都对；
 #   - 两个 Pod 同时读写各自的 hostPath 文件（盘的请求在 VFS 的锁下、不拿大锁），内容都对。
@@ -259,8 +260,9 @@ kubectl logs intra-t | grep -q 'intra: 2 threads done, counter [1-9]' \
   && pass "the threads' mutex-protected counter is right ($(kubectl logs intra-t | grep -oE 'counter [0-9]+'))" \
   || fail "intra-t counter: $(kubectl logs intra-t | tail -1)"
 
-echo "== one pod: two threads, and two processes, doing file and pipe syscalls at the same time (per fd table / open file / pipe locks)"
-# partest fileio：管道读写、/tmp 里的文件 pwrite / pread、lseek、fstat、dup / close、fcntl、writev / readv、pipe2，
+echo "== one pod: two threads, and two processes, doing file, pipe and socket syscalls at the same time (per fd table / open file / pipe / socket locks)"
+# partest fileio：管道读写、AF_UNIX socketpair 的 write / read / sendto / recvfrom、/tmp 里的文件 pwrite / pread、lseek、
+# fstat、dup / close、fcntl、writev / readv、pipe2，
 # 两个 worker 每 64 轮在共用的管道上交换一个计数（阻塞的读）。这些系统调用都在共享锁下处理
 fwfield() { kubectl logs "$1" | grep "^fileio: worker $2 " | grep -oE "$3" | grep -oE '[0-9]+' | sed -n 1p; }
 fwinwin() {
@@ -279,7 +281,7 @@ F1=$(fwfield fileio-1 0 '[0-9]+ iterations')
 read -r QS QF QP <<<"$(fast f1)"
 QA=$(allsys f1)
 [[ -n ${QP:-} && -n ${QA:-} ]] || fail "fileio-1 exit line: $(exitline f1)"
-(( QS * 10 >= QA * 9 )) && pass "one worker: $QS of $QA file and pipe syscalls handled on the shared pod lock ($F1 iterations)" \
+(( QS * 10 >= QA * 9 )) && pass "one worker: $QS of $QA file, pipe and socket syscalls handled on the shared pod lock ($F1 iterations)" \
   || fail "fileio fast path alone: $QS of $QA"
 for kind in threads procs; do
   name=fileio-${kind:0:1}; img=f${kind:0:1}
@@ -301,10 +303,10 @@ for kind in threads procs; do
   YA=$(allsys $img)
   [[ -n ${YP:-} && -n ${YA:-} ]] || fail "$name exit line: $(exitline $img)"
   echo "    $(exitline $img | grep -oE '[0-9]+ syscalls, .*kernel' | cut -c1-400)"
-  (( YS * 10 >= YA * 9 )) && pass "2 $kind: $YS of $YA file and pipe syscalls handled on the shared pod lock (not the exclusive one)" \
+  (( YS * 10 >= YA * 9 )) && pass "2 $kind: $YS of $YA file, pipe and socket syscalls handled on the shared pod lock (not the exclusive one)" \
     || fail "$kind fileio: only $YS of $YA on the shared lock"
   (( YP * 50 >= YS )) \
-    && pass "2 $kind: $YP of $YS file and pipe syscalls were handled while another thread of the pod was in the kernel" \
+    && pass "2 $kind: $YP of $YS file, pipe and socket syscalls were handled while another thread of the pod was in the kernel" \
     || fail "$kind fileio: in-pod parallel $YP of $YS"
   SPEED=$(awk -v a="$N0" -v b="$N1" -v s="$F1" 'BEGIN { printf "%.2f", (a + b) / s }')
   if [[ ${AK_SMP_STRICT:-0} == 1 ]]; then

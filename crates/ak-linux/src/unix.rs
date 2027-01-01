@@ -2,7 +2,7 @@
 //!
 //! - 三种类型：SOCK_STREAM（字节流）、SOCK_DGRAM（数据报，不可靠的语义但本机上不丢）、SOCK_SEQPACKET
 //!   （有连接、保留消息边界）。
-//! - 一个 socket 是一个 [`Ep`]（`Rc<RefCell<..>>`），连上的两端互相拿着对方的弱引用；最后一个描述符关掉时
+//! - 一个 socket 是一个 [`Ep`]（`Arc<Lk<..>>`），连上的两端互相拿着对方的弱引用；最后一个描述符关掉时
 //!   内核调 [`close`]：对端读到结束（流）或者写报 EPIPE，监听上还没 accept 的连接一起关掉。
 //! - 每段数据（[`Seg`]）带着发送方的身份（SCM_CREDENTIALS 用）和传过来的描述符（SCM_RIGHTS，`F` 是内核里
 //!   打开的文件的引用，测试里随便一个类型）。流读的时候不跨过带描述符的段，也不把不同身份的段拼在一起
@@ -10,10 +10,10 @@
 //! - 地址（[`Addr`]）：没名字、文件系统路径、Linux 的抽象名字空间（第一个字节是 0）。名字到 socket 的表
 //!   （[`Names`]）在 Pod 里一份：路径名字的键是内存文件系统里 socket 文件的编号，抽象名字的键是名字本身。
 use crate::errno::*;
+use crate::sync::Lk;
 use alloc::collections::VecDeque;
-use alloc::rc::{Rc, Weak};
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 pub const AF_UNIX: u16 = 1;
 /// 一个 socket 的接收队列最多攒这么多字节（Linux 的默认 SO_RCVBUF 是 212992）
@@ -149,7 +149,7 @@ pub enum State {
     Disconnected,
 }
 
-pub type EpRef<F> = Rc<RefCell<Ep<F>>>;
+pub type EpRef<F> = Arc<Lk<Ep<F>>>;
 
 /// 一个 AF_UNIX socket
 pub struct Ep<F> {
@@ -158,7 +158,7 @@ pub struct Ep<F> {
     pub addr: Addr,
     pub peer_addr: Addr,
     /// 连上的对端（流 / seqpacket），或者数据报的默认目标
-    peer: Option<Weak<RefCell<Ep<F>>>>,
+    peer: Option<Weak<Lk<Ep<F>>>>,
     rx: VecDeque<Seg<F>>,
     rx_len: usize,
     /// 监听上已经连上、还没 accept 的连接（服务端的那一头）
@@ -181,7 +181,7 @@ pub struct Ep<F> {
 
 impl<F> Ep<F> {
     pub fn new(kind: Kind, cred: Cred) -> EpRef<F> {
-        Rc::new(RefCell::new(Ep {
+        Arc::new(Lk::new(Ep {
             kind,
             state: State::Open,
             addr: Addr::Unnamed,
@@ -233,11 +233,11 @@ pub fn pair<F>(kind: Kind, cred: Cred) -> (EpRef<F>, EpRef<F>) {
 fn link<F>(a: &EpRef<F>, b: &EpRef<F>) {
     {
         let mut x = a.borrow_mut();
-        x.peer = Some(Rc::downgrade(b));
+        x.peer = Some(Arc::downgrade(b));
         x.state = State::Connected;
     }
     let mut y = b.borrow_mut();
-    y.peer = Some(Rc::downgrade(a));
+    y.peer = Some(Arc::downgrade(a));
     y.state = State::Connected;
 }
 
@@ -313,7 +313,7 @@ pub fn connect_dgram<F>(c: &EpRef<F>, to: &EpRef<F>) -> Result<(), i32> {
         return Err(ECONNREFUSED);
     }
     let mut x = c.borrow_mut();
-    x.peer = Some(Rc::downgrade(to));
+    x.peer = Some(Arc::downgrade(to));
     x.peer_addr = t.addr.clone();
     x.peer_cred = Some(t.cred);
     x.state = State::Connected;
@@ -427,6 +427,20 @@ pub struct Recv<F> {
 /// 收数据。队列空时：流读到对端关闭是 Ok(空)，否则 EAGAIN（调用方决定等不等）。
 pub fn recv<F>(ep: &EpRef<F>, max: usize, peek: bool) -> Result<Recv<F>, i32> {
     let mut x = ep.borrow_mut();
+    recv_in(&mut x, max, peek)
+}
+
+/// 不带描述符的收（快路径的 read / recvfrom）：队列最前面的一段带着描述符时 Ok(None)，什么都不拿
+/// （调用方换慢路径：放掉没人要的描述符可能要碰别的 socket）
+pub fn recv_plain<F>(ep: &EpRef<F>, max: usize) -> Result<Option<Vec<u8>>, i32> {
+    let mut x = ep.borrow_mut();
+    if x.rx.front().is_some_and(|s| !s.fds.is_empty()) {
+        return Ok(None);
+    }
+    recv_in(&mut x, max, false).map(|r| Some(r.data))
+}
+
+fn recv_in<F>(x: &mut Ep<F>, max: usize, peek: bool) -> Result<Recv<F>, i32> {
     if x.kind != Kind::Dgram && x.state == State::Open {
         return Err(if x.kind == Kind::Stream {
             EINVAL
@@ -629,9 +643,9 @@ pub fn poll<F>(ep: &EpRef<F>) -> u16 {
 /// 名字到 socket 的表（一个 Pod 一份，相当于网络命名空间里的 AF_UNIX 名字）
 pub struct Names<F> {
     /// 抽象名字
-    abs: Vec<(Vec<u8>, Weak<RefCell<Ep<F>>>)>,
+    abs: Vec<(Vec<u8>, Weak<Lk<Ep<F>>>)>,
     /// 路径名字：键是 socket 文件的编号（内存文件系统里 socket 节点记着它）
-    paths: Vec<(u32, Weak<RefCell<Ep<F>>>)>,
+    paths: Vec<(u32, Weak<Lk<Ep<F>>>)>,
     next_id: u32,
     /// 自动绑定的抽象名字的计数器
     auto: u32,
@@ -661,7 +675,7 @@ impl<F> Names<F> {
         if self.abs.iter().any(|(n, _)| n == name) {
             return Err(EADDRINUSE);
         }
-        self.abs.push((name.to_vec(), Rc::downgrade(ep)));
+        self.abs.push((name.to_vec(), Arc::downgrade(ep)));
         Ok(())
     }
     /// 自动绑定（bind 只给了 sun_family，或者 SO_PASSCRED 的没名字的 socket）：5 个十六进制数字的抽象名字
@@ -687,7 +701,7 @@ impl<F> Names<F> {
         self.gc();
         let id = self.next_id;
         self.next_id += 1;
-        self.paths.push((id, Rc::downgrade(ep)));
+        self.paths.push((id, Arc::downgrade(ep)));
         id
     }
     pub fn lookup_path(&mut self, id: u32) -> Option<EpRef<F>> {
