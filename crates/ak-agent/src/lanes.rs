@@ -86,6 +86,44 @@ impl<'a> TaskHost<'a> {
     }
 
     /// 预算的计数：线记在任务那一份上（拿着大锁时调用）
+    /// 控制面预支的工具配额（线和任务共用一份）
+    pub(crate) fn quota_left_mut(&mut self) -> &mut BTreeMap<String, (u64, u64)> {
+        if self.lanes.up != 0 {
+            // SAFETY: 同 counts_mut
+            unsafe { &mut (*(self.lanes.up as *mut TaskHost<'a>)).opts.quota_left }
+        } else {
+            &mut self.opts.quota_left
+        }
+    }
+
+    /// 跑完了：预支了没用完的工具配额还给控制面（不等回答；线不还，任务自己还）
+    pub(crate) fn quota_return(&mut self) {
+        if self.lanes.up != 0 {
+            return;
+        }
+        let (asks, calls) = core::mem::take(&mut self.opts.quota_stats);
+        if asks > 0 {
+            self.plat.console(&format!(
+                "[agent] task {}: quota grants: {asks} request(s) for {calls} call(s)\n",
+                self.task
+            ));
+        }
+        let left = core::mem::take(&mut self.opts.quota_left);
+        for (tool, (n, at)) in left {
+            if n > 0 {
+                self.link.write_str(
+                    &Line::new("QUOTA")
+                        .num("task", self.task)
+                        .kv("tool", &tool)
+                        .kv("op", "return")
+                        .num("n", n)
+                        .num("at", at)
+                        .finish(),
+                );
+            }
+        }
+    }
+
     pub(crate) fn counts_mut(&mut self) -> &mut BTreeMap<String, u64> {
         if self.lanes.up != 0 {
             // SAFETY: 发起方等着所有线结束才返回；拿着大锁时只有一个线程碰它

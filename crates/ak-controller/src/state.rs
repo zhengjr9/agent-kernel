@@ -671,6 +671,13 @@ pub struct State {
     pub ckpt_parts: Tracked<String, crate::checkpoint::Part>,
     /// Hook 签名的信任配置（复制的密钥表、CA 证书、CRL，见 `hookpki.rs`）：随持久化保存、随高可用复制
     pub hook_trust: crate::hookpki::Trust,
+    /// 批准通知的投递记录（见 approval_notify.rs）：随状态持久化、随高可用复制，最近 500 条
+    pub notify_log: Tracked<u64, crate::approval_notify::Delivery>,
+    pub next_notify: u64,
+    /// 节点上 Hook 的 kv（见 hookkv.rs）：节点名 → 键值，`*` 是节点之间共享的；持久化、复制
+    pub hook_kv: Tracked<String, crate::hookkv::NodeKv>,
+    /// 有副作用的调用的大结果，分块存（见 bigresult.rs）：`任务/编号/块号` → 一块
+    pub journal_parts: Tracked<String, String>,
 }
 
 impl State {
@@ -769,6 +776,10 @@ impl State {
             watch_cache: Default::default(),
             ckpt_parts: self.ckpt_parts.clone(),
             hook_trust: self.hook_trust.clone(),
+            notify_log: self.notify_log.clone(),
+            next_notify: self.next_notify,
+            hook_kv: self.hook_kv.clone(),
+            journal_parts: self.journal_parts.clone(),
         }
     }
 

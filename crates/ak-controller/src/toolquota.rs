@@ -17,7 +17,12 @@
 //! `tools/<ns>/<工具>`、`tools/<ns>/<pod>/<工具>`，所以随状态持久化、随高可用复制，akd 重启也接着算），
 //! 提交以后回答。用完了的调用失败（`tool quota exhausted: …`，能 `try` 接住），记一条 `toolquota` 审计和
 //! 事件。`GET /toolquotas/<ns>` 列出每条配额用了多少、还剩多少、什么时候腾出来（`akctl toolquotas`）。
-//! 只有配了配额的工具多一次和控制面的来回。
+//!
+//! **预支**：节点问的时候带 `want=1`，还剩得多时一次批给它几次（`ok N 时刻`：管着这个工具的每条配额里
+//! 剩下的最少的那个的四分之一，最多 [`GRANT_MAX`] 次，剩得少时是 1 次），批的次数马上记进账本；节点接下来的
+//! N - 1 次调用在本地扣，不再来回。任务跑完（或者服务型 Pod 的一次请求完了）时节点把没用完的还回来
+//! （`QUOTA op=return n= at=`，记在批的那个时刻的窗口里，窗口已经过去的部分不再减）。节点在中途掉了时
+//! 没用完的就算用掉了（只会少用、不会超）。剩下的少于四次时一次一问，和以前一样准。
 use crate::hstore::{self, Ledger, Usage};
 use crate::json::{self, Obj};
 use crate::modelcfg::Period;
@@ -102,6 +107,9 @@ pub fn quotas(s: &State, ns: &str) -> Result<(Vec<Quota>, u32), String> {
     Ok((all, day))
 }
 
+/// 一次最多预支几次
+pub const GRANT_MAX: u64 = 16;
+
 fn key(q: &Quota, ns: &str, pod: &str, tool: &str) -> String {
     match q.scope {
         Scope::Namespace => format!("tools/{ns}/{tool}"),
@@ -126,16 +134,24 @@ pub fn run_fields(s: &State, t: &crate::state::Task, line: Line) -> Line {
 
 /// 一次调用之前：查所有管着这个工具的配额，都还有就记一次。返回拒绝的理由
 pub fn take(s: &mut State, ns: &str, pod: &str, tool: &str) -> Result<(), String> {
+    take_n(s, ns, pod, tool, false).map(|_| ())
+}
+
+/// 同 [`take`]；`grant` 时按剩下的多少一次批几次（见模块文档的“预支”），返回批了几次
+pub fn take_n(s: &mut State, ns: &str, pod: &str, tool: &str, grant: bool) -> Result<u64, String> {
     let (qs, day) = quotas(s, ns)?;
     let now = unix_now();
     let mine: Vec<&Quota> = qs
         .iter()
         .filter(|q| q.tool == tool || q.tool == "*")
         .collect();
+    // 管着它的配额里剩下的最少的
+    let mut least = u64::MAX;
     for q in &mine {
         let k = key(q, ns, pod, &q.tool);
         let l = s.model_usage.get(&k).cloned().unwrap_or_default();
         let (u, reset, word) = hstore::window_usage(&l, q.period, now, day);
+        least = least.min(q.limit.saturating_sub(u.calls));
         if u.calls >= q.limit {
             let who = match q.scope {
                 Scope::Namespace => format!("namespace {ns}"),
@@ -160,20 +176,54 @@ pub fn take(s: &mut State, ns: &str, pod: &str, tool: &str) -> Result<(), String
             ));
         }
     }
+    let n = if grant && !mine.is_empty() {
+        (least / 4).clamp(1, GRANT_MAX)
+    } else {
+        1
+    };
     // 每条配额记一次（同一个账本只记一次：namespace/daily/http 和 namespace/hourly/http 是一个账本）
-    let mut keys: Vec<String> = mine.iter().map(|q| key(q, ns, pod, &q.tool)).collect();
-    keys.sort();
-    keys.dedup();
-    for k in keys {
+    for k in ledger_keys(&mine, ns, pod) {
         s.model_usage.entry(k).or_insert_with(Ledger::default).add(
             &Usage {
-                calls: 1,
+                calls: n,
                 ..Usage::default()
             },
             now,
         );
     }
-    Ok(())
+    Ok(n)
+}
+
+fn ledger_keys(mine: &[&Quota], ns: &str, pod: &str) -> Vec<String> {
+    let mut keys: Vec<String> = mine.iter().map(|q| key(q, ns, pod, &q.tool)).collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// 预支了没用完的还回来：`at` 时刻批的 `n` 次（从那时的日、月和那个小时里减；窗口过去了的不减）
+pub fn give_back(s: &mut State, ns: &str, pod: &str, tool: &str, n: u64, at: u64) {
+    let Ok((qs, _)) = quotas(s, ns) else { return };
+    let mine: Vec<&Quota> = qs
+        .iter()
+        .filter(|q| q.tool == tool || q.tool == "*")
+        .collect();
+    let n = n.min(GRANT_MAX);
+    for k in ledger_keys(&mine, ns, pod) {
+        let Some(l) = s.model_usage.get_mut(&k) else {
+            continue;
+        };
+        l.total.calls = l.total.calls.saturating_sub(n);
+        if l.day == at / 86400 {
+            l.daily.calls = l.daily.calls.saturating_sub(n);
+        }
+        if l.month == hstore::month_of(at / 86400) {
+            l.monthly.calls = l.monthly.calls.saturating_sub(n);
+        }
+        if let Some(h) = l.hours.get_mut(&(at / 3600)) {
+            h.calls = h.calls.saturating_sub(n);
+        }
+    }
 }
 
 /// 节点发来的 `QUOTA task= tool=`
@@ -182,6 +232,15 @@ pub fn on_request(s: &mut State, node: &str, m: &Msg) {
         return;
     };
     let tool = m.get("tool").unwrap_or("?").to_string();
+    // 预支了没用完的还回来（不回答）
+    if m.get("op") == Some("return") {
+        if let Some(t) = s.tasks.get(&task) {
+            let (ns, pod) = (t.meta.namespace.clone(), t.meta.name.clone());
+            let (n, at) = (m.get_u64("n").unwrap_or(0), m.get_u64("at").unwrap_or(0));
+            give_back(s, &ns, &pod, &tool, n, at);
+        }
+        return;
+    }
     let l = Line::new("ANSWER").num("task", task);
     let Some(t) = s
         .tasks
@@ -194,8 +253,14 @@ pub fn on_request(s: &mut State, node: &str, m: &Msg) {
         return;
     };
     let (ns, pod) = (t.meta.namespace.clone(), t.meta.name.clone());
-    match take(s, &ns, &pod, &tool) {
-        Ok(()) => s.send_after_commit(node, l.text("text", "ok").finish()),
+    // 节点能预支（want=1）时一次批几次：`ok N 时刻`；老节点一次一问（`ok`）
+    let want = m.get("want") == Some("1");
+    match take_n(s, &ns, &pod, &tool, want) {
+        Ok(n) if want => s.send_after_commit(
+            node,
+            l.text("text", &format!("ok {n} {}", unix_now())).finish(),
+        ),
+        Ok(_) => s.send_after_commit(node, l.text("text", "ok").finish()),
         Err(e) => {
             let obj = s.tasks.get(&task).map(crate::state::ObjRef::pod);
             s.event_for(obj, node, "governance", "toolquota.exhausted", &e);
@@ -355,5 +420,50 @@ mod tests {
         // 没有配额的命名空间不受影响
         assert!(take(&mut s, "other", "a", "http").is_ok());
         let _ = crate::json::Json::parse(&v).unwrap();
+    }
+
+    #[test]
+    fn grants_are_taken_up_front_and_given_back() {
+        let mut s = State::default();
+        s.configmaps.insert(
+            ("t".into(), CONFIGMAP.into()),
+            crate::k8s::ConfigMap {
+                meta: Default::default(),
+                data: vec![(
+                    "budgets".into(),
+                    "namespace/hourly/http=100, pod/daily/*=30".into(),
+                )],
+                created: 0,
+            },
+        );
+        let used = |s: &State, k: &str| s.model_usage.get(k).map(|l| l.total.calls).unwrap_or(0);
+        // 剩下的最少的是 pod 的 30 次：批 30 / 4 = 7 次，两个账本都记 7
+        assert_eq!(take_n(&mut s, "t", "a", "http", true).unwrap(), 7);
+        assert_eq!(used(&s, "tools/t/http"), 7);
+        assert_eq!(used(&s, "tools/t/a/*"), 7);
+        // 用了 2 次，还回来 5 次
+        give_back(&mut s, "t", "a", "http", 5, unix_now());
+        assert_eq!(used(&s, "tools/t/http"), 2);
+        let h = &s.model_usage["tools/t/a/*"];
+        assert_eq!(
+            (
+                h.daily.calls,
+                h.hours.values().map(|u| u.calls).sum::<u64>()
+            ),
+            (2, 2)
+        );
+        // 剩得少时一次一次批
+        for _ in 0..6 {
+            take_n(&mut s, "t", "a", "kv@", true).unwrap();
+        }
+        let left = 30 - used(&s, "tools/t/a/*");
+        assert!(left < 8, "{left}");
+        let mut got = 0;
+        while let Ok(n) = take_n(&mut s, "t", "a", "kv@", true) {
+            assert!(n <= (left / 4).max(1));
+            got += n;
+        }
+        assert_eq!(got, left, "never more than the quota");
+        assert_eq!(used(&s, "tools/t/a/*"), 30);
     }
 }

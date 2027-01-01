@@ -842,6 +842,8 @@ fn finish(s: &mut State, a: &Approval) {
 /// 调度循环里调用：过了期限还没决定的算超时
 pub fn expire(s: &mut State) {
     let now = unix_now();
+    // 批准通知做完的投递写进投递记录（持久化、复制）
+    crate::approval_notify::drain(s);
     // 证书签的 Hook：证书到期了就卸载（每秒看一次）
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now

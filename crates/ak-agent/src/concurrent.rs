@@ -163,6 +163,9 @@ fn worker<L: Link + 'static, P: Platform + 'static>(
     rt.lock();
     // SAFETY: 见 serve；run_job 进出时都拿着锁
     unsafe {
+        (*p).agent
+            .io
+            .pod_mem_begin(job.id, &job.env, job.mem as u64);
         // Pod 的网络命名空间：任务跑的时候在，跑完就拆
         if let Some(ip) = &job.ip4 {
             (*p).plat.netns_up(ip, job.ip6.as_deref().unwrap_or(""));
@@ -406,6 +409,8 @@ unsafe fn run_job<L: Link + 'static, P: Platform + 'static>(
         (None, Some(prog), None) => run_vm(&prog, &lim, &mut host, resume.as_deref()),
         (None, None, None) => failed("nothing to run".into()),
     };
+    // 预支了没用完的工具配额还给控制面（在 RESULT 之前）
+    host.quota_return();
     drop(host);
     give_back(iso);
     exec
@@ -443,6 +448,8 @@ pub(crate) struct Released<'h, 'a> {
     host: &'h mut TaskHost<'a>,
     rt: &'static dyn Runtime,
     next_tick: u64,
+    /// 虚拟机在锁外报的内存用量：下次拿锁（工具调用、tick）时交给 `TaskHost`
+    mem: Option<ak_vm::MemUsage>,
 }
 
 impl<'h, 'a> Released<'h, 'a> {
@@ -451,6 +458,7 @@ impl<'h, 'a> Released<'h, 'a> {
             host,
             rt,
             next_tick: 0,
+            mem: None,
         }
     }
 }
@@ -458,6 +466,9 @@ impl<'h, 'a> Released<'h, 'a> {
 impl Host for Released<'_, '_> {
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         self.rt.lock();
+        if let Some(u) = self.mem.take() {
+            self.host.mem_usage(u);
+        }
         let r = self.host.call(t, args);
         self.rt.unlock();
         r
@@ -470,6 +481,9 @@ impl Host for Released<'_, '_> {
         }
         self.next_tick = now + TICK_MS;
         self.rt.lock();
+        if let Some(u) = self.mem.take() {
+            self.host.mem_usage(u);
+        }
         self.host.tick();
         self.rt.unlock();
     }
@@ -524,6 +538,10 @@ impl Host for Released<'_, '_> {
     }
     fn take_resume(&mut self) -> Option<String> {
         self.host.take_resume()
+    }
+    fn mem_usage(&mut self, u: ak_vm::MemUsage) {
+        // 锁外：先记下，拿锁时再交
+        self.mem = Some(u);
     }
     fn resume_failed(&mut self, why: &str) {
         self.rt.lock();

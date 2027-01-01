@@ -6,7 +6,12 @@
 //! notifySlack: https://hooks.slack.com/services/T/B/X   # Slack 的 incoming webhook（Slack 的消息格式）
 //! notifySlackSecret: slack-hook/url           #   或者把 webhook 地址放在同命名空间的 Secret 里
 //! notifyEmail: alice@example.com, secops@example.com    # 邮件：经 SMTP 发给这些人
-//! smtpServer: mail.internal:587               #   SMTP 服务器（主机:端口，默认端口 25）
+//! smtpServer: mail.internal:587               #   SMTP 服务器（主机:端口，默认端口 25；`smtpTLS: smtps` 时 465）
+//! smtpTLS: starttls                           #   starttls（必须升级）/ smtps（一连上就是 TLS）/ none（明文）；
+//!                                             #   不写时服务器提供 STARTTLS 就升级，没有时只在不要 AUTH 时明文发
+//! smtpCA: smtp-ca/ca.crt                      #   校验服务器证书用的 CA（同命名空间的 ConfigMap/键，PEM；
+//!                                             #   不写时用 Mozilla 的根证书）
+//! smtpServerName: mail.internal               #   证书上要有的名字（默认是 smtpServer 的主机）
 //! smtpFrom: akd@cluster.local                 #   发件人（默认 akd@localhost）
 //! smtpAuthSecret: smtp-cred/login             #   AUTH PLAIN 的“用户:密码”（同命名空间的 Secret）
 //! notifyRetries: "3"                          # 失败以后再试几次（默认 2，即一共 3 次，最多 10）
@@ -15,18 +20,54 @@
 //! ```
 //!
 //! 每个渠道的每个目标在自己的线程里发（不挡住控制面），失败了按退避重试：连不上、超时、HTTP 5xx / 429、
-//! SMTP 4xx 是暂时的，重试；HTTP 4xx、SMTP 5xx 是永久的，不再试。每一次投递（成功、放弃）记在本进程的
-//! 投递记录里（最近 500 条，`GET /approvals/notifications`），放弃的再记一行 akd 的日志。
+//! SMTP 4xx 是暂时的，重试；HTTP 4xx、SMTP 5xx、证书校验不过是永久的，不再试。每一次投递（成功、放弃）
+//! 记进投递记录（`GET /approvals/notifications`），放弃的再记一行 akd 的日志。
 //!
-//! 不做：SMTP 的 STARTTLS / SMTPS（只有明文 SMTP，AUTH PLAIN 的密码明文过网络，只该用在本机或内网的中继上）、
-//! 邮件的 HTML 正文、Slack 的交互按钮（在 Slack 里点批准）；投递记录不持久化、不复制（主副本换了从空的开始）。
+//! **SMTP 和 TLS**：`smtpTLS: smtps` 一连上就做 TLS 握手（RFC 8314 的隐式 TLS，465 端口）；`starttls` 在 EHLO
+//! 以后发 `STARTTLS`、握手、再 EHLO（服务器没有 STARTTLS 就失败）；不写时服务器的 EHLO 里有 STARTTLS 就升级，
+//! 没有时：要 AUTH 的邮件不发（永久失败，“不在明文上发密码”），不要 AUTH 的明文发；`none` 总是明文（AUTH 也明文，
+//! 只该接本机或内网的中继）。证书按 `smtpCA`（或 Mozilla 的根证书）和 `smtpServerName`（默认 smtpServer 的主机，
+//! 可以是 IP）校验，校验不过不发。STARTTLS 的回答之后服务器在明文里多塞的数据（注入攻击）直接断开。
+//!
+//! **投递记录**：每次投递完由投递线程放进一个待写的队列，控制面的调度循环（主副本上每 100 ms）把它们写进状态
+//! （`notify_log`，最近 500 条），所以随状态持久化、开了高可用时随 Raft 复制，akd 重启、换主副本以后还在。
+//! 还在队列里（不到 100 ms）的时候主副本挂了，那几条丢掉。
+//!
+//! 不做：邮件的 HTML 正文、Slack 的交互按钮（在 Slack 里点批准）、SMTP 的客户端证书和 AUTH PLAIN 以外的机制。
 use crate::governance::Approval;
-use crate::json::{self, Obj};
+use crate::json::{self, Json, Obj};
+use crate::state::State;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// SMTP 用不用 TLS（`smtpTLS`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmtpTls {
+    /// 不写：服务器提供 STARTTLS 就升级；没有时要 AUTH 的不发、不要 AUTH 的明文发
+    #[default]
+    Auto,
+    /// 必须 STARTTLS
+    StartTls,
+    /// 隐式 TLS（SMTPS，连上就握手）
+    Smtps,
+    /// 明文（AUTH 也明文）
+    None,
+}
+
+impl SmtpTls {
+    pub fn parse(v: &str) -> Option<SmtpTls> {
+        Some(match v.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => SmtpTls::Auto,
+            "starttls" => SmtpTls::StartTls,
+            "smtps" | "tls" | "implicit" => SmtpTls::Smtps,
+            "none" | "plain" | "off" => SmtpTls::None,
+            _ => return None,
+        })
+    }
+}
 
 /// 邮件渠道的配置
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -37,24 +78,33 @@ pub struct Email {
     pub from: String,
     /// AUTH PLAIN 的（用户, 密码）
     pub auth: Option<(String, String)>,
+    pub tls: SmtpTls,
+    /// 校验服务器证书的 CA（PEM）；None 是 Mozilla 的根证书
+    pub ca: Option<String>,
+    /// 证书上要有的名字；None 是 `server` 的主机
+    pub server_name: Option<String>,
 }
 
 /// 一次投递的结果
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Delivery {
     pub approval: u64,
     pub event: String,
     /// webhook / slack / email
-    pub channel: &'static str,
+    pub channel: String,
     pub target: String,
     pub attempts: u32,
     pub ok: bool,
     pub error: String,
     pub ts: u64,
+    /// 在投递记录里的编号（写进状态时给）
+    pub id: u64,
 }
 
-static LOG: Mutex<VecDeque<Delivery>> = Mutex::new(VecDeque::new());
-const LOG_MAX: usize = 500;
+/// 投递线程做完的、还没写进状态的（调度循环里 [`drain`] 写进去）
+static PENDING: Mutex<VecDeque<Delivery>> = Mutex::new(VecDeque::new());
+/// 状态里留多少条
+pub const LOG_MAX: usize = 500;
 
 fn record(d: Delivery) {
     if !d.ok {
@@ -63,31 +113,81 @@ fn record(d: Delivery) {
             d.event, d.approval, d.channel, d.target, d.attempts, d.error
         );
     }
-    let mut l = LOG.lock().unwrap();
+    let mut l = PENDING.lock().unwrap();
     l.push_back(d);
+    // 调度循环很久没来（不是主副本了）：队列别无限长
     while l.len() > LOG_MAX {
         l.pop_front();
     }
 }
 
+/// 调度循环（主副本）里调：把做完的投递写进状态的投递记录（随状态持久化、复制），只留最近 [`LOG_MAX`] 条
+pub fn drain(s: &mut State) {
+    let done: Vec<Delivery> = PENDING.lock().unwrap().drain(..).collect();
+    if !done.is_empty() {
+        drain_into(s, done);
+    }
+}
+
+fn drain_into(s: &mut State, done: Vec<Delivery>) {
+    for mut d in done {
+        let top = s.notify_log.keys().next_back().copied().unwrap_or(0);
+        s.next_notify = s.next_notify.max(top) + 1;
+        d.id = s.next_notify;
+        s.notify_log.insert(d.id, d);
+    }
+    while s.notify_log.len() > LOG_MAX {
+        s.notify_log.pop_first();
+    }
+}
+
+/// 持久化和复制：一条投递记录
+pub fn delivery_json(_: &u64, d: &Delivery) -> String {
+    Obj::new()
+        .n("id", d.id)
+        .n("approval", d.approval)
+        .s("event", &d.event)
+        .s("channel", &d.channel)
+        .s("target", &d.target)
+        .n("attempts", d.attempts as u64)
+        .b("ok", d.ok)
+        .s("error", &d.error)
+        .n("ts", d.ts)
+        .finish()
+}
+
+pub fn restore_delivery(s: &mut State, j: &Json) -> Result<(), String> {
+    let g = |k: &str| j.get(k).and_then(Json::str).unwrap_or("").to_string();
+    let n = |k: &str| j.get(k).and_then(Json::u64).unwrap_or(0);
+    let id = n("id");
+    if id == 0 {
+        return Err("notification record without id".into());
+    }
+    s.notify_log.insert(
+        id,
+        Delivery {
+            approval: n("approval"),
+            event: g("event"),
+            channel: g("channel"),
+            target: g("target"),
+            attempts: n("attempts") as u32,
+            ok: j.get("ok").and_then(Json::bool).unwrap_or(false),
+            error: g("error"),
+            ts: n("ts"),
+            id,
+        },
+    );
+    s.next_notify = s.next_notify.max(id);
+    Ok(())
+}
+
 /// `GET /approvals/notifications[?approval=ID]`
-pub fn log_json(approval: Option<u64>) -> String {
-    let l = LOG.lock().unwrap();
+pub fn log_json(s: &State, approval: Option<u64>) -> String {
     json::arr(
-        l.iter()
+        s.notify_log
+            .values()
             .filter(|d| approval.is_none_or(|a| a == d.approval))
-            .map(|d| {
-                Obj::new()
-                    .n("approval", d.approval)
-                    .s("event", &d.event)
-                    .s("channel", d.channel)
-                    .s("target", &d.target)
-                    .n("attempts", d.attempts as u64)
-                    .b("ok", d.ok)
-                    .s("error", &d.error)
-                    .n("ts", d.ts)
-                    .finish()
-            }),
+            .map(|d| delivery_json(&d.id, d)),
     )
 }
 
@@ -249,27 +349,6 @@ pub fn slack_payload(a: &Approval, kind: &str, waiting: &str) -> String {
 
 // ------------------------------------------------------------------ SMTP
 
-/// 读一个（可能多行的）SMTP 回答：(代码, 文本)
-fn smtp_reply(r: &mut impl BufRead) -> Result<(u16, String), String> {
-    let mut text = String::new();
-    loop {
-        let mut line = String::new();
-        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("the SMTP server closed the connection".into());
-        }
-        let l = line.trim_end();
-        let code: u16 = l
-            .get(..3)
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| format!("bad SMTP reply {l:?}"))?;
-        text.push_str(l.get(4..).unwrap_or(""));
-        if l.as_bytes().get(3) != Some(&b'-') {
-            return Ok((code, text));
-        }
-        text.push(' ');
-    }
-}
-
 /// RFC 5322 的日期：`Thu, 31 Dec 2026 10:00:00 +0000`
 pub fn mail_date(t: u64) -> String {
     let days = t / 86_400;
@@ -330,57 +409,239 @@ pub fn mail_text(
     m
 }
 
+/// SMTP 连接：明文的 TCP，或者升级（STARTTLS）/ 一开始就是（SMTPS）的 TLS
+enum Wire {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    /// 升级的中途（拿走了明文的连接）
+    Gone,
+}
+
+struct Smtp {
+    wire: Wire,
+    /// 读进来还没用掉的字节
+    buf: Vec<u8>,
+}
+
+impl Smtp {
+    fn io(&mut self) -> Result<&mut dyn ReadWrite, Fail> {
+        match &mut self.wire {
+            Wire::Plain(t) => Ok(t),
+            Wire::Tls(t) => Ok(t.as_mut()),
+            Wire::Gone => Err(Fail::Transient("the SMTP connection is gone".into())),
+        }
+    }
+    fn is_tls(&self) -> bool {
+        matches!(self.wire, Wire::Tls(_))
+    }
+    fn write(&mut self, s: &str) -> Result<(), Fail> {
+        let io = self.io()?;
+        io.write_all(s.as_bytes())
+            .and_then(|_| io.flush())
+            .map_err(io_fail)
+    }
+    fn read_line(&mut self) -> Result<String, Fail> {
+        loop {
+            if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            if self.buf.len() > 64 * 1024 {
+                return Err(Fail::Permanent("SMTP reply line too long".into()));
+            }
+            let mut b = [0u8; 4096];
+            let n = self.io()?.read(&mut b).map_err(io_fail)?;
+            if n == 0 {
+                return Err(Fail::Transient(
+                    "the SMTP server closed the connection".into(),
+                ));
+            }
+            self.buf.extend_from_slice(&b[..n]);
+        }
+    }
+    /// 读一个（可能多行的）SMTP 回答：(代码, 各行的文本)
+    fn reply(&mut self) -> Result<(u16, Vec<String>), Fail> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.read_line()?;
+            let l = line.trim_end();
+            let code: u16 = l
+                .get(..3)
+                .and_then(|c| c.parse().ok())
+                .ok_or_else(|| Fail::Transient(format!("bad SMTP reply {l:?}")))?;
+            lines.push(l.get(4..).unwrap_or("").to_string());
+            if l.as_bytes().get(3) != Some(&b'-') {
+                return Ok((code, lines));
+            }
+        }
+    }
+    /// 发一条命令（None 是只读回答），回答代码不在 `want` 里时：4xx 暂时的（再试），别的永久的
+    fn step(&mut self, cmd: Option<&str>, want: &[u16], what: &str) -> Result<Vec<String>, Fail> {
+        if let Some(c) = cmd {
+            self.write(c)?;
+        }
+        let (code, text) = self.reply()?;
+        if want.contains(&code) {
+            Ok(text)
+        } else if (400..500).contains(&code) {
+            Err(Fail::Transient(format!(
+                "SMTP {what}: {code} {}",
+                text.join(" ")
+            )))
+        } else {
+            Err(Fail::Permanent(format!(
+                "SMTP {what}: {code} {}",
+                text.join(" ")
+            )))
+        }
+    }
+    /// TLS 握手（STARTTLS 之后或者 SMTPS 一连上）；证书校验不过是永久的失败
+    fn start_tls(&mut self, cfg: Arc<rustls::ClientConfig>, name: &str) -> Result<(), Fail> {
+        // STARTTLS 的回答之后服务器不该再说什么：明文里多出来的是注入的，不能当成 TLS 里的回答
+        if !self.buf.is_empty() {
+            return Err(Fail::Permanent(
+                "SMTP server sent data after the STARTTLS reply (possible injection); not upgrading"
+                    .into(),
+            ));
+        }
+        let sn = rustls::pki_types::ServerName::try_from(name.to_string())
+            .map_err(|_| Fail::Permanent(format!("invalid TLS server name {name:?}")))?;
+        let conn = rustls::ClientConnection::new(cfg, sn)
+            .map_err(|e| Fail::Permanent(format!("tls: {e}")))?;
+        let Wire::Plain(tcp) = std::mem::replace(&mut self.wire, Wire::Gone) else {
+            return Err(Fail::Permanent("TLS is already on".into()));
+        };
+        let mut t = rustls::StreamOwned::new(conn, tcp);
+        // 先握完手：证书的问题在这里报，不混到之后的 SMTP 回答里
+        while t.conn.is_handshaking() {
+            t.conn
+                .complete_io(&mut t.sock)
+                .map_err(|e| match io_fail(e) {
+                    Fail::Transient(m) => {
+                        Fail::Transient(format!("TLS handshake with {name}: {m}"))
+                    }
+                    Fail::Permanent(m) => {
+                        Fail::Permanent(format!("TLS handshake with {name}: {m}"))
+                    }
+                })?;
+        }
+        self.wire = Wire::Tls(Box::new(t));
+        Ok(())
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// I/O 的错误：证书（和别的 TLS 协议错误）是永久的，连接断了、超时是暂时的
+fn io_fail(e: std::io::Error) -> Fail {
+    if let Some(t) = e.get_ref().and_then(|x| x.downcast_ref::<rustls::Error>()) {
+        return match t {
+            rustls::Error::InvalidCertificate(c) => {
+                Fail::Permanent(format!("server certificate rejected: {c:?}"))
+            }
+            other => Fail::Permanent(format!("tls: {other}")),
+        };
+    }
+    Fail::Transient(e.to_string())
+}
+
+/// SMTP 用的 TLS 配置：`smtpCA` 的 CA（PEM），没有时 Mozilla 的根证书
+pub fn smtp_tls_config(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>, String> {
+    match ca {
+        Some(pem) => crate::webhook::tls_config(Some(pem.as_bytes()))
+            .map_err(|e| e.replace("caBundle", "smtpCA")),
+        None => Ok(crate::netsvc::tls_config()),
+    }
+}
+
+/// `smtpServer` 的主机和端口（SMTPS 默认 465，别的 25）
+fn host_port(e: &Email) -> (String, u16) {
+    let def = if e.tls == SmtpTls::Smtps { 465 } else { 25 };
+    let s = e.server.trim();
+    // [IPv6]:端口
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((h, p)) = rest.split_once(']') {
+            let port = p
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(def);
+            return (h.to_string(), port);
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse().unwrap_or(def)),
+        _ => (s.to_string(), def),
+    }
+}
+
+/// EHLO 的回答里有没有这个扩展（第一行是问候，之后一行一个扩展）
+fn has_ext(ehlo: &[String], ext: &str) -> bool {
+    ehlo.iter().skip(1).any(|l| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case(ext))
+    })
+}
+
 /// 经 SMTP 发一封邮件（一次尝试）
 pub fn smtp_send(e: &Email, message: &str) -> Result<(), Fail> {
-    let addr = if e.server.contains(':') {
-        e.server.clone()
-    } else {
-        format!("{}:25", e.server)
-    };
-    let sock = addr
+    let (host, port) = host_port(e);
+    let addr = format!("{host}:{port}");
+    let sock = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|x| Fail::Transient(format!("{addr}: {x}")))?
         .next()
         .ok_or_else(|| Fail::Transient(format!("{addr}: no address")))?;
-    let s = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
+    let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
         .map_err(|x| Fail::Transient(format!("connect {addr}: {x}")))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut w = s.try_clone().map_err(|x| Fail::Transient(x.to_string()))?;
-    let mut r = BufReader::new(s);
-    // 每一步要的回答代码；4xx 暂时的（再试），5xx 永久的
-    let mut step = |cmd: Option<String>, want: &[u16], what: &str| -> Result<(), Fail> {
-        if let Some(c) = cmd {
-            w.write_all(c.as_bytes())
-                .map_err(|x| Fail::Transient(x.to_string()))?;
-        }
-        let (code, text) = smtp_reply(&mut r).map_err(Fail::Transient)?;
-        if want.contains(&code) {
-            Ok(())
-        } else if (400..500).contains(&code) {
-            Err(Fail::Transient(format!("SMTP {what}: {code} {text}")))
-        } else {
-            Err(Fail::Permanent(format!("SMTP {what}: {code} {text}")))
-        }
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    let name = e.server_name.clone().unwrap_or_else(|| host.clone());
+    let tls_cfg = || smtp_tls_config(e.ca.as_deref()).map_err(Fail::Permanent);
+    let mut c = Smtp {
+        wire: Wire::Plain(tcp),
+        buf: Vec::new(),
     };
-    step(None, &[220], "greeting")?;
+    if e.tls == SmtpTls::Smtps {
+        c.start_tls(tls_cfg()?, &name)?;
+    }
+    c.step(None, &[220], "greeting")?;
     let helo = e.from.split('@').nth(1).unwrap_or("localhost").to_string();
-    step(Some(format!("EHLO {helo}\r\n")), &[250], "EHLO")?;
+    let mut ehlo = c.step(Some(&format!("EHLO {helo}\r\n")), &[250], "EHLO")?;
+    if !c.is_tls() && e.tls != SmtpTls::None {
+        if has_ext(&ehlo, "STARTTLS") {
+            c.step(Some("STARTTLS\r\n"), &[220], "STARTTLS")?;
+            c.start_tls(tls_cfg()?, &name)?;
+            // 升级以后从头来：TLS 里重新 EHLO（明文里看到的扩展不算数）
+            ehlo = c.step(Some(&format!("EHLO {helo}\r\n")), &[250], "EHLO")?;
+        } else if e.tls == SmtpTls::StartTls {
+            return Err(Fail::Permanent(format!(
+                "SMTP server {addr} does not offer STARTTLS (smtpTLS: starttls)"
+            )));
+        } else if e.auth.is_some() {
+            return Err(Fail::Permanent(format!(
+                "SMTP server {addr} does not offer STARTTLS: not sending AUTH in clear text \
+                 (set smtpTLS: smtps for implicit TLS, or smtpTLS: none to allow it)"
+            )));
+        }
+    }
+    let _ = ehlo;
     if let Some((u, p)) = &e.auth {
         let tok = json::b64_encode(format!("\0{u}\0{p}").as_bytes());
-        step(Some(format!("AUTH PLAIN {tok}\r\n")), &[235], "AUTH")?;
+        c.step(Some(&format!("AUTH PLAIN {tok}\r\n")), &[235], "AUTH")?;
     }
-    step(
-        Some(format!("MAIL FROM:<{}>\r\n", e.from)),
+    c.step(
+        Some(&format!("MAIL FROM:<{}>\r\n", e.from)),
         &[250],
         "MAIL FROM",
     )?;
     for to in &e.to {
-        step(Some(format!("RCPT TO:<{to}>\r\n")), &[250, 251], "RCPT TO")?;
+        c.step(Some(&format!("RCPT TO:<{to}>\r\n")), &[250, 251], "RCPT TO")?;
     }
-    step(Some("DATA\r\n".into()), &[354], "DATA")?;
-    step(Some(format!("{message}.\r\n")), &[250], "message")?;
-    let _ = step(Some("QUIT\r\n".into()), &[221], "QUIT");
+    c.step(Some("DATA\r\n"), &[354], "DATA")?;
+    c.step(Some(&format!("{message}.\r\n")), &[250], "message")?;
+    let _ = c.step(Some("QUIT\r\n"), &[221], "QUIT");
     Ok(())
 }
 
@@ -407,12 +668,13 @@ pub fn send(cfg: Send, a: &Approval, kind: &str, waiting: &str) {
             record(Delivery {
                 approval: id,
                 event: kind,
-                channel,
+                channel: channel.to_string(),
                 target,
                 attempts,
                 ok,
                 error,
                 ts: crate::state::unix_now(),
+                id: 0,
             })
         }
     };
@@ -508,66 +770,407 @@ mod tests {
         }
     }
 
-    /// 假的 SMTP 服务器：第一条连接回 421（暂时不行），之后正常收；记下每条连接收到的命令和邮件
-    fn fake_smtp(first: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    /// 测试用的 PKI：一个 CA（PEM）和它签的服务器证书（DER，SAN 是 127.0.0.1 和 localhost）、私钥（PKCS#8）
+    pub(crate) fn test_pki(cn: &str) -> (String, Vec<u8>, Vec<u8>) {
+        use crate::certs::{der, seq, utc_time};
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING as ALG};
+        let rng = ring::rand::SystemRandom::new();
+        let gen = || {
+            let p = EcdsaKeyPair::generate_pkcs8(&ALG, &rng).unwrap();
+            let k = EcdsaKeyPair::from_pkcs8(&ALG, p.as_ref(), &rng).unwrap();
+            (p.as_ref().to_vec(), k)
+        };
+        let spki = |k: &EcdsaKeyPair| {
+            let mut bits = vec![0u8];
+            bits.extend_from_slice(k.public_key().as_ref());
+            seq(&[
+                seq(&[
+                    der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                    der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+                ]),
+                der(0x03, &bits),
+            ])
+        };
+        let name = |cn: &str| {
+            seq(&[der(
+                0x31,
+                &seq(&[der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, cn.as_bytes())]),
+            )])
+        };
+        let alg = seq(&[der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
+        let ext = |id: &[u8], critical: bool, value: Vec<u8>| {
+            let mut parts = vec![der(0x06, id)];
+            if critical {
+                parts.push(der(0x01, &[0xff]));
+            }
+            parts.push(der(0x04, &value));
+            seq(&parts)
+        };
+        let now = crate::state::unix_now();
+        let cert = |serial: u8,
+                    issuer: &str,
+                    subject: &str,
+                    key: &EcdsaKeyPair,
+                    signer: &EcdsaKeyPair,
+                    exts: Vec<Vec<u8>>| {
+            let tbs = seq(&[
+                der(0xa0, &der(0x02, &[2])),
+                der(0x02, &[serial]),
+                alg.clone(),
+                name(issuer),
+                seq(&[utc_time(now - 3600), utc_time(now + 86_400)]),
+                name(subject),
+                spki(key),
+                der(0xa3, &seq(&exts)),
+            ]);
+            let sig = signer.sign(&rng, &tbs).unwrap();
+            let mut bits = vec![0u8];
+            bits.extend_from_slice(sig.as_ref());
+            seq(&[tbs, alg.clone(), der(0x03, &bits)])
+        };
+        let (_, ca_key) = gen();
+        let ca = cert(
+            1,
+            cn,
+            cn,
+            &ca_key,
+            &ca_key,
+            vec![
+                // basicConstraints CA:TRUE、keyUsage keyCertSign + cRLSign
+                ext(&[0x55, 0x1d, 0x13], true, seq(&[der(0x01, &[0xff])])),
+                ext(&[0x55, 0x1d, 0x0f], true, der(0x03, &[0x01, 0x06])),
+            ],
+        );
+        let (srv_pkcs8, srv_key) = gen();
+        let srv = cert(
+            2,
+            cn,
+            "smtp",
+            &srv_key,
+            &ca_key,
+            vec![
+                // SAN：IP 127.0.0.1、DNS localhost
+                ext(
+                    &[0x55, 0x1d, 0x11],
+                    false,
+                    seq(&[der(0x87, &[127, 0, 0, 1]), der(0x82, b"localhost")]),
+                ),
+                // extKeyUsage serverAuth、keyUsage digitalSignature
+                ext(
+                    &[0x55, 0x1d, 0x25],
+                    false,
+                    seq(&[der(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]),
+                ),
+                ext(&[0x55, 0x1d, 0x0f], true, der(0x03, &[0x07, 0x80])),
+            ],
+        );
+        (crate::certs::pem_encode(&ca, "CERTIFICATE"), srv, srv_pkcs8)
+    }
+
+    /// 假的服务器怎么说话
+    #[derive(Clone, Default)]
+    struct Fake {
+        /// 服务器的证书和私钥：有的时候在 EHLO 里提供 STARTTLS（`smtps` 时一连上就握手）
+        tls: Option<(Vec<u8>, Vec<u8>)>,
+        smtps: bool,
+        /// STARTTLS 的回答后面紧跟着塞一行明文（注入攻击）
+        inject: bool,
+    }
+
+    /// 假的 SMTP 服务器：第一条连接回 `first`（暂时不行 / 永久的错误），之后正常收；记下每条连接收到的命令和邮件
+    /// （升级到 TLS 以后的记在 `[tls]` 一行后面）
+    fn fake_smtp(first: &'static str, f: Fake) -> (String, std::sync::mpsc::Receiver<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = f.tls.clone().map(|(cert, key)| {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![rustls::pki_types::CertificateDer::from(cert)],
+                        rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+                    )
+                    .unwrap(),
+            )
+        });
         std::thread::spawn(move || {
             for (i, c) in l.incoming().enumerate() {
-                let Ok(c) = c else { break };
-                let mut w = c.try_clone().unwrap();
-                let mut r = BufReader::new(c);
-                if i == 0 {
-                    let _ = w.write_all(first.as_bytes());
+                let Ok(mut c) = c else { break };
+                if i == 0 && !first.is_empty() {
+                    let _ = c.write_all(first.as_bytes());
                     continue;
                 }
-                let _ = w.write_all(b"220 fake ESMTP\r\n");
                 let mut log = String::new();
-                let mut data = false;
-                loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    log.push_str(&line);
-                    if data {
-                        if line == ".\r\n" {
-                            data = false;
-                            let _ = w.write_all(b"250 queued\r\n");
-                        }
-                        continue;
-                    }
-                    let up = line.to_uppercase();
-                    let reply: &[u8] = if up.starts_with("EHLO") {
-                        b"250-fake\r\n250 AUTH PLAIN\r\n"
-                    } else if up.starts_with("AUTH") {
-                        b"235 ok\r\n"
-                    } else if up.starts_with("DATA") {
-                        data = true;
-                        b"354 go\r\n"
-                    } else if up.starts_with("QUIT") {
-                        let _ = w.write_all(b"221 bye\r\n");
-                        break;
-                    } else {
-                        b"250 ok\r\n"
-                    };
-                    let _ = w.write_all(reply);
-                }
+                let _ = serve_fake(c, &f, cfg.clone(), &mut log);
                 let _ = tx.send(log);
             }
         });
         (addr, rx)
     }
 
+    fn serve_fake(
+        c: TcpStream,
+        f: &Fake,
+        cfg: Option<Arc<rustls::ServerConfig>>,
+        log: &mut String,
+    ) -> std::io::Result<()> {
+        let tls = |c: TcpStream| {
+            let conn = rustls::ServerConnection::new(cfg.clone().unwrap()).unwrap();
+            Wire::Srv(Box::new(rustls::StreamOwned::new(conn, c)))
+        };
+        enum Wire {
+            Plain(TcpStream),
+            Srv(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+        }
+        impl Wire {
+            fn io(&mut self) -> &mut dyn ReadWrite {
+                match self {
+                    Wire::Plain(t) => t,
+                    Wire::Srv(t) => t.as_mut(),
+                }
+            }
+        }
+        let mut w = if f.smtps {
+            log.push_str("[tls]\n");
+            tls(c)
+        } else {
+            Wire::Plain(c)
+        };
+        let line = |w: &mut Wire| -> std::io::Result<String> {
+            let mut l = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                if w.io().read(&mut b)? == 0 {
+                    return Ok(String::new());
+                }
+                l.push(b[0]);
+                if b[0] == b'\n' {
+                    return Ok(String::from_utf8_lossy(&l).into_owned());
+                }
+            }
+        };
+        w.io().write_all(b"220 fake ESMTP\r\n")?;
+        let mut data = false;
+        loop {
+            let l = line(&mut w)?;
+            if l.is_empty() {
+                return Ok(());
+            }
+            log.push_str(&l);
+            if data {
+                if l == ".\r\n" {
+                    data = false;
+                    w.io().write_all(b"250 queued\r\n")?;
+                }
+                continue;
+            }
+            let up = l.to_uppercase();
+            let is_tls = matches!(w, Wire::Srv(_));
+            if up.starts_with("EHLO") {
+                let starttls = if cfg.is_some() && !is_tls {
+                    "250-STARTTLS\r\n"
+                } else {
+                    ""
+                };
+                w.io()
+                    .write_all(format!("250-fake\r\n{starttls}250 AUTH PLAIN\r\n").as_bytes())?;
+            } else if up.starts_with("STARTTLS") {
+                let extra = if f.inject {
+                    "220 go ahead\r\n250 injected\r\n"
+                } else {
+                    "220 go ahead\r\n"
+                };
+                w.io().write_all(extra.as_bytes())?;
+                let Wire::Plain(c) = w else { return Ok(()) };
+                log.push_str("[tls]\n");
+                w = tls(c);
+            } else if up.starts_with("AUTH") {
+                w.io().write_all(b"235 ok\r\n")?;
+            } else if up.starts_with("DATA") {
+                data = true;
+                w.io().write_all(b"354 go\r\n")?;
+            } else if up.starts_with("QUIT") {
+                w.io().write_all(b"221 bye\r\n")?;
+                return Ok(());
+            } else {
+                w.io().write_all(b"250 ok\r\n")?;
+            }
+        }
+    }
+
+    fn email(addr: String, tls: SmtpTls, ca: Option<String>) -> Email {
+        Email {
+            to: vec!["alice@example.com".into()],
+            server: addr,
+            from: "akd@cluster.local".into(),
+            auth: Some(("akd".into(), "s3cret".into())),
+            tls,
+            ca,
+            server_name: None,
+        }
+    }
+
+    const MSG: &str = "Subject: x\r\n\r\nhi\r\n";
+
+    #[test]
+    fn starttls_upgrades_before_auth_and_checks_the_certificate() {
+        let (ca, cert, key) = test_pki("smtp test CA");
+        let f = Fake {
+            tls: Some((cert, key)),
+            ..Fake::default()
+        };
+        // 不写 smtpTLS：服务器提供 STARTTLS 就升级，AUTH 和邮件都在 TLS 里
+        let (addr, rx) = fake_smtp("", f.clone());
+        smtp_send(&email(addr, SmtpTls::Auto, Some(ca.clone())), MSG)
+            .map_err(|e| match e {
+                Fail::Transient(m) | Fail::Permanent(m) => m,
+            })
+            .unwrap();
+        let log = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (plain, inside) = log.split_once("[tls]\n").expect("upgraded");
+        assert!(
+            plain.contains("STARTTLS") && !plain.contains("AUTH"),
+            "{log}"
+        );
+        assert!(
+            inside.starts_with("EHLO ")
+                && inside.contains("AUTH PLAIN")
+                && inside.contains("hi\r\n"),
+            "EHLO again inside TLS, then AUTH and the message: {log}"
+        );
+        // 别的 CA：证书校验不过，永久的失败，AUTH 没发出去
+        let (other, _, _) = test_pki("rogue CA");
+        let (addr, rx) = fake_smtp("", f.clone());
+        match smtp_send(&email(addr, SmtpTls::StartTls, Some(other)), MSG) {
+            Err(Fail::Permanent(m)) => assert!(m.contains("certificate"), "{m}"),
+            Err(Fail::Transient(m)) => panic!("should be permanent: {m}"),
+            Ok(()) => panic!("a certificate from another CA must be rejected"),
+        }
+        let log = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        assert!(!log.contains("AUTH"), "{log}");
+        // 证书上没有的名字
+        let (addr, _rx) = fake_smtp("", f.clone());
+        let mut e = email(addr, SmtpTls::StartTls, Some(ca.clone()));
+        e.server_name = Some("mail.example.com".into());
+        assert!(matches!(smtp_send(&e, MSG), Err(Fail::Permanent(m)) if m.contains("certificate")));
+        // STARTTLS 的回答后面塞了明文：不升级、断开
+        let (addr, _rx) = fake_smtp(
+            "",
+            Fake {
+                inject: true,
+                ..f.clone()
+            },
+        );
+        assert!(matches!(
+            smtp_send(&email(addr, SmtpTls::Auto, Some(ca)), MSG),
+            Err(Fail::Permanent(m)) if m.contains("injection")
+        ));
+    }
+
+    #[test]
+    fn smtps_is_tls_from_the_first_byte() {
+        let (ca, cert, key) = test_pki("smtps test CA");
+        let (addr, rx) = fake_smtp(
+            "",
+            Fake {
+                tls: Some((cert, key)),
+                smtps: true,
+                ..Fake::default()
+            },
+        );
+        let mut e = email(addr, SmtpTls::Smtps, Some(ca));
+        e.server_name = Some("localhost".into());
+        assert!(smtp_send(&e, MSG).is_ok());
+        let log = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            log.starts_with("[tls]\nEHLO") && log.contains("AUTH PLAIN"),
+            "{log}"
+        );
+        assert!(!log.contains("STARTTLS"), "no STARTTLS inside SMTPS: {log}");
+        assert_eq!(
+            host_port(&Email {
+                server: "mail".into(),
+                tls: SmtpTls::Smtps,
+                ..Default::default()
+            }),
+            ("mail".into(), 465)
+        );
+        assert_eq!(
+            host_port(&Email {
+                server: "[::1]:2525".into(),
+                ..Default::default()
+            }),
+            ("::1".into(), 2525)
+        );
+    }
+
+    #[test]
+    fn auth_is_not_sent_in_clear_text() {
+        // 服务器没有 STARTTLS：要 AUTH 的不发（永久的失败），不要 AUTH 的照常明文发，smtpTLS: none 才明文发 AUTH
+        let (addr, rx) = fake_smtp("", Fake::default());
+        match smtp_send(&email(addr.clone(), SmtpTls::Auto, None), MSG) {
+            Err(Fail::Permanent(m)) => assert!(m.contains("not sending AUTH in clear text"), "{m}"),
+            _ => panic!("AUTH must not go out in clear text"),
+        }
+        let log = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!log.contains("AUTH"), "{log}");
+        let mut e = email(addr.clone(), SmtpTls::Auto, None);
+        e.auth = None;
+        assert!(smtp_send(&e, MSG).is_ok());
+        assert!(matches!(
+            smtp_send(&email(addr.clone(), SmtpTls::StartTls, None), MSG),
+            Err(Fail::Permanent(m)) if m.contains("does not offer STARTTLS")
+        ));
+        assert!(smtp_send(&email(addr, SmtpTls::None, None), MSG).is_ok());
+    }
+
+    #[test]
+    fn the_delivery_log_is_in_the_state() {
+        let mut s = State::default();
+        let mut done = Vec::new();
+        for i in 0..(LOG_MAX as u64 + 3) {
+            done.push(Delivery {
+                approval: 9_000 + i,
+                event: "approval.requested".into(),
+                channel: "email".into(),
+                target: "a@x via m:25".into(),
+                attempts: 2,
+                ok: i % 2 == 0,
+                error: String::new(),
+                ts: 1,
+                id: 0,
+            });
+        }
+        drain_into(&mut s, done);
+        assert_eq!(s.notify_log.len(), LOG_MAX);
+        let last = s.notify_log.values().next_back().unwrap().clone();
+        assert_eq!(last.approval, 9_000 + LOG_MAX as u64 + 2);
+        // 持久化的样子读得回来
+        let j = Json::parse(&delivery_json(&last.id, &last)).unwrap();
+        let mut t = State::default();
+        restore_delivery(&mut t, &j).unwrap();
+        assert_eq!(t.notify_log.get(&last.id), Some(&last));
+        assert_eq!(t.next_notify, last.id);
+        let shown = Json::parse(&log_json(&t, Some(last.approval))).unwrap();
+        assert_eq!(shown.arr().map(|a| a.len()), Some(1));
+    }
+
     #[test]
     fn smtp_with_auth_retries_a_transient_error() {
-        let (addr, rx) = fake_smtp("421 try again later\r\n");
+        let (addr, rx) = fake_smtp("421 try again later\r\n", Fake::default());
         let e = Email {
             to: vec!["alice@example.com".into(), "bob@example.com".into()],
             server: addr,
             from: "akd@cluster.local".into(),
             auth: Some(("akd".into(), "s3cret".into())),
+            // 假的服务器没有 STARTTLS：明确说明文（以前的行为）
+            tls: SmtpTls::None,
+            ..Default::default()
         };
         let msg = mail_text(
             &e,
@@ -602,12 +1205,13 @@ mod tests {
 
     #[test]
     fn smtp_permanent_error_is_not_retried() {
-        let (addr, _rx) = fake_smtp("554 no thanks\r\n");
+        let (addr, _rx) = fake_smtp("554 no thanks\r\n", Fake::default());
         let e = Email {
             to: vec!["a@x".into()],
             server: addr,
             from: "akd@x".into(),
             auth: None,
+            ..Default::default()
         };
         let (ok, attempts, err) = with_retries(
             Retry {

@@ -7,8 +7,9 @@
 //!   30 秒的增量算速率，按 `resources.rs` 的换算（每核每秒一百万条指令，和 `limits.cpu` 封顶燃料的
 //!   比例一样）折成核数。所以服务型 Pod 的 CPU 随请求量实时变化；一直跑、还没结束的普通 Pod 的燃料
 //!   要到它跑完才报上来，这之间它的 CPU 是 0。
-//! - **Pod 的内存**：节点不按 Pod 报告内存用量，PodMetrics 里的 memory 是 0（HPA 的内存指标因此算不出来，
-//!   条件里写明原因，不会按 0 缩容）。
+//! - **Pod 的内存**：节点在心跳里按 Pod 报告内存用量（`HB podmem=任务:用量:上限:交换:回收`，AgentScript 是
+//!   虚拟机的记账，Linux 程序是内核 Linux 层的驻留页、页表和页缓存，见 ak-agent 的 podmem.rs），PodMetrics 的
+//!   memory 用最近一次报告的值（还没报过的是 0）。HPA 的内存指标照旧不算（条件里写明原因，不会按 0 缩容）。
 //! - **节点**：CPU 是它上面 Pod 的 CPU 之和；内存是节点报告的总内存减去心跳里的空闲内存（真实值）。
 //! - **自定义指标**：`requests_per_second`（服务型 Pod 处理的请求数的速率，来自 `SERVED`）和
 //!   `fuel_per_second`（燃料的速率）。
@@ -39,6 +40,26 @@ struct Sample {
 /// 每个 Pod（任务编号）的样本，最旧的在前
 static SAMPLES: Mutex<BTreeMap<u64, VecDeque<Sample>>> = Mutex::new(BTreeMap::new());
 
+/// 节点在心跳里报告的每个 Pod 的内存用量（任务编号 → 字节；只在本进程里）
+static POD_MEM: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// 心跳的 `podmem=`（`任务:用量:上限:交换:回收,…`）：记下每个 Pod 最近的用量
+pub fn record_pod_mem(field: &str) {
+    let mut m = POD_MEM.lock().unwrap();
+    for it in field.split(',') {
+        let mut f = it.split(':');
+        if let (Some(Ok(t)), Some(Ok(used))) = (f.next().map(str::parse), f.next().map(str::parse))
+        {
+            m.insert(t, used);
+        }
+    }
+}
+
+/// 一个 Pod 最近报告的内存用量（字节）
+pub fn pod_mem(id: u64) -> u64 {
+    POD_MEM.lock().unwrap().get(&id).copied().unwrap_or(0)
+}
+
 /// 一个 Pod 的用量
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Usage {
@@ -58,6 +79,10 @@ pub fn sample(s: &State) {
 fn sample_at(s: &State, now: Instant) {
     let mut m = SAMPLES.lock().unwrap();
     m.retain(|id, _| s.tasks.get(id).is_some_and(|t| t.phase == Phase::Running));
+    POD_MEM
+        .lock()
+        .unwrap()
+        .retain(|id, _| s.tasks.get(id).is_some_and(|t| t.phase == Phase::Running));
     for t in s.tasks.values().filter(|t| t.phase == Phase::Running) {
         let q = m.entry(t.id).or_default();
         q.push_back(Sample {
@@ -152,7 +177,7 @@ fn pod_metrics(t: &crate::state::Task, u: &Usage) -> String {
                         "usage",
                         &Obj::new()
                             .s("cpu", &cpu_qty(u.cpu_nano))
-                            .s("memory", "0")
+                            .s("memory", &mem_qty(pod_mem(t.id)))
                             .finish()
                     )
                     .finish()

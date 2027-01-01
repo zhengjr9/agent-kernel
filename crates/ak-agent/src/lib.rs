@@ -37,6 +37,11 @@ mod lanes;
 pub use lanes::{lane_key, LANE_BLOCK, TOOL_LANE_SEQ};
 // 节点自己的地址上的 NodePort
 mod nodeport;
+// 按 Pod 的内存压力（memory.pressure Hook 的 Pod 级触发）
+mod podmem;
+// Hook 的 kv：持久化在控制面、`cluster/` 的键在节点之间共享
+mod hookkv;
+pub use hookkv::CLUSTER_PREFIX as HOOK_KV_CLUSTER_PREFIX;
 // 服务型 Pod 的请求并发处理（每个请求一个线程，按 Pod 限并发、排队、超时和取消）
 mod svcpar;
 pub use svcpar::{SVC_DEFAULT_CONC, SVC_DEFAULT_QUEUE, SVC_DEFAULT_TIMEOUT_MS, SVC_NODE_MAX};
@@ -747,7 +752,16 @@ pub struct TaskOpts {
     pub ckpt_last: Option<(u64, String)>,
     /// 这次运行发了几次检查点（每 [`CKPT_FULL_EVERY`] 次发一次整份）
     pub ckpt_sent: u64,
+    /// 控制面预支的工具配额：工具 → (还能在本地扣几次, 批的时刻)；跑完时没用完的还回去（toolquota.rs 的“预支”）
+    pub quota_left: BTreeMap<String, (u64, u64)>,
+    /// 配额管着的调用：问了控制面几次、一共几次调用（日志用）
+    pub quota_stats: (u64, u64),
 }
+
+/// 有副作用的调用的结果大于这个时分块报给控制面（每块一行 DONE，十六进制后 256 KiB）
+pub const DONE_CHUNK: usize = 128 * 1024;
+/// 大于这个的结果不报（控制面不缓存，重放时“结果未知”）
+pub const DONE_MAX: usize = 16 << 20;
 
 /// 增量检查点之间每隔几次发一次整份（控制面漏了一次增量时很快补上）
 pub const CKPT_FULL_EVERY: u64 = 8;
@@ -838,6 +852,8 @@ pub struct Agent {
     svc: svcpar::Svc,
     /// 下一次 `exec_program` 是 svcpar 的请求线程：(线号, 取消标志的地址)
     svc_lane: Option<(u64, usize)>,
+    /// 注册时节点手里有 Hook 的 kv（控制面重启过，节点没有）：节点的为准，控制面发回来的旧份不要（hookkv.rs）
+    hkv_own: bool,
 }
 
 /// 收线缓冲 + 等待 ANSWER 期间积压的其他消息。
@@ -855,6 +871,8 @@ struct Io {
     seen: u64,
     /// 正在跑的 Linux 镜像容器（任务号）：发给它们的 INVOKE 也进它们的信箱（交给容器自己监听的端口）
     images: alloc::collections::BTreeSet<u64>,
+    /// 在跑的 Pod 的内存（任务号 → 用量、上限……，见 podmem.rs）
+    pods: BTreeMap<u64, podmem::PodMem>,
 }
 
 impl Io {
@@ -945,6 +963,7 @@ impl Agent {
                 rt: None,
                 seen: 0,
                 images: Default::default(),
+                pods: BTreeMap::new(),
             },
             kv: BTreeMap::new(),
             hooks: Vec::new(),
@@ -984,6 +1003,7 @@ impl Agent {
             nodeports: Default::default(),
             svc: Default::default(),
             svc_lane: None,
+            hkv_own: false,
         }
     }
 
@@ -1127,6 +1147,7 @@ impl Agent {
                 self.tasks_done,
                 self.hooks.len() as u64,
                 pressure,
+                &podmem::podmem_field(&self.io.pods),
             ));
             self.fire(
                 HookPoint::Heartbeat,
@@ -1137,15 +1158,22 @@ impl Agent {
             // 节点内存紧张（空闲不到四分之一，或者平台自己报告了压力，即 HB 的 `pressure=1`）：
             // 触发 memory.pressure，压力持续时每分钟一次
             let total = self.info.mem_mb;
+            // 按 Pod：离自己的 limits.memory 不到四分之一、或者在被回收的 Pod 各触发一次（podmem.rs）
+            let pods = self.pod_mem_check(now, free, total, link, plat);
             if (total > 0 && free * 4 < total) || pressure {
                 if self.pressure_at.is_none_or(|t| now >= t + 60) {
                     self.pressure_at = Some(now);
-                    self.fire(
-                        HookPoint::MemoryPressure,
-                        vec![Value::Int(free as i64), Value::Int(total as i64)],
-                        link,
-                        plat,
+                    let ctx = vec![Value::Int(free as i64), Value::Int(total as i64)];
+                    let ev = with(
+                        event_of(HookPoint::MemoryPressure, &self.info.name, None, &ctx),
+                        &[
+                            ("scope", Value::str("node")),
+                            ("free", Value::Int(free as i64)),
+                            ("total", Value::Int(total as i64)),
+                            ("pods", pods),
+                        ],
                     );
+                    self.fire_in(HookPoint::MemoryPressure, ctx, ev, None, link, plat);
                 }
             } else {
                 self.pressure_at = None;
@@ -1370,6 +1398,8 @@ impl Agent {
             }
         }
         match m.verb {
+            // 控制面发回来的 Hook 的 kv（注册时恢复的、别的节点写的共享键，见 hookkv.rs）
+            "HKV" => self.hkv_apply(&m),
             "WELCOME" => {
                 self.cluster_dns = false;
                 if let Some(p) = m.get_u64("dns") {
@@ -1385,6 +1415,8 @@ impl Agent {
                 for r in self.recent.clone() {
                     link.write_str(&r);
                 }
+                // Hook 的 kv：节点手里的交给控制面，或者等控制面把存着的发回来（hookkv.rs）
+                self.hkv_welcome(link);
                 if !self.registered {
                     self.registered = true;
                     self.last_hb = plat.uptime_secs();
@@ -1530,6 +1562,8 @@ impl Agent {
                         .unwrap_or_default(),
                     ckpt_last: None,
                     ckpt_sent: 0,
+                    quota_left: BTreeMap::new(),
+                    quota_stats: (0, 0),
                 };
                 self.task_uid = m.get_u64("uid").unwrap_or(0) as u32;
                 self.task_gid = m.get_u64("gid").unwrap_or(0) as u32;
@@ -1969,6 +2003,7 @@ impl Agent {
         ));
         let mem = core::mem::take(&mut self.task_mem);
         let binary = self.task_bin.is_some();
+        self.io.pod_mem_begin(id, env, mem as u64);
         // Pod 的网络命名空间：跑的时候在，跑完就拆
         let ns = self.task_ip4.clone();
         if let Some(ip) = &ns {
@@ -2139,7 +2174,7 @@ impl Agent {
                             None => Default::default(),
                         },
                     };
-                    match (bin, p) {
+                    let e = match (bin, p) {
                         (Some((path, args)), _) => run_binary(
                             self.procs.as_deref(),
                             &mut host,
@@ -2162,7 +2197,10 @@ impl Agent {
                             None => run_vm(&p, &lim, &mut host, resume.as_deref()),
                         },
                         (None, None) => failed("nothing to run".into()),
-                    }
+                    };
+                    // 预支了没用完的工具配额还给控制面（任务的 RESULT、请求的 SERVED 之前）
+                    host.quota_return();
+                    e
                 }
             }
         };
@@ -2181,6 +2219,7 @@ impl Agent {
         plat: &mut dyn Platform,
     ) {
         self.tasks_done += 1;
+        self.io.pods.remove(&id);
         let (status, out) = match &exec.result {
             Ok(()) => ("ok", exec.out.clone()),
             Err(e) => ("err", format!("{}error: {e}\n", exec.out)),
@@ -2647,18 +2686,16 @@ fn hook_tool(
     match t {
         Tool::Node => Ok(Some(Value::Str(node.into()))),
         Tool::Clock => Ok(Some(Value::Int(0))),
+        // 改动顺手告诉控制面（持久化、`cluster/` 的键转给别的节点，见 hookkv.rs）
         Tool::KvSet => {
-            if kv.len() >= 1024 && !kv.contains_key(&args[0].to_string()) {
-                return Err("hook memory full (1024 keys)".into());
-            }
-            kv.insert(args[0].to_string(), args[1].to_string());
+            hookkv::set(kv, link, args[0].to_string(), args[1].to_string())?;
             Ok(None)
         }
         Tool::KvGet => Ok(Some(Value::Str(
             kv.get(&args[0].to_string()).cloned().unwrap_or_default(),
         ))),
         Tool::KvDel => {
-            kv.remove(&args[0].to_string());
+            hookkv::del(kv, link, &args[0].to_string());
             Ok(None)
         }
         Tool::KvList => {
@@ -2870,12 +2907,38 @@ impl TaskHost<'_> {
             }
         }
         // 跨 Pod、按时间窗的配额在控制面上数：这个工具有配额时先问一下（用完了的错误能 try 接住）
+        // 控制面一次可能批好几次（`ok N 时刻`）：批下来的在本地扣完才再问，不是每次都来回
         if self.opts.quota.iter().any(|q| q == "*" || q == t.name()) {
-            let line = Line::new("QUOTA")
-                .num("task", self.task)
-                .kv("tool", t.name())
-                .finish();
-            self.wait_answer(line)?;
+            let have = self
+                .quota_left_mut()
+                .get(t.name())
+                .is_some_and(|(n, _)| *n > 0);
+            self.opts.quota_stats.1 += 1;
+            if !have {
+                self.opts.quota_stats.0 += 1;
+            }
+            match have {
+                true => {
+                    if let Some((n, _)) = self.quota_left_mut().get_mut(t.name()) {
+                        *n -= 1;
+                    }
+                }
+                false => {
+                    let line = Line::new("QUOTA")
+                        .num("task", self.task)
+                        .kv("tool", t.name())
+                        .kv("want", "1")
+                        .finish();
+                    let a = self.wait_answer(line)?;
+                    let mut w = a.split_whitespace().skip(1);
+                    let n: u64 = w.next().and_then(|x| x.parse().ok()).unwrap_or(1);
+                    let at: u64 = w.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    if n > 1 {
+                        self.quota_left_mut()
+                            .insert(t.name().to_string(), (n - 1, at));
+                    }
+                }
+            }
         }
         // 几条线（lanes.rs）记在任务的同一份计数上
         for key in [t.name(), "*"] {
@@ -2920,6 +2983,14 @@ impl TaskHost<'_> {
             Err(e) => Some(Err(e)),
             Ok(a) if a == "new" => None,
             Ok(a) => {
+                // 分块存的大结果：`parts\n块数\nok|err\n校验和`，一块一块要回来（控制面的 bigresult.rs）
+                let a = match a.strip_prefix("parts\n") {
+                    Some(head) => match self.fetch_parts(t, head) {
+                        Ok(full) => full,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => a,
+                };
                 // "ok\n结果" 或 "err\n错误"
                 let (st, text) = a.split_once('\n').unwrap_or((a.as_str(), ""));
                 self.plat.console(&format!(
@@ -2943,12 +3014,70 @@ impl TaskHost<'_> {
         }
     }
 
-    /// 有副作用的调用做完了：告诉控制面结果（恢复后重放到这个编号时直接用）
+    /// 重放到一个结果很大的调用：按块要回来，拼好核对校验和，返回 "ok\n结果" / "err\n错误"
+    fn fetch_parts(&mut self, t: Tool, head: &str) -> Result<String, String> {
+        let mut w = head.lines();
+        let n: u64 = w.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let st = w.next().unwrap_or("err").to_string();
+        let sum: u64 = w.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let mut all = String::new();
+        for i in 0..n {
+            let line = Line::new("BEGIN")
+                .num("task", self.task)
+                .num("seq", self.opts.seq)
+                .kv("tool", t.name())
+                .num("part", i)
+                .finish();
+            all.push_str(&self.wait_answer(line)?);
+        }
+        if ak_proto::delta::fnv64(&all) != sum {
+            return Err(format!(
+                "outcome unknown: the cached result of call #{} does not match its checksum",
+                self.opts.seq
+            ));
+        }
+        Ok(format!("{st}\n{all}"))
+    }
+
+    /// 有副作用的调用做完了：告诉控制面结果（恢复后重放到这个编号时直接用）。
+    /// 结果大于 [`DONE_CHUNK`] 时分块报（控制面一块一个对象存，见它的 bigresult.rs），大于 [`DONE_MAX`] 的不报
+    /// （控制面不缓存，重放时“结果未知”）
     fn done(&mut self, r: &Result<Option<Value>, String>) {
         let (st, text) = match r {
             Ok(v) => ("ok", v.as_ref().map(|v| v.to_string()).unwrap_or_default()),
             Err(e) => ("err", e.clone()),
         };
+        if text.len() > DONE_MAX {
+            return;
+        }
+        if text.len() > DONE_CHUNK {
+            // 按字符边界切，每块不超过 DONE_CHUNK 字节
+            let mut parts = Vec::new();
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let mut cut = rest.len().min(DONE_CHUNK);
+                while !rest.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                parts.push(&rest[..cut]);
+                rest = &rest[cut..];
+            }
+            let sum = ak_proto::delta::fnv64(&text);
+            for (i, p) in parts.iter().enumerate() {
+                self.link.write_str(
+                    &Line::new("DONE")
+                        .num("task", self.task)
+                        .num("seq", self.opts.seq)
+                        .kv("status", st)
+                        .num("part", i as u64)
+                        .num("parts", parts.len() as u64)
+                        .num("sum", sum)
+                        .text("text", p)
+                        .finish(),
+                );
+            }
+            return;
+        }
         self.link.write_str(
             &Line::new("DONE")
                 .num("task", self.task)
@@ -3278,6 +3407,12 @@ impl TaskHost<'_> {
 }
 
 impl Host for TaskHost<'_> {
+    fn mem_usage(&mut self, u: ak_vm::MemUsage) {
+        // `par` 的线各有自己的虚拟机：只记主线的（线用的是 par 开始时剩下的额度）
+        if self.lanes.lane == 0 {
+            self.io.pod_mem_usage(self.task, u);
+        }
+    }
     fn call(&mut self, t: Tool, args: Vec<Value>) -> Result<Option<Value>, String> {
         // 挂起了就停在这个工具调用之前（大部分时间花在等工具的程序，Ctrl-Z 马上生效）
         self.pause();
@@ -3587,15 +3722,21 @@ fn heartbeat_line(
     done: u64,
     hooks: u64,
     pressure: bool,
+    podmem: &str,
 ) -> String {
-    Line::new("HB")
+    let l = Line::new("HB")
         .kv("node", node)
         .num("busy", busy)
         .num("free_mb", free_mb)
         .num("done", done)
         .num("hooks", hooks)
-        .num("pressure", pressure as u64)
-        .finish()
+        .num("pressure", pressure as u64);
+    // 在跑的 Pod 的内存（`任务:用量:上限:交换:回收`，字节；控制面的 PodMetrics 用，见 podmem.rs）
+    if podmem.is_empty() {
+        l.finish()
+    } else {
+        l.kv("podmem", podmem).finish()
+    }
 }
 
 impl TaskHost<'_> {
@@ -4686,6 +4827,7 @@ impl TaskHost<'_> {
             *self.last_hb = now;
             let free = self.plat.free_mem_mb();
             let pressure = self.plat.mem_pressure();
+            let pm = podmem::podmem_field(&self.io.pods);
             self.link.write_str(&heartbeat_line(
                 self.node,
                 1,
@@ -4693,6 +4835,7 @@ impl TaskHost<'_> {
                 self.done,
                 self.nhooks,
                 pressure,
+                &pm,
             ));
         }
     }
@@ -5050,6 +5193,8 @@ mod tests {
         done: BTreeMap<u64, String>,
         /// 扮演控制面的 Agent 循环：收到这个编号的 TOOLRESULT 以后回答 `agent`
         agent_answer: Option<(u64, String)>,
+        /// 分块缓存的大结果：`BEGIN … part=i` 回第 i 块
+        parts: Vec<String>,
     }
     impl Link for Pipe {
         fn read_byte(&mut self) -> Option<u8> {
@@ -5086,6 +5231,10 @@ mod tests {
                         };
                         Some(ans.text("text", &text))
                     }
+                    "BEGIN" if m.get_u64("part").is_some() => {
+                        let i = m.get_u64("part").unwrap() as usize;
+                        Some(ans.text("text", &self.parts[i]))
+                    }
                     "BEGIN" => {
                         let seq = m.get_u64("seq").unwrap_or(0);
                         Some(ans.text(
@@ -5102,6 +5251,8 @@ mod tests {
                         let text = self.agent_answer.take().unwrap().1;
                         Some(ans.text("text", &text))
                     }
+                    // 工具配额：一次批 4 次（预支）
+                    "QUOTA" if m.get("op") != Some("return") => Some(ans.text("text", "ok 4 123")),
                     "APPROVE" => match self.approve {
                         Some(true) => Some(ans.text("text", "approved")),
                         Some(false) => Some(ans.text("error", "denied by alice")),
@@ -6755,6 +6906,311 @@ mod tests {
         a.poll(&mut p, &mut c);
         assert!(!p.take().contains("EVENT"));
     }
+    #[test]
+    fn memory_pressure_per_pod_near_its_limit_or_reclaimed() {
+        struct Plenty(u64);
+        impl Platform for Plenty {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        // 节点级的 Hook：每次都报是哪一种、哪个 Pod、离上限多远
+        a.add_hook(
+            1,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"drop drop event "scope" get emit " " emit event "pod" get emit " " emit
+               event "percent" get . event "reason" get emit"#,
+        )
+        .unwrap();
+        // team-a 的 Hook 只看 team-a 的 Pod
+        a.add_hook_scoped(
+            2,
+            "memory.pressure",
+            "a",
+            "alice",
+            Some("team-a"),
+            &[],
+            r#""team-a sees " emit event "pod" get emit"#,
+        )
+        .unwrap();
+        let env = |ns: &str, pod: &str| {
+            let mut e = BTreeMap::new();
+            e.insert("POD_NAMESPACE".to_string(), ns.to_string());
+            e.insert("POD_NAME".to_string(), pod.to_string());
+            e
+        };
+        a.io.pod_mem_begin(7, &env("team-a", "big"), 1000);
+        a.io.pod_mem_begin(8, &env("default", "small"), 1000);
+        a.io.pod_mem_begin(9, &env("default", "linux"), 0);
+        a.io.pod_mem_usage(
+            7,
+            ak_vm::MemUsage {
+                used: 900,
+                ..Default::default()
+            },
+        );
+        a.io.pod_mem_usage(
+            8,
+            ak_vm::MemUsage {
+                used: 100,
+                ..Default::default()
+            },
+        );
+        a.poll(&mut p, &mut Plenty(10));
+        let tx = p.take();
+        let events: Vec<String> = lines_of(&tx, "EVENT")
+            .iter()
+            .filter(|m| m.get("point") == Some("memory.pressure"))
+            .filter_map(|m| m.get_text("text"))
+            .collect();
+        assert_eq!(
+            events,
+            ["pod big 90 limit", "team-a sees big"],
+            "only the pod near its limit, and the namespaced hook sees its own pod: {tx}"
+        );
+        // 心跳里带着每个 Pod 的用量（控制面的 PodMetrics 用）
+        let hb = lines_of(&tx, "HB");
+        assert_eq!(
+            hb[0].get("podmem"),
+            Some("7:900:1000:0:0,8:100:1000:0:0,9:0:0:0:0")
+        );
+        // 压力还在：一分钟里不再触发
+        a.poll(&mut p, &mut Plenty(20));
+        assert!(!p.take().contains("memory.pressure"));
+        // 没有上限的 Linux 程序的 Pod 被回收了（换出去 4 页）：按 reclaim 触发
+        a.io.pod_mem_usage(
+            9,
+            ak_vm::MemUsage {
+                used: 50,
+                swap: 16384,
+                reclaimed: 16384,
+            },
+        );
+        a.poll(&mut p, &mut Plenty(30));
+        let tx = p.take();
+        assert!(
+            tx.contains(&Line::new("x").text("t", "pod linux 0 reclaim").finish()[2..]),
+            "{tx}"
+        );
+        // 节点自己内存紧张时：节点级的那次带着所有 Pod 的列表
+        struct Low(u64);
+        impl Platform for Low {
+            fn uptime_secs(&mut self) -> u64 {
+                self.0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                10
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        a.hooks.clear();
+        a.add_hook(
+            3,
+            "memory.pressure",
+            "ops",
+            &[],
+            r#"drop drop event "scope" get "node" = if
+                 event "pods" get len . event "pods" get 0 get "pod" get emit then"#,
+        )
+        .unwrap();
+        a.poll(&mut p, &mut Low(40));
+        let tx = p.take();
+        assert!(
+            tx.contains(&Line::new("x").text("t", "3 big").finish()[2..]),
+            "{tx}"
+        );
+        // 任务结束：不再记它
+        a.finish_task(7, failed("x".into()), None, &mut p, &mut Low(41));
+        assert!(!a.io.pods.contains_key(&7));
+    }
+
+    #[test]
+    fn hook_kv_is_restored_from_and_reported_to_the_control_plane() {
+        let hkv = |op: &str, k: &str, v: &str, flag: &str| {
+            let mut l = Line::new("HKV").kv("op", op).text("key", k).text("val", v);
+            if !flag.is_empty() {
+                l = l.kv(flag, "1");
+            }
+            l.finish()
+        };
+        let welcome = Line::new("WELCOME").kv("node", "n1").finish();
+        // 刚开机（表是空的）：控制面发回来的那份用上
+        let (mut a, mut p) = (agent(), Pipe::default());
+        p.feed(&welcome);
+        p.feed(&hkv("put", "count", "5", "load"));
+        p.feed(&hkv("put", "cluster/leader", "n2", "load"));
+        a.poll(&mut p, &mut Clock(0));
+        assert_eq!(a.kv.get("count").map(String::as_str), Some("5"));
+        assert_eq!(a.kv.get("cluster/leader").map(String::as_str), Some("n2"));
+        assert!(!p.take().contains("HKV"), "nothing to hand over");
+        // Hook 改了 kv：告诉控制面
+        a.add_hook(
+            1,
+            "heartbeat",
+            "ops",
+            &["kv"],
+            r#"drop "count" "6" kv! "gone" kv-"#,
+        )
+        .unwrap();
+        a.poll(&mut p, &mut Clock(10));
+        let tx = p.take();
+        let sets: Vec<Msg> = lines_of(&tx, "HKV");
+        assert_eq!(sets.len(), 1, "deleting a missing key sends nothing: {tx}");
+        assert_eq!(
+            (
+                sets[0].get("op"),
+                sets[0].get_text("key").as_deref(),
+                sets[0].get_text("val").as_deref()
+            ),
+            (Some("set"), Some("count"), Some("6"))
+        );
+        // 控制面重启过、节点没有：节点的表为准，整张交上去，控制面发回来的旧份不要
+        p.feed(&welcome);
+        p.feed(&hkv("put", "count", "5", "load"));
+        // 别的节点写的共享键、API 删的键照做
+        p.feed(&hkv("put", "cluster/leader", "n3", ""));
+        a.poll(&mut p, &mut Clock(11));
+        let tx = p.take();
+        let h = lines_of(&tx, "HKV");
+        assert_eq!(h[0].get("op"), Some("replace"), "{tx}");
+        assert!(h[1..].iter().all(|m| m.get("op") == Some("set")
+            && m.get_text("key").as_deref() != Some("cluster/leader")));
+        assert_eq!(a.kv.get("count").map(String::as_str), Some("6"));
+        assert_eq!(a.kv.get("cluster/leader").map(String::as_str), Some("n3"));
+        p.feed(&hkv("del", "count", "", "force"));
+        a.poll(&mut p, &mut Clock(12));
+        assert!(!a.kv.contains_key("count"));
+    }
+
+    #[test]
+    fn tool_quota_grants_save_round_trips_and_the_rest_goes_back() {
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        p.feed(
+            &Line::new("RUN")
+                .num("task", 1)
+                .kv("caps", "notify")
+                .text("quota", "notify")
+                .text("prog", r#"5 0 do "x" notify loop "done" emit"#)
+                .finish(),
+        );
+        a.poll(&mut p, &mut Clock(0));
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1).1, "done");
+        let q = lines_of(&tx, "QUOTA");
+        let asks: Vec<&Msg> = q.iter().filter(|m| m.get("op").is_none()).collect();
+        assert_eq!(
+            asks.len(),
+            2,
+            "4 of the 5 calls come from the first grant: {tx}"
+        );
+        assert!(asks.iter().all(|m| m.get("want") == Some("1")));
+        let back: Vec<&Msg> = q.iter().filter(|m| m.get("op") == Some("return")).collect();
+        assert_eq!(back.len(), 1, "{tx}");
+        assert_eq!(
+            (
+                back[0].get_u64("n"),
+                back[0].get_u64("at"),
+                back[0].get("tool")
+            ),
+            (Some(3), Some(123), Some("notify"))
+        );
+        // 还回去的在 RESULT 之前
+        assert!(tx.find("op=return").unwrap() < tx.find("RESULT").unwrap());
+    }
+
+    #[test]
+    fn big_results_are_reported_and_replayed_in_chunks() {
+        struct Big;
+        impl Platform for Big {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+            fn http(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: &str,
+            ) -> Result<(u16, String), String> {
+                Ok((200, "é".repeat(150_000)))
+            }
+        }
+        let run = |p: &mut Pipe| {
+            p.feed(
+                &Line::new("RUN")
+                    .num("task", 1)
+                    .kv("caps", "http")
+                    .kv("ckpt", "1")
+                    .num("maxstr", 1 << 20)
+                    .text("prog", r#""POST" "http://10.0.0.5/" "" http len ."#)
+                    .finish(),
+            );
+        };
+        // 300000 字节的结果：分三块报，每块在字符边界上，拼起来校验和对得上
+        let (mut a, mut p) = (agent(), Pipe::default());
+        a.registered = true;
+        run(&mut p);
+        a.poll(&mut p, &mut Big);
+        let tx = p.take();
+        assert_eq!(result_of(&tx, 1).1, "150000 ");
+        let done = lines_of(&tx, "DONE");
+        assert_eq!(done.len(), 3, "{}", &tx[..tx.len().min(400)]);
+        let all: String = done.iter().map(|m| m.get_text("text").unwrap()).collect();
+        assert_eq!(all, "é".repeat(150_000));
+        assert!(done.iter().all(|m| m.get_u64("parts") == Some(3)
+            && m.get_u64("sum") == Some(ak_proto::delta::fnv64(&all))));
+        // 重放：控制面回块数，节点一块一块要回来，不再调用 http
+        let (mut b, mut q) = (agent(), Pipe::default());
+        b.registered = true;
+        let text = "z".repeat(200_000);
+        q.parts = vec![text[..150_000].to_string(), text[150_000..].to_string()];
+        q.done.insert(
+            1,
+            format!("parts\n2\nok\n{}", ak_proto::delta::fnv64(&text)),
+        );
+        run(&mut q);
+        struct NoHttp;
+        impl Platform for NoHttp {
+            fn uptime_secs(&mut self) -> u64 {
+                0
+            }
+            fn free_mem_mb(&mut self) -> u64 {
+                100
+            }
+            fn console(&mut self, _: &str) {}
+        }
+        b.poll(&mut q, &mut NoHttp);
+        let tx = q.take();
+        assert_eq!(result_of(&tx, 1).1, "200000 ", "the cached result was used");
+        assert_eq!(lines_of(&tx, "BEGIN").len(), 3);
+        // 校验和不对：结果未知
+        let (mut c, mut r) = (agent(), Pipe::default());
+        c.registered = true;
+        r.parts = vec!["x".into()];
+        r.done.insert(1, "parts\n1\nok\n1".into());
+        run(&mut r);
+        c.poll(&mut r, &mut NoHttp);
+        let (st, out) = result_of(&r.take(), 1);
+        assert!(
+            st == "err" && out.contains("does not match its checksum"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn answer_arriving_during_a_nested_wait_is_not_lost() {
         // 外层任务 1 等 call 的回答；这时本节点服务型 Pod 7 的请求进来，它的程序要 kv（等控制面回答）。

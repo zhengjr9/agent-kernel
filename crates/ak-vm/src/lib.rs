@@ -401,6 +401,21 @@ pub trait Host {
     /// [`Host::take_resume`] 给的检查点用不了（程序换了、内容坏了）：任务从头跑，宿主把调用编号和
     /// 计数清零，并告诉控制面（`why` 是 [`resume`] 的错误）。
     fn resume_failed(&mut self, _why: &str) {}
+    /// 这个任务现在用了多少内存（每 4096 条指令和程序结束时报一次；Linux 程序的 Pod 由内核的 Linux 层
+    /// 每个时间片报一次）：节点按 Pod 记下来，`memory.pressure` Hook 按它看 Pod 离 `limits.memory` 多远
+    fn mem_usage(&mut self, _u: MemUsage) {}
+}
+
+/// 一个任务（Pod）的内存用量（字节；回收是累计放出来的页的字节数）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemUsage {
+    /// 在用的内存：AgentScript 虚拟机是栈、命名值、容器和输出（和 `limits.memory` 比的那个数），
+    /// Linux 程序是所有地址空间驻留的页、页表和页缓存
+    pub used: u64,
+    /// 换到交换区的（只有 Linux 程序的 Pod 有）
+    pub swap: u64,
+    /// 开始以来被回收（换出、丢掉干净的文件页）的字节数，累计
+    pub reclaimed: u64,
 }
 
 /// `par` 的一条线：一个执行令牌和 `par` 开始时命名值（全局）的一份拷贝。

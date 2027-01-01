@@ -55,6 +55,15 @@ pub static STEAL_ANON: AtomicU64 = AtomicU64::new(0);
 pub static STEAL_FILE: AtomicU64 = AtomicU64::new(0);
 /// 跨 Pod 的回收、OOM 时别的 Pod 正忙（锁被占着）跳过了几次（统计）
 pub static BUSY_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// 每个 Pod（交换区的主人号）被丢掉的干净文件页，累计（和换出的页一起是这个 Pod 被回收的多少）
+static FILE_DROPS: crate::sync::SpinLock<BTreeMap<u32, u64>> =
+    crate::sync::SpinLock::new(BTreeMap::new());
+
+/// 这个 Pod 开始以来被回收的页数（换出的 + 丢掉的文件页）：节点按 Pod 报给 `memory.pressure` Hook
+pub fn reclaimed(sh: Sh) -> u64 {
+    let o = pod(sh).swap_owner;
+    swap::outs(o) + FILE_DROPS.lock().get(&o).copied().unwrap_or(0)
+}
 
 /// 钉住 `[s, e)`（换上新的，旧的不再钉）：正在用的用户内存（系统调用正在读写的缓冲区、正在补的那一页），
 /// 回收不碰它。记在 Pod 上（拿着 Pod 锁改；回收这个 Pod 的页的人也拿着它的锁）
@@ -148,6 +157,9 @@ pub fn unregister(sh: Sh) {
         }
     }
     REG.unlock();
+    let o = pod(sh).swap_owner;
+    FILE_DROPS.lock().remove(&o);
+    swap::forget(o);
 }
 
 /// 命令行的设置：`swapbehavior=`（0 LimitedSwap，1 NoSwap）、`overcommit=`、`overcommit_ratio=`
@@ -496,6 +508,9 @@ pub fn reclaim_file(sh: Sh, want: u64) -> u64 {
     let after = pod(sh).pcache.pages();
     dropped += before.saturating_sub(after);
     STEAL_FILE.fetch_add(dropped, Ordering::Relaxed);
+    if dropped > 0 {
+        *FILE_DROPS.lock().entry(p.swap_owner).or_insert(0) += dropped;
+    }
     dropped
 }
 
