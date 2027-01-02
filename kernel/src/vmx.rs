@@ -935,7 +935,7 @@ pub unsafe fn sandbox_setup(
 /// VMLAUNCH / VMRESUME，进入前放回 guest 的全部通用寄存器（含 RAX），退出后存下来。
 /// 返回 false 表示进入失败（没进 guest）。
 unsafe fn enter_regs(v: usize, launched: bool) -> bool {
-    crate::sandbox::L2_RUN_CPU.store(crate::sched::this_cpu(), Ordering::Relaxed);
+    crate::sandbox::in_guest(true);
     let regs = crate::sandbox::regs_ptr(v) as u64;
     asm!(
         "push rbp",
@@ -1002,6 +1002,7 @@ unsafe fn enter_regs(v: usize, launched: bool) -> bool {
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         out("r12") _, out("r13") _, out("r14") _, out("r15") _,
     );
+    crate::sandbox::in_guest(false);
     (*crate::sandbox::regs_ptr(v)).0[7] == 0
 }
 

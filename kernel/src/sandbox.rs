@@ -1569,9 +1569,23 @@ pub fn regs_ptr(v: usize) -> *mut Regs {
 }
 /// L2 guest 跑着时来的 NMI 引起的退出数（VMX 的 NMI exiting、SVM 拦截 NMI）：NMI 由 L1 处理
 pub static L2_NMI_EXITS: AtomicU64 = AtomicU64::new(0);
-/// 最近一次进入 L2 guest 的 CPU（自检 `[l2nmi]` 往这个 CPU 发 NMI；guest 不绑 CPU，可能在任何一个上）
-pub static L2_RUN_CPU: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// 此刻在 guest 里（VMLAUNCH/VMRESUME、VMRUN 到退出之间）的 CPU，一位一个（前 64 个 CPU）。
+/// 自检 `[l2nmi]` 往这些 CPU 发 NMI：guest 不绑 CPU，多 vCPU 的 guest 里空闲的 vCPU 停在 L1 里，
+/// 只记“最近一次进 guest 的 CPU”会记成那个停着的
+pub static L2_IN_GUEST: AtomicU64 = AtomicU64::new(0);
+
+/// 进 guest 前、退出后调：记下这个 CPU 在不在 guest 里
+#[inline]
+pub(crate) fn in_guest(on: bool) {
+    let c = crate::sched::this_cpu();
+    if c < 64 {
+        if on {
+            L2_IN_GUEST.fetch_or(1 << c, Ordering::SeqCst);
+        } else {
+            L2_IN_GUEST.fetch_and(!(1 << c), Ordering::SeqCst);
+        }
+    }
+}
 /// L2 guest 跑着时来的外部中断（时钟等）引起的退出数：中断由 L1 处理，调度器可以借机抢占这个线程
 pub static L2_INTR_EXITS: AtomicU64 = AtomicU64::new(0);
 /// 同时在跑的 L2 guest 数和见过的最大值

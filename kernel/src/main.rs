@@ -1168,15 +1168,18 @@ fn l2_nmi_selftest(rt: &mut sandbox::L2Runtime) -> &'static str {
     static SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let before = sandbox::L2_NMI_EXITS.load(Ordering::Relaxed);
     RUNNING.store(true, Ordering::SeqCst);
-    // guest 不绑 CPU（VMX 每个 CPU 都开着时、SVM 一直如此），调度器按每个 CPU 的队列放线程，
-    // 所以往最近一次进 guest 的那个 CPU 发，发送线程自己不绑 CPU，正好在那个 CPU 上时这一轮不发
-    sandbox::L2_RUN_CPU.store(usize::MAX, Ordering::Relaxed);
+    // guest 不绑 CPU（VMX 每个 CPU 都开着时、SVM 一直如此），多 vCPU 的 guest 里空闲的 vCPU 停在 L1：
+    // 往此刻在 guest 里的 CPU 发（发送线程自己不绑 CPU，不发给自己）
     sched::spawn("l2-nmi", 1, None, move || {
         while RUNNING.load(Ordering::SeqCst) {
-            let c = sandbox::L2_RUN_CPU.load(Ordering::Relaxed);
-            if c < sched::ncpus() && c != sched::this_cpu() {
-                apic::send_nmi(sched::cpu(c).apic_id);
-                SENT.fetch_add(1, Ordering::Relaxed);
+            let m =
+                sandbox::L2_IN_GUEST.load(Ordering::SeqCst) & !(1u64 << sched::this_cpu().min(63));
+            if m != 0 {
+                let c = m.trailing_zeros() as usize;
+                if c < sched::ncpus() {
+                    apic::send_nmi(sched::cpu(c).apic_id);
+                    SENT.fetch_add(1, Ordering::Relaxed);
+                }
             }
             sched::sleep_ms(2);
         }

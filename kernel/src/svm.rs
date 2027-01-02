@@ -516,10 +516,7 @@ unsafe fn inject(v: usize, vm: V) {
 /// 关着中断进来：CLGI 以后才开 IF，这样宿主开着中断进 guest（物理中断让 guest 退出），而退出以后、
 /// 记下“已经不在 guest 里”之前不会被中断处理和抢占打断（TLB 击落在等这个）。
 unsafe fn vmrun_regs(v: usize, irq_on: bool) -> u64 {
-    crate::sandbox::L2_RUN_CPU.store(
-        crate::sched::this_cpu(),
-        core::sync::atomic::Ordering::Relaxed,
-    );
+    crate::sandbox::in_guest(true);
     let vm = V::of(v);
     vm.w32(C_CLEAN, 0);
     let regs = crate::sandbox::regs_ptr(v) as u64;
@@ -579,6 +576,7 @@ unsafe fn vmrun_regs(v: usize, irq_on: bool) -> u64 {
         out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         out("r12") _, out("r13") _, out("r14") _, out("r15") _,
     );
+    crate::sandbox::in_guest(false);
     vm.r64(C_EXITCODE)
 }
 
