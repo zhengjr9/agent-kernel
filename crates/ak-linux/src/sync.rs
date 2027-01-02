@@ -53,6 +53,12 @@ impl<T> Lk<T> {
 impl<T: ?Sized> Lk<T> {
     /// 共享地拿（几个读者可以同时拿着）
     pub fn borrow(&self) -> Ref<'_, T> {
+        // 快路径：直接加一个读者（一次原子操作；几个 CPU 上的读者同时拿时比较交换会互相失败重试）。
+        // 有写者拿着就退掉再走下面的循环；写者放锁用 fetch_and，不会抹掉这里临时加的计数
+        if self.state.fetch_add(1, Ordering::Acquire) & WRITER == 0 {
+            return Ref { l: self };
+        }
+        self.state.fetch_sub(1, Ordering::Release);
         let mut spins = 0;
         loop {
             let s = self.state.load(Ordering::Relaxed);
@@ -128,7 +134,8 @@ impl<T: ?Sized> DerefMut for RefMut<'_, T> {
 }
 impl<T: ?Sized> Drop for RefMut<'_, T> {
     fn drop(&mut self) {
-        self.l.state.store(0, Ordering::Release);
+        // 只清写者位：读者的快路径可能正临时加着计数（它看到写者位以后会自己减回去）
+        self.l.state.fetch_and(!WRITER, Ordering::Release);
     }
 }
 

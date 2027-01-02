@@ -21,8 +21,6 @@ pub struct RwSem {
     /// 独占锁、共享锁各等过几次（统计）
     pub contended: AtomicU64,
     pub read_contended: AtomicU64,
-    /// 共享锁拿了几次（统计）
-    pub reads: AtomicU64,
 }
 
 impl Default for RwSem {
@@ -39,7 +37,6 @@ impl RwSem {
             sleepers: AtomicUsize::new(0),
             contended: AtomicU64::new(0),
             read_contended: AtomicU64::new(0),
-            reads: AtomicU64::new(0),
         }
     }
 
@@ -101,7 +98,14 @@ impl RwSem {
     }
 
     pub fn read(&self) {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        // 快路径：直接加一个读者（一次原子操作，不像比较交换那样和别的读者同时改时要重试）；
+        // 有写者拿着或者在等就退回去走下面的慢路径。几个读者在几个 CPU 上同时拿时这一行缓存来回传得最少
+        // （嵌套虚拟化的 Intel 机器上这很贵）。写者放锁用的是 fetch_and，不会抹掉这里临时加的计数
+        let s = self.state.fetch_add(1, Ordering::Acquire);
+        if s & WRITER == 0 && self.wwait.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.read_unlock();
         let mut spins = 0;
         let mut counted = false;
         loop {
