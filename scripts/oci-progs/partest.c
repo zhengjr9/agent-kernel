@@ -25,7 +25,7 @@
  *       在容器的 /tmp 里自己的文件上 pwrite / pread 一块再比较、lseek、mprotect（只读 / 读写来回换）、brk（进程的堆
  *       长一页再缩回去）、
  *       fstat、dup 再 close、fcntl(F_GETFL)、每 8 轮 writev / readv 一次、每 64 轮建一对新管道再关掉；
- *       两个 worker 时每 256 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
+ *       两个 worker 时每 512 轮在一对共用的管道上互相传一个计数（阻塞的读：对方写了才醒），检查收到的计数是连续的。每个 worker 打一行：fileio: worker K ITERS iterations, XCH exchanges (start S end E) samples: … */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -333,7 +333,9 @@ static void fileio_loop(struct iarg *a) {
   int me = a->id, peer_in = (me + nfio - 1) % nfio;
   const long STOP = 1L << 62;
   for (i = 0;; i++) {
-    if ((i & 255) == 0) {
+    /* 每 512 轮看一次时间、和另一个 worker 交换一次：交换是一次跨 CPU 的叫醒（对方可能在睡，IPI 叫醒空闲的
+       CPU），嵌套虚拟化的 Intel 机器上一次要一两毫秒，太密了量到的是叫醒的代价而不是系统调用的并行 */
+    if ((i & 511) == 0) {
       long t = now_ms(CLOCK_MONOTONIC);
       int done = t >= t_stop;
       if (nfio > 1 && i > 0) {
@@ -386,10 +388,10 @@ static void fileio_loop(struct iarg *a) {
     }
     /* mprotect 在只读和读写之间来回换、写得进去；brk：进程各自的堆往上长一页、写一下、再缩回去
        （线程共用一个堆，只问一下现在的位置） */
-    /* 每 256 轮一次：线程共用地址空间，收权限（读写→只读）要让跑着另一个线程的 CPU 刷 TLB（IPI 来回），
+    /* 每 512 轮一次：线程共用地址空间，收权限（读写→只读）要让跑着另一个线程的 CPU 刷 TLB（IPI 来回），
        在嵌套虚拟化的 Intel 机器上一次要几十到几百微秒；这一项量的是文件、管道、socket 的并行，不是 TLB 击落 */
-    if ((i & 255) == 128) {
-      int rw = (i & 256) != 0;
+    if ((i & 511) == 256) {
+      int rw = (i & 512) != 0;
       CHECK(mprotect(pg, 4096, rw ? PROT_READ | PROT_WRITE : PROT_READ) == 0, "mprotect");
       if (rw) pg[i % 4096] = (char)i;
     }
