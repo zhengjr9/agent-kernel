@@ -77,8 +77,11 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
     && echo "PASS: the L2 guest kernel runs its own APIC timer (one-shot, periodic, TSC-deadline, masked, divide changed while counting), lowest-priority IPIs by processor priority, gets NMIs (ICR, LINT1) and LVT error interrupts, and sleeps on its timer ($(grep -oE '[0-9]+ timer expiries \([0-9]+ interrupt\(s\) injected\), [0-9]+ NMI\(s\) injected' "$LOG"))" \
     || { echo "FAIL: L2 guest timer / NMI: $(grep '\[l2timer\]' "$LOG")"; exit 1; }
   # Pod 的 CPU 定 guest 的 vCPU 数（2 个 CPU 时 2 → 2 个，1 个 CPU 时截到 1）
-  grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $L2VCPUS .* -> pass" "$LOG" \
-    && echo "PASS: a pod's cpu sets its guest's vCPUs ($(grep -oE 'pod cpu 2 -> [0-9]-vCPU guest' "$LOG"), cpu 1 -> 1, none -> node default $L2VCPUS)" \
+  # guest 只在启动处理器上跑时一个 guest 一个 vCPU：节点默认也是 1
+  DEFV=$L2VCPUS
+  grep -q "guests run on the boot cpu only: 1 vCPU per guest" "$LOG" && DEFV=1
+  grep -qE "\[l2vcpus\] pod cpu 2 -> ([0-9])-vCPU guest \(expected \1: .*\), cpu 1 -> 1, no cpu -> $DEFV .* -> pass" "$LOG" \
+    && echo "PASS: a pod's cpu sets its guest's vCPUs ($(grep -oE 'pod cpu 2 -> [0-9]-vCPU guest' "$LOG"), cpu 1 -> 1, none -> node default $DEFV)" \
     || { echo "FAIL: guest vCPUs from the pod's cpu: $(grep '\[l2vcpus\]' "$LOG")"; exit 1; }
   # 同一个 vCPU 上两个 Pod 的任务：guest 的两个线程按 guest 自己的 APIC 定时器抢占着轮流跑，工具调用各回各的宿主
   grep -qE "\[l2threads\] two tasks on one vCPU of a 1-vCPU guest: .* both progressing: true, [0-9]+ guest thread switch\(es\), [1-9][0-9]* by the guest's APIC timer \(time slice\), [2-9][0-9]* tool call\(s\) routed to their own task's L1 thread, slot reusable: true -> pass" "$LOG" \
