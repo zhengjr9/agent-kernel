@@ -61,7 +61,12 @@ if grep -q "\[vmtest\] PASS" "$LOG" && [[ $rc -eq 33 ]]; then
       || { echo "FAIL: several L2 guests: $(grep '\[l2multi\]' "$LOG")"; exit 1; }
   fi
   # 多 vCPU 的 guest：AP 经 INIT/SIPI 上线、vCPU 之间的 IPI、注入的中断、两个任务在同一个 guest 的两个 vCPU 上同时跑
-  if [[ $L2VCPUS -ge 2 ]]; then
+  if [[ $L2VCPUS -ge 2 ]] && grep -q "guests run on the boot cpu only: 1 vCPU per guest" "$LOG"; then
+    # Intel 上 guest 只在启动处理器上跑（l2vmx=single）：一个 guest 一个 vCPU
+    grep -q "\[l2smp\] skipped" "$LOG" \
+      && echo "SKIP: multi-vCPU L2 guest: guests run on the boot cpu only, so each guest gets one vCPU" \
+      || { echo "FAIL: multi-vCPU L2 guest with guests on the boot cpu: $(grep '\[l2smp\]' "$LOG")"; exit 1; }
+  elif [[ $L2VCPUS -ge 2 ]]; then
     grep -qE "\[l2smp\] [2-9] vCPUs per guest: AP online via INIT/SIPI \([1-9][0-9]* SIPI, [1-9] AP\(s\) online\), [1-9][0-9]* IPI\(s\) between vCPUs, [1-9][0-9]* interrupt\(s\) injected, two tasks on two vCPUs of one guest at once \(max [2-9]\), other namespace kept out: true, .* slot reusable: true -> pass" "$LOG" \
       && echo "PASS: a $L2VCPUS-vCPU L2 guest: the guest started its AP (INIT/SIPI through the emulated x2APIC), IPIs were injected, a second task ran on the AP next to the first ($(grep -oE '[0-9]+ TLB shootdown\(s\), [0-9]+ vCPU migration\(s\)' "$LOG"))" \
       || { echo "FAIL: multi-vCPU L2 guest: $(grep '\[l2smp\]' "$LOG")"; exit 1; }

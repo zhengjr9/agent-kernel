@@ -686,6 +686,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             )
         );
     }
+    // guest 只能在启动处理器上跑时（Intel 不是每个 CPU 都开了 VMX，或者 `l2vmx=single`）一个 guest 只给一个 vCPU：
+    // 几个 vCPU 挤在一个 CPU 上没有并行，guest 里的自旋锁的持有者被抢占时别的 vCPU 只能空转等它
+    // （没有 PAUSE 退出），Intel 的 KVM 机器上见过这样卡住
+    if let Some(r) = runtime.as_mut() {
+        use ak_agent::Isolator;
+        if !r.any_cpu() && (r.vcpus > 1 || r.max_vcpus > 1) {
+            println!(
+                "[l2]   guests run on the boot cpu only: 1 vCPU per guest (l2vcpus={} and l2maxvcpus={} apply when guests can use every cpu)",
+                r.vcpus, r.max_vcpus
+            );
+            r.vcpus = 1;
+            r.set_max_vcpus(1);
+        }
+    }
     if let Some(r) = runtime.as_ref() {
         use ak_agent::Isolator;
         println!(
