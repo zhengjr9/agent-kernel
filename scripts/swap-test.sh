@@ -164,7 +164,8 @@ echo "== two Pods at once run the node out of memory: node-wide reclaim swaps th
 for n in nsa nsb; do
   run $n swap-node '[memswap, swap, "180"]' "    resources: {requests: {memory: 200Mi}, limits: {memory: 1000Mi}}"
 done
-for n in nsa nsb; do wait_done $n 1500 || fail "$n did not finish: $(kubectl logs $n 2>&1 | tail -2)"; done
+# CI 的 TCG 上两个 Pod 一起换进换出要 8 分钟左右（父进程最后还要把 180 MiB 全读一遍）：等到 20 分钟
+for n in nsa nsb; do wait_done $n 4000 || fail "$n did not finish: $(kubectl logs $n 2>&1 | tail -2)"; done
 LA=$(kubectl logs nsa); LB=$(kubectl logs nsb)
 phase_is nsa Succeeded && phase_is nsb Succeeded && grep -q "^verify: 0 bad words" <<<"$LA" && grep -q "^verify: 0 bad words" <<<"$LB" \
   && grep -q "^child verify: 0 bad words" <<<"$LA" && grep -q "^child verify: 0 bad words" <<<"$LB" \
@@ -249,8 +250,10 @@ AK_TOKEN=$TOKEN $A hook add memory.pressure "$OUT/memp.ak" --owner memwatch >/de
 # 80 MiB 要放进 limits.memory 64Mi（加上 LimitedSwap 的份额）：换出去一部分，然后一直睡
 run memhog swap-node '[memswap, hog, "80"]' "    resources: {requests: {memory: 64Mi}, limits: {memory: 64Mi}}"
 mp() { AK_TOKEN=$TOKEN $A events | grep "memp memhog "; }
-wait_for "the hog under limits.memory 64Mi triggers a per-pod memory.pressure" 240 mp
-L=$(mp | tail -1)
+# 第一次可能在换出之前（刚到上限的四分之一以内，swap=0）：等到有一次带着换出的量
+mps() { mp | grep -E " swap=[1-9]"; }
+wait_for "the hog under limits.memory 64Mi triggers a per-pod memory.pressure after swapping" 240 mps
+L=$(mps | tail -1)
 echo "    $L"
 S=$(val "$L" swap); R=$(val "$L" reclaimed)
 grep -q "limit=67108864 " <<<"$L" && [[ ${S:-0} -gt 0 && ${R:-0} -ge $S ]] \
