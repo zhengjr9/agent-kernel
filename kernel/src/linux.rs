@@ -216,8 +216,12 @@ struct Mm {
     brk: u64,
     refs: u32,
     /// 地址空间自己的锁（Linux 的 mmap_lock + 页表锁）：只拿着 Pod 的共享锁的快路径（缺页、读写用户内存、
-    /// futex）改、读这个地址空间的页表和区域时拿它；拿着 Pod 的独占锁时不用拿（没有快路径在跑）
-    lk: crate::sched::Mutex,
+    /// futex）改、读这个地址空间的页表和区域时拿它；拿着 Pod 的独占锁时不用拿（没有快路径在跑）。
+    /// 读写锁：只看页表、读写已经映射着的用户内存（文件、管道、socket 系统调用拷数据）拿共享的，改页表和区域
+    /// （缺页、mprotect、brk、munmap、futex 登记）拿独占的。同一个进程的几个线程拷数据时不互相等：
+    /// 以前是一把互斥锁，抢不到的自旋一会儿就睡下、等对方放锁时跨 CPU 叫醒，嵌套虚拟化的 Intel 机器上
+    /// 两个线程做文件读写时几乎完全排队
+    lk: crate::rwsem::RwSem,
 }
 
 /// 一个线程（Linux 的 task）
@@ -1440,7 +1444,7 @@ fn load(
             brk_start: img.brk,
             brk: img.brk,
             refs: 1,
-            lk: crate::sched::Mutex::new(),
+            lk: crate::rwsem::RwSem::new(),
         }),
         th,
         exe: abs,
@@ -2561,18 +2565,18 @@ fn refund(sh: Sh, n: i64) {
 /// 拿着地址空间的锁读用户内存（每一页都已经映射着；没映射的返回 None，调用方走慢路径去补）
 fn fast_rd(lp: LProc, va: u64, len: usize) -> Option<Vec<u8>> {
     let m = lp.m();
-    m.lk.lock();
+    m.lk.read();
     let r = asp_read(&m.asp, va, len);
-    m.lk.unlock();
+    m.lk.read_unlock();
     r
 }
 
 /// 拿着地址空间的锁写用户内存（每一页都已经映射着、可写；写时复制的页返回 Err，调用方走慢路径）
 fn fast_wr(lp: LProc, va: u64, data: &[u8]) -> Result<(), ()> {
     let m = lp.m();
-    m.lk.lock();
+    m.lk.read();
     let r = asp_write(&m.asp, va, data);
-    m.lk.unlock();
+    m.lk.read_unlock();
     r
 }
 
@@ -3809,7 +3813,7 @@ fn clone(lp: LProc, flags: u64, newsp: u64, ptid: u64, ctid: u64, tls: u64) -> R
             brk_start: pm.brk_start,
             brk: pm.brk,
             refs: 1,
-            lk: crate::sched::Mutex::new(),
+            lk: crate::rwsem::RwSem::new(),
         }));
         p.mms.push(m);
         m

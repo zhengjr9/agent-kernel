@@ -97,7 +97,7 @@ fn get(lp: LProc, fd: i32) -> Result<FileRef, i32> {
 /// 用户的缓冲区都映射着、可写吗（管道里读走的数据放不进去就丢了，所以先看；写时复制、没补的页走慢路径）
 fn writable(lp: LProc, iov: &[(u64, usize)]) -> bool {
     let m = lp.m();
-    m.lk.lock();
+    m.lk.read();
     let mut ok = true;
     'all: for &(va, len) in iov {
         if len == 0 {
@@ -119,7 +119,7 @@ fn writable(lp: LProc, iov: &[(u64, usize)]) -> bool {
             a += 4096;
         }
     }
-    m.lk.unlock();
+    m.lk.read_unlock();
     ok
 }
 
