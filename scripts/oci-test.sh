@@ -411,7 +411,8 @@ pod term "    image: $REG/oci-test/procs:1.0
   volumes: [{name: data, hostPath: {path: /oci-term, type: DirectoryOrCreate}}]"
 wait_for "a Pod whose pid 1 handles SIGTERM is running" 90 has "waiting for SIGTERM" kubectl logs term
 kubectl delete pod term --wait=false >/dev/null
-wait_for "deleting it sends SIGTERM to pid 1, which exits gracefully (the node log)" 60 grep -q "SIGTERM to pid 1, 20000 ms grace period" "$OUT/oci-node.log"
+# akd 传的是剩下的宽限时间（terminationGracePeriodSeconds: 20 减去已经过去的），所以是 15–20 秒
+wait_for "deleting it sends SIGTERM to pid 1, which exits gracefully (the node log)" 60 grep -qE "SIGTERM to pid 1, (1[5-9][0-9]{3}|20000) ms grace period" "$OUT/oci-node.log"
 pod term-check "    image: $REG/oci-test/box:1.0
     command: [cat, /data/term-ok]
     volumeMounts: [{name: data, mountPath: /data}]" "  volumes: [{name: data, hostPath: {path: /oci-term}}]"
