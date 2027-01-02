@@ -45,7 +45,7 @@ impl RwSem {
     }
 
     fn spin_or_sleep(&self, spins: &mut u32, ready: impl Fn() -> bool) {
-        if *spins < 64 && crate::sched::ncpus() > 1 {
+        if *spins < crate::sched::SPIN_BEFORE_SLEEP && crate::sched::ncpus() > 1 {
             *spins += 1;
             core::hint::spin_loop();
             return;

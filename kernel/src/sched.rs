@@ -1604,6 +1604,9 @@ fn unboost(id: Tid) {
     }
 }
 
+/// 锁（[`Mutex`]、[`crate::rwsem::RwSem`]）抢不到时先自旋几圈再睡
+pub const SPIN_BEFORE_SLEEP: u32 = 2048;
+
 /// 睡眠锁：拿不到就睡在锁上，放锁时叫醒等的线程。持锁时可以被抢占、可以睡眠，
 /// 不能在中断处理函数里用。
 pub struct Mutex {
@@ -1644,8 +1647,10 @@ impl Mutex {
             if self.try_lock() {
                 return;
             }
-            // 先转几圈（持锁的多半在别的 CPU 上很快就放），还拿不到再睡
-            if spins < 64 && NCPUS.load(Ordering::Relaxed) > 1 {
+            // 先转一阵（持锁的多半在别的 CPU 上很快就放），还拿不到再睡。转得太短时锁一被抢就睡下、
+            // 放锁的一方再跨 CPU 叫醒（IPI、对方重新开时钟），嵌套虚拟化里这一来回要几十到上百微秒，
+            // 比临界区长得多；[`SPIN_BEFORE_SLEEP`] 圈 PAUSE 大约几十微秒
+            if spins < SPIN_BEFORE_SLEEP && NCPUS.load(Ordering::Relaxed) > 1 {
                 spins += 1;
                 core::hint::spin_loop();
                 continue;
