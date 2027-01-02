@@ -386,8 +386,10 @@ static void fileio_loop(struct iarg *a) {
     }
     /* mprotect 在只读和读写之间来回换、写得进去；brk：进程各自的堆往上长一页、写一下、再缩回去
        （线程共用一个堆，只问一下现在的位置） */
-    if ((i & 15) == 0) {
-      int rw = (i & 16) != 0;
+    /* 每 256 轮一次：线程共用地址空间，收权限（读写→只读）要让跑着另一个线程的 CPU 刷 TLB（IPI 来回），
+       在嵌套虚拟化的 Intel 机器上一次要几十到几百微秒；这一项量的是文件、管道、socket 的并行，不是 TLB 击落 */
+    if ((i & 255) == 128) {
+      int rw = (i & 256) != 0;
       CHECK(mprotect(pg, 4096, rw ? PROT_READ | PROT_WRITE : PROT_READ) == 0, "mprotect");
       if (rw) pg[i % 4096] = (char)i;
     }
